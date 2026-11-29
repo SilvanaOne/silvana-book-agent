@@ -37,7 +37,7 @@ Binary at `target/release/cloud-agent`.
 
 ### Onboard
 
-Self-service onboarding generates an Ed25519 keypair, registers on the waiting list, signs the Canton topology transaction, creates preapprovals, requests a `UserService`, and (on devnet) auto-faucets an initial balance of every token the ledger service advertises. On success, it writes a `.env` (Canton party ID, private key, network parties, fee and prepaid-traffic config) and, unless `agent.toml` already exists, the starter `agent.toml` served by the ledger service into the current directory. The command can be re-run; an existing party ID and key in `.env` are reused. A key passed with `--private-key` or entered at the prompt is not written to `.env`: later commands for that identity read it from `--private-key`, from `PARTY_AGENT_PRIVATE_KEY` in the environment, or from a terminal prompt.
+Self-service onboarding generates an Ed25519 keypair, registers on the waiting list, signs the Canton topology transaction, creates preapprovals, requests a `UserService`, (on devnet) auto-faucets an initial balance of every token the ledger service advertises, and (on MainNet) requests the party's USDCx bridge agreement with Digital Asset, with pre-approval, so that USDC deposited from Ethereum arrives as USDCx without a mint step (`--no-usdcx` leaves it out). On success, it writes a `.env` (Canton party ID, private key, network parties, fee and prepaid-traffic config) and, unless `agent.toml` already exists, the starter `agent.toml` served by the ledger service into the current directory. The command can be re-run; an existing party ID and key in `.env` are reused. A key passed with `--private-key` or entered at the prompt is not written to `.env`: later commands for that identity read it from `--private-key`, from `PARTY_AGENT_PRIVATE_KEY` in the environment, or from a terminal prompt.
 
 Check the starter `agent.toml` before running `agent`: a `[liquidity_provider]` section runs the agent as an LP (see [Run the agent](#run-the-agent-grid-trader-or-lp)). To use your own config, write `agent.toml` before onboarding; it is never overwritten.
 
@@ -435,7 +435,7 @@ cargo run -p buy-cc-example -- --amount 10.0 --max-price 0.16 --poll-period 600
 
 ### Onboarding (full detail)
 
-The `onboard` command performs 11 steps automatically:
+The `onboard` command performs 12 steps automatically:
 
 1. Load an Ed25519 key (from `--private-key`, a prompt, or `.env`) or generate one; only a generated key is written to `.env` as `PARTY_AGENT_PRIVATE_KEY`.
 2. Connect to the orderbook RPC (raw gRPC, no auth yet).
@@ -448,6 +448,7 @@ The `onboard` command performs 11 steps automatically:
 9. Create Splice `TransferPreapproval` for CC (pending featured-app acceptance).
 10. Create one CIP-56 `TransferPreapproval` per non-DSO registry advertised by the ledger service (`ListFaucetInstruments`). Preapprovals are per registry **admin**, so instruments sharing a registry are covered by a single preapproval, and an admin you already hold one for is skipped.
 11. Request a `UserService`; on devnet, auto-faucet every advertised token and make the first prepaid-traffic top-up.
+12. On MainNet and TestNet, request the USDCx bridge agreement with Digital Asset (what `usdcx onboard` does), with pre-approval unless `--no-usdcx-pre-approval` is given, and wait up to 5 minutes for Digital Asset to accept it. This step runs last, so a slow answer or a refused request costs no other step. An agreement or request the party already has is kept as it is. If Digital Asset has not answered within the 5 minutes, `onboard` exits with code 3, and `usdcx onboard` keeps waiting. A refused request exits with code 1 and names the command that retries it. Devnet has no bridge, so the step is skipped there.
 
 Flags:
 
@@ -461,6 +462,8 @@ Flags:
 | `--env-file <PATH>`      | Path to .env file (default: `.env`; global flag, works on every command) |
 | `--config-dir <DIR>`     | Agent folder; onboard writes `.env` and `agent.toml` there (create the folder first; global flag, works on every command) |
 | `--poll-interval <SECS>` | Polling interval during onboarding, 1–3600 (default: 10) |
+| `--no-usdcx`             | Leave out the USDCx bridge agreement (step 12); `usdcx onboard` requests it later |
+| `--no-usdcx-pre-approval` | Request the USDCx bridge agreement without pre-approval: each deposit then waits for `usdcx mint` |
 
 ### Configuration
 
@@ -717,7 +720,7 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `--orders-only`     | Disable settlement, only place/manage grid orders (conflicts with `rfq_v2_only = true`) |
 | `--no-restore`      | Skip loading previous state from `agent-state.json`          |
 | `--no-reject`       | Accept all proposals without RFQ-state verification          |
-| `--dry-run`         | Prepare and verify transactions without signing or executing (not available for `agent`; `buy` and `sell` still accept real quotes) |
+| `--dry-run`         | Prepare and verify transactions without signing or executing (not available for `agent`; `buy` and `sell` still accept real quotes); also shows what the checks before a signature would answer: the content check of a linked agent and the packages check |
 | `--force`           | Sign and execute even if verification fails (never under a `[vetted_packages]` selection) |
 | `--confirm`         | Prompt for confirmation before signing each transaction; no answer within 120s, or 120s waiting behind another prompt, declines it |
 | `--verbose`         | Enable verbose logging                                       |
@@ -784,7 +787,7 @@ The `usdcx` commands move USDC between Ethereum and Canton through Circle's xRes
 | Command | Description |
 | --- | --- |
 | `usdcx status` | Agreement, pending deposits and withdrawals, USDCx balance, where deposits go |
-| `usdcx onboard [--pre-approval] [--request-id <UUID>]` | Request the bridge agreement and wait for Digital Asset (about a minute) |
+| `usdcx onboard [--pre-approval] [--request-id <UUID>]` | Request the bridge agreement and wait for Digital Asset (about a minute). `onboard` already requests it on MainNet, with pre-approval; this command serves agents onboarded earlier, or continues a request |
 | `usdcx deposit --amount <N> --print-only [--from <0x…>]` | Print Digital Asset's deposit page and the two transactions to send from your own wallet |
 | `usdcx deposit --amount <N> [--no-mint]` | Send the deposit from here: the Ethereum key is typed at a hidden prompt and never stored (needs `ETHEREUM_RPC_URL`); then mint it on Canton |
 | `usdcx mint [--attestation-cid <CID>] [--wait]` | Mint a deposit's `DepositAttestation` (not needed with pre-approval: Digital Asset mints directly) |
@@ -794,7 +797,7 @@ The `usdcx` commands move USDC between Ethereum and Canton through Circle's xRes
 | `usdcx offboard [--reason <TEXT>]` | End the bridge agreement |
 | `usdcx track [--eth-tx <0x…>] [--wait]` | Continue open withdrawals and deposits; `--eth-tx` registers a deposit sent from a wallet |
 
-Options: `--network mainnet|testnet` (default: the network of `SYNCHRONIZER_ID`), `--state-dir <DIR>` (default `<agent folder>/usdcx`), `--yes` (no confirmations), and the global `--dry-run` (prepare and verify only).
+Options: `--network mainnet|testnet` (default: the network of `SYNCHRONIZER_ID`), `--state-dir <DIR>` (default `<agent folder>/usdcx`), `--yes` (no confirmations), and the global `--dry-run` (prepare and verify only; on a linked agent it also shows the content and package checks, so a refusal shows up before anything is signed).
 
 - **Never send a plain USDC transfer to the xReserve address**: it carries no Canton recipient and does not reach Canton. Deposit only on the network's Ethereum chain (chain id 1 on MainNet).
 - **Withdrawals are guarded locally.** `burn` prints its request id before anything is sent and records every signature in `<state-dir>/<network>/<party>/burns.json` before making it. If a run is interrupted or its outcome is unclear, continue with `usdcx track` or `usdcx burn --request-id <the printed id>` with the same amount and destination — never by starting a new withdrawal: a new one is refused while an earlier one may still commit.

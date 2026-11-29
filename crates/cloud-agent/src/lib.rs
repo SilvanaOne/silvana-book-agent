@@ -3766,6 +3766,22 @@ async fn fetch_agent_config(
     Ok(config_resp)
 }
 
+/// The USDCx bridge step of `onboard`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsdcxOnboarding {
+    /// Request the party's bridge agreement, on a network with Digital Asset's bridge.
+    pub request: bool,
+    /// Let Digital Asset mint deposits directly, with no mint by the agent.
+    pub pre_approval: bool,
+}
+
+impl Default for UsdcxOnboarding {
+    /// The agreement is requested, with pre-approval.
+    fn default() -> Self {
+        Self { request: true, pre_approval: true }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_onboard(
     target: OnboardTarget,
@@ -3777,6 +3793,7 @@ pub async fn run_onboard(
     env_file: PathBuf,
     agent_toml: PathBuf,
     poll_interval: u64,
+    usdcx: UsdcxOnboarding,
 ) -> Result<()> {
     println!("=== Cloud Agent Self-Service Onboarding ===\n");
     let rpc = target.rpc.clone();
@@ -3830,8 +3847,8 @@ pub async fn run_onboard(
                      the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
                 );
             }
-            return complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key))
-                .await;
+            complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
+            return finish_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx).await;
         }
     }
 
@@ -4027,10 +4044,11 @@ pub async fn run_onboard(
         println!("\nPARTY_AGENT={}", party_id);
     }
 
-    // Steps 9-11: Complete ledger onboarding
+    // Steps 9-11: Complete ledger onboarding; step 12, the USDCx bridge agreement, comes last
     let party_id = read_env_value(&env_file, "PARTY_AGENT");
     complete_ledger_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key)).await?;
-    after_registration(&env_file, &rpc, &effective_key, &evidence, link_commitment).await
+    after_registration(&env_file, &rpc, &effective_key, &evidence, link_commitment).await?;
+    finish_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key), usdcx).await
 }
 
 /// The code RegisterAgent gets and the link commitment of `AGT-<invite>-<commitment>`.
@@ -4856,8 +4874,100 @@ pub async fn complete_ledger_onboarding(
     if let Some(text) = preapproval_failure_text(cc_preapproval_failure, &preapproval_failures) {
         anyhow::bail!("{text}");
     }
+    Ok(())
+}
 
+/// Onboarding's last step: the party's USDCx bridge agreement with Digital Asset (what
+/// `usdcx onboard` does), on a network with the bridge unless `--no-usdcx`; then the
+/// closing line. It runs after every other step, so that waiting for Digital Asset's
+/// answer, or a refused request, costs the agent none of them.
+async fn finish_onboarding(
+    env_file: &std::path::Path,
+    rpc: &str,
+    party_override: Option<&str>,
+    key_override: Option<&agent_logic::secret::Zeroizing<String>>,
+    usdcx: UsdcxOnboarding,
+) -> Result<()> {
+    let process = |name: &str| std::env::var_os(name);
+    let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
+    let synchronizer = file_vars.get_with("SYNCHRONIZER_ID", &process);
+    match usdcx_onboarding_network(usdcx, synchronizer.as_deref()) {
+        Ok(net) => request_usdcx_agreement(env_file, rpc, &cfg, net, usdcx.pre_approval).await?,
+        Err(skipped) => println!("\nUSDCx bridge agreement: {skipped}."),
+    }
     println!("\n=== Onboarding complete! ===");
+    Ok(())
+}
+
+/// The network of Digital Asset's bridge that onboarding requests the USDCx agreement
+/// on, or why it requests none.
+fn usdcx_onboarding_network(
+    usdcx: UsdcxOnboarding,
+    synchronizer_id: Option<&str>,
+) -> std::result::Result<&'static tx_verifier::usdcx::UsdcxNetwork, &'static str> {
+    if !usdcx.request {
+        return Err("left out (--no-usdcx)");
+    }
+    let id = synchronizer_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or("skipped: no SYNCHRONIZER_ID is recorded")?;
+    tx_verifier::usdcx::UsdcxNetwork::by_synchronizer(id)
+        .map_err(|_| "skipped: Digital Asset's bridge runs on MainNet and TestNet only")
+}
+
+/// Requests the party's USDCx bridge agreement on `net` and waits for Digital Asset's
+/// answer; an agreement or a request the party has is kept, not repeated.
+#[cfg(feature = "usdcx")]
+async fn request_usdcx_agreement(
+    env_file: &std::path::Path,
+    rpc: &str,
+    cfg: &OnboardConfig,
+    net: &'static tx_verifier::usdcx::UsdcxNetwork,
+    pre_approval: bool,
+) -> Result<()> {
+    println!();
+    let requested = async {
+        let client = DAppProviderClient::new(
+            rpc,
+            &cfg.party_id,
+            &cfg.role,
+            &cfg.private_key,
+            cfg.token_ttl_secs,
+            Some(cfg.node_name.as_str()),
+            &cfg.ledger_service_public_key,
+            Some(cfg.connection_timeout_secs),
+            Some(usdcx::REQUEST_TIMEOUT_SECS),
+        )
+        .await
+        .context("Failed to create the client for the USDCx bridge agreement")?;
+        let folder = agent_logic::agent_dir::of_env_file(Some(env_file))?;
+        usdcx::onboard_party(client, &cfg.party_id, net, &folder, pre_approval).await
+    }
+    .await;
+    match requested {
+        Ok(()) => Ok(()),
+        // Exit code 3: the request may be on the ledger, and `usdcx onboard` continues it.
+        Err(e) if usdcx::is_pending(&e) => {
+            Err(e.context("the agent is onboarded; its USDCx bridge agreement is not finished"))
+        }
+        Err(e) => Err(e.context(format!(
+            "the agent is onboarded, but its USDCx bridge agreement failed — retry with `cloud-agent {}`",
+            usdcx::onboard_command(pre_approval)
+        ))),
+    }
+}
+
+/// A build without the `usdcx` commands requests no bridge agreement.
+#[cfg(not(feature = "usdcx"))]
+async fn request_usdcx_agreement(
+    _env_file: &std::path::Path,
+    _rpc: &str,
+    _cfg: &OnboardConfig,
+    _net: &'static tx_verifier::usdcx::UsdcxNetwork,
+    _pre_approval: bool,
+) -> Result<()> {
+    println!("\nUSDCx bridge agreement: skipped: this build has no `usdcx` commands.");
     Ok(())
 }
 
@@ -7745,7 +7855,7 @@ mod onboard_key_tests {
         let (_, pub2) = keypair();
         let rpc = OnboardTarget::resolve(None, Some("http://127.0.0.1:1".to_string())).unwrap();
         let env = scratch_env(None);
-        let err = run_onboard(rpc.clone(), Some(party_of(&pub2)), Some(k1.clone()), "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1)
+        let err = run_onboard(rpc.clone(), Some(party_of(&pub2)), Some(k1.clone()), "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("refusing to record PARTY_AGENT"), "{err:#}");
@@ -7753,7 +7863,7 @@ mod onboard_key_tests {
 
         let content = format!("PARTY_AGENT={}\nPARTY_AGENT_PRIVATE_KEY={}\n", party_of(&pub2), *k1);
         let env = scratch_env(Some(&content));
-        let err = run_onboard(rpc, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1)
+        let err = run_onboard(rpc, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("does not belong to this key"), "{err:#}");
@@ -7801,6 +7911,23 @@ mod onboard_key_tests {
         // An explicit --rpc has no network to compare; a template that names none passes.
         assert_eq!(check_template_network(&other, &devnet_env).unwrap().as_deref(), Some("devnet"));
         assert_eq!(check_template_network(&mainnet, &template("CANTON_CHAIN=\nNODE_NAME=n\n")).unwrap(), None);
+    }
+
+    #[test]
+    fn onboarding_requests_the_usdcx_agreement_only_on_a_network_with_the_bridge() {
+        use tx_verifier::usdcx::{MAINNET, TESTNET};
+        let on = UsdcxOnboarding::default();
+        assert_eq!(on, UsdcxOnboarding { request: true, pre_approval: true });
+        let net = |step: UsdcxOnboarding, id: Option<&str>| usdcx_onboarding_network(step, id).map(|n| n.name);
+        assert_eq!(net(on, Some(MAINNET.synchronizer_id)), Ok("mainnet"));
+        assert_eq!(net(on, Some(&format!(" {}::36-7 ", MAINNET.synchronizer_id))), Ok("mainnet"), "a physical id");
+        assert_eq!(net(on, Some(TESTNET.synchronizer_id)), Ok("testnet"));
+        let other = format!("global-domain::1220{}", "d".repeat(64));
+        assert_eq!(net(on, Some(&other)), Err("skipped: Digital Asset's bridge runs on MainNet and TestNet only"));
+        assert_eq!(net(on, Some(" ")), Err("skipped: no SYNCHRONIZER_ID is recorded"));
+        assert_eq!(net(on, None), Err("skipped: no SYNCHRONIZER_ID is recorded"));
+        let left_out = UsdcxOnboarding { request: false, ..on };
+        assert_eq!(net(left_out, Some(MAINNET.synchronizer_id)), Err("left out (--no-usdcx)"));
     }
 
     #[test]
@@ -7858,7 +7985,7 @@ mod onboard_key_tests {
         let env = scratch_env(Some(&content));
         let before = std::fs::read(&env).unwrap();
         let mainnet = OnboardTarget { rpc: "http://127.0.0.1:1".into(), network: Some("mainnet".into()) };
-        let err = run_onboard(mainnet, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1)
+        let err = run_onboard(mainnet, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("records CANTON_CHAIN=devnet, not mainnet; give --network devnet"), "{err:#}");

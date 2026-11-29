@@ -411,6 +411,10 @@ and your own invite code:
 Onboarding stops before writing the server's settings if that rpc serves another network than the
 one you chose. `--network testnet` is refused: testnet has no rpc yet.
 
+On mainnet, onboarding ends by requesting your party's USDCx bridge agreement with Digital Asset,
+with pre-approval: USDC you deposit from Ethereum then arrives as USDCx by itself. `--no-usdcx`
+leaves this step out, and `./cloud-agent usdcx onboard` can request the agreement later.
+
 As before, this creates your `.env` and starter `agent.toml`. Optional check:
 `./cloud-agent info party`
 

@@ -18,7 +18,7 @@ use cloud_agent::{
     run_subscription, run_transfer, run_sign, run_user_service, run_faucet,
     run_lock, run_atomic, run_generate_private_key, run_onboard, read_env_value,
     run_atomic_keygen, run_info_network_anonymous, run_info_party_from_env,
-    run_sign_standalone, OnboardTarget, EMAIL_IGNORED,
+    run_sign_standalone, OnboardTarget, UsdcxOnboarding, EMAIL_IGNORED,
     fill_loop,
     config,
     usdcx::{UsdcxCommands, UsdcxOptions},
@@ -260,7 +260,20 @@ enum Commands {
         /// Seconds between status polls, 1-3600 — optional (default: 10)
         #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..=3600))]
         poll_interval: u64,
+        /// Leave out the USDCx bridge agreement, which is requested on MainNet and TestNet
+        /// (`usdcx onboard` requests it later)
+        #[arg(long)]
+        no_usdcx: bool,
+        /// Request the USDCx bridge agreement without pre-approval: each deposit then waits for
+        /// `usdcx mint` instead of being minted by Digital Asset
+        #[arg(long, conflicts_with = "no_usdcx")]
+        no_usdcx_pre_approval: bool,
     },
+}
+
+/// The USDCx bridge step of `onboard` that its flags ask for.
+fn usdcx_onboarding(no_usdcx: bool, no_usdcx_pre_approval: bool) -> UsdcxOnboarding {
+    UsdcxOnboarding { request: !no_usdcx, pre_approval: !no_usdcx_pre_approval }
 }
 
 
@@ -469,6 +482,7 @@ struct OnboardArgs {
     env_file: PathBuf,
     agent_toml: PathBuf,
     poll_interval: u64,
+    usdcx: UsdcxOnboarding,
 }
 
 /// A command with its loaded config.
@@ -487,8 +501,8 @@ impl Job {
     async fn run(self) -> Result<()> {
         match self {
             Job::Onboard(args) => {
-                let OnboardArgs { target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval } = *args;
-                run_onboard(target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval).await
+                let OnboardArgs { target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval, usdcx } = *args;
+                run_onboard(target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval, usdcx).await
             }
             Job::NetworkInfo { grpc_url } => network_info_within(&grpc_url, NETWORK_INFO_BUDGET).await,
             Job::Controller(command, options) => cloud_agent::control::run_controller(*command, options).await,
@@ -546,7 +560,19 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         return Ok(Some(Job::Controller(Box::new(command), options)));
     }
 
-    if let Commands::Onboard { network, rpc, party, private_key, invite_code, agent_name, email, poll_interval } = cli.command {
+    if let Commands::Onboard {
+        network,
+        rpc,
+        party,
+        private_key,
+        invite_code,
+        agent_name,
+        email,
+        poll_interval,
+        no_usdcx,
+        no_usdcx_pre_approval,
+    } = cli.command
+    {
         // Before the key prompt: a refused network writes nothing.
         let target = OnboardTarget::resolve(network.as_deref(), rpc)?;
         if email.is_some() {
@@ -577,6 +603,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
             env_file,
             agent_toml,
             poll_interval,
+            usdcx: usdcx_onboarding(no_usdcx, no_usdcx_pre_approval),
         }))));
     }
 
@@ -1599,6 +1626,8 @@ mod tests {
             party: None,
             private_key: None,
             poll_interval: 10,
+            no_usdcx: false,
+            no_usdcx_pre_approval: false,
         };
         let controller = Commands::Controller { command: ControllerCommands::Keygen { dir: PathBuf::from("k") } };
         for command in [Commands::GeneratePrivateKey, onboard, controller] {
@@ -1747,6 +1776,24 @@ mod tests {
         assert!(parse(&args("3600")).is_ok());
         let default = parse(&["onboard", "--agent-name", "a", "--invite-code", "i"]).unwrap();
         assert!(matches!(default.command, Commands::Onboard { poll_interval: 10, .. }));
+    }
+
+    #[test]
+    fn onboard_requests_the_usdcx_agreement_with_pre_approval_unless_told_otherwise() {
+        let step = |extra: &[&str]| -> Result<UsdcxOnboarding> {
+            let mut all = vec!["onboard", "--agent-name", "a", "--invite-code", "i"];
+            all.extend_from_slice(extra);
+            match parse(&all)?.command {
+                Commands::Onboard { no_usdcx, no_usdcx_pre_approval, .. } => Ok(usdcx_onboarding(no_usdcx, no_usdcx_pre_approval)),
+                _ => bail!("not onboard"),
+            }
+        };
+        assert_eq!(step(&[]).unwrap(), UsdcxOnboarding::default());
+        assert_eq!(step(&[]).unwrap(), UsdcxOnboarding { request: true, pre_approval: true });
+        assert_eq!(step(&["--no-usdcx"]).unwrap(), UsdcxOnboarding { request: false, pre_approval: true });
+        assert_eq!(step(&["--no-usdcx-pre-approval"]).unwrap(), UsdcxOnboarding { request: true, pre_approval: false });
+        let both = parse(&["onboard", "--agent-name", "a", "--invite-code", "i", "--no-usdcx", "--no-usdcx-pre-approval"]);
+        assert!(matches!(both, Err(e) if e.kind() == clap::error::ErrorKind::ArgumentConflict));
     }
 
     fn onboard_target(args: &[&str]) -> Result<OnboardTarget> {
