@@ -56,6 +56,32 @@ fn generate_private_key_needs_no_config() {
 }
 
 #[test]
+fn version_needs_no_config_and_writes_nothing() {
+    let dir = scratch_dir("version");
+    std::fs::write(dir.join(".env"), "LOG_DESTINATION=file\n").unwrap();
+    let names = |dir: &Path| -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    let expected = format!("cloud-agent {}\n", env!("CARGO_PKG_VERSION"));
+    let cases: [&[&str]; 3] = [&["--version"], &["-V"], &["--config-dir", "/nonexistent/cli-startup-agent", "-V"]];
+    for args in cases {
+        let (out, _) = run_in(&dir, &[], args);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected.as_str(), "{args:?}");
+    }
+    let after_version = names(&dir);
+    let (out, _) = run_in(&dir, &[], &["generate-private-key"]);
+    let after_start = names(&dir);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(after_version, [".env"], "--version writes nothing");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(after_start.iter().any(|n| n == "logs"), "a startup in this folder writes its log: {after_start:?}");
+}
+
+#[test]
 fn info_network_uses_the_env_file_and_fails_cleanly() {
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

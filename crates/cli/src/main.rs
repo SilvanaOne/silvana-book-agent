@@ -31,6 +31,7 @@ use cloud_agent::control::{ControlCommands, ControllerCommands, ControllerOption
 
 #[derive(Parser)]
 #[command(name = "cloud-agent")]
+#[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "Orderbook cloud agent\n\nGet started:\n  ./cloud-agent onboard --network mainnet --agent-name your-agent-name --invite-code your-invite-code")]
 struct Cli {
     /// Path to agent configuration file
@@ -1661,6 +1662,18 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn version_flags_print_the_workspace_version() {
+        for flag in ["--version", "-V"] {
+            let err = parse(&[flag]).err().unwrap();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion, "{flag}");
+            assert_eq!(err.render().to_string(), format!("cloud-agent {}\n", env!("CARGO_PKG_VERSION")), "{flag}");
+        }
+        let workspace = include_str!("../../../Cargo.toml").split("[workspace.package]").nth(1).unwrap();
+        let line = workspace.lines().find(|l| l.trim_start().starts_with("version")).unwrap();
+        assert_eq!(line.split('"').nth(1), Some(env!("CARGO_PKG_VERSION")), "{line}");
     }
 
     #[test]

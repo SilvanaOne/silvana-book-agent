@@ -8,8 +8,23 @@ This repo ships both a CLI (`cloud-agent`) and a set of Rust library crates you 
 
 ### Install (prebuilt binary)
 
-Download the latest `cloud-agent` binary from the
-[GitHub Releases page](https://github.com/SilvanaOne/silvana-book-agent/releases/latest):
+One command installs or upgrades `cloud-agent`. It downloads the release binary for your computer, checks it against the release's `checksums.txt` and copies it into a folder you own. It needs no `sudo`, no administrator password and no Rust:
+
+```bash
+curl -fsSL https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/install.sh | sh
+cloud-agent --version
+```
+
+- **Platforms:** macOS Apple Silicon, Linux x86_64 and Linux ARM64.
+- **Where:** `~/.local/bin`. When a `cloud-agent` is already on your PATH in a folder you can write, for example from an earlier install or from `cargo install`, that one is upgraded in place. An older copy in a folder that needs `sudo` is left alone, and the installer prints how to remove it.
+- **PATH:** if the folder is not on your PATH yet (a new Mac has no `~/.local/bin`), the installer adds `export PATH="$HOME/.local/bin:$PATH"` to your shell profile: `~/.zshrc` for zsh, the macOS default; `~/.bash_profile` (macOS) or `~/.bashrc` (Linux) for bash; `~/.profile` otherwise. Every new terminal then finds `cloud-agent`. In the terminal you installed from, run that line once, or call `~/.local/bin/cloud-agent`.
+- **Upgrades:** run the same command again. The new binary replaces the old one by rename, so an agent that is running keeps its file until it restarts.
+- **Options**, set before `sh` (for example `| VERSION=v0.5.4 sh`):
+  - `VERSION` installs that release instead of the latest;
+  - `INSTALL_DIR` picks the folder;
+  - `NO_MODIFY_PATH=1` leaves your profile alone and prints the line instead.
+
+To install by hand, download your platform's archive and `checksums.txt` from the [GitHub Releases page](https://github.com/SilvanaOne/silvana-book-agent/releases/latest):
 
 | Platform            | Archive                            |
 | ------------------- | ---------------------------------- |
@@ -18,14 +33,15 @@ Download the latest `cloud-agent` binary from the
 | Linux ARM64         | `cloud-agent-arm64-linux.tar.gz`   |
 
 ```bash
-# example: macOS Apple Silicon
-curl -LO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-macos-silicon.tar.gz
+# example: macOS Apple Silicon (on Linux: sha256sum --ignore-missing -c checksums.txt)
+curl -fsSLO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-macos-silicon.tar.gz
+curl -fsSLO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/checksums.txt
+shasum -a 256 --ignore-missing -c checksums.txt
 tar -xzf cloud-agent-macos-silicon.tar.gz
-chmod +x cloud-agent
-./cloud-agent --help
+mkdir -p ~/.local/bin && mv cloud-agent ~/.local/bin/
 ```
 
-Checksums for all archives are in `checksums.txt` on the release page.
+macOS marks a file downloaded with a web browser as quarantined, and then asks for an administrator's approval before the binary runs. Files downloaded with `curl` are not marked. For a browser download, clear the mark with `xattr -d com.apple.quarantine ~/.local/bin/cloud-agent`.
 
 ### Build from source
 

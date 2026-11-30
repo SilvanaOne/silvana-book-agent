@@ -44,39 +44,25 @@ passed on the command line as `cloud-agent --quote-private-key <HEX> agent` inst
 
 Work inside a fresh directory, e.g. `mkdir lp-devnet && cd lp-devnet`.
 
-## A1. Download the `cloud-agent` program
+## A1. Install the `cloud-agent` program
 
-Find the block for your computer below and copy‑paste all four lines into a terminal.
-
-**macOS (Apple Silicon):**
-
-```bash
-curl -LO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-macos-silicon.tar.gz
-tar -xzf cloud-agent-macos-silicon.tar.gz
-chmod +x cloud-agent
-./cloud-agent --help
-```
-
-**Linux (x86_64):**
+Copy‑paste this line into a terminal. It works on macOS (Apple Silicon) and Linux (x86_64 and ARM64),
+and needs no administrator password and no Rust:
 
 ```bash
-curl -LO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-x86_64-linux.tar.gz
-tar -xzf cloud-agent-x86_64-linux.tar.gz
-chmod +x cloud-agent
-./cloud-agent --help
+curl -fsSL https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/install.sh | sh
 ```
 
-**Linux (ARM64):**
+It puts `cloud-agent` into `~/.local/bin` and, when that folder is not on your PATH yet, adds it to
+your shell profile. Open a new terminal window and `cd` back into your folder (or, in this window, run
+the `export PATH=…` line it prints), then check:
 
 ```bash
-curl -LO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-arm64-linux.tar.gz
-tar -xzf cloud-agent-arm64-linux.tar.gz
-chmod +x cloud-agent
-./cloud-agent --help
+cloud-agent --help
 ```
 
-If the last line prints a help message, you're set. You now have a `cloud-agent` program in the
-current folder, and you run it by typing `./cloud-agent`.
+If that prints a help message, you're set: you run the program by typing `cloud-agent`. To install by
+hand instead, see [Install](../README.md#install-prebuilt-binary) in the README.
 
 ## A2. Onboard — create your account and private key
 
@@ -85,7 +71,7 @@ the public `INVITE1`, so the command below works as‑is. It's safe to re‑run 
 No email is needed: it comes from the account that owns the invite code.
 
 ```bash
-./cloud-agent onboard --network devnet --agent-name my-lp --invite-code INVITE1
+cloud-agent onboard --network devnet --agent-name my-lp --invite-code INVITE1
 ```
 
 This can take a minute or two — it waits for the network to set up your account (you'll see it
@@ -95,14 +81,14 @@ When it finishes it creates two files in the current folder for you: **`.env`** 
 private key, and network settings) and a starter **`agent.toml`** (you'll replace it in Step A5).
 Your private key stays on your machine.
 
-Optional — confirm it worked: `./cloud-agent info party`
+Optional — confirm it worked: `cloud-agent info party`
 
 ## A3. Generate the Atomic DVP quote key
 
 `atomic keygen` prints a new secp256k1 key line to paste into `.env`. It never writes a file.
 
 ```bash
-./cloud-agent atomic keygen
+cloud-agent atomic keygen
 ```
 
 Copy the printed line into your `.env`:
@@ -121,14 +107,14 @@ On devnet, onboarding already gave you a small amount of each test token (CC, US
 CBTC). Just check:
 
 ```bash
-./cloud-agent info balance
+cloud-agent info balance
 ```
 
 Optional — get more free test tokens any time:
 
 ```bash
-./cloud-agent faucet get --token CC
-./cloud-agent faucet get --token USDC
+cloud-agent faucet get --token CC
+cloud-agent faucet get --token USDC
 ```
 
 The more tokens you hold, the more swaps you can quote at once. These starter amounts are modest,
@@ -334,7 +320,7 @@ curl -LO https://raw.githubusercontent.com/SilvanaOne/silvana-book-agent/dev/exa
 Then run the setup — this one command does all the on‑chain setup for you:
 
 ```bash
-./cloud-agent atomic setup
+cloud-agent atomic setup
 ```
 
 It prints a 6‑step progress log and finishes with `Setup complete.`:
@@ -361,7 +347,7 @@ You don't need to understand each step. A few things worth knowing:
 This shows your current status and changes nothing. Run it:
 
 ```bash
-./cloud-agent atomic status
+cloud-agent atomic status
 ```
 
 Check that:
@@ -375,7 +361,7 @@ Check that:
 This starts your liquidity provider. Leave it running (press Ctrl‑C to stop).
 
 ```bash
-./cloud-agent agent
+cloud-agent agent
 ```
 
 You're live once you see this line in the output:
@@ -405,7 +391,7 @@ Same command as devnet, with `--network mainnet` (also the default when `--netwo
 and your own invite code:
 
 ```bash
-./cloud-agent onboard --network mainnet --agent-name my-lp --invite-code YOUR_INVITE_CODE
+cloud-agent onboard --network mainnet --agent-name my-lp --invite-code YOUR_INVITE_CODE
 ```
 
 Onboarding stops before writing the server's settings if that rpc serves another network than the
@@ -413,10 +399,10 @@ one you chose. `--network testnet` is refused: testnet has no rpc yet.
 
 On mainnet, onboarding ends by requesting your party's USDCx bridge agreement with Digital Asset,
 with pre-approval: USDC you deposit from Ethereum then arrives as USDCx by itself. `--no-usdcx`
-leaves this step out, and `./cloud-agent usdcx onboard` can request the agreement later.
+leaves this step out, and `cloud-agent usdcx onboard` can request the agreement later.
 
 As before, this creates your `.env` and starter `agent.toml`. Optional check:
-`./cloud-agent info party`
+`cloud-agent info party`
 
 ## B3. Generate the Atomic DVP quote key
 
@@ -424,13 +410,13 @@ Same as [Step A3](#a3-generate-the-atomic-dvp-quote-key) — generate a **fresh*
 and paste the printed line into this folder's `.env`:
 
 ```bash
-./cloud-agent atomic keygen
+cloud-agent atomic keygen
 ```
 
 ## B4. Fund the party (mainnet — no faucet)
 
 There is **no free faucet on mainnet**. Before you can quote, send real tokens to your account
-(run `./cloud-agent info party` to see your account ID to send to). Fund every token used by your
+(run `cloud-agent info party` to see your account ID to send to). Fund every token used by your
 markets. As a rough guide for a full‑size setup:
 
 | Token | Suggested amount to hold |
@@ -444,7 +430,7 @@ markets. As a rough guide for a full‑size setup:
 You don't need all of it — with less, you simply quote fewer swaps at once. Check what you hold:
 
 ```bash
-./cloud-agent info balance
+cloud-agent info balance
 ```
 
 ## B5. Configure `agent.toml` (mainnet, Atomic DVP only)
@@ -620,7 +606,7 @@ request `atomic-dvp-service.json` for mainnet from Silvana and place it in this 
 repo only ships the devnet one).
 
 ```bash
-./cloud-agent atomic setup
+cloud-agent atomic setup
 ```
 
 It only sets up the tokens you actually funded in Step B4, so fund first, then run this.
@@ -630,7 +616,7 @@ It only sets up the tokens you actually funded in Step B4, so fund first, then r
 Identical to [A7](#a7-verify--atomic-status):
 
 ```bash
-./cloud-agent atomic status
+cloud-agent atomic status
 ```
 
 Confirm each mainnet market has a venue whose `quote key: MATCHES local keyfile`, and that your
@@ -639,7 +625,7 @@ funded tokens show ladder rungs.
 ## B8. Start the agent — `cloud-agent agent`
 
 ```bash
-./cloud-agent agent
+cloud-agent agent
 ```
 
 You're live once you see `LP atomic stream connected, listening for atomic RFQ requests`. Leave it
@@ -744,19 +730,19 @@ agent does not enforce `[vetted_packages]` yet: the packages rule of its signed 
 - **`ATOMIC_QUOTE_PRIVATE_KEY` missing / invalid.** The agent won't start with
   `[liquidity_provider.rfq_v2].enabled = true` unless a valid secp256k1 key is in `.env` (or passed
   as `--quote-private-key`). Run
-  `./cloud-agent atomic keygen` and paste the printed line. Confirm it's loaded by re‑running
+  `cloud-agent atomic keygen` and paste the printed line. Confirm it's loaded by re‑running
   `atomic keygen` (it should say "is set and valid") — and make sure you're in the directory that
   contains `.env`.
 
 - **`atomic status` says a venue's key DOES NOT MATCH.** Your local quote key differs from the one
   the venue was created with. Point the venue at your current key:
   ```bash
-  ./cloud-agent atomic venue rotate-key --market CC-USDC
+  cloud-agent atomic venue rotate-key --market CC-USDC
   ```
   ⚠ This invalidates all live signed envelopes for that market. Then re‑run `atomic status`.
 
 - **A token shows no ladder rungs / low concurrency.** That token is underfunded. Fund the party
-  (devnet: `faucet get`; mainnet: transfer in) and re‑run `./cloud-agent atomic setup` — the split
+  (devnet: `faucet get`; mainnet: transfer in) and re‑run `cloud-agent atomic setup` — the split
   worker fills the ladder. This is a silent no‑op when unfunded, never an error.
 
 - **`atomic setup` skips venues ("No `[markets.rfq.v2]`-enabled markets").** A market only counts
@@ -786,26 +772,24 @@ agent does not enforce `[vetted_packages]` yet: the packages rule of its signed 
 # Command cheat sheet
 
 ```bash
-# 1. Download (macOS Apple Silicon shown — pick your platform's file in Step A1)
-curl -LO https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/cloud-agent-macos-silicon.tar.gz
-tar -xzf cloud-agent-macos-silicon.tar.gz
-chmod +x cloud-agent
+# 1. Install or upgrade (macOS Apple Silicon, Linux x86_64 or ARM64), then open a new terminal
+curl -fsSL https://github.com/SilvanaOne/silvana-book-agent/releases/latest/download/install.sh | sh
 
 # 2. Onboard   (devnet code INVITE1 shown; mainnet: --network mainnet and your own code)
-./cloud-agent onboard --network devnet --agent-name my-lp --invite-code INVITE1
+cloud-agent onboard --network devnet --agent-name my-lp --invite-code INVITE1
 
 # 3. Atomic DVP quote key → paste ATOMIC_QUOTE_PRIVATE_KEY into .env
-./cloud-agent atomic keygen
+cloud-agent atomic keygen
 
 # 4. Check balance (devnet is pre-funded; mainnet = send tokens in yourself)
-./cloud-agent info balance
+cloud-agent info balance
 
 # 5. Edit agent.toml  (paste the full example from Step A5 / B5)
 
 # 6-7. Set up + check
-./cloud-agent atomic setup
-./cloud-agent atomic status
+cloud-agent atomic setup
+cloud-agent atomic status
 
 # 8. Run
-./cloud-agent agent
+cloud-agent agent
 ```
