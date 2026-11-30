@@ -39,6 +39,38 @@ fn print_agreement(a: &Agreement) {
     agent_logic::out!("    withdrawalAttester: {}", a.withdrawal_attester);
 }
 
+/// The command that continues an onboarding asked with `pre_approval`.
+pub(crate) fn onboard_command(pre_approval: bool) -> &'static str {
+    if pre_approval {
+        "usdcx onboard --pre-approval"
+    } else {
+        "usdcx onboard"
+    }
+}
+
+/// How to switch the agreement's pre-approval when it is not the one asked for.
+fn pre_approval_note(current: bool, asked: bool) -> Option<&'static str> {
+    match (current, asked) {
+        (false, true) => Some(
+            "Pre-approval is off, not on as asked: `usdcx pre-approval --enable` lets DA mint \
+             deposits directly",
+        ),
+        (true, false) => Some(
+            "Pre-approval is on, not off as asked: `usdcx pre-approval --disable` switches it off",
+        ),
+        _ => None,
+    }
+}
+
+/// The agreement onboarding found or DA created, with a note when its
+/// pre-approval is not the one asked for.
+fn print_onboarded(a: &Agreement, pre_approval: bool) {
+    print_agreement(a);
+    if let Some(note) = pre_approval_note(a.pre_approval, pre_approval) {
+        agent_logic::out!("  {note}");
+    }
+}
+
 /// `usdcx onboard`: requests the agreement unless one or a request exists,
 /// then waits for DA's answer.
 pub(crate) async fn onboard(
@@ -54,7 +86,7 @@ pub(crate) async fn onboard(
     if let Some(a) = ctx.reader().agreement().await? {
         a.verify(ctx.eth, &ctx.party)?;
         agent_logic::out!("✓ Already onboarded");
-        print_agreement(&a);
+        print_onboarded(&a, pre_approval);
         return Ok(());
     }
     let rejected_before: Vec<String> = ctx
@@ -140,8 +172,9 @@ pub(crate) async fn onboard(
             ),
             Err(e) if in_doubt(&e) => {
                 return Err(pending(format!(
-                    "the onboarding request may have been submitted ({e:#}); run `usdcx onboard` \
-                     again: it continues request {request_id}"
+                    "the onboarding request may have been submitted ({e:#}); run `{}` again: it \
+                     continues request {request_id}",
+                    onboard_command(pre_approval)
                 )));
             }
             Err(e) => return Err(e),
@@ -153,7 +186,7 @@ pub(crate) async fn onboard(
         if let Some(a) = ctx.reader().agreement().await? {
             a.verify(ctx.eth, &ctx.party)?;
             agent_logic::out!("✓ Onboarded: DA accepted the request");
-            print_agreement(&a);
+            print_onboarded(&a, pre_approval);
             let _ = std::fs::remove_file(ctx.dir.join(ONBOARD_FILE));
             return Ok(());
         }
@@ -168,10 +201,10 @@ pub(crate) async fn onboard(
             bail!("DA rejected the onboarding request ({reason}; {cid})");
         }
         if tokio::time::Instant::now() >= deadline {
-            return Err(pending(
-                "DA has not answered the onboarding request yet; run `usdcx onboard` again to keep \
-                 waiting",
-            ));
+            return Err(pending(format!(
+                "DA has not answered the onboarding request yet; run `{}` again to keep waiting",
+                onboard_command(pre_approval)
+            )));
         }
         tokio::time::sleep(ONBOARD_POLL).await;
     }
@@ -400,4 +433,31 @@ pub(crate) async fn status(ctx: &mut Ctx) -> Result<()> {
     agent_logic::out!();
     deposit::print_deposit_target(ctx, agreement.as_ref());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_continue_hint_keeps_the_pre_approval_asked_for() {
+        assert_eq!(onboard_command(true), "usdcx onboard --pre-approval");
+        assert_eq!(onboard_command(false), "usdcx onboard");
+    }
+
+    #[test]
+    fn an_agreement_without_the_pre_approval_asked_for_says_how_to_switch_it() {
+        assert_eq!(pre_approval_note(true, true), None);
+        assert_eq!(pre_approval_note(false, false), None);
+        let on = pre_approval_note(false, true).unwrap();
+        assert!(
+            on.starts_with("Pre-approval is off") && on.contains("`usdcx pre-approval --enable`"),
+            "{on}"
+        );
+        let off = pre_approval_note(true, false).unwrap();
+        assert!(
+            off.starts_with("Pre-approval is on") && off.contains("`usdcx pre-approval --disable`"),
+            "{off}"
+        );
+    }
 }

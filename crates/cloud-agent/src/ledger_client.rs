@@ -1208,6 +1208,20 @@ impl DAppProviderClient {
                     }
                 };
                 agent_logic::out!("Hash: {}", hash_status);
+                let checks = dry_run_signing_checks(
+                    self.signer.guard(),
+                    &self.signing,
+                    &self.party_id,
+                    expectation,
+                    crate::control::OwnRequest::Ledger(req.params.as_ref()),
+                    &verification,
+                    &facts,
+                    &prepared_bytes,
+                )
+                .await;
+                for line in checks {
+                    agent_logic::out!("{line}");
+                }
                 agent_logic::out!("--- NOT SIGNED, NOT EXECUTED ---");
                 return Ok(ExecuteTransactionResponse {
                     success: false,
@@ -2084,6 +2098,80 @@ fn package_refusal(
     Ok(checked.err())
 }
 
+/// What the content check answers in a dry run.
+#[derive(Debug)]
+enum DryRunContent {
+    /// The agent is not linked, so no content check applies.
+    NotLinked,
+    /// The pinned platform parties are unreadable, so the check did not run.
+    Unchecked(String),
+    Checked(std::result::Result<(), crate::control::intent::ContentRefusal>),
+}
+
+/// The checks a signature of this transaction would pass first, shown by a dry run, which
+/// signs nothing: the content check of a linked agent and the packages check of every
+/// signature. A dry run is never directed.
+#[allow(clippy::too_many_arguments)]
+async fn dry_run_signing_checks(
+    guard: &agent_logic::signer::ControlGuard,
+    settings: &crate::control::SigningSettings,
+    party_id: &str,
+    expectation: &OperationExpectation,
+    request: crate::control::OwnRequest<'_>,
+    verification: &tx_verifier::VerificationResult,
+    facts: &Result<TxFacts, String>,
+    prepared_transaction: &[u8],
+) -> [String; 2] {
+    let content = if guard.strict() {
+        match crate::control::platform_parties() {
+            Ok(platform) => DryRunContent::Checked(crate::control::intent::check_before_signing(
+                party_id,
+                &platform,
+                expectation,
+                request,
+                verification,
+                facts,
+            )),
+            Err(e) => DryRunContent::Unchecked(format!("{e:#}")),
+        }
+    } else {
+        DryRunContent::NotLinked
+    };
+    let packages = match package_refusal(guard, settings, prepared_transaction, &verification.hash_check) {
+        Ok(None) => Ok(None),
+        Ok(Some(refusal)) => {
+            let label = match refusal.package() {
+                Some(id) => crate::control_survey::refusal_label(&id.to_string(), settings.catalog.as_deref()).await,
+                None => None,
+            };
+            let label = label.map(|label| format!(" ({})", crate::control::intent::clean(&label))).unwrap_or_default();
+            Ok(Some(format!("{refusal}{label}")))
+        }
+        Err(e) => Err(format!("{e:#}")),
+    };
+    dry_run_check_lines(&content, &packages)
+}
+
+/// The dry-run lines of [`dry_run_signing_checks`]: the content check, then the packages check.
+fn dry_run_check_lines(content: &DryRunContent, packages: &std::result::Result<Option<String>, String>) -> [String; 2] {
+    let content = match content {
+        DryRunContent::NotLinked => "Content check: not applied (agent not linked)".to_string(),
+        DryRunContent::Unchecked(reason) => format!("Content check: UNCHECKED: {reason}"),
+        DryRunContent::Checked(Ok(())) => "Content check: PASSED".to_string(),
+        DryRunContent::Checked(Err(refusal)) => {
+            let text = refusal.to_string();
+            let prefix = format!("{}: ", crate::control::intent::CONTENT_REFUSED);
+            format!("Content check: REFUSED: {}", text.strip_prefix(prefix.as_str()).unwrap_or(&text))
+        }
+    };
+    let packages = match packages {
+        Ok(None) => "Packages: ALLOWED".to_string(),
+        Ok(Some(refusal)) => format!("Packages: REFUSED: {refusal}"),
+        Err(reason) => format!("Packages: UNCHECKED: {reason}"),
+    };
+    [content, packages]
+}
+
 /// The computed hash when it matched the server's, otherwise the server hash
 /// (which must be exactly 32 non-zero bytes).
 fn select_hash_to_sign(verification: &tx_verifier::VerificationResult, server_hash_base64: &str) -> Result<TxHash> {
@@ -2819,6 +2907,20 @@ impl AtomicProviderClient {
                 agent_logic::out!("Summary: {}", verification.summary);
                 if let Some(reason) = &verification.rejection_reason {
                     agent_logic::out!("Rejection: {}", reason);
+                }
+                let checks = dry_run_signing_checks(
+                    self.signer.guard(),
+                    &self.signing,
+                    &self.party_id,
+                    expectation,
+                    crate::control::OwnRequest::Atomic(req.params.as_ref()),
+                    &verification,
+                    &facts,
+                    &prepared_bytes,
+                )
+                .await;
+                for line in checks {
+                    agent_logic::out!("{line}");
                 }
                 agent_logic::out!("--- NOT SIGNED, NOT EXECUTED ---");
                 return Ok(AtomicExecuteResponse {
@@ -4055,6 +4157,29 @@ mod bounded_io_tests {
     }
 
     #[test]
+    fn a_dry_run_names_what_each_check_before_a_signature_answers() {
+        use crate::control::intent::ContentRefusal;
+        let allowed: std::result::Result<Option<String>, String> = Ok(None);
+        assert_eq!(
+            dry_run_check_lines(&DryRunContent::NotLinked, &allowed),
+            ["Content check: not applied (agent not linked)".to_string(), "Packages: ALLOWED".to_string()]
+        );
+        let [passed, _] = dry_run_check_lines(&DryRunContent::Checked(Ok(())), &allowed);
+        assert_eq!(passed, "Content check: PASSED");
+        let unmodelled = DryRunContent::Checked(Err(ContentRefusal::Unmodelled(vec!["Foo.Bar:Baz".into()])));
+        let [refused, _] = dry_run_check_lines(&unmodelled, &allowed);
+        assert_eq!(refused, "Content check: REFUSED: templates outside the model: Foo.Bar:Baz");
+        let [unchecked, _] = dry_run_check_lines(&DryRunContent::Unchecked("PARTY_FEE=x is not a party id".into()), &allowed);
+        assert_eq!(unchecked, "Content check: UNCHECKED: PARTY_FEE=x is not a party id");
+        let outside = Ok(Some("package_not_allowed: package ab is outside [vetted_packages] (name 1.0.0)".to_string()));
+        let [_, refused] = dry_run_check_lines(&DryRunContent::NotLinked, &outside);
+        assert_eq!(refused, "Packages: REFUSED: package_not_allowed: package ab is outside [vetted_packages] (name 1.0.0)");
+        let clock = Err("package_not_allowed: the local clock is unreadable; nothing was signed".to_string());
+        let [_, unchecked] = dry_run_check_lines(&DryRunContent::NotLinked, &clock);
+        assert_eq!(unchecked, "Packages: UNCHECKED: package_not_allowed: the local clock is unreadable; nothing was signed");
+    }
+
+    #[test]
     fn a_refusal_before_signing_is_never_ambiguous_whatever_its_text() {
         use crate::control::intent::{ContentRefusal, PackageRefusal, SignatureRefusal, UnmatchedHash};
         let text = format!("{ATOMIC_EXECUTE_AMBIGUOUS} {EXECUTE_OUTCOME_UNKNOWN}");
@@ -4632,6 +4757,66 @@ mod bounded_io_tests {
                 nodes.push((id, N::Cr(amulet(cid, owner, amount))));
             }
             prepared(&["0"], nodes, &[agent])
+        }
+
+        /// The checks a dry run shows for `body`, read as a matched hash.
+        async fn dry_run_lines(guard: &ControlGuard, me: &str, expectation: &OperationExpectation, body: &[u8]) -> [String; 2] {
+            let matched = tx_verifier::VerificationResult {
+                accepted: true,
+                computed_hash: [7u8; 32],
+                summary: String::new(),
+                warnings: Vec::new(),
+                rejection_reason: None,
+                burn_holding_cids: Vec::new(),
+                hash_check: HashCheck::Match,
+                coverage: tx_verifier::Coverage::Fields,
+                would_refuse: Vec::new(),
+            };
+            let facts = tx_verifier::facts::extract_facts(body, me).map_err(|e| e.to_string());
+            let settings = crate::control::SigningSettings::default();
+            let request = crate::control::OwnRequest::Ledger(None);
+            dry_run_signing_checks(guard, &settings, me, expectation, request, &matched, &facts, body).await
+        }
+
+        #[tokio::test]
+        async fn a_dry_run_shows_the_checks_a_linked_signature_would_pass_and_signs_nothing() {
+            let seed = [0x97; 32];
+            let (key, me) = link(seed).await;
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            let guard = agent_logic::signer::installed(&public).expect("linked");
+            assert!(guard.strict());
+            let split = OperationExpectation::SplitCc { party: me.clone(), output_amounts: vec!["1".into()], amulet_cids: vec![], dso_party: None };
+            // A root outside the model is refused, as its signature would be.
+            let unknown = prepared(&["0"], vec![("0", N::Ex(exercise(("Foo.Bar", "Baz"), "Baz_Run", &me, record(vec![]), &[])))], &[&me]);
+            assert_eq!(
+                dry_run_lines(&guard, &me, &split, &unknown).await,
+                ["Content check: REFUSED: templates outside the model: Foo.Bar:Baz".to_string(), "Packages: ALLOWED".to_string()]
+            );
+            // The agent's own output passes; an unlinked agent has no content check.
+            let own = root_creating(&me, &[("0a", &me, "1.0")]);
+            let [passed, _] = dry_run_lines(&guard, &me, &split, &own).await;
+            assert_eq!(passed, "Content check: PASSED");
+            let [unlinked, _] = dry_run_lines(&ControlGuard::unlinked(public), &me, &split, &unknown).await;
+            assert_eq!(unlinked, "Content check: not applied (agent not linked)");
+
+            // The dry run itself still answers without signing or executing anything.
+            let executes = Arc::new(AtomicU32::new(0));
+            let ledger = Counting {
+                inner: SigningLedger {
+                    prepare: signed_prepare_of(&me, &unknown, false),
+                    execute: Ok(signed_failure("Transaction failed: rejected", 4)),
+                },
+                executes: Arc::clone(&executes),
+            };
+            let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
+            let mut c = DAppProviderClient::from_channel(lazy_channel(&url), &me, "agent", &key, 3600, None, &server_key())
+                .unwrap()
+                .with_bounds(short_bounds());
+            let dry = c.submit_with_retries(split_request(), &split, false, true, false, 1);
+            let dry = tokio::time::timeout(Duration::from_secs(30), dry).await.expect("bounded");
+            server.abort();
+            assert!(dry.is_ok_and(|r| !r.success), "a dry run executes nothing");
+            assert_eq!(executes.load(AtomicOrdering::SeqCst), 0);
         }
 
         #[tokio::test]

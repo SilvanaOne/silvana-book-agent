@@ -107,7 +107,7 @@ An invite code from the Agent page can carry a link part: `AGT-<invite>-<link>`.
 in a terminal:
 
 ```bash
-./cloud-agent onboard --network devnet --agent-name my-agent --invite-code AGT-XXXX-YYYY
+cloud-agent onboard --network devnet --agent-name my-agent --invite-code AGT-XXXX-YYYY
 ```
 
 `--network` is `mainnet` (the default) or `devnet`, and picks that network's rpc; `testnet` is
@@ -130,7 +130,7 @@ that names the agent's party, and the Agent page does not make one: it shows onl
 already linked, and makes invite codes for new agents and add codes for linked ones.
 
 ```bash
-./cloud-agent control link --code LNK-XXXX
+cloud-agent control link --code LNK-XXXX
 ```
 
 Given such a code, the agent fetches the code's descriptor, checks that it matches the code, that it
@@ -160,16 +160,16 @@ later is not used: change one only by hand, from a trusted source.
 
 ```bash
 # A controller from an add code made on the Agent page
-./cloud-agent control add --code LNK-XXXX
+cloud-agent control add --code LNK-XXXX
 
 # A local Ed25519 key
-./cloud-agent control add --ed25519 <64 hex> --label "Backup key" --capabilities policy,direct,read
+cloud-agent control add --ed25519 <64 hex> --label "Backup key" --capabilities policy,direct,read
 
 # Remove a controller, by label or by at least 8 hex characters of its id
-./cloud-agent control remove "Backup key"
+cloud-agent control remove "Backup key"
 
 # Change its capabilities
-./cloud-agent control capabilities "Backup key" read
+cloud-agent control capabilities "Backup key" read
 ```
 
 Each command shows the change and its effective time and asks for a typed `add`, `remove` or
@@ -185,10 +185,10 @@ type the phrase it shows, such as `freeze agent-1 default policy`. `--yes` is ne
 ## Inspecting
 
 ```bash
-./cloud-agent control show            # controllers, pending changes, policy, head, marker
-./cloud-agent control show --offline  # the local copy only, no connection
-./cloud-agent control show --json
-./cloud-agent control policy show [--pending] [--json]
+cloud-agent control show            # controllers, pending changes, policy, head, marker
+cloud-agent control show --offline  # the local copy only, no connection
+cloud-agent control show --json
+cloud-agent control policy show [--pending] [--json]
 ```
 
 `control show` also lists `PARTY_FEE` and `PARTY_PREPAID_TRAFFIC` as set in the agent's own
@@ -202,9 +202,9 @@ A `policy` controller signs a policy on the Agent page or with `controller sign`
 as pending until the agent accepts it into its control log.
 
 ```bash
-./cloud-agent control policy show --pending       # each pending policy, as the agent judges it
-./cloud-agent control policy accept               # the only pending policy
-./cloud-agent control policy accept --hash <64 hex>
+cloud-agent control policy show --pending       # each pending policy, as the agent judges it
+cloud-agent control policy accept               # the only pending policy
+cloud-agent control policy accept --hash <64 hex>
 ```
 
 `policy accept` checks the policy against the agent's own verified log: network, party, a signer
@@ -294,8 +294,8 @@ A `direct` controller signs a command on the Agent page or with `controller comm
 it as pending until the agent answers it with a receipt it signs.
 
 ```bash
-./cloud-agent control commands                  # the pending commands, oldest first
-./cloud-agent control execute --code CMD-<id>   # run one, after a typed confirmation
+cloud-agent control commands                  # the pending commands, oldest first
+cloud-agent control execute --code CMD-<id>   # run one, after a typed confirmation
 ```
 
 `control commands` lists each pending command with its operation, expiry, signer fingerprint and
@@ -371,7 +371,7 @@ Before every change the agent compares its log with the rpc's copy:
   problem. Find out which copy is genuine before doing anything else.
 
 ```bash
-./cloud-agent control sync
+cloud-agent control sync
 ```
 
 `control sync` runs the same comparison on its own and settles a pending entry.
@@ -383,7 +383,7 @@ accepts it. If the reply is lost, `control sync` finds the entry on the rpc and 
 rpc refuses it, the entry is kept and its sequence number is not signed again automatically.
 
 ```bash
-./cloud-agent control discard-pending
+cloud-agent control discard-pending
 ```
 
 releases such an entry after you type `discard <seq>`. A copy is kept under `evidence/`. If anyone
@@ -398,7 +398,7 @@ rpc cannot be read; it refuses only when the rpc holds a log signed by this agen
 local copy lacks.
 
 ```bash
-./cloud-agent control restore
+cloud-agent control restore
 ```
 
 rebuilds the local copy from the rpc's log after checking every signature and policy document.
@@ -412,12 +412,12 @@ The online commands below sign in to the rpc with the same key.
 
 ```bash
 # A new key in its own directory (0700, key file 0600); prints the public key and fingerprint
-./cloud-agent controller keygen --dir ~/controller-keys/backup
+cloud-agent controller keygen --dir ~/controller-keys/backup
 
 # Sign a policy, command or read-session document for a network
-./cloud-agent controller sign --key ~/controller-keys/backup/controller.key \
+cloud-agent controller sign --key ~/controller-keys/backup/controller.key \
     --payload <base64url> --network devnet
-./cloud-agent controller sign --key ~/controller-keys/backup/controller.key \
+cloud-agent controller sign --key ~/controller-keys/backup/controller.key \
     --file policy.txt --network mainnet --current-policy current.txt
 ```
 
@@ -443,20 +443,20 @@ agent_party = "<agent party id>"
 ```
 
 ```bash
-./cloud-agent controller status            # the log verified here, this key's standing, the policy
-./cloud-agent controller log --json
-./cloud-agent controller holdings          # also traffic, activity, ledger, packages, commands
-./cloud-agent controller policy show [--rules]
-./cloud-agent controller policy set --pause
-./cloud-agent controller policy set --scope <fingerprint> --scope-commands swap \
+cloud-agent controller status            # the log verified here, this key's standing, the policy
+cloud-agent controller log --json
+cloud-agent controller holdings          # also traffic, activity, ledger, packages, commands
+cloud-agent controller policy show [--rules]
+cloud-agent controller policy set --pause
+cloud-agent controller policy set --scope <fingerprint> --scope-commands swap \
     --scope-pair cc,USDCx@<admin>,0.2,1000 --scope-lp <lp party>
-./cloud-agent controller policy set --rules rules.txt --base scheduled
-./cloud-agent controller command transfer-cc --to <party> --amount 5 --wait
-./cloud-agent controller command transfer-token --to <party> --instrument-admin <party> \
+cloud-agent controller policy set --rules rules.txt --base scheduled
+cloud-agent controller command transfer-cc --to <party> --amount 5 --wait
+cloud-agent controller command transfer-token --to <party> --instrument-admin <party> \
     --instrument-id USDCx --amount 10
-./cloud-agent controller command swap --sell-admin <party> --sell-id Amulet --sell-amount 100 \
+cloud-agent controller command swap --sell-admin <party> --sell-id Amulet --sell-amount 100 \
     --buy-admin <party> --buy-id USDCx --min-receive 15 --max-fee-cc 0.5
-./cloud-agent controller command show --code CMD-<id> --wait
+cloud-agent controller command show --code CMD-<id> --wait
 ```
 
 - `--agent`, `--key` and `--network` override the section; the network falls back to

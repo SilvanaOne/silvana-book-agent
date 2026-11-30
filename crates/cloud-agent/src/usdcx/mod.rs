@@ -26,7 +26,7 @@ pub mod ethaddr;
 pub mod state;
 
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_logic::config::BaseConfig;
@@ -36,12 +36,17 @@ use clap::Subcommand;
 use tx_verifier::usdcx::UsdcxNetwork;
 
 use crate::ledger_client::DAppProviderClient;
+pub(crate) use agreement::onboard_command;
 use chain::EthNetwork;
 
 /// Request timeout of the ledger client of these commands: above the
 /// ledger service's own 90 s budget and orderbook-rpc's 120 s bound, so
 /// their answer arrives before the client gives up.
-const REQUEST_TIMEOUT_SECS: u64 = 150;
+pub(crate) const REQUEST_TIMEOUT_SECS: u64 = 150;
+
+/// How long onboarding waits for DA's answer to the agreement request, by
+/// default in `usdcx onboard` and always in `cloud-agent onboard`.
+pub(crate) const ONBOARD_WAIT_SECS: u64 = 300;
 
 #[derive(Subcommand)]
 pub enum UsdcxCommands {
@@ -56,7 +61,7 @@ pub enum UsdcxCommands {
         #[arg(long)]
         request_id: Option<String>,
         /// How long to wait for DA's answer
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = ONBOARD_WAIT_SECS)]
         timeout_secs: u64,
     },
     /// Ethereum USDC → Canton USDCx: print the transactions for a wallet, or
@@ -286,13 +291,7 @@ pub async fn run_usdcx(
         None => {
             let folder = agent_logic::agent_dir::current()
                 .ok_or_else(|| anyhow!("the agent folder is unknown: pass --state-dir"))?;
-            let home = std::env::var_os("HOME");
-            state::settle_party_dir(
-                &state::default_base(&folder),
-                state::legacy_base(home.as_deref()).as_deref(),
-                net.name,
-                &config.party_id,
-            )?
+            default_party_dir(&folder, net, &config.party_id)?
         }
     };
     let client = DAppProviderClient::new(
@@ -400,6 +399,49 @@ pub async fn run_usdcx(
     }
 }
 
+/// The party's state directory in the agent folder `folder`, after the
+/// one-time move of its state from where earlier versions kept it.
+fn default_party_dir(folder: &Path, net: &UsdcxNetwork, party: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME");
+    state::settle_party_dir(
+        &state::default_base(folder),
+        state::legacy_base(home.as_deref()).as_deref(),
+        net.name,
+        party,
+    )
+}
+
+/// The bridge step of `cloud-agent onboard`: what `usdcx onboard` does for
+/// `party` on `net`, with the state in the agent folder `folder` as for the
+/// `usdcx` commands run there. An agreement the party has is kept as it is,
+/// and an open or interrupted request is continued, not repeated.
+pub(crate) async fn onboard_party(
+    client: DAppProviderClient,
+    party: &str,
+    net: &'static UsdcxNetwork,
+    folder: &Path,
+    pre_approval: bool,
+) -> Result<()> {
+    let mut ctx = Ctx {
+        client,
+        party: party.to_string(),
+        net,
+        eth: EthNetwork::by_name(net.name)?,
+        dir: default_party_dir(folder, net, party)?,
+        verbose: false,
+        dry_run: false,
+        yes: false,
+        confirm_all: false,
+    };
+    agreement::onboard(
+        &mut ctx,
+        pre_approval,
+        None,
+        Duration::from_secs(ONBOARD_WAIT_SECS),
+    )
+    .await
+}
+
 fn minutes(m: u64) -> Result<Duration> {
     m.checked_mul(60)
         .map(Duration::from_secs)
@@ -420,6 +462,34 @@ mod tests {
             ..Default::default()
         };
         network(&options, &config).map(|n| n.name)
+    }
+
+    #[test]
+    fn onboarding_keeps_the_state_where_the_usdcx_commands_keep_it() {
+        let folder = std::env::temp_dir().join(format!("usdcx-onboard-dir-{}", std::process::id()));
+        let party = "agent-1::1220ab";
+        let dir = default_party_dir(&folder, &MAINNET, party).unwrap();
+        assert_eq!(
+            dir,
+            folder.join("usdcx").join("mainnet").join("agent-1__1220ab")
+        );
+        assert!(
+            !folder.exists(),
+            "only a move of earlier state creates folders"
+        );
+        assert_eq!(
+            default_party_dir(&folder, &TESTNET, party).unwrap(),
+            state::party_dir(&state::default_base(&folder), "testnet", party)
+        );
+    }
+
+    #[test]
+    fn a_pending_error_stays_pending_under_more_context() {
+        let err = pending("DA has not answered").context("the agent is onboarded");
+        assert!(is_pending(&err));
+        assert!(!is_pending(
+            &anyhow!("refused").context("the agent is onboarded")
+        ));
     }
 
     #[test]

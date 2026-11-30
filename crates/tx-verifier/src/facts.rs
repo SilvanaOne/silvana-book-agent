@@ -732,9 +732,32 @@ const MODELS: &[(&str, &str, Model)] = &[
         "Credential",
         Model::Neutral,
     ),
+    // The bridge contracts the user's own operations create or exercise: onboarding,
+    // minting a deposit, reclaiming a revoked withdrawal, ending the agreement. The
+    // bridge's other contracts are only ever created and exercised by its operators.
     (
         "Utility.Bridge.V0.Agreement.User",
         "BridgeUserAgreement",
+        Model::Neutral,
+    ),
+    (
+        "Utility.Bridge.V0.Agreement.User",
+        "BridgeUserAgreementRequest",
+        Model::Neutral,
+    ),
+    (
+        "Utility.Bridge.V0.Agreement.User",
+        "TerminatedBridgeUserAgreement",
+        Model::Neutral,
+    ),
+    (
+        "Utility.Bridge.V0.Attestation.Deposit",
+        "DepositAttestation",
+        Model::Neutral,
+    ),
+    (
+        "Utility.Bridge.V0.Attestation.Withdraw",
+        "RevokedWithdrawAttestation",
         Model::Neutral,
     ),
     ("MultiCall", "MultiCall", Model::Neutral),
@@ -1813,6 +1836,401 @@ mod tests {
             vec![flow("0xabc", REG, "USDCx", "10.5", FlowKind::Burn)]
         );
         assert!(f.unmodelled.is_empty(), "{f:?}");
+    }
+
+    // --- The USDCx bridge, as utility-bridge-v0 and the registry's burn-mint factory run it ---
+
+    const AGREEMENT_T: (&str, &str) = ("Utility.Bridge.V0.Agreement.User", "BridgeUserAgreement");
+    const DEPOSIT_T: (&str, &str) = (
+        "Utility.Bridge.V0.Attestation.Deposit",
+        "DepositAttestation",
+    );
+    const WITHDRAW_MODULE: &str = "Utility.Bridge.V0.Attestation.Withdraw";
+    const REVOKED_T: (&str, &str) = (WITHDRAW_MODULE, "RevokedWithdrawAttestation");
+    const INSTRUMENT_CONFIG_T: (&str, &str) = (
+        "Utility.Registry.V0.Configuration.Instrument",
+        "InstrumentConfiguration",
+    );
+    const RECIPIENT: &str = "0x00000000000000000000000000000000000000aa";
+
+    fn valid(p: &str) -> Value {
+        Value {
+            sum: Some(Sum::Variant(Box::new(v2::Variant {
+                variant_id: None,
+                constructor: "Valid".into(),
+                value: Some(Box::new(party(p))),
+            }))),
+        }
+    }
+
+    fn usdcx_holding(cid: &str, owner: &str, amount: &str) -> Create {
+        let arg = record(vec![
+            ("registrar", party(REG)),
+            ("owner", party(owner)),
+            (
+                "instrument",
+                record(vec![
+                    ("source", party(REG)),
+                    ("id", text("USDCx")),
+                    ("scheme", text("RegistrarInternalScheme")),
+                ]),
+            ),
+            ("amount", numeric(amount)),
+            ("lock", optional(None)),
+        ]);
+        with_cid(
+            create(ident(HOLDING_T.0, HOLDING_T.1), arg, &[REG, owner]),
+            cid,
+        )
+    }
+
+    /// An exercise by P of `choice` on the contract `cid` of `template`.
+    fn bridge_exercise(
+        template: (&str, &str),
+        cid: &str,
+        choice: &str,
+        consuming: bool,
+        children: &[&str],
+    ) -> Exercise {
+        let mut ex = exercise(choice, &[P], ids(children));
+        ex.template_id = Some(ident(template.0, template.1));
+        ex.contract_id = cid.into();
+        ex.consuming = consuming;
+        ex
+    }
+
+    /// A user agreement of P, as an input or a created contract.
+    fn bridge_agreement(cid: &str) -> Create {
+        let arg = record(vec![("user", party(P)), ("preApproval", boolean(true))]);
+        with_cid(
+            create(ident(AGREEMENT_T.0, AGREEMENT_T.1), arg, &[Q, P]),
+            cid,
+        )
+    }
+
+    /// The burn-mint step of a bridge choice: a bridge credential is created and archived
+    /// around the factory's `BurnMintFactory_BurnMint`, whose `AllocationFactory_InternalBurnMint`
+    /// fetches the instrument configuration, reads the credential, fetches and archives
+    /// `inputs`, creates `outputs` and logs the change on a holding. Returns the ids of its
+    /// top nodes and all of its nodes, every id starting with `p`.
+    fn burn_mint(p: &str, inputs: &[&str], outputs: Vec<Create>) -> (Vec<String>, Vec<Node>) {
+        let id = |s: &str| format!("{p}{s}");
+        let credential = id("cred");
+        let anchor = outputs
+            .first()
+            .map(|c| c.contract_id.clone())
+            .or_else(|| inputs.first().map(|c| c.to_string()))
+            .unwrap();
+        let mut inner = vec![id("cfg"), id("get")];
+        inner.extend((0..inputs.len()).map(|i| id(&format!("f{i}"))));
+        inner.extend((0..outputs.len()).map(|i| id(&format!("o{i}"))));
+        inner.push(id("log"));
+        inner.extend((0..inputs.len()).map(|i| id(&format!("x{i}"))));
+
+        let issued = create(
+            ident(CREDENTIAL.0, CREDENTIAL.1),
+            record(vec![("issuer", party(Q)), ("holder", party(P))]),
+            &[Q],
+        );
+        let mut factory =
+            bridge_exercise(FACTORY_T, "fac1", "BurnMintFactory_BurnMint", false, &[]);
+        factory.interface_id = Some(ident("Splice.Api.Token.BurnMintV1", "BurnMintFactory"));
+        factory.children = vec![id("ibm")];
+        let mut internal = bridge_exercise(
+            FACTORY_T,
+            "fac1",
+            "AllocationFactory_InternalBurnMint",
+            false,
+            &[],
+        );
+        internal.children = inner;
+        let mut log = bridge_exercise(HOLDING_T, &anchor, "EventLog_HoldingsChange", false, &[]);
+        log.interface_id = Some(ident("Splice.Api.Token.TransferEventsV2", "EventLog"));
+
+        let mut nodes = vec![
+            create_node(&id("c"), with_cid(issued, &credential)),
+            exercise_node(&id("bm"), factory),
+            exercise_node(&id("ibm"), internal),
+            fetch_node(
+                &id("cfg"),
+                fetch(
+                    ident(INSTRUMENT_CONFIG_T.0, INSTRUMENT_CONFIG_T.1),
+                    "cfg1",
+                    &[REG],
+                ),
+            ),
+            exercise_node(
+                &id("get"),
+                bridge_exercise(CREDENTIAL, &credential, "Credential_Get", false, &[]),
+            ),
+        ];
+        for (i, cid) in inputs.iter().enumerate() {
+            nodes.push(fetch_node(
+                &id(&format!("f{i}")),
+                fetch(ident(HOLDING_T.0, HOLDING_T.1), cid, &[REG, P]),
+            ));
+            nodes.push(exercise_node(
+                &id(&format!("x{i}")),
+                bridge_exercise(HOLDING_T, cid, "Archive", true, &[]),
+            ));
+        }
+        for (i, c) in outputs.into_iter().enumerate() {
+            nodes.push(create_node(&id(&format!("o{i}")), c));
+        }
+        nodes.push(exercise_node(&id("log"), log));
+        nodes.push(exercise_node(
+            &id("a"),
+            bridge_exercise(CREDENTIAL, &credential, "Archive", true, &[]),
+        ));
+        (vec![id("c"), id("bm"), id("a")], nodes)
+    }
+
+    /// `BridgeUserAgreement_Mint` of the deposit `dep1`, minting 10 USDCx for `owner`.
+    fn bridge_mint_tx(owner: &str) -> PreparedTransaction {
+        let (path, path_nodes) = burn_mint("p", &[], vec![usdcx_holding("out1", owner, "10.0")]);
+        let mut mint = bridge_exercise(DEPOSIT_T, "dep1", "DepositAttestation_Mint", true, &[]);
+        mint.children = path;
+        let mut nodes = vec![
+            exercise_node(
+                "0",
+                bridge_exercise(
+                    AGREEMENT_T,
+                    "ag1",
+                    "BridgeUserAgreement_Mint",
+                    false,
+                    &["d", "m"],
+                ),
+            ),
+            fetch_node("d", fetch(ident(DEPOSIT_T.0, DEPOSIT_T.1), "dep1", &[P])),
+            exercise_node("m", mint),
+        ];
+        nodes.extend(path_nodes);
+        let deposit = record(vec![
+            ("recipient", party(owner)),
+            ("amount", numeric("10.0")),
+            ("instrumentId", instrument_id(REG, "USDCx")),
+        ]);
+        let deposit = with_cid(
+            create(ident(DEPOSIT_T.0, DEPOSIT_T.1), deposit, &[REG, Q]),
+            "dep1",
+        );
+        [bridge_agreement("ag1"), deposit]
+            .into_iter()
+            .fold(prepared(&["0"], nodes, vec![], &[P]), with_input_contract)
+    }
+
+    /// `BridgeUserAgreement_Burn` of `amount` to `destination` from P's 10 and 5 USDCx.
+    fn bridge_burn_tx(destination: &str, amount: &str, change: &str) -> PreparedTransaction {
+        let (path, path_nodes) =
+            burn_mint("p", &["in1", "in2"], vec![usdcx_holding("ch1", P, change)]);
+        let attestation = record(vec![
+            ("amount", numeric(amount)),
+            ("sourceDepositor", valid(P)),
+            ("destinationRecipient", text(destination)),
+            ("instrumentId", instrument_id(REG, "USDCx")),
+        ]);
+        let attestation = with_cid(
+            create(
+                ident(WITHDRAW_MODULE, "WithdrawAttestation"),
+                attestation,
+                &[REG, Q, P],
+            ),
+            "w1",
+        );
+        let mut burn = bridge_exercise(
+            AGREEMENT_T,
+            "ag1",
+            "BridgeUserAgreement_Burn",
+            false,
+            &["f1", "f2"],
+        );
+        burn.children.extend(path);
+        burn.children.push("w".into());
+        let mut nodes = vec![
+            exercise_node("0", burn),
+            fetch_node("f1", fetch(ident(HOLDING_T.0, HOLDING_T.1), "in1", &[P])),
+            fetch_node("f2", fetch(ident(HOLDING_T.0, HOLDING_T.1), "in2", &[P])),
+        ];
+        nodes.extend(path_nodes);
+        nodes.push(create_node("w", attestation));
+        [
+            bridge_agreement("ag1"),
+            usdcx_holding("in1", P, "10.0"),
+            usdcx_holding("in2", P, "5.0"),
+        ]
+        .into_iter()
+        .fold(prepared(&["0"], nodes, vec![], &[P]), with_input_contract)
+    }
+
+    /// `BridgeUserAgreement_ReclaimHolding` of the revoked withdrawal `rv1` of 10 USDCx.
+    fn bridge_reclaim_tx() -> PreparedTransaction {
+        let (path, path_nodes) = burn_mint("p", &[], vec![usdcx_holding("out1", P, "10.0")]);
+        let mut reclaim = bridge_exercise(
+            REVOKED_T,
+            "rv1",
+            "RevokedWithdrawAttestation_ReclaimHolding",
+            true,
+            &[],
+        );
+        reclaim.children = path;
+        let mut nodes = vec![
+            exercise_node(
+                "0",
+                bridge_exercise(
+                    AGREEMENT_T,
+                    "ag1",
+                    "BridgeUserAgreement_ReclaimHolding",
+                    false,
+                    &["f", "r"],
+                ),
+            ),
+            fetch_node("f", fetch(ident(REVOKED_T.0, REVOKED_T.1), "rv1", &[P])),
+            exercise_node("r", reclaim),
+        ];
+        nodes.extend(path_nodes);
+        let attestation = record(vec![
+            ("amount", numeric("10.0")),
+            ("sourceDepositor", valid(P)),
+            ("instrumentId", instrument_id(REG, "USDCx")),
+        ]);
+        let revoked = record(vec![
+            ("attestation", attestation),
+            ("reason", text("expired")),
+        ]);
+        let revoked = with_cid(
+            create(ident(REVOKED_T.0, REVOKED_T.1), revoked, &[REG, Q]),
+            "rv1",
+        );
+        [bridge_agreement("ag1"), revoked]
+            .into_iter()
+            .fold(prepared(&["0"], nodes, vec![], &[P]), with_input_contract)
+    }
+
+    /// One root on the agreement `ag1` whose choice creates `created`, or a lone create.
+    fn bridge_agreement_tx(choice: Option<&str>, created: Create) -> PreparedTransaction {
+        match choice {
+            None => prepared(&["0"], vec![create_node("0", created)], vec![], &[P]),
+            Some(choice) => with_input_contract(
+                prepared(
+                    &["0"],
+                    vec![
+                        exercise_node(
+                            "0",
+                            bridge_exercise(AGREEMENT_T, "ag1", choice, true, &["1"]),
+                        ),
+                        create_node("1", created),
+                    ],
+                    vec![],
+                    &[P],
+                ),
+                bridge_agreement("ag1"),
+            ),
+        }
+    }
+
+    #[test]
+    fn usdcx_bridge_transactions_are_modelled() {
+        // Onboarding, a pre-approval change and offboarding move nothing.
+        let request = record(vec![("user", party(P)), ("preApproval", boolean(false))]);
+        let request = create(
+            ident(AGREEMENT_T.0, "BridgeUserAgreementRequest"),
+            request,
+            &[P],
+        );
+        let terminated = record(vec![("reason", text(""))]);
+        let terminated = create(
+            ident(AGREEMENT_T.0, "TerminatedBridgeUserAgreement"),
+            terminated,
+            &[Q, P],
+        );
+        for p in [
+            bridge_agreement_tx(None, with_cid(request, "rq1")),
+            bridge_agreement_tx(
+                Some("BridgeUserAgreement_UpdatePreApproval"),
+                bridge_agreement("ag2"),
+            ),
+            bridge_agreement_tx(
+                Some("BridgeUserAgreement_Terminate"),
+                with_cid(terminated, "tm1"),
+            ),
+        ] {
+            let f = facts(&p);
+            assert!(
+                f.unmodelled.is_empty() && f.unlisted_inputs.is_empty(),
+                "{f:?}"
+            );
+            assert!(
+                f.outflows.is_empty() && f.inflows.is_empty() && f.consumed.is_empty(),
+                "{f:?}"
+            );
+        }
+        // A mint and a reclaim create the party's holding and nothing else.
+        for p in [bridge_mint_tx(P), bridge_reclaim_tx()] {
+            let f = facts(&p);
+            assert!(
+                f.unmodelled.is_empty() && f.unlisted_inputs.is_empty(),
+                "{f:?}"
+            );
+            assert!(f.outflows.is_empty() && f.consumed.is_empty(), "{f:?}");
+            assert_eq!(f.inflows, vec![held("out1", REG, "USDCx", "10")]);
+        }
+        // A mint whose holding goes to another owner is that owner's holding.
+        let f = facts(&bridge_mint_tx(Q));
+        assert_eq!(
+            f.outflows,
+            vec![flow(Q, REG, "USDCx", "10", FlowKind::Holding)]
+        );
+        // A burn spends the party's inputs, keeps the change and burns the amount.
+        let f = facts(&bridge_burn_tx(RECIPIENT, "10.5", "4.5"));
+        assert!(
+            f.unmodelled.is_empty() && f.unlisted_inputs.is_empty(),
+            "{f:?}"
+        );
+        assert_eq!(
+            f.outflows,
+            vec![flow(RECIPIENT, REG, "USDCx", "10.5", FlowKind::Burn)]
+        );
+        assert_eq!(f.inflows, vec![held("ch1", REG, "USDCx", "4.5")]);
+        assert_eq!(
+            f.consumed,
+            vec![
+                held("in1", REG, "USDCx", "10"),
+                held("in2", REG, "USDCx", "5")
+            ]
+        );
+    }
+
+    #[test]
+    fn the_bridge_operators_own_contracts_stay_unmodelled() {
+        let contract = |module: &str, entity: &str, cid: &str| {
+            with_cid(create(ident(module, entity), record(vec![]), &[Q]), cid)
+        };
+        let f = facts(&transfer_tx(vec![
+            contract(WITHDRAW_MODULE, "AcceptedWithdrawAttestation", "x1"),
+            contract(WITHDRAW_MODULE, "FundReleaseRequest", "x2"),
+            contract(AGREEMENT_T.0, "RejectedBridgeUserAgreementRequest", "x3"),
+            contract(
+                "Utility.Bridge.V0.Agreement.Bridge",
+                "BridgeAgreement",
+                "x4",
+            ),
+            // the same entity in another module
+            contract(
+                "Utility.Bridge.V1.Attestation.Deposit",
+                "DepositAttestation",
+                "x5",
+            ),
+        ]));
+        assert_eq!(
+            f.unmodelled,
+            [
+                "Utility.Bridge.V0.Agreement.Bridge:BridgeAgreement",
+                "Utility.Bridge.V0.Agreement.User:RejectedBridgeUserAgreementRequest",
+                "Utility.Bridge.V0.Attestation.Withdraw:AcceptedWithdrawAttestation",
+                "Utility.Bridge.V0.Attestation.Withdraw:FundReleaseRequest",
+                "Utility.Bridge.V1.Attestation.Deposit:DepositAttestation",
+            ]
+        );
     }
 
     #[test]

@@ -68,13 +68,14 @@ release-archives: build-all ## Build and create release archives for all platfor
 	@echo "Creating release archives..."
 	@mkdir -p docker/release/github
 	@echo "Creating ARM64 Linux archive..."
-	@cd docker/release/arm && tar -czf ../github/cloud-agent-arm64-linux.tar.gz cloud-agent
+	@cd docker/release/arm && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-arm64-linux.tar.gz cloud-agent
 	@echo "Creating x86_64 Linux archive..."
-	@cd docker/release/x86 && tar -czf ../github/cloud-agent-x86_64-linux.tar.gz cloud-agent
+	@cd docker/release/x86 && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-x86_64-linux.tar.gz cloud-agent
 	@echo "Creating macOS Apple Silicon archive..."
-	@cd docker/release/mac && tar -czf ../github/cloud-agent-macos-silicon.tar.gz cloud-agent
+	@cd docker/release/mac && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-macos-silicon.tar.gz cloud-agent
+	@cp install.sh docker/release/github/install.sh && chmod 755 docker/release/github/install.sh
 	@echo "Calculating checksums..."
-	@cd docker/release/github && shasum -a 256 *.tar.gz > checksums.txt
+	@cd docker/release/github && shasum -a 256 *.tar.gz install.sh > checksums.txt
 	@echo "Release archives created:"
 	@ls -lh docker/release/github/
 
@@ -97,11 +98,16 @@ github-release: release-archives ## Create a GitHub release (usage: make github-
 	@git tag -a $(VERSION) -m "Release $(VERSION)" origin/main 2>/dev/null || echo "Tag already exists"
 	@git push origin $(VERSION) 2>/dev/null || echo "Tag already pushed"
 	@echo "Creating GitHub release..."
-	@gh release create $(VERSION) \
+	@notes=$$(printf '%s\n' "Install or update (macOS Apple Silicon, Linux x86_64 and ARM64; no sudo, no Rust):" "" \
+		"    curl -fsSL https://github.com/SilvanaOne/silvana-book-agent/releases/download/$(VERSION)/install.sh | VERSION=$(VERSION) sh" "" \
+		"It installs into ~/.local/bin and puts that folder on PATH in your shell profile; see the README."); \
+	gh release create $(VERSION) \
 		--title "Cloud Agent $(VERSION)" \
+		--notes "$$notes" \
 		--generate-notes \
 		docker/release/github/cloud-agent-arm64-linux.tar.gz \
 		docker/release/github/cloud-agent-x86_64-linux.tar.gz \
 		docker/release/github/cloud-agent-macos-silicon.tar.gz \
+		docker/release/github/install.sh \
 		docker/release/github/checksums.txt
 	@echo "Release $(VERSION) created successfully!"

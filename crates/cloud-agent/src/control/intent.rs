@@ -127,9 +127,12 @@ pub(crate) fn clean(text: &str) -> String {
     text.chars().map(|c| if crate::log_text::is_log_unsafe(c) { ' ' } else { c }).collect()
 }
 
+/// How every [`ContentRefusal`] text starts, followed by `": "` and the reason.
+pub const CONTENT_REFUSED: &str = "content check refused before signing";
+
 impl fmt::Display for ContentRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("content check refused before signing: ")?;
+        write!(f, "{CONTENT_REFUSED}: ")?;
         match self {
             Self::HashNotMatched => f.write_str("the transaction hash was not computed locally"),
             Self::Unreadable(reason) => write!(f, "the transaction content is unreadable: {}", clean(reason)),
@@ -2899,6 +2902,231 @@ mod tests {
                     ["Splice.AmuletEventLog:AmuletEventLogV2", "Splice.ExternalPartyAmuletRules:ExternalPartyConfigState"]
                 ),
                 other => panic!("expected the unmodelled templates to refuse, got {other:?}"),
+            }
+        }
+
+        // --- USDCx bridge operations, as utility-bridge-v0 and the registry's burn-mint factory build them ---
+
+        const AGREEMENT_T: (&str, &str) = ("Utility.Bridge.V0.Agreement.User", "BridgeUserAgreement");
+        const REQUEST_T: (&str, &str) = ("Utility.Bridge.V0.Agreement.User", "BridgeUserAgreementRequest");
+        const TERMINATED_T: (&str, &str) = ("Utility.Bridge.V0.Agreement.User", "TerminatedBridgeUserAgreement");
+        const DEPOSIT_T: (&str, &str) = ("Utility.Bridge.V0.Attestation.Deposit", "DepositAttestation");
+        const WITHDRAW_T: (&str, &str) = ("Utility.Bridge.V0.Attestation.Withdraw", "WithdrawAttestation");
+        const REVOKED_T: (&str, &str) = ("Utility.Bridge.V0.Attestation.Withdraw", "RevokedWithdrawAttestation");
+        const CREDENTIAL_T: (&str, &str) = ("Utility.Credential.V0.Credential", "Credential");
+        const CONFIGURATION_T: (&str, &str) = ("Utility.Registry.V0.Configuration.Instrument", "InstrumentConfiguration");
+        const ETH_TO: &str = "0x00000000000000000000000000000000000000aa";
+
+        fn text(t: &str) -> Value {
+            val(Sum::Text(t.into()))
+        }
+
+        fn fetch_of(cid: &str, template: (&str, &str)) -> NodeType {
+            NodeType::Fetch(Fetch {
+                lf_version: "2.1".into(),
+                contract_id: cid.into(),
+                package_name: "pkg".into(),
+                template_id: Some(ident(template)),
+                acting_parties: vec![ME.into()],
+                ..Default::default()
+            })
+        }
+
+        fn usdcx_holding(cid: &str, owner: &str, amount: &str) -> Create {
+            let instrument = record(vec![("source", party(REG)), ("id", text("USDCx")), ("scheme", text("RegistrarInternalScheme"))]);
+            let arg = record(vec![("registrar", party(REG)), ("owner", party(owner)), ("instrument", instrument), ("amount", numeric(amount))]);
+            create(cid, HOLDING_T, arg, &[REG, owner])
+        }
+
+        fn agreement(cid: &str, pre_approval: bool) -> Create {
+            let arg = record(vec![("user", party(ME)), ("preApproval", val(Sum::Bool(pre_approval)))]);
+            create(cid, AGREEMENT_T, arg, &[BOB, ME])
+        }
+
+        /// The burn-mint step every bridge mint, burn and reclaim runs: a bridge credential is
+        /// created and archived around the factory's `BurnMintFactory_BurnMint`, whose
+        /// `AllocationFactory_InternalBurnMint` fetches the instrument configuration, reads the
+        /// credential, fetches and archives `inputs`, creates `outputs` and logs the change on a
+        /// holding. Returns the ids of its top nodes and all of its nodes.
+        fn burn_mint(inputs: &[&str], outputs: Vec<Create>) -> (Vec<String>, Vec<daml_transaction::Node>) {
+            let anchor = outputs.first().map(|c| c.contract_id.clone()).or_else(|| inputs.first().map(|c| c.to_string())).unwrap();
+            let mut inner = vec!["bm-cfg".to_string(), "bm-get".to_string()];
+            inner.extend((0..inputs.len()).map(|i| format!("bm-f{i}")));
+            inner.extend((0..outputs.len()).map(|i| format!("bm-o{i}")));
+            inner.push("bm-log".into());
+            inner.extend((0..inputs.len()).map(|i| format!("bm-x{i}")));
+            let inner_ids: Vec<&str> = inner.iter().map(String::as_str).collect();
+            let mut factory = exercise("fac1", FACTORY_T, "BurnMintFactory_BurnMint", &[ME], false, &["bm-ibm"]);
+            factory.interface_id = Some(ident(("Splice.Api.Token.BurnMintV1", "BurnMintFactory")));
+            let internal = exercise("fac1", FACTORY_T, "AllocationFactory_InternalBurnMint", &[ME], false, &inner_ids);
+            let mut log = exercise(&anchor, HOLDING_T, "EventLog_HoldingsChange", &[REG], false, &[]);
+            log.interface_id = Some(ident(("Splice.Api.Token.TransferEventsV2", "EventLog")));
+            let credential = create("cred1", CREDENTIAL_T, record(vec![("issuer", party(BOB)), ("holder", party(ME))]), &[BOB]);
+            let mut nodes = vec![
+                node("bm-c", NodeType::Create(credential)),
+                node("bm", NodeType::Exercise(factory)),
+                node("bm-ibm", NodeType::Exercise(internal)),
+                node("bm-cfg", fetch_of("cfg1", CONFIGURATION_T)),
+                node("bm-get", NodeType::Exercise(exercise("cred1", CREDENTIAL_T, "Credential_Get", &[REG], false, &[]))),
+            ];
+            for (i, cid) in inputs.iter().enumerate() {
+                nodes.push(node(&format!("bm-f{i}"), fetch_of(cid, HOLDING_T)));
+                nodes.push(node(&format!("bm-x{i}"), NodeType::Exercise(exercise(cid, HOLDING_T, "Archive", &[REG, ME], true, &[]))));
+            }
+            for (i, c) in outputs.into_iter().enumerate() {
+                nodes.push(node(&format!("bm-o{i}"), NodeType::Create(c)));
+            }
+            nodes.push(node("bm-log", NodeType::Exercise(log)));
+            nodes.push(node("bm-a", NodeType::Exercise(exercise("cred1", CREDENTIAL_T, "Archive", &[BOB], true, &[]))));
+            (vec!["bm-c".into(), "bm".into(), "bm-a".into()], nodes)
+        }
+
+        /// The root `choice` on the agent's agreement `ag1` over `children`, which `nodes` hold.
+        fn on_agreement(choice: &str, consuming: bool, children: &[String], mut nodes: Vec<daml_transaction::Node>, inputs: Vec<Create>) -> Vec<u8> {
+            let children: Vec<&str> = children.iter().map(String::as_str).collect();
+            nodes.push(node("r", NodeType::Exercise(exercise("ag1", AGREEMENT_T, choice, &[ME], consuming, &children))));
+            encode(&["r"], nodes, [vec![agreement("ag1", false)], inputs].concat())
+        }
+
+        /// A mint of the deposit `dep1`: 10 USDCx for `owner`.
+        fn usdcx_mint(owner: &str) -> Vec<u8> {
+            let (path, mut nodes) = burn_mint(&[], vec![usdcx_holding("out1", owner, "10.0000000000")]);
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            nodes.push(node("d", fetch_of("dep1", DEPOSIT_T)));
+            nodes.push(node("m", NodeType::Exercise(exercise("dep1", DEPOSIT_T, "DepositAttestation_Mint", &[ME], true, &path))));
+            let deposit = record(vec![("recipient", party(owner)), ("amount", numeric("10.0000000000"))]);
+            let deposit = create("dep1", DEPOSIT_T, deposit, &[REG, BOB]);
+            on_agreement("BridgeUserAgreement_Mint", false, &["d".into(), "m".into()], nodes, vec![deposit])
+        }
+
+        /// A burn of `amount` to `destination` from the agent's 10 and 5 USDCx, keeping `change`.
+        fn usdcx_burn(destination: &str, amount: &str, change: &str) -> Vec<u8> {
+            let (path, mut nodes) = burn_mint(&["in1", "in2"], vec![usdcx_holding("ch1", ME, change)]);
+            let valid = val(Sum::Variant(Box::new(v2::Variant { variant_id: None, constructor: "Valid".into(), value: Some(Box::new(party(ME))) })));
+            let instrument = record(vec![("admin", party(REG)), ("id", text("USDCx"))]);
+            let attestation = record(vec![
+                ("amount", numeric(amount)),
+                ("sourceDepositor", valid),
+                ("destinationRecipient", text(destination)),
+                ("instrumentId", instrument),
+            ]);
+            nodes.push(node("h1", fetch_of("in1", HOLDING_T)));
+            nodes.push(node("h2", fetch_of("in2", HOLDING_T)));
+            nodes.push(node("w", NodeType::Create(create("w1", WITHDRAW_T, attestation, &[REG, BOB, ME]))));
+            let children = [vec!["h1".to_string(), "h2".to_string()], path, vec!["w".to_string()]].concat();
+            let inputs = vec![usdcx_holding("in1", ME, "10.0000000000"), usdcx_holding("in2", ME, "5.0000000000")];
+            on_agreement("BridgeUserAgreement_Burn", false, &children, nodes, inputs)
+        }
+
+        /// A reclaim of the revoked withdrawal `rv1` of 10 USDCx.
+        fn usdcx_reclaim() -> Vec<u8> {
+            let (path, mut nodes) = burn_mint(&[], vec![usdcx_holding("out1", ME, "10.0000000000")]);
+            let path: Vec<&str> = path.iter().map(String::as_str).collect();
+            nodes.push(node("f", fetch_of("rv1", REVOKED_T)));
+            nodes.push(node(
+                "x",
+                NodeType::Exercise(exercise("rv1", REVOKED_T, "RevokedWithdrawAttestation_ReclaimHolding", &[ME], true, &path)),
+            ));
+            let revoked = create("rv1", REVOKED_T, record(vec![("reason", text("expired"))]), &[REG, BOB]);
+            on_agreement("BridgeUserAgreement_ReclaimHolding", false, &["f".into(), "x".into()], nodes, vec![revoked])
+        }
+
+        fn usdcx_burn_expectation(amount: &str) -> OperationExpectation {
+            OperationExpectation::UsdcxBurn {
+                party: ME.into(),
+                network: "mainnet".into(),
+                amount: amount.into(),
+                destination_recipient: ETH_TO.into(),
+                request_id: "r1".into(),
+                command_id: "cmd".into(),
+            }
+        }
+
+        fn usdcx_mint_expectation() -> OperationExpectation {
+            OperationExpectation::UsdcxMint {
+                party: ME.into(),
+                network: "mainnet".into(),
+                deposit_attestation_cid: "dep1".into(),
+                command_id: "cmd".into(),
+            }
+        }
+
+        fn usdcx_request(template: (&str, &str)) -> Vec<u8> {
+            request_tx("rq1", template, record(vec![("user", party(ME)), ("preApproval", val(Sum::Bool(false)))]))
+        }
+
+        #[test]
+        fn usdcx_operations_of_a_linked_agent_pass_with_their_bridge_trees() {
+            let net = || "mainnet".to_string();
+            let terminated = create("tm1", TERMINATED_T, record(vec![("reason", text(""))]), &[BOB, ME]);
+            let cases = [
+                (
+                    OperationExpectation::UsdcxRequestAgreement { party: ME.into(), network: net(), pre_approval: false, command_id: "cmd".into() },
+                    usdcx_request(REQUEST_T),
+                ),
+                (usdcx_mint_expectation(), usdcx_mint(ME)),
+                (usdcx_burn_expectation("10.5"), usdcx_burn(ETH_TO, "10.5000000000", "4.5000000000")),
+                (
+                    OperationExpectation::UsdcxReclaimHolding {
+                        party: ME.into(),
+                        network: net(),
+                        revoked_withdraw_attestation_cid: "rv1".into(),
+                        command_id: "cmd".into(),
+                    },
+                    usdcx_reclaim(),
+                ),
+                (
+                    OperationExpectation::UsdcxUpdatePreApproval { party: ME.into(), network: net(), pre_approval: true },
+                    on_agreement(
+                        "BridgeUserAgreement_UpdatePreApproval",
+                        true,
+                        &["n".into()],
+                        vec![node("n", NodeType::Create(agreement("ag2", true)))],
+                        Vec::new(),
+                    ),
+                ),
+                (
+                    OperationExpectation::UsdcxTerminateAgreement { party: ME.into(), network: net(), reason: String::new() },
+                    on_agreement("BridgeUserAgreement_Terminate", true, &["n".into()], vec![node("n", NodeType::Create(terminated))], Vec::new()),
+                ),
+            ];
+            for (e, bytes) in &cases {
+                let facts = facts_of(bytes).unwrap();
+                assert!(facts.unmodelled.is_empty() && facts.unlisted_inputs.is_empty(), "{e:?}: {facts:?}");
+                assert_eq!(checked(e, OwnRequest::Ledger(None), bytes), Ok(()), "{e:?}");
+            }
+        }
+
+        #[test]
+        fn a_usdcx_operation_moves_nothing_beyond_its_own_burn() {
+            // A mint whose holding goes to another party is refused as that party's holding.
+            let result = checked(&usdcx_mint_expectation(), OwnRequest::Ledger(None), &usdcx_mint(BOB));
+            assert!(matches!(&result, Err(ContentRefusal::UnexpectedOutflow { flow, .. }) if flow.to == BOB), "{result:?}");
+            // A burn is signed only for the requested amount to the requested address.
+            let other_address = usdcx_burn("0x00000000000000000000000000000000000000bb", "10.5000000000", "4.5000000000");
+            let more = usdcx_burn(ETH_TO, "11.0000000000", "4.0000000000");
+            for bytes in [other_address, more] {
+                let result = checked(&usdcx_burn_expectation("10.5"), OwnRequest::Ledger(None), &bytes);
+                assert!(
+                    matches!(&result, Err(ContentRefusal::UnexpectedOutflow { flow, .. }) if flow.kind == FlowKind::Burn),
+                    "{result:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_bridge_lookalike_in_another_module_stays_outside_the_model() {
+            let e = OperationExpectation::UsdcxRequestAgreement {
+                party: ME.into(),
+                network: "mainnet".into(),
+                pre_approval: false,
+                command_id: "cmd".into(),
+            };
+            match checked(&e, OwnRequest::Ledger(None), &usdcx_request(("Utility.Bridge.V1.Agreement.User", "BridgeUserAgreementRequest"))) {
+                Err(ContentRefusal::Unmodelled(templates)) => {
+                    assert_eq!(templates, ["Utility.Bridge.V1.Agreement.User:BridgeUserAgreementRequest"])
+                }
+                other => panic!("expected the lookalike to refuse, got {other:?}"),
             }
         }
     }
