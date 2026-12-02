@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use tokio::signal;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinError, JoinHandle};
-use tokio::time::{interval, Interval, MissedTickBehavior};
+use tokio::time::{interval, interval_at, Interval, MissedTickBehavior};
 use tokio_stream::StreamExt;
 use tracing::{error, info, warn};
 
@@ -28,7 +28,8 @@ use crate::grid_task::{join_grid, spawn_grid_task, GridSnapshot, GridStats, Grid
 use crate::order_manager::OrderManager;
 use crate::order_tracker::OrderTracker;
 use crate::settlement::{
-    SettlementBackend, SettlementExecutor, STREAM_BATCH_BUDGET, STREAM_BATCH_MAX,
+    SettlementBackend, SettlementExecutor, PERIODIC_RECONCILE, RECONCILE_EVERY, STARTUP_RECONCILE,
+    STREAM_BATCH_BUDGET, STREAM_BATCH_MAX,
 };
 use crate::shutdown::{Shutdown, StopWindow};
 use crate::state::{
@@ -767,12 +768,13 @@ fn spendable_under_configured_registry(
         .collect()
 }
 
-/// Apply the registry filter and push every non-CC balance into the liquidity
-/// manager in one batch. Returns the filtered balances for the order manager.
+/// Apply the registry filter and push every non-CC balance, read from `read_at`, into the
+/// liquidity manager in one batch. Returns the filtered balances for the order manager.
 pub(crate) async fn push_balances_to_lm(
     config: &BaseConfig,
     lm: Option<&Arc<crate::liquidity::LiquidityManager>>,
     balances: Vec<TokenBalance>,
+    read_at: Instant,
 ) -> Vec<TokenBalance> {
     let balances = spendable_under_configured_registry(config, balances);
     if let Some(lm) = lm {
@@ -789,8 +791,14 @@ pub(crate) async fn push_balances_to_lm(
         // A token absent from this snapshot loses its freshness stamp so its
         // last value is not quoted or committed as current.
         let present: HashSet<String> = updates.iter().map(|(id, _)| id.clone()).collect();
-        lm.update_token_balances(&updates).await;
-        lm.mark_missing_unrefreshed(&present).await;
+        lm.update_token_balances_as_of(&updates, read_at).await;
+        lm.mark_missing_unrefreshed_as_of(&present, read_at).await;
+        // CC keeps its own feed; this read only tells the settlement check what the ledger holds
+        match balances.iter().find(|b| b.is_canton_coin).map(|b| b.unlocked_amount.parse::<rust_decimal::Decimal>()) {
+            None => lm.note_ledger_cc(rust_decimal::Decimal::ZERO, read_at).await,
+            Some(Ok(cc)) => lm.note_ledger_cc(cc, read_at).await,
+            Some(Err(_)) => {}
+        }
     }
     balances
 }
@@ -819,11 +827,12 @@ pub(crate) fn spawn_balance_poller(
                 }
                 _ = ticker.tick() => {}
             }
+            let read_at = Instant::now();
             let outcome =
                 tokio::time::timeout(Duration::from_secs(10), provider.fetch_balances()).await;
             let err = match outcome {
                 Ok(Ok(balances)) => {
-                    push_balances_to_lm(&config, Some(&lm), balances).await;
+                    push_balances_to_lm(&config, Some(&lm), balances, read_at).await;
                     continue;
                 }
                 Ok(Err(e)) => format!("{e:#}"),
@@ -1289,6 +1298,8 @@ where
     settlement_poll_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut result_collect_timer = interval(Duration::from_secs(2));
     result_collect_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut reconcile_timer = interval_at(clock::deadline_after(RECONCILE_EVERY), RECONCILE_EVERY);
+    reconcile_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     // Check if we have markets configured for order placement
     let has_markets =
@@ -1393,9 +1404,13 @@ where
 
     match balances_res {
         Ok(Ok(balances)) => {
-            let balances =
-                push_balances_to_lm(&config, settlement_executor.liquidity_manager(), balances)
-                    .await;
+            let balances = push_balances_to_lm(
+                &config,
+                settlement_executor.liquidity_manager(),
+                balances,
+                initial_started,
+            )
+            .await;
             let n = balances.len();
             order_manager.set_balances(balances);
             info!(
@@ -1422,6 +1437,11 @@ where
             Duration::from_secs(10),
         )?;
     }
+
+    // A settlement that ended while the agent was stopped gets no stream event; ask the server
+    let reconcile_client = &orderbook_client;
+    let read = move |id: String| async move { reconcile_client.get_settlement_proposal(&id).await };
+    settlement_executor.reconcile_unattended(read, STARTUP_RECONCILE).await;
 
     // The grid runs on its own task; the settlement loop only wakes it.
     let grid_wake = Arc::new(Notify::new());
@@ -1687,6 +1707,20 @@ where
                         finish_arm(&mut result_collect_timer, "result-collect", arm_started);
                     }
 
+                    _ = reconcile_timer.tick() => {
+                        if shutdown.is_shutting_down() {
+                            continue;
+                        }
+                        let arm_started = Instant::now();
+                        let client = &orderbook_client;
+                        let read = move |id: String| async move { client.get_settlement_proposal(&id).await };
+                        let report = settlement_executor.reconcile_unattended(read, PERIODIC_RECONCILE).await;
+                        if report.cleared > 0 {
+                            grid_wake.notify_one();
+                        }
+                        finish_arm(&mut reconcile_timer, "reconcile", arm_started);
+                    }
+
                     wake = async {
                         if has_backlog {
                             return StreamWake::Backlog;
@@ -1841,7 +1875,7 @@ mod balance_filter_tests {
             tb("CC", "dso::whatever", "100", true),
             tb("EDELx", "edel::abc", "not-a-number", false),
         ];
-        let out = push_balances_to_lm(&config, Some(&lm), balances).await;
+        let out = push_balances_to_lm(&config, Some(&lm), balances, Instant::now()).await;
         assert_eq!(
             out.len(),
             3,
@@ -1853,6 +1887,29 @@ mod balance_filter_tests {
         );
         assert_eq!(lm.available_cc().await, rust_decimal::Decimal::ZERO);
         assert!(lm.is_stale("HECTO").await.is_none());
+    }
+
+    /// The CC row only tells the settlement check that the ledger has CC its own figure lacks.
+    #[tokio::test]
+    async fn push_balances_to_lm_notes_the_ledger_cc_read() {
+        use crate::liquidity::{Adoption, CcWait, CC_TOKEN};
+        use rust_decimal::Decimal;
+        let config = BaseConfig::test_minimal().unwrap();
+        let lm = crate::liquidity::LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        let cc_read = Instant::now().checked_sub(Duration::from_secs(30)).unwrap();
+        lm.update_cc_balance_as_of(Decimal::from(10), cc_read).await;
+        let wait = CcWait { since: None, proposal_age: None, promised_cc: Decimal::ZERO };
+
+        let with_cc = vec![tb("CC", "dso::x", "300", true), tb("HECTO", "issuer::1", "5", false)];
+        push_balances_to_lm(&config, Some(&lm), with_cc, Instant::now()).await;
+        assert_eq!(lm.available_cc().await, Decimal::from(5), "the read is not a balance");
+        let verdict = lm.proposal_check(CC_TOKEN, Decimal::from(100), Decimal::ZERO, &wait, Instant::now()).await;
+        assert!(matches!(verdict, Adoption::AwaitCc(_)), "{verdict:?}");
+
+        // A later read with no CC row lists no amulets
+        push_balances_to_lm(&config, Some(&lm), vec![tb("HECTO", "issuer::1", "5", false)], Instant::now()).await;
+        let verdict = lm.proposal_check(CC_TOKEN, Decimal::from(100), Decimal::ZERO, &wait, Instant::now()).await;
+        assert!(matches!(verdict, Adoption::Reject(_)), "{verdict:?}");
     }
 
     pub(super) struct CountingProvider {
@@ -3541,5 +3598,227 @@ mod loop_tests {
         assert_eq!(crate::state::load_state(&path).unwrap().start_time_ms, 11, "the state file is kept");
         let flows = lm.save_flows().await;
         assert_eq!(flows.first().map(|f| (f.token.as_str(), f.net_outflow_per_hour)), Some(("AAA", 2.5)));
+    }
+
+    // A settlement that finished while the agent was stopped leaves nothing open after the restore
+    #[tokio::test]
+    async fn a_saved_state_whose_settlement_finished_restores_with_nothing_open() {
+        use orderbook_proto::orderbook::{SettlementProposal, SettlementStatus};
+        let config = BaseConfig::test_minimal().unwrap();
+        let (_scratch, path) = scratch_state_file("finished");
+        {
+            let before = tracker_with_live_orders(&[7]);
+            let mut t = before.lock().await;
+            t.record_settlement_order("p1", 7, rust_decimal::Decimal::ONE);
+            t.try_reserve_pending("p1").unwrap();
+            let (start, orders, settlement_orders) = t.export_state();
+            let mut saved = SavedState::new(config.party_id.clone(), start);
+            saved.orders = orders;
+            saved.settlement_orders = settlement_orders;
+            crate::state::save_state(&path, &saved).unwrap();
+        }
+
+        // Restored as run_agent restores it
+        let saved = crate::state::load_state(&path).unwrap();
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(saved.start_time_ms, config.private_key.clone())));
+        {
+            let mut t = tracker.lock().await;
+            t.import_state(saved.orders.clone(), saved.settlement_orders.clone());
+            t.strategy_starts_mut().restore(&saved.strategy_starts, clock::now_millis());
+            assert_eq!(t.market_activity("AAA-USD").open_settlements, 1);
+        }
+        let mut executor = SettlementExecutor::new(&config, Arc::clone(&tracker), NoBackend(None)).unwrap();
+        let party = config.party_id.clone();
+        let settled = |id: String| {
+            std::future::ready(Ok(Some(SettlementProposal {
+                proposal_id: id,
+                market_id: "AAA-USD".to_string(),
+                buyer: party.clone(),
+                status: SettlementStatus::Settled as i32,
+                ..Default::default()
+            })))
+        };
+        let report = executor.reconcile_unattended(settled, STARTUP_RECONCILE).await;
+        assert_eq!((report.read, report.cleared), (1, 1));
+        {
+            let t = tracker.lock().await;
+            assert!(t.settlement_ids().is_empty());
+            assert_eq!(t.market_activity("AAA-USD").open_settlements, 0);
+        }
+        let next_save = snapshot_state(&config, &executor, &tracker, 5, &bare_options(), ms(200)).await;
+        assert!(next_save.settlement_orders.is_empty());
+        assert!(next_save.completed_proposals.iter().any(|id| id == "p1"));
+        assert_eq!(next_save.orders.first().map(|o| o.settled_quantity.as_str()), Some("1"));
+    }
+
+    /// Orderbook stub: GetSettlementProposal is refused `refusals` times, then gets `proposal`;
+    /// every other call gets an empty message. Records each request path and arrival.
+    #[derive(Clone)]
+    struct SettledServer {
+        proposal: Vec<u8>,
+        refusals: Arc<std::sync::Mutex<usize>>,
+        calls: Arc<std::sync::Mutex<Vec<(String, Instant)>>>,
+    }
+
+    impl SettledServer {
+        /// Serves `id` settled for the config party on a local port, which `config` then uses.
+        async fn start(config: &mut BaseConfig, id: &str, refusals: usize) -> SettledServer {
+            use orderbook_proto::orderbook::{GetSettlementProposalResponse, SettlementProposal, SettlementStatus};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.orderbook_grpc_url = format!("http://{}", listener.local_addr().unwrap());
+            let reply = GetSettlementProposalResponse {
+                success: true,
+                message: String::new(),
+                proposal: Some(SettlementProposal {
+                    proposal_id: id.to_string(),
+                    market_id: "AAA-USD".to_string(),
+                    buyer: config.party_id.clone(),
+                    status: SettlementStatus::Settled as i32,
+                    ..Default::default()
+                }),
+            };
+            let server = SettledServer {
+                proposal: prost::Message::encode_to_vec(&reply),
+                refusals: Arc::new(std::sync::Mutex::new(refusals)),
+                calls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            };
+            let serve = tonic::transport::Server::builder()
+                .add_service(server.clone())
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener));
+            crate::supervise::try_spawn("orderbook stub", serve).expect("a test runtime");
+            server
+        }
+
+        fn paths(&self) -> Vec<String> {
+            crate::sync::lock(&self.calls).iter().map(|(path, _)| path.clone()).collect()
+        }
+
+        /// Arrivals of the GetSettlementProposal calls.
+        fn reads(&self) -> Vec<Instant> {
+            let calls = crate::sync::lock(&self.calls);
+            calls.iter().filter(|(path, _)| path.ends_with("/GetSettlementProposal")).map(|(_, at)| *at).collect()
+        }
+    }
+
+    /// A state file with settlement `id` of 1 open on order 7.
+    async fn saved_open_settlement(config: &BaseConfig, name: &str, id: &str) -> (ScratchDir, PathBuf) {
+        let (scratch, path) = scratch_state_file(name);
+        let before = tracker_with_live_orders(&[7]);
+        let mut t = before.lock().await;
+        t.record_settlement_order(id, 7, rust_decimal::Decimal::ONE);
+        t.try_reserve_pending(id).unwrap();
+        let (start, orders, settlement_orders) = t.export_state();
+        let mut saved = SavedState::new(config.party_id.clone(), start);
+        saved.orders = orders;
+        saved.settlement_orders = settlement_orders;
+        crate::state::save_state(&path, &saved).unwrap();
+        (scratch, path)
+    }
+
+    impl tonic::server::NamedService for SettledServer {
+        const NAME: &'static str = "silvana.orderbook.v1.OrderbookService";
+    }
+
+    impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for SettledServer
+    where
+        B: tonic::codegen::Body + Send + 'static,
+        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, req: tonic::codegen::http::Request<B>) -> Self::Future {
+            use crate::settlement::test_grpc::{RawCodec, Reply};
+            let path = req.uri().path().to_string();
+            let read = path.ends_with("/GetSettlementProposal");
+            crate::sync::lock(&self.calls).push((path, Instant::now()));
+            let refuse = read && {
+                let mut left = crate::sync::lock(&self.refusals);
+                let refuse = *left > 0;
+                *left = left.saturating_sub(1);
+                refuse
+            };
+            if refuse {
+                return Box::pin(std::future::ready(Ok(tonic::Status::unavailable("stub refusal").into_http())));
+            }
+            let reply = if read { self.proposal.clone() } else { Vec::new() };
+            Box::pin(async move { Ok(tonic::server::Grpc::new(RawCodec).unary(Reply(reply), req).await) })
+        }
+    }
+
+    // The whole agent: a restart clears the settlement the server finished while it was stopped
+    #[tokio::test]
+    async fn a_restart_clears_a_settlement_that_finished_while_stopped() {
+        let mut config = BaseConfig::test_minimal().unwrap();
+        let server = SettledServer::start(&mut config, "p1", 0).await;
+        let (_scratch, path) = saved_open_settlement(&config, "restart", "p1").await;
+        let stop = Shutdown::new();
+        let mut options = bare_options();
+        options.state_file = Some(path.clone());
+        options.shutdown = Some(stop.clone());
+
+        // The first pending poll comes after the startup pass
+        let stopper = async {
+            let polled = |calls: &[String]| calls.iter().any(|p| p.ends_with("/GetSettlementProposals"));
+            let ready = wait_for(Duration::from_secs(20), || polled(&server.paths())).await;
+            stop.signal();
+            ready
+        };
+        let run = async { tokio::join!(run_agent(config, NoBackend(None), FailingProvider, options), stopper) };
+        let (result, polled) = tokio::time::timeout(Duration::from_secs(60), run).await.expect("the agent stops");
+        assert!(polled, "{:?}", server.paths());
+        result.unwrap();
+        assert_eq!(server.reads().len(), 1);
+        let saved = crate::state::load_state(&path).unwrap();
+        assert!(saved.settlement_orders.is_empty(), "the finished settlement is not saved as open");
+        assert!(saved.completed_proposals.iter().any(|id| id == "p1"));
+        assert_eq!(saved.orders.first().map(|o| o.settled_quantity.as_str()), Some("1"));
+    }
+
+    // The whole agent: the periodic pass clears a settlement whose startup read failed
+    #[tokio::test]
+    async fn the_periodic_pass_clears_a_settlement_whose_startup_read_failed() {
+        // Younger than the periodic min_age, so only the failed startup read makes it due
+        let id = clock::uuid_v7().unwrap().to_string();
+        let mut config = BaseConfig::test_minimal().unwrap();
+        let server = SettledServer::start(&mut config, &id, 1).await;
+        let (_scratch, path) = saved_open_settlement(&config, "periodic", &id).await;
+        let stop = Shutdown::new();
+        let mut options = bare_options();
+        options.state_file = Some(path.clone());
+        options.shutdown = Some(stop.clone());
+
+        // A poll after the second read starts only once the pass that made it has ended
+        let stopper = async {
+            let read_then_polled = |paths: &[String]| {
+                let mut reads = 0;
+                paths.iter().any(|p| {
+                    reads += usize::from(p.ends_with("/GetSettlementProposal"));
+                    reads >= 2 && p.ends_with("/GetSettlementProposals")
+                })
+            };
+            let ready = wait_for(Duration::from_secs(20), || read_then_polled(&server.paths())).await;
+            let reads_at_stop = server.reads().len();
+            stop.signal();
+            (ready, reads_at_stop)
+        };
+        let run = async { tokio::join!(run_agent(config, NoBackend(None), FailingProvider, options), stopper) };
+        let (result, (ready, reads_at_stop)) =
+            tokio::time::timeout(Duration::from_secs(60), run).await.expect("the agent stops");
+        assert!(ready, "{:?}", server.paths());
+        result.unwrap();
+        let reads = server.reads();
+        assert_eq!((reads.len(), reads_at_stop), (2, 2), "the startup read and one periodic read");
+        let gap = reads[1].duration_since(reads[0]);
+        assert!(gap >= RECONCILE_EVERY / 2, "the first periodic pass waits a period, not {gap:?}");
+        let saved = crate::state::load_state(&path).unwrap();
+        assert!(saved.settlement_orders.is_empty(), "the periodic pass cleared the settlement");
+        assert!(saved.completed_proposals.contains(&id));
+        assert_eq!(saved.orders.first().map(|o| o.settled_quantity.as_str()), Some("1"));
     }
 }

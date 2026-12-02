@@ -35,7 +35,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tracing::{debug, error, info, warn};
 
 use orderbook_proto::{
-    orderbook::{SettlementProposal, SettlementUpdate, settlement_update::EventType},
+    orderbook::{SettlementProposal, SettlementStatus, SettlementUpdate, settlement_update::EventType},
     DvpStepStatusEnum, GetSettlementStatusResponse, NextAction,
     RecordSettlementEventRequest, SettlementEventType, SettlementEventResult, RecordedByRole,
 };
@@ -106,6 +106,9 @@ const SYNC_MIN_INTERVAL: Duration = Duration::from_secs(15);
 const HOLD_INITIAL: Duration = Duration::from_secs(30);
 const HOLD_MAX: Duration = Duration::from_secs(300);
 
+/// Poll re-feed delay for a proposal waiting for a CC refresh.
+const CC_RECHECK: Duration = Duration::from_secs(5);
+
 /// Bound on waiting for in-flight settlement tasks at shutdown; the rest are aborted.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -150,6 +153,99 @@ pub fn affects_grid(update: &SettlementUpdate) -> bool {
     }
 }
 
+/// A terminal server status of a settlement proposal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalStatus {
+    Settled,
+    Failed,
+    Cancelled,
+}
+
+impl FinalStatus {
+    /// The terminal status `proposal` reports; None while it is pending or unspecified.
+    pub fn of(proposal: &SettlementProposal) -> Option<FinalStatus> {
+        if proposal.settled_at.is_some() {
+            return Some(FinalStatus::Settled);
+        }
+        match SettlementStatus::try_from(proposal.status) {
+            Ok(SettlementStatus::Settled) => Some(FinalStatus::Settled),
+            Ok(SettlementStatus::Failed) => Some(FinalStatus::Failed),
+            Ok(SettlementStatus::Cancelled) => Some(FinalStatus::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FinalStatus::Settled => "settled",
+            FinalStatus::Failed => "failed",
+            FinalStatus::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Bounds of one pass over settlement records that no stream event, poll or task attends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReconcilePass {
+    /// A record never read before is read only once its id is this old
+    pub min_age: Duration,
+    pub max_reads: usize,
+    pub concurrency: usize,
+    pub per_read: Duration,
+    /// Bound on all reads of the pass together
+    pub budget: Duration,
+}
+
+/// The pass run once at startup, over every restored record.
+pub const STARTUP_RECONCILE: ReconcilePass = ReconcilePass {
+    min_age: Duration::ZERO,
+    max_reads: 64,
+    concurrency: 8,
+    per_read: Duration::from_secs(3),
+    budget: Duration::from_secs(5),
+};
+
+/// The pass run every `RECONCILE_EVERY` while the agent runs.
+pub const PERIODIC_RECONCILE: ReconcilePass = ReconcilePass {
+    min_age: Duration::from_secs(600),
+    max_reads: 32,
+    concurrency: 4,
+    per_read: Duration::from_secs(3),
+    budget: Duration::from_secs(5),
+};
+
+#[cfg(not(test))]
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(300);
+/// Short in unit tests, so the agent loop runs periodic passes in real time.
+#[cfg(test)]
+pub const RECONCILE_EVERY: Duration = Duration::from_secs(1);
+
+/// Bound on each tracker lock a reconcile pass takes.
+#[cfg(not(test))]
+const RECONCILE_LOCK_LIMIT: Duration = Duration::from_secs(2);
+#[cfg(test)]
+const RECONCILE_LOCK_LIMIT: Duration = Duration::from_millis(200);
+
+/// Counts of one reconcile pass; reads cut short by the pass budget count as failed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+    pub read: usize,
+    pub cleared: usize,
+    /// Still pending or unspecified on the server
+    pub open: usize,
+    /// Not found, or a reply about another proposal or party
+    pub unknown: usize,
+    pub errors: usize,
+}
+
+/// Milliseconds since the epoch at which the UUIDv7 `id` was made; 0 for any other id.
+fn id_created_ms(id: &str) -> u64 {
+    match uuid::Uuid::parse_str(id) {
+        Ok(u) if u.get_version_num() == 7 => uuid_v7_ms(id),
+        _ => 0,
+    }
+}
+
 /// A fresh JWT for the configured party.
 fn config_jwt(config: &BaseConfig) -> Result<String> {
     config.jwt()
@@ -166,6 +262,25 @@ fn unix_now_secs() -> i64 {
 /// Seconds from `created` to `now`, saturating on out-of-range server values.
 fn age_secs(now: i64, created: i64) -> i64 {
     now.saturating_sub(created)
+}
+
+/// A proposal's wait for a CC refresh: its start, a copy to re-check while the listing fails,
+/// and whether a figure covering it was logged.
+struct CcWaitEntry {
+    since: Instant,
+    proposal: SettlementProposal,
+    covered: bool,
+}
+
+/// The proposal's age by server time (`created_at`, else its UUIDv7 time); `None` when unknown.
+fn proposal_age(proposal: &SettlementProposal) -> Option<Duration> {
+    let created = match &proposal.created_at {
+        Some(t) => t.seconds,
+        None => i64::try_from(id_created_ms(&proposal.proposal_id).checked_div(1000)?)
+            .ok()
+            .filter(|secs| *secs > 0)?,
+    };
+    u64::try_from(age_secs(unix_now_secs(), created)).ok().map(Duration::from_secs)
 }
 
 /// Stages before the agent's own allocation.
@@ -386,6 +501,7 @@ async fn pay_fee_step<B: SettlementBackend>(
         dvp_cid: None,
         allocation_cid: None,
         pending_traffic: 0,
+        allocated_at: None,
     }
 }
 
@@ -540,8 +656,13 @@ pub struct SettlementExecutor<B: SettlementBackend> {
     liquidity_manager: Option<Arc<LiquidityManager>>,
     /// Held proposals the poll skips until the instant; the delay doubles per hold
     held_until: HashMap<String, (Instant, Duration)>,
+    /// Proposals waiting for a CC refresh
+    cc_waits: HashMap<String, CcWaitEntry>,
     /// Start of the last on-chain contract sync
     last_sync: Option<Instant>,
+    /// Last reconcile read of each tracked settlement record; None for one a pass found due
+    /// but left past its read limit, due at the next pass whatever its age
+    reconcile_reads: HashMap<String, Option<Instant>>,
     /// User-order lookups attempted against the server
     #[cfg(test)]
     server_lookups: usize,
@@ -588,7 +709,9 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             no_reject: false,
             liquidity_manager: None,
             held_until: HashMap::new(),
+            cc_waits: HashMap::new(),
             last_sync: None,
+            reconcile_reads: HashMap::new(),
             #[cfg(test)]
             server_lookups: 0,
             #[cfg(test)]
@@ -645,6 +768,15 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             let lm = lm.clone();
             let pid = proposal_id.to_string();
             try_spawn("liquidity release", async move { lm.release(&pid).await });
+        }
+    }
+
+    /// Record when this side's allocation finished, so a later balance read stops counting it twice.
+    fn mark_allocated(&self, proposal_id: &str, at: Instant) {
+        if let Some(ref lm) = self.liquidity_manager {
+            let lm = lm.clone();
+            let pid = proposal_id.to_string();
+            try_spawn("liquidity allocated", async move { lm.mark_allocated(&pid, at).await });
         }
     }
 
@@ -1061,45 +1193,17 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             EventType::Settled => {
                 if let Some(proposal) = update.proposal {
                     info!("Settlement completed: {}", proposal.proposal_id);
-                    {
-                        let mut tracker = self.tracker.lock().await;
-                        tracker.mark_settled(&proposal.proposal_id);
-                    }
-                    // Record the inflow and release the CC allocation + fee
-                    // reservation. This is the dominant terminal path (~90% of
-                    // settlements complete via the stream, not the self-driven
-                    // advance loop), so without these the reservation leaks and
-                    // `available_cc` decays to 0 over ~2 days (starving the RFQ
-                    // handler), and the depletion EMA is biased high (over-widening
-                    // spreads). Both helpers no-op if the self-driven path already
-                    // finalized this proposal, so there is no double-counting.
-                    self.record_settlement_inflow(&proposal.proposal_id);
-                    self.release_commitment(&proposal.proposal_id);
-                    self.completed_proposals.insert(proposal.proposal_id.clone());
-                    self.active_settlements.shift_remove(&proposal.proposal_id);
-                    self.in_progress.remove(&proposal.proposal_id);
-                    self.failed_settlements.remove(&proposal.proposal_id);
-                    self.rearm_on_result.remove(&proposal.proposal_id);
-                    self.held_until.remove(&proposal.proposal_id);
+                    // Most settlements end here, so this must release the reservation and record
+                    // the inflow; both no-op when the advance loop already finalized the proposal.
+                    self.apply_final(&proposal.proposal_id, FinalStatus::Settled).await;
                 }
             }
             EventType::Failed | EventType::Cancelled => {
                 if let Some(proposal) = update.proposal {
-                    let status = if event_type == EventType::Failed { "failed" } else { "cancelled" };
-                    warn!("Settlement {}: {}", status, proposal.proposal_id);
-                    {
-                        let mut tracker = self.tracker.lock().await;
-                        tracker.mark_failed(&proposal.proposal_id);
-                    }
-                    // Release the CC reservation on the stream terminal path
-                    // (see EventType::Settled above — same leak applies).
-                    self.release_commitment(&proposal.proposal_id);
-                    self.rejected_proposals.insert(proposal.proposal_id.clone());
-                    self.active_settlements.shift_remove(&proposal.proposal_id);
-                    self.in_progress.remove(&proposal.proposal_id);
-                    self.failed_settlements.remove(&proposal.proposal_id);
-                    self.rearm_on_result.remove(&proposal.proposal_id);
-                    self.held_until.remove(&proposal.proposal_id);
+                    let status =
+                        if event_type == EventType::Failed { FinalStatus::Failed } else { FinalStatus::Cancelled };
+                    warn!("Settlement {}: {}", status.label(), proposal.proposal_id);
+                    self.apply_final(&proposal.proposal_id, status).await;
                 }
             }
             _ => {}
@@ -1107,6 +1211,33 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
 
         self.update_actionable_count();
         Ok(())
+    }
+
+    /// Ends a settlement with a terminal server status: its tracker record, reservation,
+    /// dedup set and executor state. Applying it twice changes nothing more.
+    async fn apply_final(&mut self, proposal_id: &str, status: FinalStatus) {
+        {
+            let mut tracker = self.tracker.lock().await;
+            match status {
+                FinalStatus::Settled => tracker.mark_settled(proposal_id),
+                FinalStatus::Failed | FinalStatus::Cancelled => tracker.mark_failed(proposal_id),
+            }
+        }
+        if status == FinalStatus::Settled {
+            self.record_settlement_inflow(proposal_id);
+        }
+        self.release_commitment(proposal_id);
+        if status == FinalStatus::Settled {
+            self.completed_proposals.insert(proposal_id.to_string());
+        } else {
+            self.rejected_proposals.insert(proposal_id.to_string());
+        }
+        self.active_settlements.shift_remove(proposal_id);
+        self.in_progress.remove(proposal_id);
+        self.failed_settlements.remove(proposal_id);
+        self.rearm_on_result.remove(proposal_id);
+        self.held_until.remove(proposal_id);
+        self.cc_waits.remove(proposal_id);
     }
 
     /// Handle a new settlement proposal
@@ -1289,11 +1420,12 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             return Ok(());
         }
 
-        info!(
-            "New settlement proposal: {} (role: {})",
-            proposal_id,
-            if is_buyer { "buyer" } else { "seller" }
-        );
+        let role = if is_buyer { "buyer" } else { "seller" };
+        if self.cc_waits.contains_key(&proposal_id) {
+            debug!("New settlement proposal: {} (role: {})", proposal_id, role);
+        } else {
+            info!("New settlement proposal: {} (role: {})", proposal_id, role);
+        }
 
         // Reject new proposals during shutdown
         if self.shutdown.is_shutting_down() {
@@ -1361,17 +1493,50 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             // Fees are paid from prepaid credit: an unknown figure or rate defers, a shortfall rejects.
             lm.note_fill_fee(&proposal.market_id, my_fees_usd).await;
-            match lm.adoption_check(&allocation_token, allocation_amount, my_fees_usd).await {
-                liquidity::Adoption::Accept => {}
+            // A CC shortfall on a figure behind the ledger waits for a CC refresh, within bounds
+            let now = Instant::now();
+            let since = self.cc_waits.get(&proposal_id).map(|w| w.since);
+            let promised_cc = if allocation_token == liquidity::CC_TOKEN {
+                self.promised_cc(&lm, &proposal_id).await
+            } else {
+                Decimal::ZERO
+            };
+            let wait = liquidity::CcWait { since, proposal_age: proposal_age(&proposal), promised_cc };
+            match lm.proposal_check(&allocation_token, allocation_amount, my_fees_usd, &wait, now).await {
+                liquidity::Adoption::Accept => {
+                    if let Some(w) = self.cc_waits.get_mut(&proposal_id).filter(|w| !w.covered) {
+                        w.covered = true;
+                        let waited = now.saturating_duration_since(w.since).as_secs();
+                        info!("[{}] CC refresh covers the allocation after {}s", proposal_id, waited);
+                    }
+                }
                 liquidity::Adoption::Defer(why) => {
                     info!("[{}] {}, deferring preconfirmation", proposal_id, why);
                     self.hold(&proposal_id, prior_hold);
                     return Ok(());
                 }
+                liquidity::Adoption::AwaitCc(why) => {
+                    if since.is_none() {
+                        info!("[{}] {}, deferring preconfirmation", proposal_id, why);
+                        let entry = CcWaitEntry { since: now, proposal: proposal.clone(), covered: false };
+                        self.cc_waits.insert(proposal_id.clone(), entry);
+                        lm.request_cc_refresh();
+                    } else {
+                        debug!("[{}] {}, deferring preconfirmation", proposal_id, why);
+                    }
+                    self.hold_for_cc(&proposal_id, prior_hold);
+                    return Ok(());
+                }
                 liquidity::Adoption::Reject(reason) => {
-                    warn!("[{}] Rejecting proposal: {}", proposal_id, reason);
-                    if let Err(e) = self.reject_proposal(&proposal_id).await {
-                        warn!("[{}] Failed to reject: {}", proposal_id, e);
+                    let waited = since.map_or(String::new(), |since| {
+                        format!(" after waiting {}s for a CC refresh", now.saturating_duration_since(since).as_secs())
+                    });
+                    warn!("[{}] Rejecting proposal: {}{}", proposal_id, reason, waited);
+                    match self.reject_proposal(&proposal_id).await {
+                        Ok(()) => {
+                            self.cc_waits.remove(&proposal_id);
+                        }
+                        Err(e) => warn!("[{}] Failed to reject: {}", proposal_id, e),
                     }
                     if let Some(ref rejected) = self.rejected_rfq_trades {
                         rejected.lock().await.insert(proposal_id.clone());
@@ -1404,6 +1569,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             let state = SettlementState::new(proposal, is_buyer);
             self.active_settlements.insert(proposal_id.clone(), state);
+            self.cc_waits.remove(&proposal_id);
             if self.config.auto_settle {
                 self.needs_readvance.insert(proposal_id.clone());
             }
@@ -1479,6 +1645,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
 
         let state = SettlementState::new(proposal, is_buyer);
         self.active_settlements.insert(proposal_id.clone(), state);
+        self.cc_waits.remove(&proposal_id);
 
         // Mark for advancement by the parallel thread pool
         if self.config.auto_settle {
@@ -1507,10 +1674,34 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
 
     /// Keep a held proposal out of poll re-feeds: `HOLD_INITIAL`, doubling up to `HOLD_MAX`.
     fn hold(&mut self, proposal_id: &str, prior: Option<Duration>) {
-        let delay = prior.map_or(HOLD_INITIAL, |d| d.saturating_mul(2).min(HOLD_MAX));
+        let delay = prior.filter(|d| !d.is_zero()).map_or(HOLD_INITIAL, |d| d.saturating_mul(2).min(HOLD_MAX));
         let now = Instant::now();
         let until = now.checked_add(delay).unwrap_or(now);
         self.held_until.insert(proposal_id.to_string(), (until, delay));
+    }
+
+    /// Hold a proposal waiting for a CC refresh for `CC_RECHECK`; other holds keep their back-off.
+    fn hold_for_cc(&mut self, proposal_id: &str, prior: Option<Duration>) {
+        let now = Instant::now();
+        let until = now.checked_add(CC_RECHECK).unwrap_or(now);
+        self.held_until.insert(proposal_id.to_string(), (until, prior.unwrap_or(Duration::ZERO)));
+    }
+
+    /// CC that adopted settlements will allocate but have not committed yet, apart from `except`.
+    /// One reserved before a restart is left out: it has allocated already or re-commits itself.
+    async fn promised_cc(&self, lm: &LiquidityManager, except: &str) -> Decimal {
+        let adopted: Vec<(String, Decimal)> = {
+            let tracker = self.tracker.lock().await;
+            self.active_settlements
+                .iter()
+                .filter(|(id, _)| id.as_str() != except && !tracker.is_reserved(id))
+                .filter_map(|(id, s)| {
+                    let (token, amount, _) = reservation_inputs(&s.proposal, s.is_buyer, &self.config.cc_token_id);
+                    (token == liquidity::CC_TOKEN).then(|| (id.clone(), amount))
+                })
+                .collect()
+        };
+        lm.promised_cc(&adopted).await
     }
 
     /// Proposals currently held (neither adopted nor rejected yet).
@@ -1810,6 +2001,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 };
                 match alloc_result {
                     Ok(step_result) => {
+                        let allocated_at = Instant::now();
                         // Record allocation completed event
                         let event_type = if is_buyer {
                             SettlementEventType::AllocationBuyerCompleted
@@ -1842,6 +2034,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                             dvp_cid: None,
                             allocation_cid: Some(step_result.contract_id),
                             pending_traffic: 0,
+                            allocated_at: Some(allocated_at),
                         };
                         let _ = tx.send((final_result, local_state));
                     }
@@ -1998,8 +2191,11 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
     async fn apply_result(&mut self, result: AdvanceResult) {
         match result {
             AdvanceResult::StepCompleted {
-                proposal_id, stage, dvp_proposal_cid, dvp_cid, allocation_cid, pending_traffic,
+                proposal_id, stage, dvp_proposal_cid, dvp_cid, allocation_cid, pending_traffic, allocated_at,
             } => {
+                if let Some(at) = allocated_at {
+                    self.mark_allocated(&proposal_id, at);
+                }
                 if let Some(state) = self.active_settlements.get_mut(&proposal_id) {
                     state.stage = stage;
                     if dvp_proposal_cid.is_some() {
@@ -2319,6 +2515,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             Ok(p) => p,
             Err(e) => {
                 warn!("Failed to poll pending proposals: {}", e);
+                self.recheck_cc_waits().await;
                 return false;
             }
         };
@@ -2326,11 +2523,34 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
         true
     }
 
+    /// Re-check proposals waiting for a CC refresh from their copies once their hold ends, so a
+    /// wait still ends while the listing fails.
+    async fn recheck_cc_waits(&mut self) {
+        let now = Instant::now();
+        let due: Vec<SettlementProposal> = self
+            .cc_waits
+            .iter()
+            .filter(|(id, _)| !self.held_until.get(*id).is_some_and(|(until, _)| now < *until))
+            .map(|(_, w)| w.proposal.clone())
+            .collect();
+        for proposal in due {
+            let update = SettlementUpdate {
+                event_type: EventType::ProposalCreated as i32,
+                proposal: Some(proposal),
+                timestamp: None,
+            };
+            if let Err(e) = self.handle_settlement_update(update).await {
+                warn!("Error re-checking a proposal waiting for CC: {}", e);
+            }
+        }
+    }
+
     /// Feed polled proposals through the normal handler, skipping held ones;
     /// holds on ids the server no longer returns are dropped.
     async fn feed_polled_proposals(&mut self, proposals: Vec<SettlementProposal>) {
         let returned: HashSet<&str> = proposals.iter().map(|p| p.proposal_id.as_str()).collect();
         self.held_until.retain(|id, _| returned.contains(id.as_str()));
+        self.cc_waits.retain(|id, _| returned.contains(id.as_str()));
 
         for proposal in proposals {
             if self.active_settlements.contains_key(&proposal.proposal_id) {
@@ -2346,7 +2566,11 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             if self.held_until.get(&proposal.proposal_id).is_some_and(|(until, _)| now < *until) {
                 continue;
             }
-            info!("Discovered pending proposal via polling: {}", proposal.proposal_id);
+            if self.cc_waits.contains_key(&proposal.proposal_id) {
+                debug!("Discovered pending proposal via polling: {}", proposal.proposal_id);
+            } else {
+                info!("Discovered pending proposal via polling: {}", proposal.proposal_id);
+            }
             let update = SettlementUpdate {
                 event_type: EventType::ProposalCreated as i32,
                 proposal: Some(proposal),
@@ -2356,6 +2580,153 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 warn!("Error processing polled proposal: {}", e);
             }
         }
+    }
+
+    /// Reads the server status of tracker records that no stream event, poll or task attends,
+    /// and ends those the server reports terminal as a stream event would; bounded by `pass`.
+    pub async fn reconcile_unattended<F, Fut>(&mut self, read: F, pass: ReconcilePass) -> ReconcileReport
+    where
+        F: Fn(String) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<SettlementProposal>>>,
+    {
+        use futures::StreamExt;
+        let mut report = ReconcileReport::default();
+        if self.shutdown.is_shutting_down() {
+            return report;
+        }
+        let tracked = match tokio::time::timeout(RECONCILE_LOCK_LIMIT, self.tracker.lock()).await {
+            Ok(tracker) => tracker.settlement_ids(),
+            Err(_) => {
+                debug!("Settlement reconcile skipped: order tracker still locked after {:?}", RECONCILE_LOCK_LIMIT);
+                return report;
+            }
+        };
+        let candidates = self.reconcile_candidates(tracked, pass);
+        if candidates.is_empty() {
+            return report;
+        }
+        let started = Instant::now();
+        for id in &candidates {
+            self.reconcile_reads.insert(id.clone(), Some(started));
+        }
+
+        let per_read = pass.per_read;
+        let reads = candidates.iter().cloned().map(|id| {
+            let pending = read(id.clone());
+            async move { (id, tokio::time::timeout(per_read, pending).await) }
+        });
+        let mut reads = futures::stream::iter(reads).buffer_unordered(pass.concurrency.max(1));
+        let mut results = Vec::new();
+        let shutdown = self.shutdown.clone();
+        let collect = async {
+            loop {
+                tokio::select! {
+                    next = reads.next() => match next {
+                        Some(result) => results.push(result),
+                        None => break,
+                    },
+                    _ = shutdown.wait() => break,
+                }
+            }
+        };
+        if tokio::time::timeout_at(clock::deadline_after(pass.budget), collect).await.is_err() {
+            debug!("Settlement reconcile: the {:?} budget ended with reads still running", pass.budget);
+        }
+        drop(reads);
+
+        report.read = candidates.len();
+        report.errors = candidates.len().saturating_sub(results.len());
+        let party = self.config.party_id.clone();
+        // After one lock wait runs out the rest are left, so the pass waits at most once
+        let mut tracker_stuck = false;
+        for (id, outcome) in results {
+            let proposal = match outcome {
+                Ok(Ok(Some(p))) if p.proposal_id == id && (p.buyer == party || p.seller == party) => p,
+                Ok(Ok(_)) => {
+                    report.unknown = report.unknown.saturating_add(1);
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    report.errors = report.errors.saturating_add(1);
+                    debug!("[{}] Settlement reconcile read failed: {:#}", id, e);
+                    continue;
+                }
+                Err(_) => {
+                    report.errors = report.errors.saturating_add(1);
+                    debug!("[{}] Settlement reconcile read timed out after {:?}", id, per_read);
+                    continue;
+                }
+            };
+            let attended = self.active_settlements.contains_key(&id) || self.in_progress.contains_key(&id);
+            let Some(status) = FinalStatus::of(&proposal).filter(|_| !attended) else {
+                report.open = report.open.saturating_add(1);
+                continue;
+            };
+            if tracker_stuck
+                || tokio::time::timeout(RECONCILE_LOCK_LIMIT, self.apply_final(&id, status)).await.is_err()
+            {
+                tracker_stuck = true;
+                report.errors = report.errors.saturating_add(1);
+                debug!("[{}] Settlement reconcile: order tracker still locked after {:?}", id, RECONCILE_LOCK_LIMIT);
+                continue;
+            }
+            report.cleared = report.cleared.saturating_add(1);
+            info!("[{}] Settlement reconciled: market {}, server status {}", id, proposal.market_id, status.label());
+        }
+        if report.cleared > 0 {
+            self.update_actionable_count();
+        }
+
+        let ReconcileReport { read, cleared, open, unknown, errors } = report;
+        if errors > 0 {
+            warn!(
+                "Settlement reconcile: {} read, {} cleared, {} still open, {} unknown, {} failed reads",
+                read, cleared, open, unknown, errors
+            );
+        } else {
+            info!(
+                "Settlement reconcile: {} read, {} cleared, {} still open, {} unknown, {} failed reads",
+                read, cleared, open, unknown, errors
+            );
+        }
+        report
+    }
+
+    /// Records due for a reconcile read: never read ones first, oldest id first, then the least
+    /// recently read. Those past `max_reads` stay due at any age; untracked ones are forgotten.
+    fn reconcile_candidates(&mut self, tracked: Vec<String>, pass: ReconcilePass) -> Vec<String> {
+        let known: HashSet<&str> = tracked.iter().map(String::as_str).collect();
+        self.reconcile_reads.retain(|id, _| known.contains(id.as_str()));
+        let now_ms = clock::now_millis();
+        let min_age_ms = u64::try_from(pass.min_age.as_millis()).unwrap_or(u64::MAX);
+        let mut never_read = Vec::new();
+        let mut read_before = Vec::new();
+        for id in tracked {
+            if self.active_settlements.contains_key(&id) || self.in_progress.contains_key(&id) {
+                continue;
+            }
+            match self.reconcile_reads.get(&id) {
+                Some(Some(at)) => read_before.push((*at, id)),
+                Some(None) => never_read.push((id_created_ms(&id), id)),
+                None => {
+                    let created = id_created_ms(&id);
+                    if now_ms.saturating_sub(created) >= min_age_ms {
+                        never_read.push((created, id));
+                    }
+                }
+            }
+        }
+        never_read.sort_unstable();
+        read_before.sort_unstable();
+        let mut due = never_read
+            .into_iter()
+            .map(|(_, id)| id)
+            .chain(read_before.into_iter().map(|(_, id)| id));
+        let candidates: Vec<String> = due.by_ref().take(pass.max_reads).collect();
+        for id in due {
+            self.reconcile_reads.entry(id).or_insert(None);
+        }
+        candidates
     }
 
     /// True when a sync can help: every call while a proposal waits for a CID, else
@@ -3285,6 +3656,7 @@ async fn advance_single<B: SettlementBackend>(
                         dvp_cid: None,
                         allocation_cid: None,
                         pending_traffic: 0,
+                        allocated_at: None,
                     }
                 }
                 Err(e) => AdvanceResult::Error {
@@ -3320,6 +3692,7 @@ async fn advance_single<B: SettlementBackend>(
                         dvp_cid: Some(result.contract_id).filter(|cid| !cid.is_empty()),
                         allocation_cid: None,
                         pending_traffic: 0,
+                        allocated_at: None,
                     }
                 }
                 Err(e) => AdvanceResult::Error {
@@ -3431,9 +3804,77 @@ async fn advance_single<B: SettlementBackend>(
     }
 }
 
+/// Raw-bytes gRPC pieces for stub servers in tests.
+#[cfg(test)]
+pub(crate) mod test_grpc {
+    /// Writes pre-encoded message bytes; reads every request as its raw bytes.
+    #[derive(Clone, Copy, Default)]
+    pub(crate) struct RawCodec;
+    pub(crate) struct RawEncoder;
+    pub(crate) struct RawDecoder;
+
+    impl tonic::codec::Encoder for RawEncoder {
+        type Item = Vec<u8>;
+        type Error = tonic::Status;
+        fn encode(
+            &mut self,
+            item: Vec<u8>,
+            dst: &mut tonic::codec::EncodeBuf<'_>,
+        ) -> Result<(), tonic::Status> {
+            use tokio::io::AsyncReadExt;
+            let mut rest = item.as_slice();
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            while !rest.is_empty() {
+                let mut copy = std::pin::pin!(rest.read_buf(dst));
+                if !matches!(copy.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(n)) if n > 0) {
+                    return Err(tonic::Status::internal("short write"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl tonic::codec::Decoder for RawDecoder {
+        type Item = Vec<u8>;
+        type Error = tonic::Status;
+        fn decode(
+            &mut self,
+            src: &mut tonic::codec::DecodeBuf<'_>,
+        ) -> Result<Option<Vec<u8>>, tonic::Status> {
+            use prost::bytes::Buf;
+            Ok(Some(src.copy_to_bytes(src.remaining()).to_vec()))
+        }
+    }
+
+    impl tonic::codec::Codec for RawCodec {
+        type Encode = Vec<u8>;
+        type Decode = Vec<u8>;
+        type Encoder = RawEncoder;
+        type Decoder = RawDecoder;
+        fn encoder(&mut self) -> RawEncoder {
+            RawEncoder
+        }
+        fn decoder(&mut self) -> RawDecoder {
+            RawDecoder
+        }
+    }
+
+    /// Answers a unary call with fixed message bytes.
+    pub(crate) struct Reply(pub(crate) Vec<u8>);
+
+    impl tonic::server::UnaryService<Vec<u8>> for Reply {
+        type Response = Vec<u8>;
+        type Future = std::future::Ready<Result<tonic::Response<Vec<u8>>, tonic::Status>>;
+        fn call(&mut self, _: tonic::Request<Vec<u8>>) -> Self::Future {
+            std::future::ready(Ok(tonic::Response::new(std::mem::take(&mut self.0))))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::test_grpc::RawCodec;
 
     /// Backend stub — none of its methods are exercised by the stream-update
     /// terminal-path tests below (they only touch tracker + liquidity state).
@@ -3640,6 +4081,7 @@ mod tests {
                         dvp_cid: None,
                         allocation_cid: None,
                         pending_traffic: 0,
+                        allocated_at: None,
                     };
                 }
                 let error = format!("next step saw {:?}", state.dvp_proposal_cid);
@@ -4964,6 +5406,252 @@ mod tests {
         assert_eq!(exec.held_count(), 0);
     }
 
+    fn secs_ago(secs: u64) -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(secs)).unwrap()
+    }
+
+    /// An agent selling 164.3395 CC on a CC figure read 25 s before, while a ledger read
+    /// 2 s old already shows the CC of a sale that has just settled.
+    async fn cc_wait_executor(quotes: usize) -> (SettlementExecutor<MockBackend>, Arc<LiquidityManager>, Arc<Mutex<HashSet<String>>>) {
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.cc_token_id = Some("CCY".to_string());
+        config.max_pending_per_counterparty = 1000;
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_prepaid(Decimal::from(1000), Instant::now()).await;
+        lm.update_cc_balance_as_of(Decimal::from_str("146.9797").unwrap(), secs_ago(25)).await;
+        lm.update_token_balance("USDCx", Decimal::from(5000)).await;
+        lm.update_cc_usd_rate(Decimal::from_str("0.10").unwrap()).await;
+        lm.note_ledger_cc(Decimal::from_str("310.3").unwrap(), secs_ago(2)).await;
+        exec.set_liquidity_manager(lm.clone());
+        let quote = QuotedTrade {
+            market_id: String::new(),
+            price: String::new(),
+            base_quantity: "164.3395".to_string(),
+            quote_quantity: "12.17".to_string(),
+        };
+        exec.set_quoted_rfq_trades(Arc::new(Mutex::new(vec![quote; quotes])));
+        let rejected = Arc::new(Mutex::new(HashSet::new()));
+        exec.set_rejected_rfq_trades(rejected.clone());
+        (exec, lm, rejected)
+    }
+
+    fn cc_sale(id: &str) -> SettlementProposal {
+        let mut p = our_sale(id);
+        p.base_instrument = "CCY".to_string();
+        p.base_quantity = "164.3395".to_string();
+        p.quote_instrument = "USDCx".to_string();
+        p.quote_quantity = "12.17".to_string();
+        p
+    }
+
+    // A CC sale on a figure behind the ledger waits for a CC refresh, then is adopted
+    #[tokio::test]
+    async fn test_cc_shortfall_on_a_lagging_figure_is_held_then_adopted() {
+        use futures::FutureExt;
+        let logs = crate::test_logs::LogBuf::default();
+        let _guard = logs.capture(tracing::Level::INFO);
+        let (mut exec, lm, rejected) = cc_wait_executor(1).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert!(!exec.active_settlements.contains_key("p1"));
+        assert!(!rejected.lock().await.contains("p1"));
+        let since = exec.cc_waits.get("p1").map(|w| w.since).expect("waiting");
+        assert_eq!(hold_delay(&exec, "p1"), Some(Duration::ZERO));
+        assert!(exec.held_until["p1"].0 <= Instant::now() + CC_RECHECK);
+        assert!(lm.cc_refresh_requested().now_or_never().is_some(), "a CC refresh was asked for");
+
+        // Re-checked before the refresh lands: still waiting from the same start, logged once,
+        // and no second refresh is asked for
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert_eq!(exec.cc_waits.get("p1").map(|w| w.since), Some(since));
+        assert!(exec.held_until.contains_key("p1"));
+        assert_eq!(logs.count("deferring preconfirmation"), 1);
+        assert_eq!(logs.count("Discovered pending proposal via polling"), 0);
+        assert!(lm.cc_refresh_requested().now_or_never().is_none());
+
+        lm.update_cc_balance_as_of(Decimal::from_str("310.3").unwrap(), Instant::now()).await;
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert!(exec.active_settlements.contains_key("p1"));
+        assert!(exec.cc_waits.is_empty());
+        assert_eq!(exec.held_count(), 0);
+        assert_eq!(logs.count("CC refresh covers the allocation"), 1);
+        assert!(!rejected.lock().await.contains("p1"));
+    }
+
+    #[tokio::test]
+    async fn test_cc_wait_refuses_when_the_fresh_figure_is_still_short() {
+        let logs = crate::test_logs::LogBuf::default();
+        let _guard = logs.capture(tracing::Level::INFO);
+        let (mut exec, lm, rejected) = cc_wait_executor(1).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert!(exec.cc_waits.contains_key("p1"));
+        lm.update_cc_balance_as_of(Decimal::from_str("146.9797").unwrap(), Instant::now()).await;
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert!(rejected.lock().await.contains("p1"));
+        assert!(!exec.active_settlements.contains_key("p1"));
+        let refused = "Rejecting proposal: insufficient CC (146.9797 available, 164.3395 needed for allocation) after waiting";
+        assert_eq!(logs.count(refused), 1);
+        // The reject RPC failed here, so the wait keeps its start for the next re-check
+        assert!(exec.cc_waits.contains_key("p1"));
+    }
+
+    #[tokio::test]
+    async fn test_cc_wait_refuses_at_its_cap() {
+        let (mut exec, lm, rejected) = cc_wait_executor(1).await;
+        let cap = liquidity::CC_WAIT_MAX.as_secs();
+        // The figure predates the whole wait, so only the cap can end it
+        lm.update_cc_balance_as_of(Decimal::from_str("146.9797").unwrap(), secs_ago(cap + 30)).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert!(exec.cc_waits.contains_key("p1"));
+        exec.cc_waits.get_mut("p1").unwrap().since = secs_ago(cap - 1);
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert!(!rejected.lock().await.contains("p1"), "still within the cap");
+        exec.cc_waits.get_mut("p1").unwrap().since = secs_ago(cap + 1);
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert!(rejected.lock().await.contains("p1"));
+    }
+
+    // The server's creation time bounds the wait, so a restart cannot start it again
+    #[tokio::test]
+    async fn test_an_old_proposal_never_waits() {
+        let (mut exec, _lm, rejected) = cc_wait_executor(1).await;
+        let mut old = cc_sale("p1");
+        let created = unix_now_secs().saturating_sub(i64::try_from(liquidity::CC_WAIT_MAX.as_secs()).unwrap());
+        old.created_at = Some(prost_types::Timestamp { seconds: created, nanos: 0 });
+        exec.handle_settlement_update(created_update(old)).await.unwrap();
+        assert!(rejected.lock().await.contains("p1"));
+        assert!(exec.cc_waits.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_cc_wait_ends_with_its_proposal() {
+        let (mut exec, _lm, _rejected) = cc_wait_executor(2).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        exec.handle_settlement_update(created_update(cc_sale("p2"))).await.unwrap();
+        assert_eq!(exec.cc_waits.len(), 2);
+        // The server no longer lists p1; p2 is cancelled
+        exec.feed_polled_proposals(vec![cc_sale("p2")]).await;
+        assert!(!exec.cc_waits.contains_key("p1"));
+        exec.handle_settlement_update(SettlementUpdate {
+            event_type: EventType::Cancelled as i32,
+            proposal: Some(cc_sale("p2")),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(exec.cc_waits.is_empty());
+        assert_eq!(exec.held_count(), 0);
+    }
+
+    // Of two waits released by one refresh, only one is adopted on the same CC
+    #[tokio::test]
+    async fn test_two_cc_waits_released_by_one_refresh_adopt_one() {
+        let logs = crate::test_logs::LogBuf::default();
+        let _guard = logs.capture(tracing::Level::INFO);
+        let (mut exec, lm, rejected) = cc_wait_executor(2).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        exec.handle_settlement_update(created_update(cc_sale("p2"))).await.unwrap();
+        assert_eq!(exec.cc_waits.len(), 2);
+        lm.update_cc_balance_as_of(Decimal::from_str("310.3").unwrap(), Instant::now()).await;
+        expire_hold(&mut exec, "p1");
+        expire_hold(&mut exec, "p2");
+        exec.feed_polled_proposals(vec![cc_sale("p1"), cc_sale("p2")]).await;
+        assert!(exec.active_settlements.contains_key("p1"));
+        assert!(!exec.active_settlements.contains_key("p2"));
+        assert!(rejected.lock().await.contains("p2"));
+        assert_eq!(logs.count("[p2] Rejecting proposal: insufficient CC"), 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_cc_recheck_keeps_the_back_off_of_other_holds() {
+        let (mut exec, lm, _rejected) = cc_wait_executor(2).await;
+        // A stale-balance hold, then a CC wait, then stale again
+        lm.set_stale_after(Duration::ZERO);
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert_eq!(hold_delay(&exec, "p1"), Some(HOLD_INITIAL));
+        lm.set_stale_after(Duration::from_secs(120));
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert!(exec.cc_waits.contains_key("p1"));
+        assert_eq!(hold_delay(&exec, "p1"), Some(HOLD_INITIAL));
+        assert!(exec.held_until["p1"].0 <= Instant::now() + CC_RECHECK);
+        lm.set_stale_after(Duration::ZERO);
+        expire_hold(&mut exec, "p1");
+        exec.feed_polled_proposals(vec![cc_sale("p1")]).await;
+        assert_eq!(hold_delay(&exec, "p1"), Some(HOLD_INITIAL * 2));
+
+        // A CC wait first: a later stale hold starts its own back-off
+        lm.set_stale_after(Duration::from_secs(120));
+        exec.handle_settlement_update(created_update(cc_sale("p2"))).await.unwrap();
+        assert_eq!(hold_delay(&exec, "p2"), Some(Duration::ZERO));
+        lm.set_stale_after(Duration::ZERO);
+        expire_hold(&mut exec, "p2");
+        exec.feed_polled_proposals(vec![cc_sale("p2")]).await;
+        assert_eq!(hold_delay(&exec, "p2"), Some(HOLD_INITIAL));
+    }
+
+    // A settlement restored as reserved has allocated already or re-commits itself, so its CC
+    // is not promised a second time
+    #[tokio::test]
+    async fn test_a_restored_reserved_settlement_is_not_promised_again() {
+        let (mut exec, _lm, rejected) = cc_wait_executor(1).await;
+        let mut restored = cc_sale("r1");
+        restored.base_quantity = "150".to_string();
+        {
+            let mut t = exec.tracker.lock().await;
+            t.record_settlement_order("r1", 0, Decimal::from(150));
+            t.try_reserve_pending("r1").unwrap();
+        }
+        exec.active_settlements.insert("r1".to_string(), SettlementState::new(restored, false));
+        // 310.3 less a second 150 and the reserve would not cover 164.3395
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert!(exec.cc_waits.contains_key("p1"));
+        assert!(!rejected.lock().await.contains("p1"));
+    }
+
+    // While the listing fails, a waiting proposal is still re-checked from its copy
+    #[tokio::test]
+    async fn test_a_cc_wait_is_rechecked_while_the_listing_fails() {
+        let (mut exec, lm, rejected) = cc_wait_executor(1).await;
+        exec.handle_settlement_update(created_update(cc_sale("p1"))).await.unwrap();
+        assert!(exec.cc_waits.contains_key("p1"));
+        lm.update_cc_balance_as_of(Decimal::from_str("310.3").unwrap(), Instant::now()).await;
+        exec.recheck_cc_waits().await;
+        assert!(!exec.active_settlements.contains_key("p1"), "not due before its hold ends");
+        expire_hold(&mut exec, "p1");
+        exec.recheck_cc_waits().await;
+        assert!(exec.active_settlements.contains_key("p1"));
+        assert!(exec.cc_waits.is_empty());
+        assert!(!rejected.lock().await.contains("p1"));
+    }
+
+    // A finished allocation stops its commitment counting once a balance read shows it
+    #[tokio::test]
+    async fn test_a_finished_allocation_is_recorded_on_its_commitment() {
+        let (mut exec, lm) = committed_executor().await;
+        assert_eq!(lm.available("USDCx").await, Decimal::from(4000));
+        exec.apply_result(AdvanceResult::StepCompleted {
+            proposal_id: "p1".to_string(),
+            stage: SettlementStage::Allocated,
+            dvp_proposal_cid: None,
+            dvp_cid: None,
+            allocation_cid: Some("alloc".to_string()),
+            pending_traffic: 0,
+            allocated_at: Some(secs_ago(5)),
+        })
+        .await;
+        drain_spawned().await;
+        lm.update_token_balances_as_of(&[("USDCx".to_string(), Decimal::from(4000))], Instant::now()).await;
+        assert_eq!(lm.available("USDCx").await, Decimal::from(4000), "not subtracted twice");
+        assert!(lm.has_commitment("p1").await);
+    }
+
     #[tokio::test]
     async fn test_failed_user_order_lookup_is_held_with_backoff() {
         use orderbook_proto::orderbook::OrderMatch;
@@ -5662,58 +6350,6 @@ mod tests {
         }
         fn queue_depth(&self) -> (u64, u64) {
             (0, 0)
-        }
-    }
-
-    /// Writes pre-encoded message bytes; reads every request as its raw bytes.
-    #[derive(Clone, Copy, Default)]
-    struct RawCodec;
-    struct RawEncoder;
-    struct RawDecoder;
-
-    impl tonic::codec::Encoder for RawEncoder {
-        type Item = Vec<u8>;
-        type Error = tonic::Status;
-        fn encode(
-            &mut self,
-            item: Vec<u8>,
-            dst: &mut tonic::codec::EncodeBuf<'_>,
-        ) -> Result<(), tonic::Status> {
-            use tokio::io::AsyncReadExt;
-            let mut rest = item.as_slice();
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            while !rest.is_empty() {
-                let mut copy = std::pin::pin!(rest.read_buf(dst));
-                if !matches!(copy.as_mut().poll(&mut cx), std::task::Poll::Ready(Ok(n)) if n > 0) {
-                    return Err(tonic::Status::internal("short write"));
-                }
-            }
-            Ok(())
-        }
-    }
-
-    impl tonic::codec::Decoder for RawDecoder {
-        type Item = Vec<u8>;
-        type Error = tonic::Status;
-        fn decode(
-            &mut self,
-            src: &mut tonic::codec::DecodeBuf<'_>,
-        ) -> Result<Option<Vec<u8>>, tonic::Status> {
-            use prost::bytes::Buf;
-            Ok(Some(src.copy_to_bytes(src.remaining()).to_vec()))
-        }
-    }
-
-    impl tonic::codec::Codec for RawCodec {
-        type Encode = Vec<u8>;
-        type Decode = Vec<u8>;
-        type Encoder = RawEncoder;
-        type Decoder = RawDecoder;
-        fn encoder(&mut self) -> RawEncoder {
-            RawEncoder
-        }
-        fn decoder(&mut self) -> RawDecoder {
-            RawDecoder
         }
     }
 
@@ -6531,5 +7167,370 @@ mod tests {
         assert!(matches!(run.result, AdvanceResult::Wait { .. }), "the unknown action did not wait");
         assert!(run.backend.is_empty(), "{:?}", run.backend);
         assert!(!run.reserved);
+    }
+
+    // ---- reconcile of settlements nothing else attends ----
+
+    /// A tracker restored from saved JSON: bid order 7 (100 at 2 in M-1) with a
+    /// reserved settlement of 4 on it for each of `ids`.
+    async fn restored_tracker(ids: &[&str]) -> Arc<Mutex<OrderTracker>> {
+        use orderbook_proto::orderbook::OrderType;
+        let mut saved = OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap());
+        saved.track_order(7, "M-1", OrderType::Bid as i32, "2", "100", 7, "sig", b"d");
+        for id in ids {
+            saved.record_settlement_order(id, 7, Decimal::from(4));
+            saved.try_reserve_pending(id).unwrap();
+        }
+        let (_, orders, entries) = saved.export_state();
+        let orders = serde_json::from_str(&serde_json::to_string(&orders).unwrap()).unwrap();
+        let entries = serde_json::from_str(&serde_json::to_string(&entries).unwrap()).unwrap();
+        let tracker = empty_tracker();
+        tracker.lock().await.import_state(orders, entries);
+        tracker
+    }
+
+    fn reconcile_executor(tracker: &Arc<Mutex<OrderTracker>>) -> SettlementExecutor<MockBackend> {
+        SettlementExecutor::new(&BaseConfig::test_minimal().unwrap(), tracker.clone(), MockBackend).unwrap()
+    }
+
+    /// The server's copy of our purchase `id` in M-1 with `status`.
+    fn served(id: &str, status: SettlementStatus) -> SettlementProposal {
+        let mut p = test_proposal(id);
+        p.market_id = "M-1".to_string();
+        p.buyer = "test-party".to_string();
+        p.seller = "cp-x".to_string();
+        p.status = status as i32;
+        p
+    }
+
+    fn answering(status: SettlementStatus) -> impl Fn(String) -> std::future::Ready<Result<Option<SettlementProposal>>> {
+        move |id| std::future::ready(Ok(Some(served(&id, status))))
+    }
+
+    fn terminal_update(id: &str, event: EventType) -> SettlementUpdate {
+        SettlementUpdate { event_type: event as i32, proposal: Some(test_proposal(id)), ..Default::default() }
+    }
+
+    /// The tracker's saved records and its fills, without the fill instants.
+    async fn tracker_view(tracker: &Arc<Mutex<OrderTracker>>) -> (serde_json::Value, Vec<String>) {
+        let t = tracker.lock().await;
+        let saved = serde_json::to_value(t.export_state()).unwrap();
+        let fills = t.fills_after(0).into_iter().map(|f| {
+            format!("{} {} {} {} {} {} {}", f.seq, f.order_id, f.market_id, f.side, f.price, f.quantity, f.proposal_id)
+        });
+        (saved, fills.collect())
+    }
+
+    fn report(read: usize, cleared: usize, open: usize, unknown: usize, errors: usize) -> ReconcileReport {
+        ReconcileReport { read, cleared, open, unknown, errors }
+    }
+
+    #[test]
+    fn final_status_reads_the_server_status() {
+        let mut p = test_proposal("p1");
+        for (status, expected) in [
+            (SettlementStatus::Unspecified, None),
+            (SettlementStatus::Pending, None),
+            (SettlementStatus::Settled, Some(FinalStatus::Settled)),
+            (SettlementStatus::Failed, Some(FinalStatus::Failed)),
+            (SettlementStatus::Cancelled, Some(FinalStatus::Cancelled)),
+        ] {
+            p.status = status as i32;
+            assert_eq!(FinalStatus::of(&p), expected, "{status:?}");
+        }
+        p.status = 99;
+        assert_eq!(FinalStatus::of(&p), None);
+        p.status = SettlementStatus::Pending as i32;
+        p.settled_at = Some(prost_types::Timestamp::default());
+        assert_eq!(FinalStatus::of(&p), Some(FinalStatus::Settled));
+        let labels = [FinalStatus::Settled, FinalStatus::Failed, FinalStatus::Cancelled].map(FinalStatus::label);
+        assert_eq!(labels, ["settled", "failed", "cancelled"]);
+    }
+
+    #[tokio::test]
+    async fn reconcile_clears_a_restored_settlement_the_server_settled() {
+        let tracker = restored_tracker(&["p1"]).await;
+        assert_eq!(tracker.lock().await.market_activity("M-1").open_settlements, 1);
+        let mut exec = reconcile_executor(&tracker);
+        let done = exec.reconcile_unattended(answering(SettlementStatus::Settled), STARTUP_RECONCILE).await;
+        assert_eq!(done, report(1, 1, 0, 0, 0));
+        {
+            let t = tracker.lock().await;
+            assert!(!t.has_settlement_order("p1"));
+            let a = t.market_activity("M-1");
+            assert_eq!((a.open_settlements, a.pending_bid_base, a.pending_bid_quote), (0, 0.0, 0.0));
+            let (_, orders, _) = t.export_state();
+            assert_eq!((orders[0].settled_quantity.as_str(), orders[0].pending_quantity.as_str()), ("4", "0"));
+        }
+        assert!(exec.completed_proposals().contains("p1") && !exec.rejected_proposals().contains("p1"));
+
+        // The same record cleared by a stream Settled event
+        let twin = restored_tracker(&["p1"]).await;
+        let mut twin_exec = reconcile_executor(&twin);
+        twin_exec.handle_settlement_update(terminal_update("p1", EventType::Settled)).await.unwrap();
+        let view = tracker_view(&tracker).await;
+        assert_eq!(view.1.len(), 1);
+        assert_eq!(view, tracker_view(&twin).await);
+        assert_eq!(exec.completed_proposals(), twin_exec.completed_proposals());
+    }
+
+    #[tokio::test]
+    async fn reconcile_applies_failed_and_cancelled_like_the_stream() {
+        for (status, event) in [
+            (SettlementStatus::Failed, EventType::Failed),
+            (SettlementStatus::Cancelled, EventType::Cancelled),
+        ] {
+            let lm = ready_lm().await;
+            let fee = lm.estimate_fee_cc(Decimal::ONE).await;
+            lm.try_commit("p1", "USDCx", Decimal::from(10), fee).await.unwrap();
+            let tracker = restored_tracker(&["p1"]).await;
+            let mut exec = reconcile_executor(&tracker);
+            exec.set_liquidity_manager(lm.clone());
+            let done = exec.reconcile_unattended(answering(status), STARTUP_RECONCILE).await;
+            drain_spawned().await;
+            assert_eq!(done, report(1, 1, 0, 0, 0), "{status:?}");
+            assert!(!lm.has_commitment("p1").await, "{status:?}");
+            {
+                let t = tracker.lock().await;
+                assert!(!t.has_settlement_order("p1"));
+                assert!(t.fills_after(0).is_empty(), "{status:?}");
+                let (_, orders, _) = t.export_state();
+                assert_eq!((orders[0].settled_quantity.as_str(), orders[0].pending_quantity.as_str()), ("0", "0"));
+            }
+            assert!(exec.rejected_proposals().contains("p1") && !exec.completed_proposals().contains("p1"));
+
+            let twin = restored_tracker(&["p1"]).await;
+            let mut twin_exec = reconcile_executor(&twin);
+            twin_exec.handle_settlement_update(terminal_update("p1", event)).await.unwrap();
+            assert_eq!(tracker_view(&tracker).await, tracker_view(&twin).await, "{status:?}");
+            assert_eq!(exec.rejected_proposals(), twin_exec.rejected_proposals());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_leaves_pending_and_unknown_records() {
+        let ids = ["pending", "unspecified", "missing", "other-id", "not-ours"];
+        let tracker = restored_tracker(&ids).await;
+        let before = tracker_view(&tracker).await;
+        let mut exec = reconcile_executor(&tracker);
+        let read = |id: String| {
+            let answer = match id.as_str() {
+                "pending" => Some(served(&id, SettlementStatus::Pending)),
+                "unspecified" => Some(served(&id, SettlementStatus::Unspecified)),
+                "missing" => None,
+                "other-id" => Some(served("p-other", SettlementStatus::Settled)),
+                _ => {
+                    let mut p = served(&id, SettlementStatus::Settled);
+                    p.buyer = "cp-y".to_string();
+                    Some(p)
+                }
+            };
+            std::future::ready(Ok(answer))
+        };
+        assert_eq!(exec.reconcile_unattended(read, STARTUP_RECONCILE).await, report(5, 0, 2, 3, 0));
+        assert_eq!(tracker_view(&tracker).await, before);
+        for id in ids {
+            assert!(!exec.completed_proposals().contains(id) && !exec.rejected_proposals().contains(id), "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_read_keeps_the_record_and_the_next_pass_clears_it() {
+        let tracker = restored_tracker(&["down", "hangs"]).await;
+        let before = tracker_view(&tracker).await;
+        let mut exec = reconcile_executor(&tracker);
+        let pass = ReconcilePass { per_read: Duration::from_millis(100), ..STARTUP_RECONCILE };
+        let failing = |id: String| async move {
+            if id == "down" { Err(anyhow::anyhow!("unavailable")) } else { std::future::pending().await }
+        };
+        let started = Instant::now();
+        assert_eq!(exec.reconcile_unattended(failing, pass).await, report(2, 0, 0, 0, 2));
+        assert!(started.elapsed() < Duration::from_secs(2), "a hanging read ends at its own bound");
+        assert_eq!(tracker_view(&tracker).await, before);
+
+        // A read still running when the pass budget ends counts as failed
+        let cut = ReconcilePass { per_read: Duration::from_secs(30), budget: Duration::from_millis(200), ..pass };
+        let started = Instant::now();
+        assert_eq!(exec.reconcile_unattended(failing, cut).await, report(2, 0, 0, 0, 2));
+        assert!(started.elapsed() < Duration::from_secs(2), "the pass ends at its budget");
+        assert_eq!(tracker_view(&tracker).await, before);
+
+        assert_eq!(exec.reconcile_unattended(answering(SettlementStatus::Settled), pass).await, report(2, 2, 0, 0, 0));
+        assert!(tracker.lock().await.settlement_ids().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_reads_only_unattended_records_once_each() {
+        let hour_ago = clock::now_millis().saturating_sub(3_600_000);
+        let old_uuid = uuid::Builder::from_unix_timestamp_millis(hour_ago, &[0; 10]).into_uuid().to_string();
+        let young = clock::uuid_v7().unwrap().to_string();
+        let mut ids: Vec<String> = (0..20).map(|n| format!("old-{n:02}")).collect();
+        ids.extend([old_uuid, young.clone(), "active".to_string(), "running".to_string()]);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let tracker = restored_tracker(&refs).await;
+        let mut exec = reconcile_executor(&tracker);
+        exec.active_settlements.insert("active".to_string(), SettlementState::new(test_proposal("active"), true));
+        exec.in_progress.insert("running".to_string(), Instant::now());
+
+        let reads = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let read = |id: String| {
+            let (reads, in_flight, peak) = (reads.clone(), in_flight.clone(), peak.clone());
+            async move {
+                sync::lock(&reads).push(id.clone());
+                let now = in_flight.fetch_add(1, Ordering::SeqCst).saturating_add(1);
+                peak.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(Some(served(&id, SettlementStatus::Pending)))
+            }
+        };
+        let pass = ReconcilePass { max_reads: 8, concurrency: 3, ..PERIODIC_RECONCILE };
+        let mut seen = HashSet::new();
+        for n in 0..3 {
+            assert_eq!(exec.reconcile_unattended(&read, pass).await, report(8, 0, 8, 0, 0), "pass {n}");
+            let this_pass: Vec<String> = std::mem::take(&mut *sync::lock(&reads));
+            let distinct: HashSet<&String> = this_pass.iter().collect();
+            assert_eq!(distinct.len(), this_pass.len(), "pass {n} read an id twice: {this_pass:?}");
+            seen.extend(this_pass);
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 3);
+        assert_eq!(seen.len(), 21, "every old unattended record is read within three passes");
+        for skipped in [young.as_str(), "active", "running"] {
+            assert!(!seen.contains(skipped), "{skipped} was read");
+        }
+        assert_eq!(tracker.lock().await.settlement_ids().len(), 24);
+    }
+
+    // Records past the startup read limit are read first by the next pass, under its min_age
+    #[tokio::test]
+    async fn records_the_startup_pass_left_unread_are_read_first_by_the_next_pass() {
+        let minute_ago = clock::now_millis().saturating_sub(60_000);
+        let ids: Vec<String> = (0..70u64)
+            .map(|n| uuid::Builder::from_unix_timestamp_millis(minute_ago + n, &[0; 10]).into_uuid().to_string())
+            .collect();
+        let tracker = empty_tracker();
+        {
+            let mut t = tracker.lock().await;
+            for id in &ids {
+                t.record_settlement_order(id, 0, Decimal::ONE);
+            }
+        }
+        let mut exec = reconcile_executor(&tracker);
+        let (oldest, newest) = ids.split_at_checked(STARTUP_RECONCILE.max_reads).unwrap();
+        let reads = std::sync::Mutex::new(Vec::<String>::new());
+        // The newest settled just before the stop; the others are still pending
+        let read = |id: String| {
+            sync::lock(&reads).push(id.clone());
+            let status = if newest.contains(&id) { SettlementStatus::Settled } else { SettlementStatus::Pending };
+            std::future::ready(Ok(Some(served(&id, status))))
+        };
+        assert_eq!(exec.reconcile_unattended(&read, STARTUP_RECONCILE).await, report(64, 0, 64, 0, 0));
+        let mut first = std::mem::take(&mut *sync::lock(&reads));
+        first.sort();
+        assert_eq!(first, oldest);
+
+        assert_eq!(exec.reconcile_unattended(&read, PERIODIC_RECONCILE).await, report(32, 6, 26, 0, 0));
+        let second = std::mem::take(&mut *sync::lock(&reads));
+        assert!(newest.iter().all(|id| second.contains(id)), "{second:?}");
+        let left = tracker.lock().await.settlement_ids();
+        assert_eq!(left.len(), 64);
+        assert!(newest.iter().all(|id| !left.contains(id)));
+    }
+
+    #[tokio::test]
+    async fn a_stream_event_after_a_reconcile_changes_nothing() {
+        let tracker = restored_tracker(&["p1"]).await;
+        let mut exec = reconcile_executor(&tracker);
+        exec.reconcile_unattended(answering(SettlementStatus::Settled), STARTUP_RECONCILE).await;
+        let once = tracker_view(&tracker).await;
+        assert_eq!(once.1.len(), 1);
+        exec.handle_settlement_update(terminal_update("p1", EventType::Settled)).await.unwrap();
+        assert_eq!(tracker_view(&tracker).await, once);
+
+        // The stream first: the reconcile then reads nothing
+        let twin = restored_tracker(&["p1"]).await;
+        let mut twin_exec = reconcile_executor(&twin);
+        twin_exec.handle_settlement_update(terminal_update("p1", EventType::Settled)).await.unwrap();
+        let reads = AtomicUsize::new(0);
+        let read = |id: String| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            answering(SettlementStatus::Settled)(id)
+        };
+        assert_eq!(twin_exec.reconcile_unattended(read, STARTUP_RECONCILE).await, ReconcileReport::default());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(tracker_view(&twin).await, once);
+    }
+
+    #[tokio::test]
+    async fn reconcile_logs_the_proposal_market_and_status() {
+        let logs = crate::test_logs::LogBuf::default();
+        let _guard = logs.capture(tracing::Level::INFO);
+        let tracker = restored_tracker(&["p1", "p2"]).await;
+        let mut exec = reconcile_executor(&tracker);
+        let first = |id: String| {
+            std::future::ready(if id == "p1" {
+                Ok(Some(served(&id, SettlementStatus::Cancelled)))
+            } else {
+                Err(anyhow::anyhow!("unavailable"))
+            })
+        };
+        exec.reconcile_unattended(first, STARTUP_RECONCILE).await;
+        assert_eq!(logs.count("[p1] Settlement reconciled: market M-1, server status cancelled"), 1);
+        let summary = "WARN agent_logic::settlement: Settlement reconcile: 2 read, 1 cleared, 0 still open, 0 unknown, 1 failed reads";
+        assert_eq!(logs.count(summary), 1);
+        exec.reconcile_unattended(answering(SettlementStatus::Settled), STARTUP_RECONCILE).await;
+        assert_eq!(logs.count("[p2] Settlement reconciled: market M-1, server status settled"), 1);
+        let summary = "INFO agent_logic::settlement: Settlement reconcile: 1 read, 1 cleared, 0 still open, 0 unknown, 0 failed reads";
+        assert_eq!(logs.count(summary), 1);
+        // Nothing left to read: no call and no line
+        exec.reconcile_unattended(answering(SettlementStatus::Settled), STARTUP_RECONCILE).await;
+        assert_eq!(logs.count("Settlement reconcile:"), 2);
+    }
+
+    #[tokio::test]
+    async fn an_lp_rfq_record_is_reconciled_without_a_fill() {
+        let lm = ready_lm().await;
+        let fee = lm.estimate_fee_cc(Decimal::ONE).await;
+        lm.try_commit("rfq-1", "USDCx", Decimal::from(10), fee).await.unwrap();
+        lm.try_commit("rfqv2:t1", "USDCx", Decimal::from(10), fee).await.unwrap();
+        let tracker = empty_tracker();
+        {
+            let mut t = tracker.lock().await;
+            t.record_settlement_order("rfq-1", 0, Decimal::from(10));
+            t.try_reserve_pending("rfq-1").unwrap();
+        }
+        let mut exec = reconcile_executor(&tracker);
+        exec.set_liquidity_manager(lm.clone());
+        let done = exec.reconcile_unattended(answering(SettlementStatus::Settled), STARTUP_RECONCILE).await;
+        drain_spawned().await;
+        assert_eq!(done, report(1, 1, 0, 0, 0));
+        assert!(tracker.lock().await.settlement_ids().is_empty());
+        assert!(tracker.lock().await.fills_after(0).is_empty());
+        assert!(!lm.has_commitment("rfq-1").await);
+        assert!(lm.has_commitment("rfqv2:t1").await, "RFQ V2 reservations are not tracker records");
+        assert!(exec.completed_proposals().contains("rfq-1"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_skips_the_pass_while_shutting_down_or_the_tracker_stays_locked() {
+        let tracker = restored_tracker(&["p1"]).await;
+        let mut exec = reconcile_executor(&tracker);
+        let reads = AtomicUsize::new(0);
+        let read = |id: String| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            answering(SettlementStatus::Settled)(id)
+        };
+        let held = tracker.lock().await;
+        let skipped = tokio::time::timeout(Duration::from_secs(5), exec.reconcile_unattended(&read, STARTUP_RECONCILE))
+            .await
+            .expect("the pass gives up on a held tracker");
+        drop(held);
+        assert_eq!(skipped, ReconcileReport::default());
+        exec.set_shutting_down();
+        assert_eq!(exec.reconcile_unattended(&read, STARTUP_RECONCILE).await, ReconcileReport::default());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(tracker.lock().await.has_settlement_order("p1"));
     }
 }

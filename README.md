@@ -215,7 +215,9 @@ Fades moves away from an EMA: the target position grows from zero at `entry_bps`
 
 ### `noise_taker`
 
-Trades at random times (exponential gaps, clamped to a quarter and four times the mean) and random sizes, leaning toward the side that brings its position back to the start. Some arrivals rest a short GTD order instead of taking, so that two takers can also trade with each other.
+A testing strategy: it checks an agent's configuration and its ability to make transactions, and is not intended for production use.
+
+Trades at random times (exponential gaps, clamped to a quarter and four times the mean) and random sizes, leaning toward the side that brings its position back to the start. After a start the first wait is the time to the next arrival from a random moment of those gaps, so with the default seed trading keeps its usual rate across restarts; a configured `seed` repeats the same first wait at every start. Some arrivals rest a short GTD order instead of taking, so that two takers can also trade with each other.
 
 | Parameter | Default | Meaning |
 |---|---|---|

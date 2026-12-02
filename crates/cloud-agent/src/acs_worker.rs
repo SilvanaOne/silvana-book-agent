@@ -29,6 +29,9 @@ use crate::ledger_client::{self, DAppProviderClient};
 /// ACS refresh interval
 const REFRESH_INTERVAL_SECS: u64 = 30;
 
+/// Least time from the end of one cycle to an early one asked for by the settlement check.
+const WAKE_MIN_GAP: Duration = Duration::from_secs(2);
+
 /// While the CC/USD rate cannot be refreshed, a warning at most this often.
 const RATE_WARN_EVERY: Duration = Duration::from_secs(600);
 
@@ -83,44 +86,72 @@ async fn run(
             return;
         }
 
+        // A request raised before this cycle starts is answered by it
+        liquidity_manager.take_cc_refresh_request();
         let (config_ref, cache_ref, lm, stop) = (&config, &cache, &liquidity_manager, &shutdown);
         let warned_at = &mut rate_warned_at;
         let apply = move |(mut client, fetched): (DAppProviderClient, Fetched)| async move {
-            apply_holdings(config_ref, cache_ref, lm, fetched).await;
+            let applied = apply_holdings(config_ref, cache_ref, lm, fetched).await;
             let refreshed = refresh_cc_usd_rate(client.get_dso_rates(), lm, stop, rate_wait).await;
             note_rate_refresh(refreshed, warned_at);
+            applied
         };
-        if !cycle(&shutdown, budget, fetch_holdings(&config), apply, &cache).await {
+        let Some(applied) = cycle(&shutdown, budget, fetch_holdings(&config), apply, &cache).await else {
             info!("ACS worker shutting down");
             return;
-        }
+        };
 
-        if shutdown.sleep(Duration::from_secs(REFRESH_INTERVAL_SECS)).await {
+        if wait_next_cycle(&shutdown, &liquidity_manager, applied).await {
             info!("ACS worker shutting down");
             return;
         }
     }
 }
 
-/// One fetch within `budget`; its result is applied unbounded, as that changes the cache.
-/// Reservation cleanup then runs on every outcome except shutdown, which returns false.
-async fn cycle<T, F, A, Fut>(shutdown: &Shutdown, budget: Duration, fetch: F, apply: A, cache: &HoldingsCache) -> bool
+/// Wait for the next cycle: the full interval, or, after a cycle that applied a complete snapshot,
+/// the minimum gap once the settlement check asks for an early CC refresh. True on shutdown.
+async fn wait_next_cycle(shutdown: &Shutdown, lm: &LiquidityManager, applied: bool) -> bool {
+    let interval = Duration::from_secs(REFRESH_INTERVAL_SECS);
+    if !applied {
+        return shutdown.sleep(interval).await;
+    }
+    if shutdown.sleep(WAKE_MIN_GAP).await {
+        return true;
+    }
+    tokio::select! {
+        stopped = shutdown.sleep(interval.saturating_sub(WAKE_MIN_GAP)) => stopped,
+        () = lm.cc_refresh_requested() => {
+            debug!("ACS worker: CC refresh requested, refreshing early");
+            shutdown.is_shutting_down()
+        }
+    }
+}
+
+/// One fetch within `budget`, applied unbounded as that changes the cache, then reservation
+/// cleanup; whether a complete snapshot was applied, or `None` on shutdown.
+async fn cycle<T, F, A, Fut>(shutdown: &Shutdown, budget: Duration, fetch: F, apply: A, cache: &HoldingsCache) -> Option<bool>
 where
     F: Future<Output = anyhow::Result<T>>,
     A: FnOnce(T) -> Fut,
-    Fut: Future<Output = ()>,
+    Fut: Future<Output = bool>,
 {
-    match supervise::bounded(shutdown, budget, fetch).await {
+    let applied = match supervise::bounded(shutdown, budget, fetch).await {
         Bounded::Done(Ok(fetched)) => apply(fetched).await,
-        Bounded::Done(Err(e)) => warn!("ACS worker refresh failed: {:#}", e),
-        Bounded::Elapsed => warn!(
-            "ACS worker refresh failed: no result within {}s, retrying next cycle",
-            budget.as_secs()
-        ),
-        Bounded::Shutdown => return false,
-    }
+        Bounded::Done(Err(e)) => {
+            warn!("ACS worker refresh failed: {:#}", e);
+            false
+        }
+        Bounded::Elapsed => {
+            warn!(
+                "ACS worker refresh failed: no result within {}s, retrying next cycle",
+                budget.as_secs()
+            );
+            false
+        }
+        Bounded::Shutdown => return None,
+    };
     cache.cleanup_expired_reservations().await;
-    true
+    Some(applied)
 }
 
 /// What one fetch read from the ledger.
@@ -131,8 +162,8 @@ enum Fetched {
         complete: bool,
         started: Instant,
     },
-    /// The amulet-only fallback, after the snapshot call failed.
-    Amulets(Vec<AmuletInfo>),
+    /// The amulet-only fallback, after the snapshot call failed, and when it began.
+    Amulets(Vec<AmuletInfo>, Instant),
 }
 
 /// Fetch amulets + CIP-56 holdings from the ledger. It changes nothing, so
@@ -169,21 +200,23 @@ async fn fetch_holdings(config: &BaseConfig) -> anyhow::Result<(DAppProviderClie
                 "holdings refresh failed ({:#}); using amulet-only fallback this cycle",
                 e
             );
-            Fetched::Amulets(client.get_amulets().await?)
+            let fallback_started = Instant::now();
+            Fetched::Amulets(client.get_amulets().await?, fallback_started)
         }
     };
     Ok((client, fetched))
 }
 
-/// Merge a fetch into the cache, then update the liquidity manager's CC
-/// balance. In-memory only.
+/// Merge a fetch into the cache, then update the liquidity manager's CC balance, dated from the
+/// start of the read. In-memory only; true when a complete snapshot was applied.
 async fn apply_holdings(
     config: &BaseConfig,
     cache: &Arc<HoldingsCache>,
     lm: &LiquidityManager,
     fetched: Fetched,
-) {
-    let cc_refreshed = match fetched {
+) -> bool {
+    let complete_snapshot = matches!(fetched, Fetched::Snapshot { complete: true, .. });
+    let cc_read_at = match fetched {
         Fetched::Snapshot { contracts, complete, started } => {
             let holdings = parse_acs_holdings(contracts, &config.party_id);
             debug!(
@@ -197,7 +230,7 @@ async fn apply_holdings(
                 // rungs recorded before it started (they are either in
                 // `available` now or never materialized).
                 cache.clear_pending_splits_before(started).await;
-                true
+                Some(started)
             } else {
                 // Truncated snapshot: the contracts we DID receive exist on
                 // the ledger — merge them additively (backfills blobs and
@@ -208,10 +241,10 @@ async fn apply_holdings(
                 );
                 cache.add_created(holdings).await;
                 // A partial view must not stamp the CC balance as current.
-                false
+                None
             }
         }
-        Fetched::Amulets(amulets) => {
+        Fetched::Amulets(amulets, started) => {
             let now = Instant::now();
             let cached: Vec<CachedAmulet> = amulets
                 .into_iter()
@@ -223,7 +256,7 @@ async fn apply_holdings(
                 .collect();
             debug!("ACS worker: fetched {} amulets (fallback)", cached.len());
             cache.cc().refresh_from_acs(cached).await;
-            true
+            Some(started)
         }
     };
 
@@ -231,10 +264,12 @@ async fn apply_holdings(
     // V2-reserved; v1-reserved amulets are still on the ledger and their
     // commitment is tracked separately by LM). Only after a full snapshot or
     // a successful amulet refresh — never from a partial view.
-    if cc_refreshed {
-        let total_cc = cache.total_available_amount(CC_INSTRUMENT).await;
-        lm.update_cc_balance(total_cc).await;
-    }
+    let Some(read_at) = cc_read_at else {
+        return false;
+    };
+    let total_cc = cache.total_available_amount(CC_INSTRUMENT).await;
+    lm.update_cc_balance_as_of(total_cc, read_at).await;
+    complete_snapshot
 }
 
 /// Update the CC/USD rate for fee estimates and strategy amounts, waiting at most
@@ -438,8 +473,8 @@ mod tests {
         cache
     }
 
-    fn nothing_to_apply(_: ()) -> std::future::Ready<()> {
-        std::future::ready(())
+    fn nothing_to_apply(_: ()) -> std::future::Ready<bool> {
+        std::future::ready(false)
     }
 
     // A refresh that never answers ends at the budget; the cleanup still runs
@@ -453,7 +488,7 @@ mod tests {
         )
         .await
         .expect("the budget ends the refresh");
-        assert!(ran);
+        assert_eq!(ran, Some(false));
         assert_eq!(cache.stats(CC_INSTRUMENT).await.2, 0, "expired reservation cleaned");
     }
 
@@ -463,7 +498,7 @@ mod tests {
         let shutdown = Shutdown::new();
         shutdown.signal();
         let hung = std::future::pending::<anyhow::Result<()>>();
-        assert!(!cycle(&shutdown, Duration::MAX, hung, nothing_to_apply, &cache).await);
+        assert_eq!(cycle(&shutdown, Duration::MAX, hung, nothing_to_apply, &cache).await, None);
     }
 
     // The cache update used to share the fetch budget, which could stop it halfway
@@ -476,8 +511,9 @@ mod tests {
         let apply = |()| async move {
             tokio::time::sleep(Duration::from_secs(120)).await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
+            true
         };
-        assert!(cycle(&Shutdown::new(), Duration::from_secs(60), fetched, apply, &cache).await);
+        assert_eq!(cycle(&Shutdown::new(), Duration::from_secs(60), fetched, apply, &cache).await, Some(true));
         assert!(applied.load(std::sync::atomic::Ordering::SeqCst), "the update ran to its end");
         assert_eq!(cache.stats(CC_INSTRUMENT).await.2, 0, "the cleanup ran after it");
     }
@@ -540,6 +576,118 @@ mod tests {
             note_rate_refresh(outcome, &mut warned_at);
         }
         assert_eq!(logs.count("CC/USD rate not refreshed"), 2);
+    }
+
+    fn ago(secs: u64) -> Instant {
+        Instant::now().checked_sub(Duration::from_secs(secs)).unwrap()
+    }
+
+    // With no request the next cycle comes after the full interval; a request ends the wait
+    // once the minimum gap has passed, and requests collapse into one
+    #[tokio::test(start_paused = true)]
+    async fn an_early_cc_refresh_starts_the_next_cycle_after_the_minimum_gap() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        let shutdown = Shutdown::new();
+        let full = Duration::from_secs(REFRESH_INTERVAL_SECS);
+        let timed = |started: tokio::time::Instant| started.elapsed();
+
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, true).await);
+        assert_eq!(timed(started), full);
+
+        lm.request_cc_refresh();
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, true).await);
+        assert_eq!(timed(started), WAKE_MIN_GAP);
+
+        let started = tokio::time::Instant::now();
+        let request = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            lm.request_cc_refresh();
+        };
+        let (stopped, ()) = tokio::join!(wait_next_cycle(&shutdown, &lm, true), request);
+        assert!(!stopped);
+        assert_eq!(timed(started), Duration::from_secs(10));
+
+        lm.request_cc_refresh();
+        lm.request_cc_refresh();
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, true).await);
+        assert_eq!(timed(started), WAKE_MIN_GAP);
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, true).await);
+        assert_eq!(timed(started), full);
+    }
+
+    // A failed cycle waits the full interval, so a broken fetch cannot run every few seconds
+    #[tokio::test(start_paused = true)]
+    async fn a_cycle_that_applied_nothing_ignores_early_requests() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        let shutdown = Shutdown::new();
+        lm.request_cc_refresh();
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, false).await);
+        assert_eq!(started.elapsed(), Duration::from_secs(REFRESH_INTERVAL_SECS));
+        // The request is kept for the next cycle that applies a figure
+        let started = tokio::time::Instant::now();
+        assert!(!wait_next_cycle(&shutdown, &lm, true).await);
+        assert_eq!(started.elapsed(), WAKE_MIN_GAP);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_ends_the_wait_for_the_next_cycle() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        let shutdown = Shutdown::new();
+        let started = tokio::time::Instant::now();
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            shutdown.signal();
+        };
+        let (stopped, ()) = tokio::join!(wait_next_cycle(&shutdown, &lm, true), stop);
+        assert!(stopped);
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert!(wait_next_cycle(&shutdown, &lm, false).await);
+        assert!(wait_next_cycle(&shutdown, &lm, true).await);
+    }
+
+    async fn cc_verdict(lm: &LiquidityManager) -> agent_logic::liquidity::Adoption {
+        use agent_logic::liquidity::{CcWait, CC_TOKEN};
+        let wait = CcWait { since: None, proposal_age: None, promised_cc: Decimal::ZERO };
+        lm.proposal_check(CC_TOKEN, Decimal::from(100), Decimal::ZERO, &wait, Instant::now()).await
+    }
+
+    async fn lm_with_a_ledger_read() -> Arc<LiquidityManager> {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.note_ledger_cc(Decimal::from(500), ago(1)).await;
+        lm
+    }
+
+    // A CC figure is dated from the start of its read; a truncated snapshot changes nothing
+    #[tokio::test]
+    async fn a_cc_figure_is_dated_from_the_start_of_its_read() {
+        use agent_logic::liquidity::Adoption;
+        let config = BaseConfig::test_minimal().unwrap();
+        let cache = HoldingsCache::new(false);
+
+        let lm = lm_with_a_ledger_read().await;
+        let snapshot = Fetched::Snapshot { contracts: Vec::new(), complete: true, started: ago(2) };
+        assert!(apply_holdings(&config, &cache, &lm, snapshot).await);
+        assert!(matches!(cc_verdict(&lm).await, Adoption::AwaitCc(_)), "read before the ledger read");
+
+        let lm = lm_with_a_ledger_read().await;
+        let snapshot = Fetched::Snapshot { contracts: Vec::new(), complete: true, started: Instant::now() };
+        assert!(apply_holdings(&config, &cache, &lm, snapshot).await);
+        assert!(matches!(cc_verdict(&lm).await, Adoption::Reject(_)), "read after the ledger read");
+
+        // The fallback applies its figure but allows no early cycle, which would retry the failing snapshot
+        let lm = lm_with_a_ledger_read().await;
+        assert!(!apply_holdings(&config, &cache, &lm, Fetched::Amulets(Vec::new(), ago(2))).await);
+        assert!(matches!(cc_verdict(&lm).await, Adoption::AwaitCc(_)), "amulet fallback");
+
+        let lm = lm_with_a_ledger_read().await;
+        let truncated = Fetched::Snapshot { contracts: Vec::new(), complete: false, started: ago(2) };
+        assert!(!apply_holdings(&config, &cache, &lm, truncated).await);
+        assert_eq!(cc_verdict(&lm).await, Adoption::Defer("Balances not loaded yet".to_string()));
     }
 
     #[test]

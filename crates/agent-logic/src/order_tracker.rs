@@ -795,6 +795,16 @@ impl OrderTracker {
         self.settlement_orders.contains_key(proposal_id)
     }
 
+    /// Whether a settlement's capacity was reserved, here or before a restart.
+    pub fn is_reserved(&self, proposal_id: &str) -> bool {
+        self.settlement_orders.get(proposal_id).is_some_and(|e| e.reserved)
+    }
+
+    /// Ids of every settlement still recorded as open, in no particular order.
+    pub fn settlement_ids(&self) -> Vec<String> {
+        self.settlement_orders.keys().cloned().collect()
+    }
+
     /// Cancel a specific order
     pub fn cancel_order(&mut self, order_id: u64) {
         if let Some(order) = self.orders.get_mut(&order_id) {
@@ -1531,5 +1541,18 @@ mod tests {
         assert!(a.last_fill_at.is_some());
         assert_eq!(tracker.market_activity("CC-USDC").open_settlements, 1);
         assert_eq!(tracker.market_activity("CC-USDC").last_fill_at, None);
+    }
+
+    #[test]
+    fn settlement_ids_lists_every_open_record() {
+        let mut tracker = fills_tracker();
+        assert!(tracker.settlement_ids().is_empty());
+        settle_one(&mut tracker, "p1", 1, "1");
+        tracker.record_settlement_order("rfq-1", 0, Decimal::ONE);
+        let mut ids = tracker.settlement_ids();
+        ids.sort();
+        assert_eq!(ids, ["p1", "rfq-1"]);
+        tracker.mark_settled("p1");
+        assert_eq!(tracker.settlement_ids(), ["rfq-1"]);
     }
 }

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tracing::debug;
 
 // ---------------------------------------------------------------------------
@@ -48,6 +48,12 @@ const MAX_FILL_FEE_MARKETS: usize = 256;
 /// Marks a commit refused only because fee capacity is not known yet; it is retried.
 pub const FEE_CAPACITY_UNKNOWN: &str = "fee capacity unknown";
 
+/// Longest a settlement proposal waits for a CC figure that has caught up with the ledger.
+pub const CC_WAIT_MAX: Duration = Duration::from_secs(60);
+
+/// Key prefix of RFQ V2 confirm commitments.
+const RFQV2_KEY_PREFIX: &str = "rfqv2:";
+
 const BALANCES_NOT_LOADED: &str = "Balances not loaded yet";
 const PREPAID_NOT_LOADED: &str = "Prepaid balance not loaded yet";
 const PREPAID_STALE: &str = "Prepaid balance stale";
@@ -72,14 +78,23 @@ pub(crate) fn shown(amount: Decimal) -> Decimal {
 // Per-token state
 // ---------------------------------------------------------------------------
 
+/// One settlement's allocation commitment; `allocated_at` is when its allocation finished.
+#[derive(Clone, Copy)]
+struct Commitment {
+    amount: Decimal,
+    allocated_at: Option<Instant>,
+}
+
 /// Balance and commitment state for a single token.
 struct TokenState {
     /// Current selectable (CC) or unlocked (non-CC) balance.
     balance: Decimal,
     /// CC committed to this token's allocations, keyed by proposal_id.
-    allocation_commitments: HashMap<String, Decimal>,
+    allocation_commitments: HashMap<String, Commitment>,
     /// When `balance` was last set from a fresh read; `None` until the first.
     last_refreshed: Option<Instant>,
+    /// When the read behind `balance` began; `None` until the first.
+    read_at: Option<Instant>,
 }
 
 impl TokenState {
@@ -88,17 +103,28 @@ impl TokenState {
             balance: Decimal::ZERO,
             allocation_commitments: HashMap::new(),
             last_refreshed: None,
+            read_at: None,
         }
     }
 
     /// A negative reported balance is held as zero.
-    fn set_balance(&mut self, balance: Decimal, now: Instant) {
+    fn set_balance(&mut self, balance: Decimal, read_at: Instant, now: Instant) {
         self.balance = balance.max(Decimal::ZERO);
         self.last_refreshed = Some(now);
+        self.read_at = Some(read_at);
     }
 
     fn committed(&self) -> Decimal {
-        self.allocation_commitments.values().fold(Decimal::ZERO, |acc, v| acc.saturating_add(*v))
+        self.committed_before(self.read_at)
+    }
+
+    /// Commitments a figure read from `read` does not show yet; an allocation that
+    /// finished before the read began is already out of that figure.
+    fn committed_before(&self, read: Option<Instant>) -> Decimal {
+        self.allocation_commitments
+            .values()
+            .filter(|c| !matches!((c.allocated_at, read), (Some(done), Some(read)) if done < read))
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.amount))
     }
 
     fn available(&self) -> Decimal {
@@ -205,6 +231,8 @@ struct LiquidityState {
     traffic_holds: HashMap<String, Decimal>,
     /// This side's fees (USD) on the last settlement seen per market.
     fill_fees_usd: HashMap<String, Decimal>,
+    /// Unlocked CC from the newest balance read and when that read began; never a balance.
+    ledger_cc: Option<(Decimal, Instant)>,
 }
 
 /// Prepaid credit as last polled, with the fees paid since.
@@ -237,8 +265,19 @@ pub enum Adoption {
     Accept,
     /// Not decidable yet (balance, rate or prepaid credit unknown): hold it.
     Defer(String),
+    /// Short of CC on a figure older than a ledger read that covers it: check again after a CC refresh.
+    AwaitCc(String),
     /// Short of funds or fee capacity.
     Reject(String),
+}
+
+/// A proposal's wait for a CC refresh: its start (`None` before the first), the proposal's age
+/// by server time, and the CC promised to adopted settlements that have no commitment yet.
+#[derive(Debug, Clone, Copy)]
+pub struct CcWait {
+    pub since: Option<Instant>,
+    pub proposal_age: Option<Duration>,
+    pub promised_cc: Decimal,
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +301,8 @@ pub struct LiquidityManager {
     depletion_min_hours: f64,
     /// Staleness window for balances, in seconds.
     stale_after_secs: AtomicU64,
+    /// Asks the CC feed for an early refresh; requests collapse into one.
+    cc_refresh: Notify,
 }
 
 impl LiquidityManager {
@@ -297,6 +338,7 @@ impl LiquidityManager {
                 },
                 traffic_holds: HashMap::new(),
                 fill_fees_usd: HashMap::new(),
+                ledger_cc: None,
             }),
             fee_reserve_cc: Decimal::from_f64_retain(fee_reserve_cc).unwrap_or(Decimal::ZERO),
             margin,
@@ -304,6 +346,7 @@ impl LiquidityManager {
             depletion_max_hours,
             depletion_min_hours,
             stale_after_secs: AtomicU64::new(DEFAULT_BALANCE_STALE_AFTER.as_secs()),
+            cc_refresh: Notify::new(),
         })
     }
 
@@ -330,14 +373,19 @@ impl LiquidityManager {
     // Balance updates (called by ACS worker / runner balance refresh)
     // -----------------------------------------------------------------------
 
-    /// Update CC balance from AmuletCache selectable total.
+    /// Update CC balance from the holdings cache total, read now.
     pub async fn update_cc_balance(&self, selectable_cc: Decimal) {
+        self.update_cc_balance_as_of(selectable_cc, Instant::now()).await;
+    }
+
+    /// Update CC balance from a holdings read that began at `read_at`.
+    pub async fn update_cc_balance_as_of(&self, selectable_cc: Decimal, read_at: Instant) {
         let now = Instant::now();
         let mut s = self.state.write().await;
         s.tokens
             .entry(CC_TOKEN.to_string())
             .or_insert_with(TokenState::new)
-            .set_balance(selectable_cc, now);
+            .set_balance(selectable_cc, read_at, now);
     }
 
     /// Update a non-CC token balance from GetBalances RPC.
@@ -347,21 +395,28 @@ impl LiquidityManager {
         s.tokens
             .entry(instrument_id.to_string())
             .or_insert_with(TokenState::new)
-            .set_balance(unlocked, now);
+            .set_balance(unlocked, now, now);
     }
 
     /// Update several token balances under one lock.
     pub async fn update_token_balances(&self, updates: &[(String, Decimal)]) {
+        self.update_token_balances_as_of(updates, Instant::now()).await;
+    }
+
+    /// [`Self::update_token_balances`] for a read that began at `read_at`; a token whose
+    /// figure comes from a later read keeps it.
+    pub async fn update_token_balances_as_of(&self, updates: &[(String, Decimal)], read_at: Instant) {
         if updates.is_empty() {
             return;
         }
         let now = Instant::now();
         let mut s = self.state.write().await;
         for (instrument_id, unlocked) in updates {
-            s.tokens
-                .entry(instrument_id.clone())
-                .or_insert_with(TokenState::new)
-                .set_balance(*unlocked, now);
+            let state = s.tokens.entry(instrument_id.clone()).or_insert_with(TokenState::new);
+            if state.read_at.is_some_and(|newer| newer > read_at) {
+                continue;
+            }
+            state.set_balance(*unlocked, read_at, now);
         }
     }
 
@@ -369,12 +424,46 @@ impl LiquidityManager {
     /// balance snapshot, so its last value is no longer treated as current.
     /// Balances are kept — a filtered or partial view must not blank them.
     pub async fn mark_missing_unrefreshed(&self, present: &HashSet<String>) {
+        self.mark_missing_unrefreshed_as_of(present, Instant::now()).await;
+    }
+
+    /// [`Self::mark_missing_unrefreshed`] for a snapshot read from `read_at`; a figure from
+    /// a later read keeps its stamp.
+    pub async fn mark_missing_unrefreshed_as_of(&self, present: &HashSet<String>, read_at: Instant) {
         let mut s = self.state.write().await;
         for (token, state) in s.tokens.iter_mut() {
-            if token != CC_TOKEN && !present.contains(token) {
+            if token != CC_TOKEN
+                && !present.contains(token)
+                && !state.read_at.is_some_and(|newer| newer > read_at)
+            {
                 state.last_refreshed = None;
             }
         }
+    }
+
+    /// Record the unlocked CC of a balance read that began at `read_at`. It only lets the
+    /// settlement check wait for its own CC figure; an older read never replaces a newer one.
+    pub async fn note_ledger_cc(&self, unlocked: Decimal, read_at: Instant) {
+        let mut s = self.state.write().await;
+        if s.ledger_cc.is_some_and(|(_, newer)| newer > read_at) {
+            return;
+        }
+        s.ledger_cc = Some((unlocked.max(Decimal::ZERO), read_at));
+    }
+
+    /// Ask the CC feed for an early refresh.
+    pub fn request_cc_refresh(&self) {
+        self.cc_refresh.notify_one();
+    }
+
+    /// Resolves once an early CC refresh is requested; callers race it against a bounded sleep.
+    pub async fn cc_refresh_requested(&self) {
+        self.cc_refresh.notified().await;
+    }
+
+    /// Take a pending early-refresh request, as a refresh that starts now answers it.
+    pub fn take_cc_refresh_request(&self) -> bool {
+        futures::FutureExt::now_or_never(self.cc_refresh.notified()).is_some()
     }
 
     /// Age of a token's balance beyond the staleness window, if it is stale.
@@ -667,20 +756,22 @@ impl LiquidityManager {
         }
     }
 
-    /// Whether the allocation token covers the allocation (absent entries count as zero);
-    /// a CC allocation also leaves the fee reserve in place.
+    /// Whether the allocation token covers the allocation (absent entries count as zero), after
+    /// `promised` CC; a CC allocation also leaves the fee reserve in place.
     fn check_allocation(
         &self,
         s: &LiquidityState,
         allocation_token: &str,
         allocation_amount: Decimal,
+        promised: Decimal,
     ) -> Result<(), String> {
         // Resolve aliases so commitment checks agree with `available()`.
         let allocation_token = Self::resolve_alias(&s.aliases, allocation_token);
+        let promised = if allocation_token == CC_TOKEN { promised.max(Decimal::ZERO) } else { Decimal::ZERO };
         let token_available = s
             .tokens
             .get(allocation_token)
-            .map_or(Decimal::ZERO, |t| t.available());
+            .map_or(Decimal::ZERO, |t| t.available().saturating_sub(promised).max(Decimal::ZERO));
 
         if token_available < allocation_amount {
             return Err(format!(
@@ -775,7 +866,7 @@ impl LiquidityManager {
         fee_cc: Decimal,
         traffic_cc: Decimal,
     ) -> Result<(), String> {
-        self.check_allocation(s, allocation_token, allocation_amount)?;
+        self.check_allocation(s, allocation_token, allocation_amount, Decimal::ZERO)?;
         self.check_fee(s, Instant::now(), allocation_token, allocation_amount, fee_cc, traffic_cc)
             .map_err(|shortfall| match shortfall {
                 FeeShortfall::Unknown(why) => format!("{FEE_CAPACITY_UNKNOWN} ({why})"),
@@ -791,13 +882,26 @@ impl LiquidityManager {
         allocation_amount: Decimal,
         my_fees_usd: Decimal,
     ) -> Adoption {
-        self.gate(allocation_token, allocation_amount, my_fees_usd, true).await
+        self.gate(allocation_token, allocation_amount, my_fees_usd, true, None, Instant::now()).await
     }
 
     /// [`Self::adoption_check`] for a quote whose settlement runs none of this agent's
     /// transactions or fees: the allocation, and the CC that held fees count on.
     pub async fn quote_check(&self, allocation_token: &str, allocation_amount: Decimal) -> Adoption {
-        self.gate(allocation_token, allocation_amount, Decimal::ZERO, false).await
+        self.gate(allocation_token, allocation_amount, Decimal::ZERO, false, None, Instant::now()).await
+    }
+
+    /// [`Self::adoption_check`] for a settlement proposal, which may wait for a CC refresh
+    /// (`AwaitCc`) when its CC figure is older than a ledger read that covers the allocation.
+    pub async fn proposal_check(
+        &self,
+        allocation_token: &str,
+        allocation_amount: Decimal,
+        my_fees_usd: Decimal,
+        wait: &CcWait,
+        now: Instant,
+    ) -> Adoption {
+        self.gate(allocation_token, allocation_amount, my_fees_usd, true, Some(wait), now).await
     }
 
     async fn gate(
@@ -806,6 +910,8 @@ impl LiquidityManager {
         allocation_amount: Decimal,
         my_fees_usd: Decimal,
         own_traffic: bool,
+        wait: Option<&CcWait>,
+        now: Instant,
     ) -> Adoption {
         let s = self.state.read().await;
         if Self::resolve_alias(&s.aliases, allocation_token) == CC_TOKEN
@@ -813,8 +919,12 @@ impl LiquidityManager {
         {
             return Adoption::Defer(BALANCES_NOT_LOADED.to_string());
         }
-        if let Err(reason) = self.check_allocation(&s, allocation_token, allocation_amount) {
-            return Adoption::Reject(reason);
+        let promised = wait.filter(|w| w.since.is_some()).map_or(Decimal::ZERO, |w| w.promised_cc);
+        if let Err(reason) = self.check_allocation(&s, allocation_token, allocation_amount, promised) {
+            return match wait.and_then(|w| self.cc_lag(&s, allocation_token, allocation_amount, w, now)) {
+                Some(lag) => Adoption::AwaitCc(format!("{reason}; {lag}")),
+                None => Adoption::Reject(reason),
+            };
         }
         let fee_cc = match self.fee_cc_at(s.cc_usd_rate, my_fees_usd) {
             Some(fee_cc) => fee_cc,
@@ -824,11 +934,51 @@ impl LiquidityManager {
             None => Decimal::ZERO,
         };
         let traffic_cc = if own_traffic { s.prepaid.traffic_cc } else { Decimal::ZERO };
-        match self.check_fee(&s, Instant::now(), allocation_token, allocation_amount, fee_cc, traffic_cc) {
+        match self.check_fee(&s, now, allocation_token, allocation_amount, fee_cc, traffic_cc) {
             Ok(()) => Adoption::Accept,
             Err(FeeShortfall::Short(reason)) => Adoption::Reject(reason),
             Err(FeeShortfall::Unknown(why)) => Adoption::Defer(why.to_string()),
         }
+    }
+
+    /// Why a CC shortfall may be only the CC figure lagging a newer ledger read that covers the
+    /// allocation, within the wait's bounds; `None` when the shortfall stands.
+    fn cc_lag(
+        &self,
+        s: &LiquidityState,
+        allocation_token: &str,
+        allocation_amount: Decimal,
+        wait: &CcWait,
+        now: Instant,
+    ) -> Option<String> {
+        if Self::resolve_alias(&s.aliases, allocation_token) != CC_TOKEN {
+            return None;
+        }
+        let cc = s.tokens.get(CC_TOKEN)?;
+        let cc_read = cc.read_at?;
+        let (ledger, ledger_read) = s.ledger_cc?;
+        let since = wait.since.unwrap_or(now);
+        let lagging = ledger_read > cc_read && cc_read < since;
+        let within = now.saturating_duration_since(since) < CC_WAIT_MAX
+            && wait.proposal_age.is_none_or(|age| age < CC_WAIT_MAX);
+        let rfqv2_held = cc.allocation_commitments.keys().any(|k| k.starts_with(RFQV2_KEY_PREFIX));
+        if !lagging || !within || rfqv2_held {
+            return None;
+        }
+        let covered = ledger
+            .saturating_sub(cc.committed_before(Some(ledger_read)))
+            .saturating_sub(wait.promised_cc.max(Decimal::ZERO))
+            .saturating_sub(self.fee_reserve_cc);
+        if covered < allocation_amount {
+            return None;
+        }
+        Some(format!(
+            "a ledger read {}s ago has {:.4} CC unlocked against a CC figure read {}s ago; waiting up to {}s for a CC refresh",
+            now.saturating_duration_since(ledger_read).as_secs(),
+            shown(ledger),
+            now.saturating_duration_since(cc_read).as_secs(),
+            CC_WAIT_MAX.as_secs()
+        ))
     }
 
     /// Fee capacity in CC with no allocation; `None` while prepaid credit is unknown or stale.
@@ -877,11 +1027,35 @@ impl LiquidityManager {
     /// True if a commitment (allocation, fee or traffic) exists for this proposal.
     pub async fn has_commitment(&self, proposal_id: &str) -> bool {
         let s = self.state.read().await;
+        Self::committed_in(&s, proposal_id)
+    }
+
+    fn committed_in(s: &LiquidityState, proposal_id: &str) -> bool {
         s.fee_commitments.entries.contains_key(proposal_id)
             || s.traffic_holds.contains_key(proposal_id)
             || s.tokens
                 .values()
                 .any(|t| t.allocation_commitments.contains_key(proposal_id))
+    }
+
+    /// The CC of adopted settlements, as `(proposal_id, cc)`, that hold no commitment yet.
+    pub async fn promised_cc(&self, adopted: &[(String, Decimal)]) -> Decimal {
+        let s = self.state.read().await;
+        adopted
+            .iter()
+            .filter(|(id, _)| !Self::committed_in(&s, id))
+            .fold(Decimal::ZERO, |acc, (_, cc)| acc.saturating_add((*cc).max(Decimal::ZERO)))
+    }
+
+    /// Record when a settlement's allocation finished; a balance read begun later already
+    /// shows it, so the commitment stops counting there. The first time recorded is kept.
+    pub async fn mark_allocated(&self, proposal_id: &str, at: Instant) {
+        let mut s = self.state.write().await;
+        for token_state in s.tokens.values_mut() {
+            if let Some(c) = token_state.allocation_commitments.get_mut(proposal_id) {
+                c.allocated_at.get_or_insert(at);
+            }
+        }
     }
 
     /// Prepaid that in-flight settlements still hold: unpaid fees and traffic; never below zero.
@@ -964,7 +1138,7 @@ impl LiquidityManager {
             .entry(allocation_token.clone())
             .or_insert_with(TokenState::new)
             .allocation_commitments
-            .insert(proposal_id.to_string(), allocation_amount);
+            .insert(proposal_id.to_string(), Commitment { amount: allocation_amount, allocated_at: None });
 
         s.fee_commitments
             .entries
@@ -1015,7 +1189,7 @@ impl LiquidityManager {
         // confirm until settle-observed/expiry) are NOT settlement proposals
         // and never appear in the runner's live set — they are released by the
         // V2 settle/sweep path, so the reconciler must not reap them.
-        let keep = |pid: &String| live_ids.contains(pid) || pid.starts_with("rfqv2:");
+        let keep = |pid: &String| live_ids.contains(pid) || pid.starts_with(RFQV2_KEY_PREFIX);
         // Count the UNION of orphaned proposal_ids across both maps, so the
         // returned count (and the runner's warn!) can't silently undercount if
         // an allocation commitment ever lacks a matching fee entry or vice versa.
@@ -1737,12 +1911,13 @@ mod tests {
 
     #[tokio::test]
     async fn out_of_range_totals_saturate_instead_of_panicking() {
+        let held = |amount| Commitment { amount, allocated_at: None };
         let mut t = TokenState::new();
-        t.allocation_commitments.insert("a".into(), Decimal::MAX);
-        t.allocation_commitments.insert("b".into(), Decimal::MAX);
+        t.allocation_commitments.insert("a".into(), held(Decimal::MAX));
+        t.allocation_commitments.insert("b".into(), held(Decimal::MAX));
         assert_eq!(t.committed(), Decimal::MAX);
         let mut t = TokenState::new();
-        t.allocation_commitments.insert("a".into(), Decimal::ONE);
+        t.allocation_commitments.insert("a".into(), held(Decimal::ONE));
         t.balance = Decimal::MIN;
         assert_eq!(t.available(), Decimal::ZERO);
         let mut fees = FeeCommitments::new();
@@ -2188,5 +2363,229 @@ mod tests {
         lm.set_orderbook_fee_discount_pct(Some(dec("12.5"))).await;
         lm.set_orderbook_fee_discount_pct(None).await;
         assert_eq!(lm.orderbook_fee_discount_pct().await, None);
+    }
+
+    const SHORT: &str = "insufficient CC (146.9797 available, 164.3395 needed for allocation)";
+
+    /// A CC figure read 25 s ago, and a ledger read 2 s ago that already shows a sale's CC.
+    async fn lagging_cc() -> Arc<LiquidityManager> {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance_as_of(dec("146.9797"), ago(25)).await;
+        lm.update_token_balance("TUSDT", Decimal::from(100)).await;
+        lm.update_cc_usd_rate(dec("0.075")).await;
+        lm.update_prepaid(dec("500"), Instant::now()).await;
+        lm.note_ledger_cc(dec("310.3"), ago(2)).await;
+        lm
+    }
+
+    fn first_wait() -> CcWait {
+        CcWait { since: None, proposal_age: None, promised_cc: Decimal::ZERO }
+    }
+
+    async fn check(lm: &LiquidityManager, amount: &str, wait: &CcWait) -> Adoption {
+        lm.proposal_check(CC_TOKEN, dec(amount), Decimal::ONE, wait, Instant::now()).await
+    }
+
+    // A shortfall on a CC figure older than a ledger read that covers it waits; the other checks are unchanged
+    #[tokio::test]
+    async fn a_cc_shortfall_a_newer_ledger_read_covers_waits_for_a_refresh() {
+        let lm = lagging_cc().await;
+        match check(&lm, "164.3395", &first_wait()).await {
+            Adoption::AwaitCc(why) => {
+                assert!(why.starts_with(SHORT), "{why}");
+                assert!(why.contains("310.3000 CC unlocked"), "{why}");
+                assert!(why.contains("waiting up to 60s"), "{why}");
+            }
+            other => panic!("expected a wait, got {other:?}"),
+        }
+        assert_eq!(
+            lm.adoption_check(CC_TOKEN, dec("164.3395"), Decimal::ONE).await,
+            Adoption::Reject(SHORT.to_string())
+        );
+        assert!(matches!(lm.quote_check(CC_TOKEN, dec("164.3395")).await, Adoption::Reject(_)));
+    }
+
+    #[tokio::test]
+    async fn a_cc_shortfall_the_ledger_read_shares_is_refused_at_once() {
+        let lm = lagging_cc().await;
+        lm.note_ledger_cc(dec("160"), Instant::now()).await;
+        assert_eq!(check(&lm, "164.3395", &first_wait()).await, Adoption::Reject(SHORT.to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_ledger_read_older_than_the_cc_figure_is_not_used() {
+        let lm = lagging_cc().await;
+        lm.update_cc_balance_as_of(dec("146.9797"), ago(1)).await;
+        assert_eq!(check(&lm, "164.3395", &first_wait()).await, Adoption::Reject(SHORT.to_string()));
+    }
+
+    // The first CC read begun after the wait decides it, short or covered
+    #[tokio::test]
+    async fn the_wait_ends_once_a_cc_read_begun_after_it_lands() {
+        let lm = lagging_cc().await;
+        let wait = CcWait { since: Some(ago(10)), ..first_wait() };
+        assert!(matches!(check(&lm, "164.3395", &wait).await, Adoption::AwaitCc(_)));
+        lm.update_cc_balance_as_of(dec("146.9797"), ago(5)).await;
+        assert_eq!(check(&lm, "164.3395", &wait).await, Adoption::Reject(SHORT.to_string()));
+        lm.update_cc_balance_as_of(dec("310.3"), ago(4)).await;
+        assert_eq!(check(&lm, "164.3395", &wait).await, Adoption::Accept);
+    }
+
+    // Bounded from the first wait and by the proposal's own age; the figure predates the wait throughout
+    #[tokio::test]
+    async fn the_wait_ends_at_its_cap() {
+        let lm = lagging_cc().await;
+        let cap = CC_WAIT_MAX.as_secs();
+        lm.update_cc_balance_as_of(dec("146.9797"), ago(cap + 30)).await;
+        let within = CcWait { since: Some(ago(cap - 1)), ..first_wait() };
+        assert!(matches!(check(&lm, "164.3395", &within).await, Adoption::AwaitCc(_)));
+        let past = CcWait { since: Some(ago(cap + 1)), ..first_wait() };
+        assert_eq!(check(&lm, "164.3395", &past).await, Adoption::Reject(SHORT.to_string()));
+        let young = CcWait { proposal_age: Some(CC_WAIT_MAX.saturating_sub(Duration::from_secs(1))), ..first_wait() };
+        assert!(matches!(check(&lm, "164.3395", &young).await, Adoption::AwaitCc(_)));
+        let old = CcWait { proposal_age: Some(CC_WAIT_MAX), ..first_wait() };
+        assert_eq!(check(&lm, "164.3395", &old).await, Adoption::Reject(SHORT.to_string()));
+    }
+
+    #[tokio::test]
+    async fn the_ledger_read_leaves_commitments_promised_cc_and_the_reserve_out() {
+        let lm = lagging_cc().await;
+        lm.update_cc_balance_as_of(dec("300"), ago(25)).await;
+        lm.try_commit("other", CC_TOKEN, dec("200"), Decimal::ZERO).await.unwrap();
+        lm.note_ledger_cc(dec("520"), ago(1)).await;
+        // 520 - 200 committed - 50 promised - 5 reserve
+        let wait = CcWait { promised_cc: dec("50"), ..first_wait() };
+        assert!(matches!(check(&lm, "265", &wait).await, Adoption::AwaitCc(_)));
+        assert!(matches!(check(&lm, "265.0001", &wait).await, Adoption::Reject(_)));
+    }
+
+    // Of two waits released by one refresh, the second counts the CC promised to the first
+    #[tokio::test]
+    async fn two_waits_released_by_one_refresh_do_not_share_the_cc() {
+        let lm = lagging_cc().await;
+        let since = Some(ago(10));
+        lm.update_cc_balance_as_of(dec("310.3"), ago(5)).await;
+        let first = CcWait { since, ..first_wait() };
+        assert_eq!(check(&lm, "164.3395", &first).await, Adoption::Accept);
+        let second = CcWait { since, proposal_age: None, promised_cc: dec("164.3395") };
+        assert!(matches!(check(&lm, "164.3395", &second).await, Adoption::Reject(_)));
+        // Before its first wait a proposal is checked as today, without promised CC
+        let fresh = CcWait { promised_cc: dec("164.3395"), ..first_wait() };
+        assert_eq!(check(&lm, "164.3395", &fresh).await, Adoption::Accept);
+    }
+
+    #[tokio::test]
+    async fn the_ledger_read_never_funds_an_accept_or_a_commit() {
+        let lm = lagging_cc().await;
+        assert!(lm.try_commit_settlement("p1", CC_TOKEN, dec("164.3395"), Decimal::ONE).await.is_err());
+        assert!(!lm.has_commitment("p1").await);
+        assert!(lm.can_commit(CC_TOKEN, dec("164.3395"), Decimal::ZERO).await.is_err());
+        assert_eq!(lm.available_cc().await, dec("141.9797"));
+        let stats = lm.stats().await;
+        let cc = stats.iter().find(|t| t.token == CC_TOKEN).unwrap();
+        assert_eq!(cc.balance, dec("146.9797"));
+    }
+
+    #[tokio::test]
+    async fn a_non_cc_shortfall_never_waits() {
+        let lm = lagging_cc().await;
+        let verdict = lm.proposal_check("TUSDT", dec("101"), Decimal::ONE, &first_wait(), Instant::now()).await;
+        assert!(matches!(verdict, Adoption::Reject(_)), "{verdict:?}");
+    }
+
+    #[tokio::test]
+    async fn an_older_read_never_replaces_a_newer_one() {
+        let lm = lagging_cc().await;
+        lm.note_ledger_cc(dec("100"), ago(5)).await;
+        assert!(matches!(check(&lm, "164.3395", &first_wait()).await, Adoption::AwaitCc(_)));
+
+        lm.update_token_balances_as_of(&[("TUSDT".to_string(), dec("50"))], Instant::now()).await;
+        lm.update_token_balances_as_of(&[("TUSDT".to_string(), dec("80"))], ago(3)).await;
+        assert_eq!(lm.available("TUSDT").await, dec("50"));
+        lm.mark_missing_unrefreshed_as_of(&HashSet::new(), ago(3)).await;
+        lm.set_stale_after(Duration::ZERO);
+        assert!(lm.is_stale("TUSDT").await.is_some(), "an older read keeps the newer stamp");
+        lm.mark_missing_unrefreshed_as_of(&HashSet::new(), Instant::now()).await;
+        assert!(lm.is_stale("TUSDT").await.is_none(), "a newer read without the token clears it");
+    }
+
+    #[tokio::test]
+    async fn a_dated_cc_figure_keeps_its_apply_time_for_staleness() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance_as_of(dec("100"), ago(200)).await;
+        assert!(lm.is_stale(CC_TOKEN).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_ledger_read_alone_leaves_cc_not_loaded() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_token_balance("TUSDT", Decimal::from(100)).await;
+        lm.note_ledger_cc(dec("500"), Instant::now()).await;
+        let not_loaded = Adoption::Defer(BALANCES_NOT_LOADED.to_string());
+        assert_eq!(check(&lm, "10", &first_wait()).await, not_loaded);
+        assert_eq!(lm.adoption_check(CC_TOKEN, dec("10"), Decimal::ONE).await, not_loaded);
+        assert_eq!(lm.available_cc().await, Decimal::ZERO);
+        assert!(!lm.is_ready().await);
+    }
+
+    // RFQ V2 LPs exclude reserved CC twice, so a wait would only delay the same refusal
+    #[tokio::test]
+    async fn an_rfq_v2_cc_commitment_turns_the_wait_off() {
+        let lm = lagging_cc().await;
+        lm.try_commit("rfqv2:q1", CC_TOKEN, Decimal::ONE, Decimal::ZERO).await.unwrap();
+        assert!(matches!(check(&lm, "164.3395", &first_wait()).await, Adoption::Reject(_)));
+    }
+
+    #[tokio::test]
+    async fn cc_refresh_requests_collapse_into_one() {
+        use futures::FutureExt;
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        assert!(lm.cc_refresh_requested().now_or_never().is_none());
+        lm.request_cc_refresh();
+        lm.request_cc_refresh();
+        assert!(lm.cc_refresh_requested().now_or_never().is_some());
+        assert!(lm.cc_refresh_requested().now_or_never().is_none());
+        // A refresh that starts takes a pending request
+        assert!(!lm.take_cc_refresh_request());
+        lm.request_cc_refresh();
+        assert!(lm.take_cc_refresh_request());
+        assert!(lm.cc_refresh_requested().now_or_never().is_none());
+    }
+
+    #[tokio::test]
+    async fn promised_cc_counts_settlements_with_no_commitment_yet() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance(dec("100")).await;
+        lm.try_commit("p1", CC_TOKEN, dec("10"), Decimal::ZERO).await.unwrap();
+        let adopted = [("p1".to_string(), dec("10")), ("p2".to_string(), dec("20"))];
+        assert_eq!(lm.promised_cc(&adopted).await, dec("20"));
+        assert_eq!(lm.promised_cc(&[]).await, Decimal::ZERO);
+    }
+
+    // An allocation the balance already shows stops counting, so it is not subtracted twice
+    #[tokio::test]
+    async fn an_allocation_the_balance_already_shows_is_not_counted_twice() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance_as_of(dec("310.267"), ago(60)).await;
+        lm.try_commit("p1", CC_TOKEN, dec("163.767"), Decimal::ZERO).await.unwrap();
+        assert_eq!(lm.available_cc().await, dec("141.5"));
+        lm.mark_allocated("p1", ago(20)).await;
+        lm.update_cc_balance_as_of(dec("146.5"), ago(30)).await;
+        assert_eq!(lm.available_cc().await, Decimal::ZERO, "a read begun before the allocation finished");
+        lm.update_cc_balance_as_of(dec("146.5"), ago(10)).await;
+        assert_eq!(lm.available_cc().await, dec("141.5"));
+        assert!(lm.has_commitment("p1").await);
+        lm.release("p1").await;
+        assert_eq!(lm.available_cc().await, dec("141.5"));
+        assert!(!lm.has_commitment("p1").await);
+
+        // Other tokens: the read's start is when GetBalances began
+        lm.update_token_balances_as_of(&[("cETH".to_string(), dec("0.0154"))], ago(50)).await;
+        lm.try_commit("p2", "cETH", dec("0.0074"), Decimal::ZERO).await.unwrap();
+        lm.mark_allocated("p2", ago(40)).await;
+        lm.mark_allocated("p2", ago(5)).await;
+        lm.update_token_balances_as_of(&[("cETH".to_string(), dec("0.008"))], ago(30)).await;
+        assert_eq!(lm.available("cETH").await, dec("0.008"), "the first allocation time is kept");
+        lm.mark_allocated("unknown", ago(1)).await;
     }
 }

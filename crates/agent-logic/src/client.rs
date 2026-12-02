@@ -11,7 +11,8 @@ use orderbook_proto::{
         AcceptQuoteRequest, AcceptQuoteResponse, CancelOrderRequest, CancelOrderResponse,
         GetInstrumentsRequest, GetMarketsRequest, GetMinOrderValueRequest,
         GetMinOrderValueResponse, GetOrderbookDepthRequest, GetOrdersRequest, GetRoundsDataRequest,
-        GetRoundsDataResponse, GetSettlementProposalsRequest, GetSettlementsRequest, Instrument,
+        GetRoundsDataResponse, GetSettlementProposalRequest, GetSettlementProposalResponse,
+        GetSettlementProposalsRequest, GetSettlementsRequest, Instrument,
         Market, Order, OrderStatus, OrderType, OrderbookDepth, RequestQuotesRequest,
         RequestQuotesResponse, Settlement, SettlementProposal,
         SettlementStatus, SettlementUpdate, SubmitOrderRequest, SubmitOrderResponse,
@@ -464,6 +465,17 @@ impl OrderbookClient {
         .await
     }
 
+    /// One settlement proposal of this party by id, in any status; None when the server has none.
+    pub async fn get_settlement_proposal(&self, proposal_id: &str) -> Result<Option<SettlementProposal>> {
+        let mut client = self.orderbook_client.clone();
+        let request = Request::new(GetSettlementProposalRequest { proposal_id: proposal_id.to_string() });
+        let inner = within(self.deadline, client.get_settlement_proposal(request))
+            .await
+            .map_err(|e| anyhow::anyhow!("get_settlement_proposal failed: {}", e.message()))?
+            .into_inner();
+        Ok(proposal_reply(proposal_id, inner))
+    }
+
     /// Subscribe to settlement updates
     ///
     /// Returns a stream of SettlementUpdate events for settlements involving this party.
@@ -643,6 +655,12 @@ async fn within<T>(
     tokio::time::timeout(d, call)
         .await
         .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded(format!("client deadline {d:?} exceeded"))))
+}
+
+/// The proposal a GetSettlementProposal reply carries for `proposal_id`; an unsuccessful
+/// reply or one about another proposal carries none.
+fn proposal_reply(proposal_id: &str, reply: GetSettlementProposalResponse) -> Option<SettlementProposal> {
+    reply.proposal.filter(|p| reply.success && p.proposal_id == proposal_id)
 }
 
 /// One page of a paginated listing.
@@ -827,7 +845,25 @@ mod tests {
         let err = tokio::time::timeout(bound, submit).await.unwrap().unwrap_err();
         assert!(crate::order_manager::submit_outcome_unknown(&err), "a timed-out submit may have been booked");
         assert!(tokio::time::timeout(bound, client.subscribe_settlements(None)).await.unwrap().is_err());
+        let err = tokio::time::timeout(bound, client.get_settlement_proposal("p1")).await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("get_settlement_proposal failed: client deadline"), "{err}");
         drop(listener);
+    }
+
+    #[test]
+    fn a_proposal_reply_counts_only_for_the_asked_id() {
+        let found = |id: &str| GetSettlementProposalResponse {
+            success: true,
+            message: String::new(),
+            proposal: Some(SettlementProposal { proposal_id: id.to_string(), ..Default::default() }),
+        };
+        assert_eq!(proposal_reply("p1", found("p1")).map(|p| p.proposal_id), Some("p1".to_string()));
+        assert!(proposal_reply("p1", found("p2")).is_none());
+        let missing = GetSettlementProposalResponse { success: false, message: "not found".to_string(), proposal: None };
+        assert!(proposal_reply("p1", missing).is_none());
+        let mut unsuccessful = found("p1");
+        unsuccessful.success = false;
+        assert!(proposal_reply("p1", unsuccessful).is_none());
     }
 
     fn page(total: u32, ends: bool, items: std::ops::Range<u32>) -> Result<Page<u32>> {
