@@ -835,7 +835,7 @@ impl RfqHandler {
             };
             match verdict {
                 Adoption::Accept => {}
-                Adoption::Defer(why) => {
+                Adoption::Defer(why) | Adoption::AwaitCc(why) => {
                     warn_deferred_rate_limited(rfq_id, &why);
                     return Err(RejectInfo::new(
                         RfqRejectionReason::TemporarilyUnavailable,

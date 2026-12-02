@@ -255,7 +255,7 @@ pub fn spawn_grid_task<G: GridCycle>(
 
             let failure = match tokio::time::timeout(timing.balance_timeout, provider.fetch_balances()).await {
                 Ok(Ok(balances)) => {
-                    grid.apply_balances(push_balances_to_lm(&config, lm.as_ref(), balances).await);
+                    grid.apply_balances(push_balances_to_lm(&config, lm.as_ref(), balances, started).await);
                     None
                 }
                 Ok(Err(e)) => Some(format!("Failed to fetch balances: {e:#}")),

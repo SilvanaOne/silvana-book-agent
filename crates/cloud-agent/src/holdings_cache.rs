@@ -239,19 +239,20 @@ impl HoldingsCache {
             let mut available = self.available.write().await;
             let mut consumed = self.consumed.write().await;
 
-            let before = consumed.len();
-            consumed.retain(|cid, _| new_available.contains_key(cid));
-            let removed = before.saturating_sub(consumed.len());
-            if removed > 0 {
-                debug!("Cleaned {} consumed entries no longer in ACS", removed);
-            }
-
             available.retain(|_, h| h.discovered_at > snapshot_start);
             let kept_recent = available.len();
             for (cid, h) in new_available {
                 // The ACS snapshot is authoritative (and carries blobs) — it
                 // wins over any racing watcher entry for the same cid.
                 available.insert(cid, h);
+            }
+
+            // A kept entry keeps its spent mark, so the total cannot count it again
+            let before = consumed.len();
+            consumed.retain(|cid, _| available.contains_key(cid));
+            let removed = before.saturating_sub(consumed.len());
+            if removed > 0 {
+                debug!("Cleaned {} consumed entries no longer in ACS", removed);
             }
             if kept_recent > 0 {
                 debug!(
@@ -701,17 +702,23 @@ impl HoldingsCache {
         debug!("Released {} holding reservations", contract_ids.len());
     }
 
-    /// Add newly created holdings (own tx results / updates watcher).
+    /// Add newly created holdings (own tx results / updates watcher); one already spent is
+    /// skipped, as contract ids are not reused.
     pub async fn add_created(&self, holdings: Vec<CachedHolding>) {
         if holdings.is_empty() {
             return;
         }
-        let count = holdings.len();
         let mut available = self.available.write().await;
+        let consumed = self.consumed.read().await;
+        let mut added = 0usize;
         for h in holdings {
+            if consumed.contains_key(&h.contract_id) {
+                continue;
+            }
             available.insert(h.contract_id.clone(), h);
+            added = added.saturating_add(1);
         }
-        debug!("Added {} newly created holdings to cache", count);
+        debug!("Added {} newly created holdings to cache", added);
     }
 
     /// Drop expired reservations (called periodically by the ACS worker).
@@ -1577,6 +1584,34 @@ mod tests {
         assert!(cache.get_selectable(USDC, false).await.is_empty(), "the spent holding stays unselectable");
         cache.refresh_from_acs_snapshot(Vec::new(), Instant::now()).await;
         assert_eq!(cache.stats(USDC).await, (0, 0, 0, 0), "a finished refresh prunes both pools");
+    }
+
+    // A merge keeps the spent mark of an entry it keeps, so a total dated at a snapshot's
+    // start cannot count a holding archived after a late report of it
+    #[tokio::test]
+    async fn a_merge_keeps_the_spent_mark_of_an_entry_it_keeps() {
+        let cache = HoldingsCache::new(false);
+        let snapshot_start = Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        cache.add_created(vec![holding("x", USDC, "10", false)]).await;
+        cache.mark_consumed(&["x".to_string()], "archived").await;
+        cache.refresh_from_acs_snapshot(Vec::new(), snapshot_start).await;
+        assert_eq!(cache.total_available_amount(USDC).await, Decimal::ZERO);
+        assert!(cache.get_selectable(USDC, false).await.is_empty());
+    }
+
+    // Contract ids are not reused: a late report of a spent holding never brings it back
+    #[tokio::test]
+    async fn a_spent_holding_is_never_added_back() {
+        let cache = HoldingsCache::new(false);
+        cache.add_created(vec![holding("x", USDC, "10", true)]).await;
+        cache.mark_consumed(&["x".to_string()], "allocated").await;
+        let snapshot_start = Instant::now();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        cache.add_created(vec![holding("x", USDC, "10", false)]).await;
+        assert_eq!(cache.total_available_amount(USDC).await, Decimal::ZERO);
+        cache.refresh_from_acs_snapshot(Vec::new(), snapshot_start).await;
+        assert_eq!(cache.stats(USDC).await, (0, 0, 0, 0), "nothing of it is kept");
     }
 
     #[tokio::test]

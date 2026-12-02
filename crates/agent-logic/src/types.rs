@@ -103,6 +103,8 @@ pub enum AdvanceResult {
         dvp_cid: Option<String>,
         allocation_cid: Option<String>,
         pending_traffic: u64,
+        /// When this side's allocation finished, for an allocation step
+        allocated_at: Option<Instant>,
     },
     /// Preconfirmation submitted
     Preconfirmed { proposal_id: String },

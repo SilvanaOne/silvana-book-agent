@@ -23,6 +23,7 @@ async fn a_settlement_step_is_never_cut_short() {
                     dvp_cid: None,
                     allocation_cid: None,
                     pending_traffic: 0,
+                    allocated_at: None,
                 };
             }
             let error = format!("next step saw {:?}", state.dvp_proposal_cid);
