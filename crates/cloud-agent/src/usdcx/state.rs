@@ -235,6 +235,33 @@ impl BurnStatus {
                 | BurnStatus::Reclaimed
         )
     }
+
+    /// Where the withdrawal stands, in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            BurnStatus::Signed => "signed; whether the burn is on Canton is not known yet",
+            BurnStatus::Committed => "burned on Canton; waiting for Digital Asset's confirmation",
+            BurnStatus::Failed => "not burned (nothing was spent)",
+            BurnStatus::Accepted => "paid: Digital Asset confirmed the payout",
+            BurnStatus::Revoked => "cancelled by Digital Asset: the USDCx can be reclaimed",
+            BurnStatus::Reclaimed => "cancelled by Digital Asset; the USDCx was reclaimed",
+        }
+    }
+}
+
+/// Circle's payout of a withdrawal on Ethereum.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Payout {
+    /// The payout transaction(s), lowercase `0x` hashes, oldest first.
+    pub tx_hashes: Vec<String>,
+    /// USDC received at the destination, in total.
+    pub received: String,
+    /// The `transferSpecHash` of each release (lowercase): what owns a release.
+    pub spec_hashes: Vec<String>,
+    /// Whether Digital Asset's confirmation names it (else the agent matched
+    /// it to the withdrawal while waiting for that confirmation).
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 /// One withdrawal (one request id) and every signature given for it.
@@ -263,6 +290,19 @@ pub struct BurnEntry {
     /// The revoked attestation to reclaim, once revoked.
     #[serde(default)]
     pub revoked_cid: Option<String>,
+    /// The Ethereum block before the first signature: the payout is looked for from here.
+    #[serde(default)]
+    pub eth_block: Option<u64>,
+    /// What Circle is expected to pay (the burn minus its fee quote).
+    #[serde(default)]
+    pub expected_usdc: Option<String>,
+    /// Circle's payout, once seen on Ethereum.
+    #[serde(default)]
+    pub payout: Option<Payout>,
+    /// Why the payout of a confirmed withdrawal was not found when looked for
+    /// (it is not looked for again).
+    #[serde(default)]
+    pub payout_missing: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -280,6 +320,10 @@ pub struct Signature<'a> {
     pub command_id: &'a str,
     pub ledger_offset: i64,
     pub at: DateTime<Utc>,
+    /// The latest Ethereum block, when it could be read.
+    pub eth_block: Option<u64>,
+    /// What Circle is expected to pay, when its fee was quoted.
+    pub expected_usdc: Option<&'a str>,
 }
 
 impl BurnLog {
@@ -338,6 +382,10 @@ impl BurnLog {
                     attestation_cid: None,
                     detail: None,
                     revoked_cid: None,
+                    eth_block: s.eth_block,
+                    expected_usdc: s.expected_usdc.map(str::to_string),
+                    payout: None,
+                    payout_missing: None,
                 });
                 Ok(())
             }
@@ -373,6 +421,19 @@ impl BurnLog {
                     entry.command_ids.push(s.command_id.to_string());
                 }
                 entry.last_signed_at = s.at;
+                // The payout is looked for from the first signature that may
+                // commit: after a failed one (none of its signatures can
+                // commit), the new signature's block and quote are taken.
+                let renew = entry.status == BurnStatus::Failed;
+                if renew || entry.eth_block.is_none() {
+                    entry.eth_block = s.eth_block.or(entry.eth_block);
+                }
+                if renew || entry.expected_usdc.is_none() {
+                    entry.expected_usdc = s
+                        .expected_usdc
+                        .map(str::to_string)
+                        .or(entry.expected_usdc.take());
+                }
                 entry.status = BurnStatus::Signed;
                 Ok(())
             }
@@ -410,6 +471,18 @@ impl DepositStatus {
 
     pub fn is_terminal(self) -> bool {
         matches!(self, DepositStatus::Minted | DepositStatus::Failed)
+    }
+
+    /// Where the deposit stands, in words.
+    pub fn describe(self) -> &'static str {
+        match self {
+            DepositStatus::Started => "recorded; no deposit transaction sent yet",
+            DepositStatus::Sent => "sent on Ethereum; waiting for it to be mined",
+            DepositStatus::Confirmed => "mined on Ethereum; waiting for finality and Digital Asset",
+            DepositStatus::Attested => "ready to mint on Canton",
+            DepositStatus::Minted => "minted on Canton",
+            DepositStatus::Failed => "failed (nothing reached xReserve)",
+        }
     }
 }
 
@@ -450,6 +523,15 @@ pub struct DepositEntry {
     #[serde(default)]
     pub error: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// The block the deposit was mined in, once seen: a node behind it has
+    /// not seen the receipt yet, which never means the deposit was replaced.
+    #[serde(default)]
+    pub mined_block: Option<u64>,
+    /// The block at which the deposit first looked replaced (its nonce used,
+    /// the transaction unknown): it is called replaced only if it still looks
+    /// so some blocks later, since a node behind the others can show that.
+    #[serde(default)]
+    pub replaced_suspect_block: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -502,6 +584,8 @@ mod tests {
             command_id,
             ledger_offset: 7,
             at: at(0),
+            eth_block: None,
+            expected_usdc: None,
         }
     }
 
@@ -559,6 +643,84 @@ mod tests {
         assert!(
             log.record_signature(&sig("r3", &cids(&["h5"]), "c5"))
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_payout_is_looked_for_from_the_signature_that_may_commit() {
+        let mut log = BurnLog::default();
+        let h1 = cids(&["h1"]);
+        let mut first = sig("r1", &h1, "c1");
+        first.eth_block = Some(100);
+        first.expected_usdc = Some("8");
+        log.record_signature(&first).unwrap();
+        // Another signature while the first may still commit keeps the first block.
+        let mut again = sig("r1", &h1, "c1");
+        again.eth_block = Some(150);
+        log.record_signature(&again).unwrap();
+        assert_eq!(log.get("r1").unwrap().eth_block, Some(100));
+        // After a failed one, the retry's block is taken; its quote too, when it has one.
+        log.get_mut("r1").unwrap().status = BurnStatus::Failed;
+        let mut retry = sig("r1", &h1, "c2");
+        retry.eth_block = Some(200);
+        log.record_signature(&retry).unwrap();
+        let e = log.get("r1").unwrap();
+        assert_eq!(
+            (e.eth_block, e.expected_usdc.as_deref(), e.status),
+            (Some(200), Some("8"), BurnStatus::Signed)
+        );
+        // A retry fills in what the first signature could not read.
+        let mut log = BurnLog::default();
+        log.record_signature(&sig("r2", &h1, "c1")).unwrap();
+        log.get_mut("r2").unwrap().status = BurnStatus::Failed;
+        log.record_signature(&retry_of("r2", &h1)).unwrap();
+        assert_eq!(log.get("r2").unwrap().eth_block, Some(300));
+    }
+
+    fn retry_of<'a>(request_id: &'a str, holdings: &'a [String]) -> Signature<'a> {
+        let mut s = sig(request_id, holdings, "c3");
+        s.eth_block = Some(300);
+        s
+    }
+
+    #[test]
+    fn logs_written_before_the_payout_fields_still_load() {
+        let burns = r#"{"burns":[{"request_id":"r1","amount":"95","destination":"0x1234567890abcdef1234567890abcdef12345678",
+            "shared_holdings":["h1"],"command_ids":["c1"],"ledger_offset":7,
+            "first_signed_at":"2026-12-04T10:00:00Z","last_signed_at":"2026-12-04T10:00:00Z",
+            "status":"accepted","update_id":"u1","attestation_cid":"a1","detail":"0xf1fa","revoked_cid":null}]}"#;
+        let log: BurnLog = serde_json::from_str(burns).unwrap();
+        let e = log.get("r1").unwrap();
+        assert_eq!(e.status, BurnStatus::Accepted);
+        assert_eq!(
+            (e.eth_block, e.expected_usdc.as_ref(), e.payout.as_ref()),
+            (None, None, None)
+        );
+        let deposits = r#"{"deposits":[{"id":"d1","amount":"10","depositor":"0x01","signed_here":true,
+            "eth_block":5,"ledger_offset":7,"status":"confirmed","created_at":"2026-12-04T10:00:00Z"}]}"#;
+        let log: DepositLog = serde_json::from_str(deposits).unwrap();
+        assert_eq!(log.deposits.first().unwrap().mined_block, None);
+    }
+
+    #[test]
+    fn withdrawal_states_read_as_words() {
+        for status in [
+            BurnStatus::Signed,
+            BurnStatus::Committed,
+            BurnStatus::Failed,
+            BurnStatus::Accepted,
+            BurnStatus::Revoked,
+            BurnStatus::Reclaimed,
+        ] {
+            let text = status.describe();
+            assert!(
+                !text.is_empty() && !text.contains(&format!("{status:?}")),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            BurnStatus::Committed.describe(),
+            "burned on Canton; waiting for Digital Asset's confirmation"
         );
     }
 

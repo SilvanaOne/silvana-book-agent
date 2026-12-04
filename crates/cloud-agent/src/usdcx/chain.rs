@@ -34,6 +34,11 @@ pub struct EthNetwork {
     pub eth_chain_name: &'static str,
     /// Block explorer prefix of a transaction link (the hash is appended).
     pub explorer_tx: &'static str,
+    /// Public Ethereum JSON-RPC endpoint used while `ETHEREUM_RPC_URL` is
+    /// unset (and written to the agent's env file as its default).
+    pub public_rpc: &'static str,
+    /// The form of a private endpoint recommended instead of the public one.
+    pub rpc_hint: &'static str,
     /// xReserve proxy. The same address also hosts xReserve on other chains,
     /// so the chain id is always checked as well.
     pub xreserve: &'static str,
@@ -54,6 +59,8 @@ pub static MAINNET: EthNetwork = EthNetwork {
     eth_chain_id: 1,
     eth_chain_name: "Ethereum mainnet",
     explorer_tx: "https://etherscan.io/tx/",
+    public_rpc: "https://ethereum-rpc.publicnode.com",
+    rpc_hint: "https://eth-mainnet.g.alchemy.com/v2/<your-api-key>",
     xreserve: "0x8888888199b2Df864bf678259607d6D5EBb4e3Ce",
     usdc: "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
     gateway_minter: "0x2222222d7164433c4C09B0b0D809a9b52C04C205",
@@ -67,6 +74,8 @@ pub static TESTNET: EthNetwork = EthNetwork {
     eth_chain_id: 11155111,
     eth_chain_name: "Ethereum Sepolia",
     explorer_tx: "https://sepolia.etherscan.io/tx/",
+    public_rpc: "https://ethereum-sepolia-rpc.publicnode.com",
+    rpc_hint: "https://eth-sepolia.g.alchemy.com/v2/<your-api-key>",
     xreserve: "0x008888878f94C0d87defdf0B07f46B93C1934442",
     usdc: "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238",
     gateway_minter: "0x0022222ABE238Cc2C7Bb1f21003F0a260052475B",
@@ -148,7 +157,15 @@ mod tests {
             );
             assert!(!net.xreserve_api.ends_with('/'));
             assert!(net.explorer_tx.ends_with("/tx/"));
+            // The default endpoint is a plain https URL without a key; the
+            // hint names where a key goes.
+            assert!(net.public_rpc.starts_with("https://"));
+            assert!(!net.public_rpc.ends_with('/'));
+            assert!(
+                net.rpc_hint.starts_with("https://") && net.rpc_hint.contains("<your-api-key>")
+            );
         }
+        assert_ne!(MAINNET.public_rpc, TESTNET.public_rpc);
         assert_ne!(MAINNET.canton_remote_token, TESTNET.canton_remote_token);
         assert_ne!(MAINNET.eth_chain_id, TESTNET.eth_chain_id);
     }

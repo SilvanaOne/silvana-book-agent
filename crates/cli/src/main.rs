@@ -312,6 +312,9 @@ const KEY_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(unix)]
 const STTY_WAIT: Duration = Duration::from_secs(2);
 
+/// `ETHEREUM_RPC_URL` as the shell exported it, before an explicit env file may replace it.
+static SHELL_ETHEREUM_RPC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
 fn main() -> Result<()> {
     let mut cli = Cli::parse();
     // Env and directory changes happen here, while the process is still single-threaded.
@@ -326,6 +329,8 @@ fn main() -> Result<()> {
     };
     cli.config_dir.clone_from(&config_dir);
     let onboarding = matches!(cli.command, Commands::Onboard { .. });
+    // What the shell exported, before an explicit env file may replace it.
+    let _ = SHELL_ETHEREUM_RPC.set(std::env::var("ETHEREUM_RPC_URL").ok());
     load_env_file(cli.env_file.as_deref(), onboarding)?;
     agent_logic::agent_dir::set(agent_folder(cli.env_file.as_deref(), onboarding)?)?;
 
@@ -349,10 +354,11 @@ fn main() -> Result<()> {
         Some(job) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
-                agent_logic::errln!("Error: {e:#}");
+                agent_logic::errln!("Error: {}", cloud_agent::usdcx::rpc::redact(&format!("{e:#}")));
                 std::process::exit(3);
             }
-            other => other,
+            // The Ethereum endpoint may carry a key: an error shows it by its host only.
+            other => other.map_err(|e| anyhow!("{}", cloud_agent::usdcx::rpc::redact(&format!("{e:?}")))),
         },
         None => Ok(()),
     }
@@ -679,6 +685,46 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
 
     scrub_private_key_env();
 
+    // A `usdcx` command that reads Ethereum needs an endpoint: ETHEREUM_RPC_URL, else the
+    // network's public one, used at once and written to the env file (with a comment
+    // recommending a private endpoint) so it can be seen and replaced there.
+    if let Commands::Usdcx { network, command, .. } = &cli.command
+        && command.needs_ethereum()
+        && let Some(eth) = cloud_agent::usdcx::eth_network(network.as_deref(), &base_config)
+    {
+        use cloud_agent::usdcx::rpc;
+        let current = std::env::var("ETHEREUM_RPC_URL").ok();
+        if rpc::is_unset(current.as_deref()) {
+            // An empty variable in the environment hides an endpoint in the env file: that one is used.
+            let in_file = env_file.as_deref().and_then(|file| {
+                cloud_agent::read_env_value(file, "ETHEREUM_RPC_URL")
+                    .filter(|v| !v.trim().is_empty())
+                    .map(|value| (file, value))
+            });
+            match in_file {
+                Some((file, value)) => {
+                    use_ethereum_rpc(&value);
+                    agent_logic::errln!("{}", rpc::hidden_note(&value, file));
+                }
+                None => {
+                    let written = rpc::write_default(env_file.as_deref(), eth, flags.dry_run);
+                    use_ethereum_rpc(eth.public_rpc);
+                    agent_logic::errln!("{}", rpc::command_note(eth, &written, env_file.as_deref()));
+                }
+            }
+        } else if cli.env_file.is_some()
+            && current.as_deref().map(|v| v.trim().trim_end_matches('/')) == Some(eth.public_rpc)
+            && let Some(exported) = SHELL_ETHEREUM_RPC
+                .get()
+                .cloned()
+                .flatten()
+                .filter(|v| !v.trim().is_empty() && v.trim().trim_end_matches('/') != eth.public_rpc)
+        {
+            // An explicit env file wins over the shell: say so when its default hides an export.
+            agent_logic::errln!("{}", rpc::override_note(eth, &exported, env_file.as_deref()));
+        }
+    }
+
     // `usdcx deposit` sends from Ethereum with a key typed here, before
     // anything runs; it lives only in memory and is zeroized on drop.
     let eth_key = match &cli.command {
@@ -702,6 +748,12 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         eth_key,
         env_file,
     }))))
+}
+
+#[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
+fn use_ethereum_rpc(url: &str) {
+    // SAFETY: no other thread reads the environment at this point.
+    unsafe { std::env::set_var("ETHEREUM_RPC_URL", url) };
 }
 
 #[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]

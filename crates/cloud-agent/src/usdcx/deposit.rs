@@ -30,10 +30,12 @@ use super::eth::{
     is_not_sent,
 };
 use super::ethaddr::{
-    addr, hex0x, lower, parse_eth_address, party_hash, same_hex, units_to_decimal, usdc_units,
+    addr, hex0x, is_bytes32_hex, lower, parse_eth_address, party_hash, same_hex, units_to_decimal,
+    usdc_units,
 };
+use super::progress::{self, Progress};
 use super::state::{DEPOSITS_FILE, DepositEntry, DepositLog, DepositStatus, LogLock};
-use super::{Ctx, burn, in_doubt, pending};
+use super::{Ctx, burn, circle, in_doubt, pending};
 use crate::ledger_client::SubmitOptions;
 
 const CANTON_POLL: Duration = Duration::from_secs(30);
@@ -46,8 +48,9 @@ pub(crate) struct DepositArgs {
     pub timeout: Duration,
 }
 
-/// The Ethereum chain, when `ETHEREUM_RPC_URL` is set.
-async fn chain(ctx: &Ctx) -> Result<Option<AlloyChain>> {
+/// The Ethereum chain, when `ETHEREUM_RPC_URL` is set (the CLI sets the
+/// network's public endpoint while it is unset).
+pub(super) async fn chain(ctx: &Ctx) -> Result<Option<AlloyChain>> {
     match std::env::var("ETHEREUM_RPC_URL") {
         Ok(url) if !url.trim().is_empty() => {
             Ok(Some(AlloyChain::connect(ctx.eth, url.trim()).await?))
@@ -195,6 +198,8 @@ pub(crate) async fn deposit(
         status: DepositStatus::Started,
         error: None,
         created_at: clock::now_utc(),
+        mined_block: None,
+        replaced_suspect_block: None,
     });
     log.save(&ctx.dir)?;
     agent_logic::out!("  Deposit:           {id}");
@@ -214,6 +219,7 @@ pub(crate) async fn deposit(
         }
         log.save(&ctx.dir)?;
         agent_logic::out!("  approve:           {}{hash}", ctx.eth.explorer_tx);
+        agent_logic::out!("{}", mining_line("approve"));
         let mined = match signer.broadcast(signed).await {
             Ok(()) => chain.wait_receipt(hash, RECEIPT_TIMEOUT).await,
             Err(e) => Err(e),
@@ -262,6 +268,7 @@ pub(crate) async fn deposit(
     log.save(&ctx.dir)
         .context("the deposit was signed but could not be recorded, so it was not broadcast")?;
     agent_logic::out!("  depositToRemote:   {}{hash}", ctx.eth.explorer_tx);
+    agent_logic::out!("{}", mining_line("deposit"));
     let mined = match signer.broadcast(signed).await {
         Ok(()) => chain.wait_receipt(hash, RECEIPT_TIMEOUT).await,
         // The node refused it outright: it is in no pool and can never be mined.
@@ -289,7 +296,23 @@ pub(crate) async fn deposit(
         ),
         _ => {}
     }
-    follow_to_canton(ctx, &id, !args.no_mint, args.timeout).await
+    follow_to_canton(
+        ctx,
+        &id,
+        !args.no_mint,
+        agreement.pre_approval,
+        args.timeout,
+        Some(chain),
+    )
+    .await
+}
+
+/// What a deposit waits for while its transaction is mined.
+fn mining_line(what: &str) -> String {
+    format!(
+        "  Waiting for the {what} transaction to be mined (usually under a minute, up to {}) …",
+        progress::duration_text(RECEIPT_TIMEOUT)
+    )
 }
 
 /// Marks a deposit that certainly sent nothing to xReserve as failed.
@@ -333,14 +356,22 @@ fn record_receipt(ctx: &Ctx, log: &mut DepositLog, id: &str, receipt: &ReceiptIn
                 });
             match checked {
                 Ok(()) => {
+                    let nonce = observed.intent.nonce.to_string();
+                    // Said once, and again only when a reorg moves it.
+                    let news = entry.status != DepositStatus::Confirmed
+                        || entry.deposit_nonce.as_deref() != Some(nonce.as_str());
                     entry.status = DepositStatus::Confirmed;
-                    entry.deposit_nonce = Some(observed.intent.nonce.to_string());
+                    entry.deposit_nonce = Some(nonce);
                     entry.message_hash = Some(observed.intent.message_hash().to_string());
-                    agent_logic::out!(
-                        "✓ Mined in block {} (deposit nonce {})",
-                        observed.block_number,
-                        observed.intent.nonce
-                    );
+                    entry.mined_block = Some(observed.block_number);
+                    entry.replaced_suspect_block = None;
+                    if news {
+                        agent_logic::out!(
+                            "✓ Mined in block {} (deposit nonce {})",
+                            observed.block_number,
+                            observed.intent.nonce
+                        );
+                    }
                 }
                 Err(e) => {
                     entry.status = DepositStatus::Failed;
@@ -396,27 +427,46 @@ async fn advance_ethereum(
                         );
                     }
                 }
-                None if entry.status == DepositStatus::Confirmed => {
-                    // A reorg dropped the receipt: it may be mined again.
-                    if let Some(e) = log.get_mut(id) {
-                        e.status = DepositStatus::Sent;
-                    }
-                    log.save(&ctx.dir)?;
-                }
+                // Seen mined: a node behind its block has not seen the receipt yet (a
+                // public endpoint spreads requests over several nodes), which never means
+                // the deposit was dropped or replaced. Canton's side settles it.
+                None if entry.status == DepositStatus::Confirmed => {}
                 None => {
                     if !chain.tx_known(hash).await? {
                         let owner = parse_eth_address(&entry.depositor)?;
                         let mined = chain.mined_nonce(owner).await?;
                         match entry.tx_nonce {
                             Some(n) if mined > n => {
-                                // Its nonce was used by another transaction.
-                                if let Some(e) = log.get_mut(id) {
-                                    e.status = DepositStatus::Failed;
-                                    e.error = Some(format!(
-                                        "nonce {n} was used by another transaction: this deposit was replaced and sent nothing"
-                                    ));
+                                // A used nonce means "replaced" only when xReserve did not
+                                // log the deposit and it still looks so some blocks later:
+                                // a node behind the others can show this for a moment.
+                                let head = chain.block_number().await?;
+                                let logged = tokio::time::timeout(
+                                    SCAN_TIMEOUT,
+                                    deposit_logged(ctx, chain, &entry, hash),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|found| found.ok());
+                                match unseen_verdict(logged, entry.replaced_suspect_block, head) {
+                                    Unseen::Logged | Unseen::Undecided => {}
+                                    Unseen::Suspect(at) => {
+                                        if let Some(e) = log.get_mut(id) {
+                                            e.replaced_suspect_block = Some(at);
+                                        }
+                                        log.save(&ctx.dir)?;
+                                    }
+                                    Unseen::Replaced => {
+                                        // Its nonce was used by another transaction.
+                                        if let Some(e) = log.get_mut(id) {
+                                            e.status = DepositStatus::Failed;
+                                            e.error = Some(format!(
+                                                "nonce {n} was used by another transaction: this deposit was replaced and sent nothing"
+                                            ));
+                                        }
+                                        log.save(&ctx.dir)?;
+                                    }
                                 }
-                                log.save(&ctx.dir)?;
                             }
                             _ => match entry.raw_tx.as_deref() {
                                 Some(raw) => {
@@ -435,6 +485,22 @@ async fn advance_ethereum(
         _ => {}
     }
     Ok(())
+}
+
+/// Whether xReserve logged the deposit `hash` (a `DepositedToRemote` from its
+/// depositor to the party since the deposit was recorded).
+async fn deposit_logged(
+    ctx: &Ctx,
+    chain: &AlloyChain,
+    entry: &DepositEntry,
+    hash: alloy_primitives::B256,
+) -> Result<bool> {
+    let depositor = parse_eth_address(&entry.depositor)?;
+    Ok(chain
+        .find_deposits(depositor, &ctx.party, entry.eth_block)
+        .await?
+        .iter()
+        .any(|d| d.tx_hash == hash))
 }
 
 /// The DepositAttestation of a deposit: exactly the one whose reference is
@@ -457,33 +523,309 @@ fn attestation_for<'a>(
             && a.depositor
                 .as_deref()
                 .is_some_and(|d| same_hex(d, &entry.depositor))
-            && !looks_like_nonce(&a.reference)
+            && !is_bytes32_hex(&a.reference)
     });
     let first = candidates.next()?;
     candidates.next().is_none().then_some(first)
 }
 
-fn looks_like_nonce(reference: &str) -> bool {
-    let hex = reference.strip_prefix("0x").unwrap_or(reference);
-    hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
-}
-
 /// Follows a confirmed deposit on Canton: DA's direct mint, or its
-/// DepositAttestation and (unless `mint` is false) the mint.
-async fn follow_to_canton(ctx: &mut Ctx, id: &str, mint: bool, timeout: Duration) -> Result<()> {
+/// DepositAttestation and (unless `mint` is false) the mint. It says what
+/// happens next and shows where the deposit stands while it waits; a ledger
+/// read that fails is shown and tried again.
+async fn follow_to_canton(
+    ctx: &mut Ctx,
+    id: &str,
+    mint: bool,
+    pre_approval: bool,
+    timeout: Duration,
+    chain: Option<AlloyChain>,
+) -> Result<()> {
     let deadline = clock::deadline_after(timeout);
+    let mut progress = Progress::new(timeout);
+    let mut link = EthLink {
+        chain,
+        ..Default::default()
+    };
+    let mut watch = DepositWatch::default();
+    let mut announced = false;
     loop {
-        let done = canton_pass(ctx, id, mint).await?;
-        if done {
-            return Ok(());
+        let read_error = match canton_pass(ctx, id, mint).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => None,
+            Err(e) if is_ledger_read(&e) => Some(e.to_string()),
+            Err(e) => return Err(e),
+        };
+        if !announced {
+            for line in deposit_next_lines(mint, pre_approval, timeout) {
+                agent_logic::out!("{line}");
+            }
+            announced = true;
+        }
+        if let Some(entry) = DepositLog::load(&ctx.dir)?
+            .deposits
+            .into_iter()
+            .find(|d| d.id == id)
+        {
+            link.connect(ctx).await;
+            watch.look(ctx, link.chain.as_ref(), &entry).await;
+            let mut text = deposit_state_text(&entry, &watch, Some(pre_approval), true);
+            if let Some(note) = link.note() {
+                text.push_str(" · ");
+                text.push_str(&note);
+                text.push_str("; retrying");
+            }
+            if let Some(error) = &read_error {
+                text.push_str(" · ");
+                text.push_str(error);
+                text.push_str("; retrying");
+            }
+            progress.update(&text);
         }
         if tokio::time::Instant::now() >= deadline {
+            let next = if mint {
+                "continue with `usdcx track --wait`"
+            } else {
+                "`usdcx mint --wait` mints it once it is mintable"
+            };
             return Err(pending(format!(
-                "deposit {id} is on Ethereum; it has not reached Canton yet — continue with \
-                 `usdcx track --wait`"
+                "deposit {id} is on Ethereum; it has not reached Canton within {} — {next}",
+                progress::duration_text(timeout)
             )));
         }
         tokio::time::sleep(CANTON_POLL).await;
+    }
+}
+
+/// Blocks until an Ethereum block is final: 64 to 95, by where it sits in
+/// its epoch; Circle confirms a deposit once it is.
+const FINAL_AFTER_BLOCKS: (u64, u64) = (64, 95);
+/// Longest wait for one look at Circle's confirmation of a deposit.
+const CIRCLE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longest log scan made while deciding whether a deposit was replaced.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+/// Blocks a deposit must keep looking replaced before it is called so.
+const REPLACED_AFTER_BLOCKS: u64 = 12;
+
+/// What a mined deposit waits for, printed once.
+fn deposit_next_lines(mint: bool, pre_approval: bool, timeout: Duration) -> Vec<String> {
+    let (canton, resume) = if pre_approval {
+        (
+            "Digital Asset then mints the USDCx to the party directly (pre-approval).",
+            "Ctrl-C is safe: `usdcx track --wait` picks it up again.",
+        )
+    } else if mint {
+        (
+            "Digital Asset then makes the deposit mintable on Canton, and this command mints it.",
+            "Ctrl-C is safe: `usdcx track --wait` picks it up again.",
+        )
+    } else {
+        (
+            "Digital Asset then makes the deposit mintable on Canton: mint it with `usdcx mint`.",
+            "Ctrl-C is safe: `usdcx status` shows it, and `usdcx mint --wait` mints it once it is \
+             mintable.",
+        )
+    };
+    let (first, last) = FINAL_AFTER_BLOCKS;
+    vec![
+        "What happens next:".to_string(),
+        format!(
+            "  1. Ethereum finality ({first}-{last} blocks, about 13-19 min); then Circle confirms the deposit."
+        ),
+        format!("  2. {canton}"),
+        format!(
+            "     (checking every {}, for up to {}; --timeout-mins). {resume}",
+            progress::duration_text(CANTON_POLL),
+            progress::duration_text(timeout)
+        ),
+    ]
+}
+
+/// The Ethereum connection of a deposit wait: made on first use, and tried
+/// again at most once a minute after a failure.
+#[derive(Default)]
+struct EthLink {
+    chain: Option<AlloyChain>,
+    next_try: Option<tokio::time::Instant>,
+    /// Why the last attempt failed.
+    error: Option<String>,
+}
+
+impl EthLink {
+    /// Connects when there is no connection and an attempt is due.
+    async fn connect(&mut self, ctx: &Ctx) {
+        if self.chain.is_some() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        if self.next_try.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next_try = now.checked_add(progress::HEARTBEAT);
+        match chain(ctx).await {
+            Ok(Some(connected)) => {
+                self.chain = Some(connected);
+                self.error = None;
+            }
+            Ok(None) => {
+                self.error = Some("no Ethereum RPC endpoint is set (ETHEREUM_RPC_URL)".to_string());
+            }
+            Err(e) => self.error = Some(progress::short_error(&e)),
+        }
+    }
+
+    /// Why Ethereum is not being read, while there is no connection.
+    fn note(&self) -> Option<String> {
+        self.chain.is_none().then(|| {
+            format!(
+                "Ethereum: not connected ({})",
+                self.error.as_deref().unwrap_or("not tried yet")
+            )
+        })
+    }
+}
+
+/// Ethereum and Circle as a deposit's wait sees them: read at most once a
+/// minute, for information only.
+#[derive(Default)]
+struct DepositWatch {
+    next_look: Option<tokio::time::Instant>,
+    /// Blocks on top of the deposit's block.
+    depth: Option<u64>,
+    circle_confirmed: bool,
+    /// What could not be read at the last look.
+    note: Option<String>,
+}
+
+impl DepositWatch {
+    async fn look(&mut self, ctx: &Ctx, chain: Option<&AlloyChain>, entry: &DepositEntry) {
+        let now = tokio::time::Instant::now();
+        if self.next_look.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next_look = now.checked_add(progress::HEARTBEAT);
+        let mut notes = Vec::new();
+        if let (Some(mined), Some(chain)) = (entry.mined_block, chain) {
+            match chain.block_number().await {
+                Ok(head) => self.depth = Some(head.saturating_sub(mined)),
+                Err(e) => notes.push(format!(
+                    "Ethereum: could not read ({})",
+                    progress::short_error(&e)
+                )),
+            }
+        }
+        if !self.circle_confirmed
+            && entry.mined_block.is_some()
+            && let Some(tx) = &entry.tx_hash
+        {
+            match circle_confirmed(ctx, tx).await {
+                Ok(yes) => self.circle_confirmed = yes,
+                Err(e) => notes.push(format!(
+                    "Circle: could not read ({})",
+                    progress::short_error(&e)
+                )),
+            }
+        }
+        self.note = (!notes.is_empty()).then(|| notes.join(" · "));
+    }
+}
+
+/// Whether Circle has confirmed (attested) the deposit `tx`.
+async fn circle_confirmed(ctx: &Ctx, tx: &str) -> Result<bool> {
+    let http = reqwest::Client::builder()
+        .timeout(CIRCLE_TIMEOUT)
+        .build()
+        .context("HTTP client")?;
+    Ok(!circle::attestations_by_tx(&http, ctx.eth, tx)
+        .await?
+        .is_empty())
+}
+
+/// Where an open deposit stands: Ethereum, Circle and Canton. `waiting` is
+/// false for a single look, which retries nothing.
+fn deposit_state_text(
+    entry: &DepositEntry,
+    watch: &DepositWatch,
+    pre_approval: Option<bool>,
+    waiting: bool,
+) -> String {
+    let (first, last) = FINAL_AFTER_BLOCKS;
+    let ethereum = match (entry.status, watch.depth, entry.mined_block) {
+        (DepositStatus::Started | DepositStatus::Sent, _, _) => {
+            "Ethereum: waiting for the deposit transaction to be mined".to_string()
+        }
+        (_, Some(n), _) if n >= last => "Ethereum: final".to_string(),
+        (_, Some(n), _) => format!("Ethereum: {n} blocks deep (final after {first}-{last})"),
+        (_, None, Some(block)) => format!("Ethereum: mined in block {block}"),
+        (_, None, None) => "Ethereum: mined".to_string(),
+    };
+    let circle = if watch.circle_confirmed {
+        "Circle: confirmed the deposit"
+    } else {
+        "Circle: not confirmed yet"
+    };
+    let canton = match (entry.status, pre_approval) {
+        (DepositStatus::Attested, _) => "Canton: ready to mint",
+        (_, Some(true)) => "Canton: waiting for Digital Asset to mint it",
+        (_, Some(false)) => "Canton: waiting for Digital Asset to make it mintable",
+        (_, None) => "Canton: waiting for Digital Asset",
+    };
+    let mut text = format!("{ethereum} · {circle} · {canton}");
+    if let Some(note) = &watch.note {
+        text.push_str(" · ");
+        text.push_str(note);
+        if waiting {
+            text.push_str("; retrying");
+        }
+    }
+    text
+}
+
+/// A ledger read of a deposit's Canton side that failed: its wait shows it
+/// and tries again instead of ending.
+#[derive(Debug)]
+struct LedgerRead(String);
+
+impl std::fmt::Display for LedgerRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "could not read the ledger ({})", self.0)
+    }
+}
+
+impl std::error::Error for LedgerRead {}
+
+fn ledger_read(e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(LedgerRead(progress::short_error(&e)))
+}
+
+fn is_ledger_read(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<LedgerRead>().is_some()
+}
+
+/// What a deposit the node does not know, while its nonce is used, is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unseen {
+    /// xReserve logged it: it was mined, and its receipt shows later.
+    Logged,
+    /// It looks replaced for the first time, at this block.
+    Suspect(u64),
+    /// It still looks replaced `REPLACED_AFTER_BLOCKS` blocks later.
+    Replaced,
+    /// It looks so again too soon to tell.
+    Undecided,
+}
+
+/// `logged`: whether xReserve's logs show the deposit (none when they could
+/// not be read). A node behind the others can show a used nonce and no
+/// transaction for a moment; a replaced deposit shows that for good.
+fn unseen_verdict(logged: Option<bool>, suspect_since: Option<u64>, head: u64) -> Unseen {
+    if logged == Some(true) {
+        return Unseen::Logged;
+    }
+    match suspect_since {
+        None => Unseen::Suspect(head),
+        Some(first) if head >= first.saturating_add(REPLACED_AFTER_BLOCKS) => Unseen::Replaced,
+        Some(_) => Unseen::Undecided,
     }
 }
 
@@ -514,7 +856,11 @@ async fn canton_pass(ctx: &mut Ctx, id: &str, mint: bool) -> Result<bool> {
         .filter(|d| d.id != id)
         .filter_map(|d| d.update_id.clone())
         .collect();
-    let attestations = ctx.reader().deposit_attestations().await?;
+    let attestations = ctx
+        .reader()
+        .deposit_attestations()
+        .await
+        .map_err(ledger_read)?;
     if let Some(att) = attestation_for(&entry, &attestations, &claimed).cloned() {
         update(ctx, id, |d| {
             d.status = DepositStatus::Attested;
@@ -542,7 +888,8 @@ async fn canton_pass(ctx: &mut Ctx, id: &str, mint: bool) -> Result<bool> {
         entry.ledger_offset,
         &acs::holding_filters(),
     )
-    .await?;
+    .await
+    .map_err(ledger_read)?;
     if let Some((update_id, holding)) = acs::find_direct_mint(
         &scan.transactions,
         ctx.net,
@@ -661,6 +1008,7 @@ pub(crate) async fn mint(
     let eth = ctx.eth;
     let agreement = ctx.reader().require_agreement(eth).await?;
     let deadline = clock::deadline_after(timeout);
+    let mut progress = Progress::new(timeout);
     loop {
         let attestations = ctx.reader().deposit_attestations().await?;
         let chosen = match attestation_cid.as_deref() {
@@ -697,53 +1045,119 @@ pub(crate) async fn mint(
                 }
             );
         }
+        progress.update(&mint_wait_text(agreement.pre_approval));
         if tokio::time::Instant::now() >= deadline {
-            bail!("no DepositAttestation appeared within the wait");
+            bail!(
+                "nothing became mintable within {} — `usdcx status` shows where deposits stand",
+                progress::duration_text(timeout)
+            );
         }
         tokio::time::sleep(CANTON_POLL).await;
     }
 }
 
-/// `usdcx track` for deposits.
+/// What `mint --wait` waits for.
+fn mint_wait_text(pre_approval: bool) -> String {
+    let text = "nothing to mint yet (Circle confirms a deposit ~15-20 min after it is sent; Digital \
+                Asset then makes it mintable)";
+    if pre_approval {
+        format!(
+            "{text} · pre-approval is on: Digital Asset mints deposits directly, so usually \
+             nothing appears here"
+        )
+    } else {
+        text.to_string()
+    }
+}
+
+/// `usdcx track` for deposits: moves each open deposit on from Ethereum and
+/// Canton and says where it stands. Ethereum or a ledger read failing is
+/// shown and tried again; it never ends the run.
 pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Result<()> {
     let open: Vec<DepositEntry> = DepositLog::load(&ctx.dir)?.open().cloned().collect();
     if open.is_empty() {
         agent_logic::out!("No open deposits");
         return Ok(());
     }
-    let chain = chain(ctx).await?;
+    let mut link = EthLink::default();
+    let pre_approval = match ctx.reader().agreement().await {
+        Ok(agreement) => agreement.map(|a| a.pre_approval),
+        Err(_) => None,
+    };
     let deadline = clock::deadline_after(if wait { timeout } else { Duration::ZERO });
+    // Each deposit's header once, and its own progress.
+    let mut followed: Vec<(String, Progress, DepositWatch)> = Vec::new();
     loop {
         let mut still_open = 0usize;
-        for entry in DepositLog::load(&ctx.dir)?
-            .open()
-            .cloned()
-            .collect::<Vec<_>>()
-        {
-            agent_logic::out!(
-                "--- deposit {} ({} USDC from {}, {:?})",
-                entry.id,
-                entry.amount,
-                entry.depositor,
-                entry.status
-            );
+        let entries: Vec<DepositEntry> = DepositLog::load(&ctx.dir)?.open().cloned().collect();
+        let several = entries.len() > 1;
+        for entry in entries {
+            if !followed.iter().any(|(id, _, _)| *id == entry.id) {
+                agent_logic::out!(
+                    "--- deposit {} ({} USDC from {}): {}",
+                    entry.id,
+                    entry.amount,
+                    entry.depositor,
+                    entry.status.describe()
+                );
+                followed.push((
+                    entry.id.clone(),
+                    Progress::new(timeout),
+                    DepositWatch::default(),
+                ));
+            }
+            let mut notes: Vec<String> = Vec::new();
             if matches!(
                 entry.status,
                 DepositStatus::Started | DepositStatus::Sent | DepositStatus::Confirmed
             ) {
-                match &chain {
+                link.connect(ctx).await;
+                match &link.chain {
                     Some(c) => {
                         let _lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
                         let mut log = DepositLog::load(&ctx.dir)?;
-                        advance_ethereum(ctx, c, &mut log, &entry.id).await?;
+                        if let Err(e) = advance_ethereum(ctx, c, &mut log, &entry.id).await {
+                            notes.push(format!(
+                                "Ethereum: could not read ({})",
+                                progress::short_error(&e)
+                            ));
+                        }
                     }
-                    None => agent_logic::out!(
-                        "  (ETHEREUM_RPC_URL is not set: the Ethereum side is not checked)"
-                    ),
+                    None => notes.extend(link.note()),
                 }
             }
-            if !canton_pass(ctx, &entry.id, true).await? {
-                still_open = still_open.saturating_add(1);
+            match canton_pass(ctx, &entry.id, true).await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) if is_ledger_read(&e) => notes.push(e.to_string()),
+                Err(e) => return Err(e),
+            }
+            still_open = still_open.saturating_add(1);
+            let current = DepositLog::load(&ctx.dir)?
+                .deposits
+                .into_iter()
+                .find(|d| d.id == entry.id);
+            if let Some(current) = current
+                && let Some((_, progress, watch)) =
+                    followed.iter_mut().find(|(id, _, _)| *id == entry.id)
+            {
+                watch.look(ctx, link.chain.as_ref(), &current).await;
+                let mut text = deposit_state_text(&current, watch, pre_approval, wait);
+                for note in &notes {
+                    text.push_str(" · ");
+                    text.push_str(note);
+                    if wait {
+                        text.push_str("; retrying");
+                    }
+                }
+                if several {
+                    text = format!("deposit {} ({} USDC): {text}", current.id, current.amount);
+                }
+                if wait {
+                    progress.update(&text);
+                } else {
+                    agent_logic::out!("  {text}");
+                }
             }
         }
         if still_open == 0 {
@@ -808,6 +1222,8 @@ pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Res
         status: DepositStatus::Confirmed,
         error: None,
         created_at: clock::now_utc(),
+        mined_block: Some(observed.block_number),
+        replaced_suspect_block: None,
     });
     log.save(&ctx.dir)?;
     agent_logic::out!("✓ Tracking deposit {id}: {amount} USDC ({hash})");
@@ -824,8 +1240,13 @@ async fn print_instructions(
     let party = ctx.party.as_str();
     let value = usdc_units(amount)?;
     let mut approve_needed = true;
-    match chain(ctx).await? {
-        Some(chain) => {
+    let skipped = if from.is_some() {
+        "the xReserve checks and --from's balance and allowance are skipped"
+    } else {
+        "the xReserve checks are skipped"
+    };
+    match chain(ctx).await {
+        Ok(Some(chain)) => {
             for warning in chain.preflight(party).await? {
                 agent_logic::out!("⚠ {warning}");
             }
@@ -840,10 +1261,13 @@ async fn print_instructions(
                 approve_needed = chain.usdc_allowance(owner).await? < value;
             }
         }
-        None if from.is_some() => agent_logic::out!(
-            "⚠ ETHEREUM_RPC_URL is not set: --from's balance and allowance are not checked"
+        Ok(None) => {
+            agent_logic::out!("⚠ No Ethereum RPC endpoint is set (ETHEREUM_RPC_URL): {skipped}")
+        }
+        Err(e) => agent_logic::out!(
+            "⚠ Ethereum could not be read ({}): {skipped}",
+            progress::short_error(&e)
         ),
-        None => {}
     }
     agent_logic::out!(
         "=== Deposit {amount} USDC from your own wallet to Canton ({}) ===",
@@ -933,6 +1357,8 @@ mod tests {
             status: DepositStatus::Confirmed,
             error: None,
             created_at: clock::now_utc(),
+            mined_block: None,
+            replaced_suspect_block: None,
         }
     }
 
@@ -988,5 +1414,115 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn a_mined_deposit_says_what_happens_next_in_each_mode() {
+        let limit = Duration::from_secs(45 * 60);
+        let mint = deposit_next_lines(true, false, limit);
+        assert_eq!(mint.first().unwrap(), "What happens next:");
+        assert!(
+            mint.iter()
+                .any(|l| l.contains("64-95 blocks, about 13-19 min"))
+        );
+        assert!(mint.iter().any(|l| l.contains("this command mints it")));
+        assert!(
+            mint.iter()
+                .any(|l| l.contains("checking every 30s, for up to 45m"))
+        );
+        assert!(
+            mint.iter()
+                .any(|l| l.contains("`usdcx track --wait` picks it up again"))
+        );
+        // --no-mint: resuming must not mint it.
+        let later = deposit_next_lines(false, false, limit);
+        assert!(
+            later
+                .iter()
+                .any(|l| l.contains("mint it with `usdcx mint`"))
+        );
+        assert!(later.iter().all(|l| !l.contains("track --wait")));
+        assert!(
+            later
+                .iter()
+                .any(|l| l.contains("`usdcx mint --wait` mints it once it is mintable"))
+        );
+        let direct = deposit_next_lines(true, true, limit);
+        assert!(
+            direct
+                .iter()
+                .any(|l| l.contains("mints the USDCx to the party directly"))
+        );
+        assert_eq!(
+            mining_line("approve"),
+            "  Waiting for the approve transaction to be mined (usually under a minute, up to 10m) …"
+        );
+    }
+
+    #[test]
+    fn a_deposits_state_reads_ethereum_circle_and_canton() {
+        let mut e = entry("10", ME, Some(NONCE));
+        e.mined_block = Some(1_000);
+        let mut w = DepositWatch::default();
+        assert_eq!(
+            deposit_state_text(&e, &w, Some(false), true),
+            "Ethereum: mined in block 1000 · Circle: not confirmed yet · Canton: waiting for Digital Asset to make it mintable"
+        );
+        w.depth = Some(31);
+        assert!(
+            deposit_state_text(&e, &w, Some(true), true)
+                .starts_with("Ethereum: 31 blocks deep (final after 64-95)")
+        );
+        assert!(
+            deposit_state_text(&e, &w, Some(true), true)
+                .ends_with("Canton: waiting for Digital Asset to mint it")
+        );
+        // Not "final" before 95 blocks: a block can need up to 95 to be final.
+        w.depth = Some(70);
+        assert!(deposit_state_text(&e, &w, None, true).starts_with("Ethereum: 70 blocks deep"));
+        w.depth = Some(95);
+        w.circle_confirmed = true;
+        w.note = Some("Circle: could not read (x)".into());
+        assert_eq!(
+            deposit_state_text(&e, &w, None, true),
+            "Ethereum: final · Circle: confirmed the deposit · Canton: waiting for Digital Asset · Circle: could not read (x); retrying"
+        );
+        // A single look promises no retry.
+        assert!(!deposit_state_text(&e, &w, None, false).contains("retrying"));
+        e.status = DepositStatus::Sent;
+        assert!(
+            deposit_state_text(&e, &DepositWatch::default(), None, true)
+                .starts_with("Ethereum: waiting for the deposit transaction to be mined")
+        );
+        assert!(mint_wait_text(true).contains("pre-approval is on"));
+        assert!(!mint_wait_text(false).contains("pre-approval"));
+    }
+
+    #[test]
+    fn a_deposit_is_called_replaced_only_when_it_stays_so() {
+        // xReserve logged it: mined, whatever the node says.
+        assert_eq!(unseen_verdict(Some(true), Some(100), 500), Unseen::Logged);
+        // First look: only suspected, at this block (also when the logs could not be read).
+        assert_eq!(unseen_verdict(Some(false), None, 100), Unseen::Suspect(100));
+        assert_eq!(unseen_verdict(None, None, 100), Unseen::Suspect(100));
+        // Too soon to tell, then replaced.
+        assert_eq!(
+            unseen_verdict(Some(false), Some(100), 111),
+            Unseen::Undecided
+        );
+        assert_eq!(
+            unseen_verdict(Some(false), Some(100), 112),
+            Unseen::Replaced
+        );
+        assert_eq!(unseen_verdict(None, Some(100), 112), Unseen::Replaced);
+    }
+
+    #[test]
+    fn a_failed_canton_read_is_told_apart_from_other_errors() {
+        let read = ledger_read(anyhow!("unavailable"));
+        assert!(is_ledger_read(&read));
+        assert_eq!(read.to_string(), "could not read the ledger (unavailable)");
+        assert!(!is_ledger_read(&anyhow!("mint refused")));
+        assert!(!is_ledger_read(&pending("x")));
     }
 }
