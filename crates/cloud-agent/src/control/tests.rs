@@ -379,6 +379,61 @@ fn read_env_value_matches_keys_as_upsert_env_value_does() {
 }
 
 #[test]
+fn add_env_default_appends_in_place_only_when_the_key_is_missing() {
+    use crate::EnvDefault;
+    let base = temp_base("env-default");
+    let env_file = base.join(".env");
+    let comment = ["first line", "second line"];
+    let add = |text: Option<&str>| {
+        match text {
+            Some(text) => std::fs::write(&env_file, text).unwrap(),
+            None => {
+                let _ = std::fs::remove_file(&env_file);
+            }
+        }
+        let result = crate::add_env_default(&env_file, "RPC", "https://x", &comment).unwrap();
+        (result, std::fs::read_to_string(&env_file).unwrap_or_default())
+    };
+    // Appended after the last line, with a newline added where the file lacks one.
+    assert_eq!(
+        add(Some("A=1\nB=2")),
+        (EnvDefault::Added, "A=1\nB=2\n# first line\n# second line\nRPC=https://x\n".to_string())
+    );
+    assert_eq!(add(None), (EnvDefault::Added, "# first line\n# second line\nRPC=https://x\n".to_string()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&env_file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    // A key already set, also exported or indented, is left alone; a blank one is reported.
+    for text in ["RPC=mine\n", "export RPC=mine\n", "  RPC = mine\n"] {
+        assert_eq!(add(Some(text)), (EnvDefault::Present, text.to_string()), "{text:?}");
+    }
+    assert_eq!(add(Some("RPC=\n")), (EnvDefault::Blank, "RPC=\n".to_string()));
+    assert_eq!(add(Some("RPC=\"\"\n")), (EnvDefault::Blank, "RPC=\"\"\n".to_string()));
+    // A comment or a longer key sets nothing, as for read_env_value.
+    let (result, text) = add(Some("# RPC=old\nRPCX=1\n"));
+    assert_eq!(result, EnvDefault::Added);
+    assert_eq!(crate::read_env_value(&env_file, "RPC").as_deref(), Some("https://x"), "{text}");
+    // Appending never rewrites what another process changed meanwhile (a control marker).
+    std::fs::write(&env_file, "AGENT_CONTROL_HEAD=1\n").unwrap();
+    crate::upsert_env_value(&env_file, MARKER_ENV, "2").unwrap();
+    assert_eq!(crate::add_env_default(&env_file, "RPC", "https://x", &comment).unwrap(), EnvDefault::Added);
+    assert_eq!(crate::read_env_value(&env_file, MARKER_ENV).as_deref(), Some("2"));
+    // A read-only file is left alone; an unreadable path is an error.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro = base.join("ro.env");
+        std::fs::write(&ro, "A=1\n").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(crate::add_env_default(&ro, "RPC", "https://x", &comment).unwrap(), EnvDefault::ReadOnly);
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "A=1\n");
+    }
+    assert!(crate::add_env_default(&base, "RPC", "https://x", &comment).is_err(), "a directory is not an env file");
+}
+
+#[test]
 fn upsert_env_value_rewrites_atomically_and_matches_keys_as_dotenv_does() {
     let base = temp_base("upsert");
     let env_file = base.join(".env");

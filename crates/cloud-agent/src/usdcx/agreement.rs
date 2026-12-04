@@ -19,7 +19,7 @@ use tx_verifier::usdcx::onboard_command_id;
 
 use super::acs::Agreement;
 use super::state::{self, BurnLog, BurnStatus, DepositLog};
-use super::{Ctx, deposit, in_doubt, pending};
+use super::{Ctx, burn, deposit, in_doubt, pending, progress};
 use crate::ledger_client::SubmitOptions;
 
 const ONBOARD_POLL: Duration = Duration::from_secs(5);
@@ -376,57 +376,72 @@ pub(crate) async fn status(ctx: &mut Ctx) -> Result<()> {
             a.cid
         );
     }
+    let burns = BurnLog::load(&ctx.dir)?;
     for w in ctx.reader().withdraw_attestations().await? {
         agent_logic::out!(
-            "  Withdrawal:       {} USDCx to {} — waiting for DA (request {})",
+            "  Withdrawal:       {} USDCx to {} — waiting for Digital Asset's confirmation (request {})",
             w.amount,
             w.destination,
             w.request_id
         );
     }
     for w in ctx.reader().accepted_withdrawals().await? {
+        let paid = burns
+            .get(&w.request_id)
+            .and_then(|b| burn::payout_summary(ctx.eth, b))
+            .unwrap_or_else(|| burn::payout_reference(ctx.eth, w.detail.as_deref()));
         agent_logic::out!(
-            "  Released:         {} USDCx to {} (request {}, trace {})",
+            "  Withdrawal:       {} USDCx to {} — paid (request {}): {paid}",
             w.amount,
             w.destination,
-            w.request_id,
-            w.detail.as_deref().unwrap_or("-")
+            w.request_id
         );
     }
     for w in ctx.reader().revoked_withdrawals().await? {
         agent_logic::out!(
-            "  Revoked:          {} USDCx (request {}: {}) — `usdcx reclaim --revoked-cid {}`",
+            "  Cancelled:        {} USDCx by Digital Asset (request {}: {}) — get it back with `usdcx reclaim --revoked-cid {}`",
             w.amount,
             w.request_id,
-            w.detail.as_deref().unwrap_or("no reason"),
+            w.detail.as_deref().unwrap_or("no reason given"),
             w.cid
         );
     }
 
-    let burns = BurnLog::load(&ctx.dir)?;
     for b in burns.burns.iter().filter(|b| {
         matches!(
             b.status,
             BurnStatus::Signed | BurnStatus::Committed | BurnStatus::Revoked
         )
     }) {
+        let paid = burn::payout_summary(ctx.eth, b)
+            .map(|p| format!("; {p}"))
+            .unwrap_or_default();
         agent_logic::out!(
-            "  Local withdrawal: {} {} USDCx to {} ({:?})",
+            "  Local withdrawal: {} {} USDCx to {} — {}{paid}",
             b.request_id,
             b.amount,
             b.destination,
-            b.status
+            b.status.describe()
         );
     }
     let deposits = DepositLog::load(&ctx.dir)?;
     for d in deposits.open() {
+        let tx = d
+            .tx_hash
+            .as_deref()
+            .map(|h| {
+                format!(
+                    " (Ethereum deposit transaction: {})",
+                    progress::tx_link(ctx.eth, h)
+                )
+            })
+            .unwrap_or_default();
         agent_logic::out!(
-            "  Local deposit:    {} {} USDC from {} ({:?}, tx {})",
+            "  Local deposit:    {} {} USDC from {} — {}{tx}",
             d.id,
             d.amount,
             d.depositor,
-            d.status,
-            d.tx_hash.as_deref().unwrap_or("-")
+            d.status.describe()
         );
     }
     agent_logic::out!("  State directory:  {}", ctx.dir.display());

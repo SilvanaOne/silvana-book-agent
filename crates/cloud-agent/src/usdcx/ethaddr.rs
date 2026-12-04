@@ -55,6 +55,13 @@ pub fn same_hex(a: &str, b: &str) -> bool {
     strip(a) == strip(b)
 }
 
+/// Whether `s` is 32 bytes of hex, with or without `0x`: the form of a
+/// deposit nonce and of an Ethereum transaction hash.
+pub fn is_bytes32_hex(s: &str) -> bool {
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    hex.len() == 64 && hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// 20-byte address, EIP-55 checked when mixed-case, never the zero address.
 pub fn parse_eth_address(input: &str) -> Result<Address> {
     let s = input.trim();

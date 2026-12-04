@@ -23,6 +23,8 @@ pub mod circle;
 mod deposit;
 pub mod eth;
 pub mod ethaddr;
+mod progress;
+pub mod rpc;
 pub mod state;
 
 use std::fmt;
@@ -108,7 +110,7 @@ pub enum UsdcxCommands {
         /// Burn the amount plus Circle's fee, so that the amount arrives
         #[arg(long)]
         fee_on_top: bool,
-        /// How long to wait for DA's outcome
+        /// How long to wait for Digital Asset's confirmation of the payout
         #[arg(long, default_value_t = 60)]
         timeout_mins: u64,
     },
@@ -154,6 +156,29 @@ impl UsdcxCommands {
             }
         )
     }
+
+    /// Whether the command reads Ethereum (deposits, payouts), so it needs an
+    /// RPC endpoint: `ETHEREUM_RPC_URL`, else the network's public default.
+    pub fn needs_ethereum(&self) -> bool {
+        matches!(
+            self,
+            UsdcxCommands::Deposit { .. }
+                | UsdcxCommands::Burn { .. }
+                | UsdcxCommands::Track { .. }
+        )
+    }
+}
+
+/// The Ethereum network a `usdcx` command would use (`--network`, else the
+/// configured synchronizer's); none when that would fail, which the command
+/// itself then reports.
+pub fn eth_network(network_name: Option<&str>, config: &BaseConfig) -> Option<&'static EthNetwork> {
+    let options = UsdcxOptions {
+        network: network_name.map(str::to_string),
+        ..Default::default()
+    };
+    let net = network(&options, config).ok()?;
+    EthNetwork::by_name(net.name).ok()
 }
 
 /// Options shared by the `usdcx` commands.
@@ -452,6 +477,53 @@ fn minutes(m: u64) -> Result<Duration> {
 mod tests {
     use super::*;
     use tx_verifier::usdcx::{MAINNET, TESTNET};
+
+    #[test]
+    fn the_commands_that_read_ethereum_get_an_rpc_endpoint() {
+        let parse = |args: &[&str]| -> UsdcxCommands {
+            #[derive(clap::Parser)]
+            struct Cli {
+                #[command(subcommand)]
+                command: UsdcxCommands,
+            }
+            <Cli as clap::Parser>::try_parse_from(
+                std::iter::once("usdcx").chain(args.iter().copied()),
+            )
+            .unwrap()
+            .command
+        };
+        for args in [
+            &["deposit", "--amount", "10", "--print-only"][..],
+            &[
+                "burn",
+                "--amount",
+                "10",
+                "--to",
+                "0x1234567890abcdef1234567890abcdef12345678",
+            ],
+            &["track"],
+        ] {
+            assert!(parse(args).needs_ethereum(), "{args:?}");
+        }
+        for args in [
+            &["status"][..],
+            &["mint"],
+            &["onboard"],
+            &["pre-approval", "--enable"],
+        ] {
+            assert!(!parse(args).needs_ethereum(), "{args:?}");
+        }
+        // The default endpoint follows the configured network.
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.synchronizer_id = MAINNET.synchronizer_id.to_string();
+        assert_eq!(
+            eth_network(None, &config).map(|e| e.public_rpc),
+            Some(chain::MAINNET.public_rpc)
+        );
+        assert_eq!(eth_network(Some("devnet"), &config), None);
+        config.synchronizer_id = TESTNET.synchronizer_id.to_string();
+        assert_eq!(eth_network(None, &config).map(|e| e.name), Some("testnet"));
+    }
 
     /// The network chosen for the configured `synchronizer_id` and `--network` `name`.
     fn network_of(synchronizer_id: &str, name: Option<&str>) -> Result<&'static str> {
