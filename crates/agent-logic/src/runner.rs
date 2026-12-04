@@ -753,9 +753,7 @@ fn spendable_under_configured_registry(
             // opaque ids. Normalize here, at the ingest boundary. No-op for
             // legacy tokens whose two ids coincide — and it makes the registry
             // check below exact instead of lenient.
-            if let Some(internal) = config.internal_id_for_wire(&b.instrument_id) {
-                b.instrument_id = internal;
-            }
+            b.instrument_id = config.internal_key_for_wire(&b.instrument_id);
             b
         })
         .filter(|b| {
@@ -1603,10 +1601,15 @@ where
                                     None => ", never refreshed".to_string(),
                                 };
                                 info!(
-                                    "LIQUIDITY {}: {} bal / {} committed{} / {} avail ({} settlements), flow {:.1}/hr, depl={:.1} ({}){}{}",
+                                    "LIQUIDITY {}: {} bal / {} committed{}{} / {} avail ({} settlements), flow {:.1}/hr, depl={:.1} ({}){}{}",
                                     s.token,
                                     fmt_sig4(s.balance),
                                     fmt_sig4(s.committed),
+                                    if s.topup_held > rust_decimal::Decimal::ZERO {
+                                        format!(" ({} top-up)", fmt_sig4(s.topup_held))
+                                    } else {
+                                        String::new()
+                                    },
                                     if s.fee_reserve > rust_decimal::Decimal::ZERO {
                                         format!(" + {} reserve", fmt_sig4(s.fee_reserve))
                                     } else {

@@ -54,6 +54,10 @@ pub const CC_WAIT_MAX: Duration = Duration::from_secs(60);
 /// Key prefix of RFQ V2 confirm commitments.
 const RFQV2_KEY_PREFIX: &str = "rfqv2:";
 
+/// A top-up hold of unknown outcome stops counting this long after it was placed.
+const TOPUP_HOLD_MAX: Duration = Duration::from_secs(30 * 60);
+
+
 const BALANCES_NOT_LOADED: &str = "Balances not loaded yet";
 const PREPAID_NOT_LOADED: &str = "Prepaid balance not loaded yet";
 const PREPAID_STALE: &str = "Prepaid balance stale";
@@ -85,12 +89,73 @@ struct Commitment {
     allocated_at: Option<Instant>,
 }
 
+/// Funds a prepaid top-up is spending, counted until a read begun after its payment or its expiry.
+#[derive(Clone, Copy)]
+struct TopupHold {
+    amount: Decimal,
+    paid_at: Option<Instant>,
+    expires_at: Instant,
+}
+
+impl TopupHold {
+    /// Whether a figure read from `read` still shows these funds.
+    fn counts_for(&self, read: Option<Instant>) -> bool {
+        read.is_none_or(|read| self.paid_at.is_none_or(|paid| paid >= read) && self.expires_at >= read)
+    }
+}
+
+/// Funds an accepted settlement will reserve once its counterparty commits; only top-ups count them.
+#[derive(Clone)]
+struct Claim {
+    token: String,
+    amount: Decimal,
+    until: Instant,
+}
+
+/// A balance its caller read, and when that read began.
+#[derive(Clone, Copy, Debug)]
+pub struct ObservedBalance {
+    pub amount: Decimal,
+    pub read_at: Instant,
+}
+
+/// Why a top-up may not hold funds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HoldRefusal {
+    /// The manager has no figure for the token yet.
+    NotLoaded,
+    /// Settlements, quotes and other top-ups leave `free`.
+    Short { free: Decimal, needed: Decimal },
+    /// Only funds accepted settlements will reserve stand in the way.
+    Claimed { free: Decimal, claimed: Decimal, needed: Decimal },
+}
+
+impl std::fmt::Display for HoldRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HoldRefusal::NotLoaded => write!(f, "no balance figure in the liquidity manager yet"),
+            HoldRefusal::Short { free, needed } => {
+                write!(f, "{} free after reservations, {} needed", shown(*free), shown(*needed))
+            }
+            HoldRefusal::Claimed { free, claimed, needed } => write!(
+                f,
+                "{} free after reservations, {} of it claimed by accepted settlements, {} needed",
+                shown(*free),
+                shown(*claimed),
+                shown(*needed)
+            ),
+        }
+    }
+}
+
 /// Balance and commitment state for a single token.
 struct TokenState {
     /// Current selectable (CC) or unlocked (non-CC) balance.
     balance: Decimal,
     /// CC committed to this token's allocations, keyed by proposal_id.
     allocation_commitments: HashMap<String, Commitment>,
+    /// Funds prepaid top-ups are spending, keyed by hold id.
+    topup_holds: HashMap<String, TopupHold>,
     /// When `balance` was last set from a fresh read; `None` until the first.
     last_refreshed: Option<Instant>,
     /// When the read behind `balance` began; `None` until the first.
@@ -102,6 +167,7 @@ impl TokenState {
         Self {
             balance: Decimal::ZERO,
             allocation_commitments: HashMap::new(),
+            topup_holds: HashMap::new(),
             last_refreshed: None,
             read_at: None,
         }
@@ -118,17 +184,41 @@ impl TokenState {
         self.committed_before(self.read_at)
     }
 
+    /// Commitments and top-up holds a figure read from `read` still shows as free.
+    fn committed_before(&self, read: Option<Instant>) -> Decimal {
+        self.allocated_before(read).saturating_add(self.held_before(read))
+    }
+
     /// Commitments a figure read from `read` does not show yet; an allocation that
     /// finished before the read began is already out of that figure.
-    fn committed_before(&self, read: Option<Instant>) -> Decimal {
+    fn allocated_before(&self, read: Option<Instant>) -> Decimal {
         self.allocation_commitments
             .values()
             .filter(|c| !matches!((c.allocated_at, read), (Some(done), Some(read)) if done < read))
             .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.amount))
     }
 
+    /// Top-up holds a figure read from `read` still shows as free.
+    fn held_before(&self, read: Option<Instant>) -> Decimal {
+        self.topup_holds
+            .values()
+            .filter(|h| h.counts_for(read))
+            .fold(Decimal::ZERO, |acc, h| acc.saturating_add(h.amount))
+    }
+
     fn available(&self) -> Decimal {
         self.balance.saturating_sub(self.committed()).max(Decimal::ZERO)
+    }
+
+    /// Available before top-up holds: CC a top-up is moving still counts toward its fee capacity.
+    fn available_to_top_up(&self) -> Decimal {
+        self.balance.saturating_sub(self.allocated_before(self.read_at)).max(Decimal::ZERO)
+    }
+
+    /// Forget the holds the current figure already shows spent.
+    fn drop_spent_holds(&mut self) {
+        let read = self.read_at;
+        self.topup_holds.retain(|_, h| h.counts_for(read));
     }
 }
 
@@ -233,6 +323,8 @@ struct LiquidityState {
     fill_fees_usd: HashMap<String, Decimal>,
     /// Unlocked CC from the newest balance read and when that read began; never a balance.
     ledger_cc: Option<(Decimal, Instant)>,
+    /// Funds accepted settlements will reserve, keyed by proposal_id; only top-ups count them.
+    claims: HashMap<String, Claim>,
 }
 
 /// Prepaid credit as last polled, with the fees paid since.
@@ -339,6 +431,7 @@ impl LiquidityManager {
                 traffic_holds: HashMap::new(),
                 fill_fees_usd: HashMap::new(),
                 ledger_cc: None,
+                claims: HashMap::new(),
             }),
             fee_reserve_cc: Decimal::from_f64_retain(fee_reserve_cc).unwrap_or(Decimal::ZERO),
             margin,
@@ -721,7 +814,7 @@ impl LiquidityManager {
         let spare = s
             .tokens
             .get(CC_TOKEN)
-            .map_or(Decimal::ZERO, |t| t.available())
+            .map_or(Decimal::ZERO, |t| t.available_to_top_up())
             .saturating_sub(self.fee_reserve_cc)
             .saturating_sub(cc_allocation);
         if spare <= Decimal::ZERO {
@@ -1058,6 +1151,92 @@ impl LiquidityManager {
         }
     }
 
+    /// Hold `amount` of `token` for a prepaid top-up out of the caller's own `observed` read, after
+    /// what settlements, quotes and other top-ups take (and the fee reserve for CC).
+    pub async fn try_hold_topup(
+        &self,
+        key: &str,
+        token: &str,
+        amount: Decimal,
+        observed: ObservedBalance,
+        honor_claims: bool,
+        now: Instant,
+    ) -> Result<(), HoldRefusal> {
+        let mut s = self.state.write().await;
+        let token = Self::resolve_alias(&s.aliases, token).to_string();
+        let claimed = if honor_claims { Self::claimed(&s, &token, now) } else { Decimal::ZERO };
+        let reserve = if token == CC_TOKEN { self.fee_reserve_cc } else { Decimal::ZERO };
+        let Some(t) = s.tokens.get_mut(&token) else {
+            return Err(HoldRefusal::NotLoaded);
+        };
+        let free = observed
+            .amount
+            .saturating_sub(t.committed_before(Some(observed.read_at)))
+            .saturating_sub(reserve)
+            .max(Decimal::ZERO);
+        if amount <= Decimal::ZERO || free < amount {
+            return Err(HoldRefusal::Short { free, needed: amount });
+        }
+        if free.saturating_sub(claimed) < amount {
+            return Err(HoldRefusal::Claimed { free, claimed, needed: amount });
+        }
+        t.drop_spent_holds();
+        let expires_at = now.checked_add(TOPUP_HOLD_MAX).unwrap_or(now);
+        t.topup_holds.insert(key.to_string(), TopupHold { amount, paid_at: None, expires_at });
+        debug!("[{}] Top-up holds {} {} of {} free", key, amount, token, shown(free));
+        Ok(())
+    }
+
+    /// Record when a top-up's payment finished; a read begun later shows it. The first time is kept.
+    pub async fn topup_paid(&self, key: &str, at: Instant) {
+        let mut s = self.state.write().await;
+        for t in s.tokens.values_mut() {
+            if let Some(hold) = t.topup_holds.get_mut(key) {
+                hold.paid_at.get_or_insert(at);
+            }
+        }
+    }
+
+    /// Drop a top-up hold whose payment was not made.
+    pub async fn release_topup(&self, key: &str) {
+        let mut s = self.state.write().await;
+        for t in s.tokens.values_mut() {
+            t.topup_holds.remove(key);
+        }
+    }
+
+    /// Note what an accepted settlement will reserve once its counterparty commits, for `lifetime`;
+    /// a settlement holding a commitment already claims nothing.
+    pub async fn claim(&self, proposal_id: &str, token: &str, amount: Decimal, lifetime: Duration) {
+        let mut s = self.state.write().await;
+        if Self::committed_in(&s, proposal_id) {
+            return;
+        }
+        let token = Self::resolve_alias(&s.aliases, token).to_string();
+        let now = Instant::now();
+        let until = now.checked_add(lifetime).unwrap_or(now);
+        s.claims.entry(proposal_id.to_string()).or_insert(Claim { token, amount, until });
+    }
+
+    /// What accepted settlements claim of `token`; a claim past its lifetime no longer counts.
+    fn claimed(s: &LiquidityState, token: &str, now: Instant) -> Decimal {
+        s.claims
+            .values()
+            .filter(|c| c.token == token && now < c.until)
+            .fold(Decimal::ZERO, |acc, c| acc.saturating_add(c.amount.max(Decimal::ZERO)))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn claim_of(&self, proposal_id: &str) -> Option<(String, Decimal)> {
+        self.state.read().await.claims.get(proposal_id).map(|c| (c.token.clone(), c.amount))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn claim_lasts(&self, proposal_id: &str) -> Option<Duration> {
+        let until = self.state.read().await.claims.get(proposal_id).map(|c| c.until)?;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
     /// Prepaid that in-flight settlements still hold: unpaid fees and traffic; never below zero.
     pub async fn prepaid_demand(&self) -> Decimal {
         let s = self.state.read().await;
@@ -1146,6 +1325,7 @@ impl LiquidityManager {
         if traffic_cc > Decimal::ZERO {
             s.traffic_holds.insert(proposal_id.to_string(), traffic_cc);
         }
+        s.claims.remove(proposal_id);
 
         debug!(
             "[{}] Committed: {} {} + {:.4} CC fees + {:.4} CC traffic",
@@ -1166,6 +1346,7 @@ impl LiquidityManager {
         // Remove fee commitment and traffic hold
         s.fee_commitments.entries.remove(proposal_id);
         s.traffic_holds.remove(proposal_id);
+        s.claims.remove(proposal_id);
 
         debug!("[{}] Released liquidity commitments", proposal_id);
     }
@@ -1219,6 +1400,10 @@ impl LiquidityManager {
             .entries
             .retain(|pid, _| keep(pid));
         s.traffic_holds.retain(|pid, _| keep(pid));
+        // Claims of ended settlements go silently: they hold nothing
+        let now = Instant::now();
+        s.claims
+            .retain(|pid, c| live_ids.contains(pid) && now < c.until);
         if dropped > 0 {
             debug!("Reconciled liquidity commitments: dropped {} orphaned reservation(s)", dropped);
         }
@@ -1355,6 +1540,7 @@ impl LiquidityManager {
                 token: token.clone(),
                 balance: state.balance,
                 committed,
+                topup_held: state.held_before(state.read_at),
                 fee_reserve: if token == CC_TOKEN { self.fee_reserve_cc } else { Decimal::ZERO },
                 available,
                 num_commitments: state.allocation_commitments.len(),
@@ -1430,6 +1616,8 @@ pub struct TokenStats {
     pub token: String,
     pub balance: Decimal,
     pub committed: Decimal,
+    /// The part of `committed` prepaid top-ups are spending.
+    pub topup_held: Decimal,
     pub fee_reserve: Decimal,
     pub available: Decimal,
     pub num_commitments: usize,
@@ -1513,6 +1701,7 @@ mod tests {
             token: CC_TOKEN.to_string(),
             balance: Decimal::MAX,
             committed: Decimal::MAX,
+            topup_held: Decimal::ZERO,
             fee_reserve: Decimal::ZERO,
             available: Decimal::MIN,
             num_commitments: 1,
@@ -2587,5 +2776,182 @@ mod tests {
         lm.update_token_balances_as_of(&[("cETH".to_string(), dec("0.008"))], ago(30)).await;
         assert_eq!(lm.available("cETH").await, dec("0.008"), "the first allocation time is kept");
         lm.mark_allocated("unknown", ago(1)).await;
+    }
+
+    // ---- top-up holds and claims -------------------------------------------
+
+    fn later(secs: u64) -> Instant {
+        Instant::now().checked_add(Duration::from_secs(secs)).unwrap()
+    }
+
+    fn seen(amount: &str, read_at: Instant) -> ObservedBalance {
+        ObservedBalance { amount: dec(amount), read_at }
+    }
+
+    /// 12 of 14.776 TUSDT reserved for a settlement, 149.4 USDCx free.
+    async fn reserved_tusdt() -> Arc<LiquidityManager> {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance(Decimal::from(100)).await;
+        lm.update_token_balance("TUSDT", dec("14.776")).await;
+        lm.update_token_balance("USDCx", dec("149.4")).await;
+        lm.try_commit("s1", "TUSDT", Decimal::from(12), Decimal::ZERO).await.unwrap();
+        lm
+    }
+
+    /// A hold out of `observed`, read just now, honouring claims.
+    async fn hold(lm: &LiquidityManager, key: &str, token: &str, amount: &str, observed: &str) -> Result<(), HoldRefusal> {
+        lm.try_hold_topup(key, token, dec(amount), seen(observed, Instant::now()), true, Instant::now()).await
+    }
+
+    #[tokio::test]
+    async fn a_top_up_holds_only_what_settlements_and_quotes_leave() {
+        let lm = reserved_tusdt().await;
+        assert_eq!(
+            hold(&lm, "topup:TUSDT:1", "TUSDT", "12.30075", "14.776").await,
+            Err(HoldRefusal::Short { free: dec("2.776"), needed: dec("12.30075") })
+        );
+        assert_eq!(lm.available("TUSDT").await, dec("2.776"), "the settlement keeps its TUSDT");
+        hold(&lm, "topup:USDCx:2", "USDCx", "12.30075", "149.4").await.unwrap();
+        assert_eq!(lm.available("USDCx").await, dec("137.09925"));
+        assert!(lm.can_commit("USDCx", dec("137.1"), Decimal::ZERO).await.is_err());
+        lm.try_commit("rfqv2:q1", "USDCx", dec("137.09925"), Decimal::ZERO).await.unwrap();
+        lm.release("rfqv2:q1").await;
+        lm.release_topup("topup:USDCx:2").await;
+        assert_eq!(lm.available("USDCx").await, dec("149.4"));
+        assert_eq!(
+            hold(&lm, "topup:USDCx:3", "USDCx", "0", "149.4").await,
+            Err(HoldRefusal::Short { free: dec("149.4"), needed: Decimal::ZERO })
+        );
+        // A token never read is refused, and no figure is made up for it
+        let fresh = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        fresh.update_token_balance("USDCx", dec("149.4")).await;
+        assert_eq!(hold(&fresh, "topup:CC:4", CC_TOKEN, "175", "300").await, Err(HoldRefusal::NotLoaded));
+        assert_eq!(
+            fresh.adoption_check(CC_TOKEN, Decimal::ONE, Decimal::ZERO).await,
+            Adoption::Defer(BALANCES_NOT_LOADED.to_string())
+        );
+    }
+
+    // The CC kept back for top-ups is the top-up's own; CC on its way to prepaid keeps counting as fee capacity
+    #[tokio::test]
+    async fn a_cc_top_up_keeps_the_reserve_and_leaves_fee_capacity_alone() {
+        let lm = fee_on_wallet_term().await;
+        let capacity = lm.fee_capacity().await;
+        assert!(capacity.is_some());
+        assert_eq!(lm.available_cc().await, Decimal::from(170), "one top-up kept back for held fees");
+        hold(&lm, "topup:CC:1", CC_TOKEN, "175", "300").await.unwrap();
+        assert_eq!(lm.fee_capacity().await, capacity);
+        assert!(lm.can_commit(CC_TOKEN, Decimal::from(120), Decimal::ZERO).await.is_ok());
+        assert!(lm.can_commit(CC_TOKEN, dec("120.0001"), Decimal::ZERO).await.is_err());
+        assert_eq!(
+            hold(&lm, "topup:CC:2", CC_TOKEN, "121", "300").await,
+            Err(HoldRefusal::Short { free: Decimal::from(120), needed: Decimal::from(121) })
+        );
+    }
+
+    // A paid hold counts until a read begun after the payment, so it is never subtracted twice
+    #[tokio::test]
+    async fn a_paid_hold_counts_until_a_read_begun_after_the_payment() {
+        let lm = reserved_tusdt().await;
+        hold(&lm, "topup:USDCx:1", "USDCx", "12.30075", "149.4").await.unwrap();
+        lm.topup_paid("topup:USDCx:1", later(10)).await;
+        lm.topup_paid("topup:USDCx:1", later(30)).await;
+        lm.update_token_balances_as_of(&[("USDCx".to_string(), dec("149.4"))], later(5)).await;
+        assert_eq!(lm.available("USDCx").await, dec("137.09925"), "a read begun before the payment");
+        lm.update_token_balances_as_of(&[("USDCx".to_string(), dec("137.09925"))], later(20)).await;
+        assert_eq!(lm.available("USDCx").await, dec("137.09925"), "the first paid time is kept");
+        hold(&lm, "topup:USDCx:2", "USDCx", "1", "137.09925").await.unwrap();
+        let holds = lm.state.read().await.tokens.get("USDCx").map(|t| t.topup_holds.len());
+        assert_eq!(holds, Some(1), "the spent hold is forgotten");
+    }
+
+    #[tokio::test]
+    async fn a_hold_of_unknown_outcome_counts_until_it_expires() {
+        let lm = reserved_tusdt().await;
+        let now = Instant::now();
+        lm.try_hold_topup("topup:USDCx:1", "USDCx", dec("12.30075"), seen("149.4", now), true, now).await.unwrap();
+        let max = TOPUP_HOLD_MAX.as_secs();
+        lm.update_token_balances_as_of(&[("USDCx".to_string(), dec("149.4"))], later(max - 1)).await;
+        assert_eq!(lm.available("USDCx").await, dec("137.09925"));
+        lm.update_token_balances_as_of(&[("USDCx".to_string(), dec("149.4"))], later(max + 1)).await;
+        assert_eq!(lm.available("USDCx").await, dec("149.4"));
+    }
+
+    #[tokio::test]
+    async fn top_up_holds_are_neither_reaped_nor_counted_as_settlements() {
+        let lm = reserved_tusdt().await;
+        hold(&lm, "topup:USDCx:1", "USDCx", "12.30075", "149.4").await.unwrap();
+        assert_eq!(lm.retain_commitments(&HashSet::new()).await, 1, "only the settlement is orphaned");
+        assert_eq!(lm.available("USDCx").await, dec("137.09925"));
+        let stats = lm.stats().await;
+        let usdcx = stats.iter().find(|t| t.token == "USDCx").unwrap();
+        assert_eq!((usdcx.num_commitments, usdcx.committed, usdcx.topup_held), (0, dec("12.30075"), dec("12.30075")));
+    }
+
+    #[tokio::test]
+    async fn a_ledger_wait_counts_the_cc_a_top_up_is_spending() {
+        let lm = lagging_cc().await;
+        let observed = seen("310.3", ago(2));
+        lm.try_hold_topup("topup:CC:1", CC_TOKEN, Decimal::from(100), observed, true, Instant::now()).await.unwrap();
+        // 310.3 - 100 held - 5 reserve
+        assert!(matches!(check(&lm, "205.3", &first_wait()).await, Adoption::AwaitCc(_)));
+        assert!(matches!(check(&lm, "205.3001", &first_wait()).await, Adoption::Reject(_)));
+    }
+
+    // The caller's fresh read decides, not the manager's figure
+    #[tokio::test]
+    async fn the_fresh_read_decides_a_hold() {
+        // The ledger shows USDCx spent outside the manager
+        let lm = reserved_tusdt().await;
+        lm.try_commit("p2", "USDCx", Decimal::from(12), Decimal::ZERO).await.unwrap();
+        assert_eq!(
+            hold(&lm, "topup:USDCx:1", "USDCx", "12.30075", "20").await,
+            Err(HoldRefusal::Short { free: Decimal::from(8), needed: dec("12.30075") })
+        );
+        // An RFQ V2 CC reservation is out of the cached figure and held by its commitment too
+        let lp = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lp.update_cc_balance(Decimal::from(400)).await;
+        lp.try_commit("rfqv2:q1", CC_TOKEN, Decimal::from(200), Decimal::ZERO).await.unwrap();
+        lp.update_cc_balance(Decimal::from(200)).await;
+        hold(&lp, "topup:CC:1", CC_TOKEN, "175", "400").await.unwrap();
+    }
+
+    /// An RFQ settlement's allocate window.
+    const WINDOW: Duration = Duration::from_secs(900);
+
+    // Claims of accepted settlements bind top-ups only
+    #[tokio::test]
+    async fn claims_of_accepted_settlements_bind_only_top_ups() {
+        let lm = reserved_tusdt().await;
+        lm.claim("p2", "USDCx", Decimal::from(140), WINDOW).await;
+        assert!(lm.can_commit("USDCx", dec("149.4"), Decimal::ZERO).await.is_ok(), "the gates ignore claims");
+        assert_eq!(
+            hold(&lm, "topup:USDCx:1", "USDCx", "12.30075", "149.4").await,
+            Err(HoldRefusal::Claimed { free: dec("149.4"), claimed: Decimal::from(140), needed: dec("12.30075") })
+        );
+        let now = Instant::now();
+        lm.try_hold_topup("topup:USDCx:2", "USDCx", dec("12.30075"), seen("149.4", now), false, now).await.unwrap();
+        lm.release_topup("topup:USDCx:2").await;
+        // The reservation replaces the claim, so it is not counted twice
+        lm.try_commit("p2", "USDCx", Decimal::from(140), Decimal::ZERO).await.unwrap();
+        assert_eq!(
+            hold(&lm, "topup:USDCx:3", "USDCx", "12.30075", "149.4").await,
+            Err(HoldRefusal::Short { free: dec("9.4"), needed: dec("12.30075") })
+        );
+        lm.release("p2").await;
+        hold(&lm, "topup:USDCx:4", "USDCx", "12.30075", "149.4").await.unwrap();
+        lm.release_topup("topup:USDCx:4").await;
+        // A settlement no longer active drops its claim silently
+        lm.claim("p3", "USDCx", Decimal::from(140), WINDOW).await;
+        assert_eq!(lm.retain_commitments(&HashSet::from(["s1".to_string()])).await, 0);
+        assert_eq!(lm.claim_of("p3").await, None);
+        // A claim past its settlement's allocate window stops counting
+        lm.claim("p4", "USDCx", Decimal::from(140), WINDOW).await;
+        let late = later(WINDOW.as_secs() + 1);
+        lm.try_hold_topup("topup:USDCx:5", "USDCx", dec("12.30075"), seen("149.4", Instant::now()), true, late).await.unwrap();
+        // A settlement that already reserved makes no claim
+        lm.try_commit("p5", "TUSDT", Decimal::ONE, Decimal::ZERO).await.unwrap();
+        lm.claim("p5", "TUSDT", Decimal::ONE, WINDOW).await;
+        assert_eq!(lm.claim_of("p5").await, None);
     }
 }

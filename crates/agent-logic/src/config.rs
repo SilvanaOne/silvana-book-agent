@@ -1535,6 +1535,11 @@ impl BaseConfig {
             .map(|(internal, _)| internal.clone())
     }
 
+    /// The id the agent keeps a ledger balance of `wire_id` under: the internal id, else the wire id.
+    pub fn internal_key_for_wire(&self, wire_id: &str) -> String {
+        self.internal_id_for_wire(wire_id).unwrap_or_else(|| wire_id.to_string())
+    }
+
     /// Resolve an orderbook instrument ID to (on_chain_id, registry_party).
     ///
     /// CC maps to on-chain "Amulet"; other instruments map to their WIRE id

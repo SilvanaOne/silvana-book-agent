@@ -941,7 +941,7 @@ async fn confirmed_payout(
 /// Blocks of margin before the estimated block of a burn without a recorded one.
 const SEARCH_MARGIN_BLOCKS: u64 = 25;
 /// Seconds per Ethereum block (slots are 12 s; a missed slot only widens the search).
-const ETH_BLOCK_SECS: u64 = 12;
+pub(super) const ETH_BLOCK_SECS: u64 = 12;
 /// Longest wait for the Ethereum block read before a burn is signed.
 const ETH_BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// The fee assumed when Circle's quote is unknown (and the least one assumed).

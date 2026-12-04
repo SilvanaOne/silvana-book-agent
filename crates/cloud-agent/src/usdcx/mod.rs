@@ -132,9 +132,11 @@ pub enum UsdcxCommands {
         #[arg(long, default_value = "")]
         reason: String,
     },
-    /// Continue open withdrawals and deposits
+    /// Continue open withdrawals and deposits, and follow recent deposits to the party sent from
+    /// elsewhere (such as Digital Asset's deposit page)
     Track {
-        /// Register a deposit sent from a wallet
+        /// Register a deposit by its Ethereum deposit transaction hash (not the USDC approval sent
+        /// before it)
         #[arg(long)]
         eth_tx: Option<String>,
         /// Wait until they finish
@@ -405,23 +407,39 @@ pub async fn run_usdcx(
             timeout_mins,
         } => {
             let timeout = minutes(timeout_mins)?;
-            if let Some(hash) = eth_tx {
-                deposit::register_wallet_deposit(&mut ctx, &hash).await?;
-            }
+            // A refused --eth-tx, or a deposit log that cannot be read, does
+            // not keep open withdrawals from being continued.
+            let registered = match eth_tx.as_deref() {
+                Some(hash) => deposit::register_wallet_deposit(&mut ctx, hash).await,
+                None => Ok(()),
+            };
+            // Deposits sent from elsewhere are looked for first, so that a
+            // wait for a withdrawal does not delay them.
+            let looked = deposit::look_outside(&mut ctx, eth_tx.as_deref()).await;
             let burns = burn::track(&mut ctx, wait, timeout).await;
-            let deposits = deposit::track(&mut ctx, wait, timeout).await;
-            match (burns, deposits) {
-                (Ok(()), Ok(())) => Ok(()),
-                // A pending one wins: something is still open.
-                (Err(b), Err(d)) => Err(if is_pending(&d) && !is_pending(&b) {
-                    d
-                } else {
-                    b
-                }),
-                (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),
-            }
+            let deposits = match looked {
+                Ok(looked) => deposit::track(&mut ctx, wait, timeout, looked).await,
+                Err(e) => Err(e),
+            };
+            one_outcome(vec![registered, burns, deposits])
         }
     }
+}
+
+/// One outcome for several: done when all are; else a pending one, since
+/// something is still open; else the first error. The errors not returned
+/// are printed, so that none goes unsaid.
+fn one_outcome(results: Vec<Result<()>>) -> Result<()> {
+    let mut errors: Vec<anyhow::Error> = results.into_iter().filter_map(Result::err).collect();
+    let chosen = errors.iter().position(is_pending).unwrap_or(0);
+    if chosen >= errors.len() {
+        return Ok(());
+    }
+    let chosen = errors.remove(chosen);
+    for other in &errors {
+        agent_logic::errln!("{other:#}");
+    }
+    Err(chosen)
 }
 
 /// The party's state directory in the agent folder `folder`, after the
