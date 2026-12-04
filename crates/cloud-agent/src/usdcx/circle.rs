@@ -58,6 +58,26 @@ pub async fn attestations_by_tx(
     Ok(parse_attestations(&body))
 }
 
+/// Whether Circle has confirmed (attested) anything in deposit tx `tx_hash`.
+/// Only an empty `attestations` list says no: any other answer is an
+/// error, so that it is never taken for "not confirmed".
+pub async fn tx_attested(
+    client: &reqwest::Client,
+    net: &EthNetwork,
+    tx_hash: &str,
+) -> Result<bool> {
+    let url = format!("{}/v1/attestations?txHash={tx_hash}", net.xreserve_api);
+    attested_in(&get_json(client, &url).await?)
+}
+
+/// [`tx_attested`] for an `/v1/attestations` response: any entry counts.
+fn attested_in(body: &Value) -> Result<bool> {
+    body.get("attestations")
+        .and_then(Value::as_array)
+        .map(|list| !list.is_empty())
+        .ok_or_else(|| anyhow!("the xReserve API answer has no attestations list"))
+}
+
 /// The Canton-bound attestations of an `/v1/attestations` response.
 fn parse_attestations(body: &Value) -> Vec<Attestation> {
     body.get("attestations")
@@ -231,6 +251,19 @@ fn parse_fee(body: &Value) -> Result<Decimal> {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    #[test]
+    fn only_an_empty_attestation_list_means_not_confirmed() {
+        assert!(!attested_in(&json!({"attestations": []})).unwrap());
+        // Any entry counts, whatever its fields.
+        assert!(attested_in(&json!({"attestations": [{}]})).unwrap());
+        assert!(attested_in(&json!({"attestations": [{"remoteDomain": "10001"}]})).unwrap());
+        // Any other answer is not a "no".
+        assert!(attested_in(&json!({})).is_err());
+        assert!(attested_in(&json!({"attestations": null})).is_err());
+        assert!(attested_in(&json!({"error": "rate limited"})).is_err());
+        assert!(attested_in(&json!([])).is_err());
+    }
 
     #[test]
     fn fee_is_summed_over_burn_intents() {

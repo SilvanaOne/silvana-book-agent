@@ -7,6 +7,11 @@
 //! then broadcast, so it is never lost and never sent twice. On Canton, DA
 //! either mints it directly (pre-approval) or creates a DepositAttestation
 //! that the party mints.
+//!
+//! `usdcx track` also finds deposits to the party sent from elsewhere
+//! (Digital Asset's deposit page or a wallet) on Ethereum, and follows each
+//! one while nothing of it can be on Canton yet, or while its mint waits
+//! there.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
@@ -24,10 +29,10 @@ use tx_verifier::OperationExpectation;
 use tx_verifier::usdcx::mint_command_id;
 
 use super::acs::{self, Agreement, DepositAttestation};
-use super::chain::{CANTON_DOMAIN, DEPOSIT_UI_URL};
+use super::chain::{CANTON_DOMAIN, DEPOSIT_UI_URL, EthNetwork};
 use super::eth::{
-    AlloyChain, EthChain, RECEIPT_TIMEOUT, ReceiptInfo, approve_calldata, deposit_calldata,
-    is_not_sent,
+    AlloyChain, EthChain, ObservedDeposit, RECEIPT_TIMEOUT, ReceiptInfo, approve_calldata,
+    deposit_calldata, is_not_sent,
 };
 use super::ethaddr::{
     addr, hex0x, is_bytes32_hex, lower, parse_eth_address, party_hash, same_hex, units_to_decimal,
@@ -333,21 +338,37 @@ fn fail_unsent(
 
 /// Records a mined deposit: its event must name the party and the amount.
 fn record_receipt(ctx: &Ctx, log: &mut DepositLog, id: &str, receipt: &ReceiptInfo) -> Result<()> {
+    // A transaction can make several deposits: this entry's is the one to
+    // the party with its nonce, else one with its amount whose nonce no
+    // other entry of the transaction holds. With none free, the entry is
+    // left as it is.
+    let tx = receipt.tx_hash.to_string();
+    let taken: Vec<String> = log
+        .deposits
+        .iter()
+        .filter(|d| d.id != id && d.tx_hash.as_deref().is_some_and(|t| same_hex(t, &tx)))
+        .filter_map(|d| d.deposit_nonce.clone())
+        .collect();
     let Some(entry) = log.get_mut(id) else {
         return Ok(());
     };
-    match receipt.deposit() {
-        Ok(observed) => {
+    let picked = entry
+        .amount
+        .parse::<Decimal>()
+        .map_err(|e| anyhow!("recorded amount: {e}"))
+        .and_then(usdc_units)
+        .and_then(|units| {
+            let observed =
+                receipt.deposit_for(&ctx.party, entry.deposit_nonce.as_deref(), units, &taken)?;
+            Ok(observed.map(|observed| (observed, units)))
+        });
+    match picked {
+        Ok(None) => return Ok(()),
+        Ok(Some((observed, units))) => {
             let checked = observed
                 .intent
                 .verify_for(ctx.eth, &ctx.party)
                 .and_then(|()| {
-                    let units = usdc_units(
-                        entry
-                            .amount
-                            .parse::<Decimal>()
-                            .map_err(|e| anyhow!("recorded amount: {e}"))?,
-                    )?;
                     ensure!(
                         observed.intent.amount == units,
                         "the deposited value differs from the deposit"
@@ -497,10 +518,35 @@ async fn deposit_logged(
 ) -> Result<bool> {
     let depositor = parse_eth_address(&entry.depositor)?;
     Ok(chain
-        .find_deposits(depositor, &ctx.party, entry.eth_block)
+        .find_deposits(Some(depositor), &ctx.party, entry.eth_block)
         .await?
+        .1
         .iter()
         .any(|d| d.tx_hash == hash))
+}
+
+/// The log entry a DepositAttestation belongs to: the one that claimed it,
+/// else an open one, not holding another attestation, whose deposit nonce is
+/// its reference. Minting through `usdcx mint` finds it this way before any
+/// pass of `usdcx track` has claimed the attestation.
+fn entry_of_attestation<'a>(
+    log: &'a mut DepositLog,
+    att: &DepositAttestation,
+) -> Option<&'a mut DepositEntry> {
+    let claimed = log
+        .deposits
+        .iter()
+        .position(|d| d.attestation_cid.as_deref() == Some(att.cid.as_str()));
+    let index = claimed.or_else(|| {
+        log.deposits.iter().position(|d| {
+            !d.status.is_terminal()
+                && d.attestation_cid.is_none()
+                && d.deposit_nonce
+                    .as_deref()
+                    .is_some_and(|n| same_hex(n, &att.reference))
+        })
+    })?;
+    log.deposits.get_mut(index)
 }
 
 /// The DepositAttestation of a deposit: exactly the one whose reference is
@@ -550,7 +596,7 @@ async fn follow_to_canton(
     let mut watch = DepositWatch::default();
     let mut announced = false;
     loop {
-        let read_error = match canton_pass(ctx, id, mint).await {
+        let read_error = match canton_pass(ctx, id, mint, Some(pre_approval)).await {
             Ok(true) => return Ok(()),
             Ok(false) => None,
             Err(e) if is_ledger_read(&e) => Some(e.to_string()),
@@ -606,6 +652,16 @@ const CIRCLE_TIMEOUT: Duration = Duration::from_secs(20);
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 /// Blocks a deposit must keep looking replaced before it is called so.
 const REPLACED_AFTER_BLOCKS: u64 = 12;
+/// How far back `usdcx track` looks on Ethereum for deposits to the party
+/// that this agent did not send: 7,200 blocks, about a day.
+const OUTSIDE_LOOKBACK_BLOCKS: u64 = 7_200;
+/// Up to this depth (about an hour) a deposit that is not followed is
+/// still mentioned.
+const OUTSIDE_MENTION_BLOCKS: u64 = 300;
+/// Longest Ethereum read made while looking for those deposits.
+const OUTSIDE_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest time one run spends asking Circle about those deposits.
+const CIRCLE_BUDGET: Duration = Duration::from_secs(30);
 
 /// What a mined deposit waits for, printed once.
 fn deposit_next_lines(mint: bool, pre_approval: bool, timeout: Duration) -> Vec<String> {
@@ -830,7 +886,14 @@ fn unseen_verdict(logged: Option<bool>, suspect_since: Option<u64>, head: u64) -
 }
 
 /// One look at Canton for a deposit; true when it needs nothing more.
-async fn canton_pass(ctx: &mut Ctx, id: &str, mint: bool) -> Result<bool> {
+/// `pre_approval`, when known: with it off, Digital Asset cannot mint
+/// directly, so no holding from elsewhere is taken for the deposit's mint.
+async fn canton_pass(
+    ctx: &mut Ctx,
+    id: &str,
+    mint: bool,
+    pre_approval: Option<bool>,
+) -> Result<bool> {
     let log = DepositLog::load(&ctx.dir)?;
     let Some(entry) = log.deposits.iter().find(|d| d.id == id).cloned() else {
         return Ok(true);
@@ -875,10 +938,15 @@ async fn canton_pass(ctx: &mut Ctx, id: &str, mint: bool) -> Result<bool> {
             );
             return Ok(true);
         }
-        mint_one(ctx, &att).await?;
-        return Ok(true);
+        // Gone already: the next pass looks for its mint on the ledger, or
+        // for an attestation issued again for the deposit.
+        return Ok(mint_one(ctx, &att).await? == MintOutcome::Done);
     }
-    // Pre-approval: DA mints directly, without an attestation.
+    // Its mint since the entry was recorded: Digital Asset's direct one
+    // (pre-approval, no attestation), or this agent's own mint of its
+    // attestation that the log missed (made by another run, or with an
+    // unclear outcome): the attestation the entry holds, else the one
+    // created for its nonce.
     let amount = entry
         .amount
         .parse::<Decimal>()
@@ -886,26 +954,44 @@ async fn canton_pass(ctx: &mut Ctx, id: &str, mint: bool) -> Result<bool> {
     let scan = acs::scan(
         &mut ctx.client,
         entry.ledger_offset,
-        &acs::holding_filters(),
+        &acs::deposit_filters(),
     )
     .await
     .map_err(ledger_read)?;
-    if let Some((update_id, holding)) = acs::find_direct_mint(
+    let attestation = entry.attestation_cid.clone().or_else(|| {
+        entry.deposit_nonce.as_deref().and_then(|nonce| {
+            acs::find_attestation_created(&scan.transactions, ctx.net, &ctx.party, nonce)
+        })
+    });
+    let own_mint = attestation.as_deref().map(mint_command_id);
+    if let Some((update_id, holding, minter)) = acs::find_mint(
         &scan.transactions,
         ctx.net,
         &ctx.party,
         amount,
         &used_updates,
+        |command| {
+            (command.is_empty() && pre_approval != Some(false))
+                || own_mint.as_deref() == Some(command)
+        },
     ) {
         update(ctx, id, |d| {
             d.status = DepositStatus::Minted;
             d.update_id = Some(update_id.clone());
             d.holding_cid = Some(holding.clone());
+            if d.attestation_cid.is_none() && minter == acs::Minter::ThisAgent {
+                d.attestation_cid = attestation.clone();
+            }
         })
         .await?;
-        agent_logic::out!(
-            "✓ DA minted {amount} USDCx directly (update {update_id}, holding {holding})"
-        );
+        match minter {
+            acs::Minter::DigitalAsset => agent_logic::out!(
+                "✓ DA minted {amount} USDCx directly (update {update_id}, holding {holding})"
+            ),
+            acs::Minter::ThisAgent => agent_logic::out!(
+                "✓ Minted {amount} USDCx earlier (update {update_id}, holding {holding})"
+            ),
+        }
         return Ok(true);
     }
     Ok(false)
@@ -922,9 +1008,20 @@ async fn update(ctx: &Ctx, id: &str, change: impl FnOnce(&mut DepositEntry)) -> 
     Ok(())
 }
 
+/// What became of a mint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MintOutcome {
+    /// Minted (in a dry run: shown, nothing signed).
+    Done,
+    /// The attestation was gone already: minted by another run or an earlier
+    /// attempt whose outcome was unclear, or withdrawn by Digital Asset. The
+    /// deposit's next pass looks for its mint on the ledger.
+    Gone,
+}
+
 /// Mints one attestation (the command id is keyed on it, so retries cannot
 /// mint twice) and records it on the deposit that claimed it.
-async fn mint_one(ctx: &mut Ctx, att: &DepositAttestation) -> Result<()> {
+async fn mint_one(ctx: &mut Ctx, att: &DepositAttestation) -> Result<MintOutcome> {
     let expectation = OperationExpectation::UsdcxMint {
         party: ctx.party.clone(),
         network: ctx.net.name.to_string(),
@@ -948,7 +1045,10 @@ async fn mint_one(ctx: &mut Ctx, att: &DepositAttestation) -> Result<()> {
         .submit_transaction_guarded(request, &expectation, ctx.verbose, ctx.dry_run, false, opts)
         .await;
     if ctx.dry_run {
-        return result.map(|_| agent_logic::out!("(dry run — nothing was signed or submitted)"));
+        return result.map(|_| {
+            agent_logic::out!("(dry run — nothing was signed or submitted)");
+            MintOutcome::Done
+        });
     }
     match result {
         Ok(r) => {
@@ -959,20 +1059,16 @@ async fn mint_one(ctx: &mut Ctx, att: &DepositAttestation) -> Result<()> {
                 r.update_id,
                 if holding.is_empty() { "-" } else { &holding }
             );
-            let cid = att.cid.clone();
             let _lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
             let mut log = DepositLog::load(&ctx.dir)?;
-            if let Some(d) = log
-                .deposits
-                .iter_mut()
-                .find(|d| d.attestation_cid.as_deref() == Some(cid.as_str()))
-            {
+            if let Some(d) = entry_of_attestation(&mut log, att) {
                 d.status = DepositStatus::Minted;
+                d.attestation_cid = Some(att.cid.clone());
                 d.update_id = Some(r.update_id.clone());
                 d.holding_cid = Some(holding).filter(|h| !h.is_empty());
                 log.save(&ctx.dir)?;
             }
-            Ok(())
+            Ok(MintOutcome::Done)
         }
         Err(e) if in_doubt(&e) => Err(pending(format!(
             "the mint of {} may have committed ({e:#}); run `usdcx mint --attestation-cid {}` \
@@ -989,8 +1085,12 @@ async fn mint_one(ctx: &mut Ctx, att: &DepositAttestation) -> Result<()> {
                     .iter()
                     .any(|a| a.cid == att.cid);
                 if !still_there {
-                    agent_logic::out!("  {} is no longer active: it was minted already", att.cid);
-                    return Ok(());
+                    agent_logic::out!(
+                        "  {} is no longer active: it was minted already, or Digital Asset \
+                         withdrew it",
+                        att.cid
+                    );
+                    return Ok(MintOutcome::Gone);
                 }
             }
             Err(e)
@@ -1031,7 +1131,7 @@ pub(crate) async fn mint(
                 att.cid
             );
             ctx.confirm(false, "Mint USDCx", &att.cid).await?;
-            return mint_one(ctx, &att).await;
+            return mint_one(ctx, &att).await.map(|_| ());
         }
         if !wait {
             if agreement.pre_approval {
@@ -1040,7 +1140,11 @@ pub(crate) async fn mint(
             bail!(
                 "no DepositAttestation to mint{}",
                 match attestation_cid {
-                    Some(cid) => format!(" ({cid} is not pending for {})", ctx.party),
+                    Some(cid) => format!(
+                        " ({cid} is not pending for {}: it was minted already, or Digital Asset \
+                         withdrew it; `usdcx status` shows the USDCx balance)",
+                        ctx.party
+                    ),
                     None => String::new(),
                 }
             );
@@ -1070,20 +1174,31 @@ fn mint_wait_text(pre_approval: bool) -> String {
     }
 }
 
-/// `usdcx track` for deposits: moves each open deposit on from Ethereum and
-/// Canton and says where it stands. Ethereum or a ledger read failing is
-/// shown and tried again; it never ends the run.
-pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Result<()> {
+/// `usdcx track` for deposits, after [`look_outside`] (whose findings come
+/// in `looked`): moves each open deposit on from Ethereum and Canton and
+/// says where it stands. Ethereum or a ledger read failing is shown and
+/// tried again; it never ends the run.
+pub(crate) async fn track(
+    ctx: &mut Ctx,
+    wait: bool,
+    timeout: Duration,
+    looked: Looked,
+) -> Result<()> {
+    let Looked {
+        agreement,
+        listed,
+        mut link,
+    } = looked;
     let open: Vec<DepositEntry> = DepositLog::load(&ctx.dir)?.open().cloned().collect();
     if open.is_empty() {
-        agent_logic::out!("No open deposits");
+        if listed {
+            agent_logic::out!("No deposits to follow: this run does not follow those listed above");
+        } else {
+            agent_logic::out!("No open deposits");
+        }
         return Ok(());
     }
-    let mut link = EthLink::default();
-    let pre_approval = match ctx.reader().agreement().await {
-        Ok(agreement) => agreement.map(|a| a.pre_approval),
-        Err(_) => None,
-    };
+    let pre_approval = agreement.pre_approval();
     let deadline = clock::deadline_after(if wait { timeout } else { Duration::ZERO });
     // Each deposit's header once, and its own progress.
     let mut followed: Vec<(String, Progress, DepositWatch)> = Vec::new();
@@ -1126,7 +1241,7 @@ pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Resul
                     None => notes.extend(link.note()),
                 }
             }
-            match canton_pass(ctx, &entry.id, true).await {
+            match canton_pass(ctx, &entry.id, true, pre_approval).await {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(e) if is_ledger_read(&e) => notes.push(e.to_string()),
@@ -1170,7 +1285,12 @@ pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Resul
     }
 }
 
-/// `usdcx track --eth-tx`: records a deposit sent from a wallet.
+/// `usdcx track --eth-tx`: records a deposit sent from a wallet or from
+/// Digital Asset's deposit page, by its Ethereum deposit transaction. Like a
+/// deposit `usdcx track` finds by itself, it is recorded only while that is
+/// safe (see [`outside_verdict`]). Otherwise this says why and records
+/// nothing, also when the transaction makes several deposits to the party
+/// and one of them cannot be recorded. A dry run records nothing either.
 pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Result<()> {
     let chain = chain(ctx)
         .await?
@@ -1179,39 +1299,100 @@ pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Res
         .trim()
         .parse()
         .context("--eth-tx is not a transaction hash")?;
+    let agreement = AgreementView::read(ctx).await;
+    // The ledger end before Ethereum and Circle: see `outside_verdict`.
+    let ledger_offset = ctx.client.get_ledger_end().await?;
     let receipt = chain
         .receipt(hash)
         .await?
-        .ok_or_else(|| anyhow!("{hash} is not mined yet; register it once it is"))?;
-    let observed = receipt.deposit()?.clone();
-    observed.intent.verify_for(ctx.eth, &ctx.party)?;
-    let amount = units_to_decimal(observed.intent.amount)?;
-    let depositor = observed
-        .intent
-        .local_depositor_address()
-        .map(lower)
-        .unwrap_or_default();
-    let _lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
-    let mut log = DepositLog::load(&ctx.dir)?;
-    let hash_text = hash.to_string();
-    if log
-        .deposits
-        .iter()
-        .any(|d| d.tx_hash.as_deref() == Some(hash_text.as_str()))
-    {
-        agent_logic::out!("Deposit {hash} is already tracked");
-        return Ok(());
+        .ok_or_else(|| anyhow!("Ethereum tx {hash} is not mined yet; run this again once it is"))?;
+    receipt.deposit()?;
+    let ours = receipt.deposits_to(&ctx.party);
+    ensure!(
+        !ours.is_empty(),
+        "Ethereum tx {hash} is a deposit to another Canton party, not to {}",
+        ctx.party
+    );
+    // A node behind the deposit's block cannot tell how old it is.
+    let head = chain.block_number().await?;
+    let block = receipt.block_number.unwrap_or_default();
+    ensure!(
+        block <= head.saturating_add(2),
+        "the Ethereum node's latest block ({head}) is behind this deposit's block ({block}); \
+         run this again in a minute"
+    );
+    let depth = head.saturating_sub(block);
+    let tx_nonces: Vec<String> = ours.iter().map(|d| d.intent.nonce.to_string()).collect();
+    let tx_link = progress::tx_link(ctx.eth, &hash.to_string());
+    let mut waiting = Waiting::default();
+    let mut circle = CircleReads::new();
+    // Every deposit of the transaction is decided before any is recorded.
+    let mut to_record = Vec::new();
+    for observed in ours {
+        observed.intent.verify_for(ctx.eth, &ctx.party)?;
+        let amount = units_to_decimal(observed.intent.amount)?;
+        if let Some(entry) = logged(&DepositLog::load(&ctx.dir)?, observed, &tx_nonces) {
+            agent_logic::out!(
+                "Ethereum deposit transaction {tx_link} is already in this agent's log \
+                 (deposit {}: {})",
+                entry.id,
+                entry.status.describe()
+            );
+            continue;
+        }
+        let (facts, attestation) = outside_facts(
+            ctx,
+            &agreement,
+            observed,
+            depth,
+            &mut waiting,
+            &mut circle,
+            true,
+        )
+        .await;
+        match outside_verdict(facts) {
+            Outside::Follow => to_record.push((observed, amount, attestation)),
+            Outside::NotFollowed { why, .. } => bail!(
+                "Ethereum deposit transaction {tx_link} ({amount} USDC, sent {}) is not \
+                 recorded: {}",
+                ago_text(depth),
+                not_followed_text(why, &agreement)
+            ),
+        }
     }
-    let id = clock::uuid_v7()?.to_string();
-    log.deposits.push(DepositEntry {
-        id: id.clone(),
-        amount: amount.to_string(),
-        depositor,
+    for (observed, amount, attestation) in to_record {
+        if ctx.dry_run {
+            agent_logic::out!(
+                "(dry run) would track {amount} USDC from Ethereum deposit transaction \
+                 {tx_link}; nothing is recorded"
+            );
+            continue;
+        }
+        let recorded =
+            record_outside(ctx, observed, &tx_nonces, ledger_offset, attestation).await?;
+        if let Some(id) = recorded {
+            agent_logic::out!(
+                "✓ Tracking deposit {id}: {amount} USDC from Ethereum address {}",
+                depositor_of(observed)
+            );
+            agent_logic::out!("  Ethereum deposit transaction: {tx_link}");
+        }
+    }
+    Ok(())
+}
+
+/// A mined deposit this agent did not send, as its log keeps it. Its
+/// Canton side is looked for from `ledger_offset` on.
+fn outside_entry(observed: &ObservedDeposit, ledger_offset: i64) -> Result<DepositEntry> {
+    Ok(DepositEntry {
+        id: clock::uuid_v7()?.to_string(),
+        amount: units_to_decimal(observed.intent.amount)?.to_string(),
+        depositor: depositor_of(observed),
         signed_here: false,
         eth_block: observed.block_number.saturating_sub(1),
-        ledger_offset: ctx.client.get_ledger_end().await?,
+        ledger_offset,
         approve_tx: None,
-        tx_hash: Some(hash_text),
+        tx_hash: Some(observed.tx_hash.to_string()),
         tx_nonce: None,
         raw_tx: None,
         deposit_nonce: Some(observed.intent.nonce.to_string()),
@@ -1224,10 +1405,529 @@ pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Res
         created_at: clock::now_utc(),
         mined_block: Some(observed.block_number),
         replaced_suspect_block: None,
-    });
+    })
+}
+
+/// The Ethereum address a deposit came from, in lowercase 0x form.
+fn depositor_of(observed: &ObservedDeposit) -> String {
+    observed
+        .intent
+        .local_depositor_address()
+        .map(lower)
+        .unwrap_or_default()
+}
+
+/// The log entry that is `observed`, if any. An entry of the same
+/// transaction is it unless the entry's nonce belongs to another deposit of
+/// that transaction (`tx_nonces`: the nonces of its deposits to the party);
+/// a nonce matching none of them is this deposit's from before a reorg.
+fn logged<'a>(
+    log: &'a DepositLog,
+    observed: &ObservedDeposit,
+    tx_nonces: &[String],
+) -> Option<&'a DepositEntry> {
+    let hash = observed.tx_hash.to_string();
+    let nonce = observed.intent.nonce.to_string();
+    log.deposits.iter().find(|d| {
+        d.tx_hash.as_deref().is_some_and(|t| same_hex(t, &hash))
+            && d.deposit_nonce.as_deref().is_none_or(|n| {
+                same_hex(n, &nonce) || !tx_nonces.iter().any(|other| same_hex(other, n))
+            })
+    })
+}
+
+/// Records `observed` as a deposit to follow, unless the log has it by now,
+/// and returns the new entry's id. Its mint is looked for from
+/// `ledger_offset` on. `attestation` is its DepositAttestation when one was
+/// waiting to be minted, so that a mint of it made elsewhere is found too.
+async fn record_outside(
+    ctx: &Ctx,
+    observed: &ObservedDeposit,
+    tx_nonces: &[String],
+    ledger_offset: i64,
+    attestation: Option<String>,
+) -> Result<Option<String>> {
+    let _lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
+    let mut log = DepositLog::load(&ctx.dir)?;
+    if logged(&log, observed, tx_nonces).is_some() {
+        return Ok(None);
+    }
+    let mut entry = outside_entry(observed, ledger_offset)?;
+    entry.attestation_cid = attestation;
+    let id = entry.id.clone();
+    log.deposits.push(entry);
     log.save(&ctx.dir)?;
-    agent_logic::out!("✓ Tracking deposit {id}: {amount} USDC ({hash})");
-    Ok(())
+    Ok(Some(id))
+}
+
+/// The party's bridge agreement, as `usdcx track` read it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgreementView {
+    /// There is one, with pre-approval on or off.
+    Present { pre_approval: bool },
+    /// There is none.
+    Absent,
+    /// It could not be read (why, in short).
+    Unread(String),
+}
+
+impl AgreementView {
+    async fn read(ctx: &mut Ctx) -> Self {
+        match ctx.reader().agreement().await {
+            Ok(Some(agreement)) => Self::Present {
+                pre_approval: agreement.pre_approval,
+            },
+            Ok(None) => Self::Absent,
+            Err(e) => Self::Unread(progress::short_error(&e)),
+        }
+    }
+
+    fn pre_approval(&self) -> Option<bool> {
+        match self {
+            Self::Present { pre_approval } => Some(*pre_approval),
+            Self::Absent | Self::Unread(_) => None,
+        }
+    }
+}
+
+/// The DepositAttestations waiting to be minted, read at most once per run.
+#[derive(Default)]
+enum Waiting {
+    #[default]
+    NotRead,
+    Unreadable,
+    Read(Vec<DepositAttestation>),
+}
+
+/// Circle's answers in one run: one client, one answer per transaction, and
+/// [`CIRCLE_BUDGET`] for all of them.
+struct CircleReads {
+    http: Option<reqwest::Client>,
+    deadline: tokio::time::Instant,
+    answers: Vec<(String, Option<bool>)>,
+}
+
+impl CircleReads {
+    fn new() -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(CIRCLE_TIMEOUT)
+                .build()
+                .ok(),
+            deadline: clock::deadline_after(CIRCLE_BUDGET),
+            answers: Vec::new(),
+        }
+    }
+
+    /// Whether Circle has confirmed deposit tx `tx`; none when it could not
+    /// be read, or this run's time for Circle is spent.
+    async fn confirmed(&mut self, net: &EthNetwork, tx: &str) -> Option<bool> {
+        if let Some((_, answer)) = self.answers.iter().find(|(seen, _)| same_hex(seen, tx)) {
+            return *answer;
+        }
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let answer = match &self.http {
+            Some(http) if !left.is_zero() => {
+                tokio::time::timeout(left, circle::tx_attested(http, net, tx))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+            }
+            _ => None,
+        };
+        self.answers.push((tx.to_string(), answer));
+        answer
+    }
+}
+
+/// Why a deposit this agent did not send is not followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotFollowed {
+    /// The party has no bridge agreement, or it could not be read.
+    Agreement,
+    /// Circle could not be read, so whether Canton has it is not known.
+    CircleUnread,
+    /// Circle has confirmed it, and whether its mint waits on Canton could
+    /// not be read.
+    PendingUnread,
+    /// Circle has confirmed it, so Canton may have it already, and no mint
+    /// waits for it there.
+    MaybeOnCanton,
+    /// Circle has not confirmed it although it was sent over an hour ago:
+    /// too unusual an answer to follow it on.
+    Overdue,
+}
+
+/// What `usdcx track` does with a deposit to the party that this agent did
+/// not send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outside {
+    /// Recorded and followed like the agent's own deposits.
+    Follow,
+    /// Not followed, for `why`; listed while it is under an hour old.
+    NotFollowed { why: NotFollowed, listed: bool },
+}
+
+/// What is known of one deposit this agent did not send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OutsideFacts {
+    /// Blocks on top of it, at the newest head seen after the ledger end
+    /// was read.
+    depth: u64,
+    /// Whether the party has a bridge agreement.
+    agreement: bool,
+    /// Whether a DepositAttestation with its nonce waits to be minted; none
+    /// when that could not be read.
+    pending: Option<bool>,
+    /// Whether Circle has confirmed it, read after the ledger end; none when
+    /// Circle could not be read or was not asked.
+    circle: Option<bool>,
+}
+
+/// Whether to follow a deposit this agent did not send. Following records
+/// it with the ledger end read before Circle, and looks for its mint only
+/// after that offset, so it is safe only while nothing of the deposit can
+/// be on Canton yet, or while its mint waits there. Digital Asset mints
+/// only after Circle confirms a deposit, so while Circle says it has not,
+/// Canton cannot have it. That answer is trusted for a deposit under an
+/// hour old (Circle confirms within about 20 minutes); without one, a
+/// deposit is not followed.
+fn outside_verdict(facts: OutsideFacts) -> Outside {
+    let recent = facts.depth < OUTSIDE_MENTION_BLOCKS;
+    let not_followed = |why| Outside::NotFollowed {
+        why,
+        listed: recent,
+    };
+    if !facts.agreement {
+        return not_followed(NotFollowed::Agreement);
+    }
+    if facts.pending == Some(true) {
+        return Outside::Follow;
+    }
+    match (facts.circle, facts.pending) {
+        (Some(false), _) if recent => Outside::Follow,
+        (Some(false), _) => not_followed(NotFollowed::Overdue),
+        (None, _) => not_followed(NotFollowed::CircleUnread),
+        (Some(true), None) => not_followed(NotFollowed::PendingUnread),
+        (Some(true), Some(_)) => not_followed(NotFollowed::MaybeOnCanton),
+    }
+}
+
+/// What [`outside_verdict`] decides on, for one deposit: whether its mint
+/// waits on Canton (with that DepositAttestation's id), and, unless that
+/// settles it or `ask_circle` is false, whether Circle has confirmed it.
+/// Both are read after the ledger end.
+async fn outside_facts(
+    ctx: &mut Ctx,
+    agreement: &AgreementView,
+    observed: &ObservedDeposit,
+    depth: u64,
+    waiting: &mut Waiting,
+    circle: &mut CircleReads,
+    ask_circle: bool,
+) -> (OutsideFacts, Option<String>) {
+    let mut facts = OutsideFacts {
+        depth,
+        agreement: matches!(agreement, AgreementView::Present { .. }),
+        pending: None,
+        circle: None,
+    };
+    if !facts.agreement {
+        return (facts, None);
+    }
+    if matches!(waiting, Waiting::NotRead) {
+        *waiting = match ctx.reader().deposit_attestations().await {
+            Ok(list) => Waiting::Read(list),
+            Err(e) => {
+                agent_logic::out!(
+                    "Could not read the deposits waiting to be minted on Canton ({})",
+                    progress::short_error(&e)
+                );
+                Waiting::Unreadable
+            }
+        };
+    }
+    let nonce = observed.intent.nonce.to_string();
+    let attestation = match waiting {
+        Waiting::Read(list) => {
+            let found = list
+                .iter()
+                .find(|a| same_hex(&a.reference, &nonce))
+                .map(|a| a.cid.clone());
+            facts.pending = Some(found.is_some());
+            found
+        }
+        Waiting::NotRead | Waiting::Unreadable => None,
+    };
+    if facts.pending != Some(true) && ask_circle {
+        facts.circle = circle
+            .confirmed(ctx.eth, &observed.tx_hash.to_string())
+            .await;
+    }
+    (facts, attestation)
+}
+
+/// Why a deposit this agent did not send is not followed, and what to do:
+/// a clause that reads after "not followed:".
+fn not_followed_text(why: NotFollowed, agreement: &AgreementView) -> String {
+    match why {
+        NotFollowed::Agreement => match agreement {
+            AgreementView::Unread(e) => format!(
+                "the party's bridge agreement could not be read ({e}), and following a deposit \
+                 needs it: run `usdcx track` again"
+            ),
+            AgreementView::Absent | AgreementView::Present { .. } => {
+                "this party has no bridge agreement with Digital Asset, which minting a deposit \
+                 needs: `usdcx status` shows it, and `usdcx onboard` requests one"
+                    .to_string()
+            }
+        },
+        NotFollowed::CircleUnread => "Circle could not be read, so whether Canton has it already \
+                                      is not known: run `usdcx track` again; the USDCx balance \
+                                      in `usdcx status` shows it once minted"
+            .to_string(),
+        NotFollowed::PendingUnread => "Circle has confirmed it, and whether its mint waits on \
+                                       Canton could not be read: `usdcx status` shows the USDCx \
+                                       balance and any deposit waiting to be minted"
+            .to_string(),
+        NotFollowed::MaybeOnCanton => {
+            let next = if agreement.pre_approval() == Some(true) {
+                "Digital Asset mints it directly (pre-approval is on), usually within minutes of \
+                 Circle; the USDCx balance in `usdcx status` shows it"
+            } else {
+                "once Digital Asset makes it mintable, usually within minutes of Circle, `usdcx \
+                 mint --wait` mints it; the USDCx balance in `usdcx status` shows it once minted"
+            };
+            format!("Circle has confirmed it, so Canton may have it already: {next}")
+        }
+        NotFollowed::Overdue => "Circle has not confirmed it, though it was sent over an hour \
+                                 ago: the USDCx balance in `usdcx status` shows it once Digital \
+                                 Asset mints it"
+            .to_string(),
+    }
+}
+
+/// `text` as a sentence: its first letter in capitals, a full stop at the end.
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}.", first.to_uppercase(), chars.as_str()),
+        None => String::new(),
+    }
+}
+
+/// What `usdcx track` prints about one deposit this agent did not send;
+/// `summary` gives its amount, sender and age.
+fn outside_lines(
+    verdict: Outside,
+    agreement: &AgreementView,
+    dry_run: bool,
+    summary: &str,
+    tx_link: &str,
+) -> Vec<String> {
+    let tx_line = format!("  Ethereum deposit transaction: {tx_link}");
+    match verdict {
+        Outside::Follow if dry_run => vec![
+            format!(
+                "(dry run) would follow a deposit to this party that this agent did not send \
+                 (from Digital Asset's deposit page or a wallet): {summary}; nothing is recorded"
+            ),
+            tx_line,
+        ],
+        Outside::Follow => vec![
+            format!(
+                "Found a deposit to this party that this agent did not send (from Digital \
+                 Asset's deposit page or a wallet): {summary}; following it"
+            ),
+            tx_line,
+        ],
+        Outside::NotFollowed { listed: false, .. } => Vec::new(),
+        Outside::NotFollowed { why, listed: true } => vec![
+            format!(
+                "Found a deposit to this party that this agent did not send: {summary}; not \
+                 followed"
+            ),
+            tx_line,
+            format!("  {}", sentence(&not_followed_text(why, agreement))),
+        ],
+    }
+}
+
+/// When a block `depth` blocks deep was made, roughly: `about 47 min ago`.
+fn ago_text(depth: u64) -> String {
+    let minutes = depth
+        .saturating_mul(burn::ETH_BLOCK_SECS)
+        .saturating_add(30)
+        .checked_div(60)
+        .unwrap_or(0);
+    match minutes {
+        0 => "less than a minute ago".to_string(),
+        m if m < 90 => format!("about {m} min ago"),
+        m => format!(
+            "about {} h ago",
+            m.saturating_add(30).checked_div(60).unwrap_or(0)
+        ),
+    }
+}
+
+/// What `usdcx track` learned while looking for deposits sent from
+/// elsewhere, for following the open ones afterwards.
+pub(crate) struct Looked {
+    agreement: AgreementView,
+    /// Deposits were listed that this run does not follow.
+    listed: bool,
+    link: EthLink,
+}
+
+/// `usdcx track`, first step: deposits to the party that this agent did not
+/// send (from Digital Asset's deposit page or a wallet), found on Ethereum
+/// over the last day; `skip_tx`, handled by `--eth-tx`, is left out. Each is
+/// recorded and followed like the agent's own when [`outside_verdict`]
+/// allows, and otherwise listed while under an hour old; lines are printed
+/// as they come. An Ethereum, Circle or ledger read that fails is said and
+/// ends nothing (this run does not try it again); a deposit-log error ends
+/// the run.
+pub(crate) async fn look_outside(ctx: &mut Ctx, skip_tx: Option<&str>) -> Result<Looked> {
+    const NOT_LOOKED: &str = "so this run did not look for deposits to this party sent from \
+                              elsewhere (such as Digital Asset's deposit page); run `usdcx \
+                              track` again to look for them";
+    let mut looked = Looked {
+        agreement: AgreementView::read(ctx).await,
+        listed: false,
+        link: EthLink::default(),
+    };
+    // The ledger end before Ethereum and Circle: see `outside_verdict`.
+    let ledger_offset = match ctx.client.get_ledger_end().await {
+        Ok(offset) => offset,
+        Err(e) => {
+            agent_logic::out!(
+                "Could not read the ledger ({}), {NOT_LOOKED}",
+                progress::short_error(&e)
+            );
+            return Ok(looked);
+        }
+    };
+    let party = ctx.party.clone();
+    let link = &mut looked.link;
+    let scan = tokio::time::timeout(OUTSIDE_SCAN_TIMEOUT, async {
+        link.connect(ctx).await;
+        let Some(chain) = link.chain.as_ref() else {
+            return anyhow::Ok(None);
+        };
+        let head = chain.block_number().await?;
+        let from = head.saturating_sub(OUTSIDE_LOOKBACK_BLOCKS);
+        let (latest, found) = chain.find_deposits(None, &party, from).await?;
+        Ok(Some((head.max(latest), found)))
+    })
+    .await;
+    let (head, found) = match scan {
+        Ok(Ok(Some(seen))) => seen,
+        Ok(Ok(None)) => {
+            let note = looked
+                .link
+                .note()
+                .unwrap_or_else(|| "Ethereum: not connected".to_string());
+            agent_logic::out!("{note}, {NOT_LOOKED}");
+            return Ok(looked);
+        }
+        Ok(Err(e)) => {
+            agent_logic::out!(
+                "Ethereum: could not read ({}), {NOT_LOOKED}",
+                progress::short_error(&e)
+            );
+            return Ok(looked);
+        }
+        Err(_) => {
+            let waited = progress::duration_text(OUTSIDE_SCAN_TIMEOUT);
+            if looked.link.chain.is_none() {
+                looked.link.error = Some(format!("no answer within {waited}"));
+            }
+            agent_logic::out!("Ethereum: no answer within {waited}, {NOT_LOOKED}");
+            return Ok(looked);
+        }
+    };
+    let known = DepositLog::load(&ctx.dir)?;
+    let nonces_of = |tx: alloy_primitives::B256| -> Vec<String> {
+        found
+            .iter()
+            .filter(|d| d.tx_hash == tx)
+            .map(|d| d.intent.nonce.to_string())
+            .collect()
+    };
+    let mut waiting = Waiting::default();
+    let mut circle = CircleReads::new();
+    for observed in &found {
+        let hash = observed.tx_hash.to_string();
+        if skip_tx.is_some_and(|skip| same_hex(skip, &hash)) {
+            continue;
+        }
+        let tx_nonces = nonces_of(observed.tx_hash);
+        if logged(&known, observed, &tx_nonces).is_some() {
+            continue;
+        }
+        let depth = head.saturating_sub(observed.block_number);
+        let recent = depth < OUTSIDE_MENTION_BLOCKS;
+        let tx_link = progress::tx_link(ctx.eth, &hash);
+        let amount = units_to_decimal(observed.intent.amount)
+            .map_or_else(|_| observed.intent.amount.to_string(), |a| a.to_string());
+        let summary = format!(
+            "{amount} USDC from Ethereum address {}, sent {}",
+            depositor_of(observed),
+            ago_text(depth)
+        );
+        if let Err(e) = observed.intent.verify_for(ctx.eth, &ctx.party) {
+            if recent {
+                agent_logic::out!(
+                    "⚠ Found a deposit to this party that this agent did not send, not in the \
+                     form this agent checks for ({}): {summary}; not followed. The USDCx balance \
+                     in `usdcx status` shows whether it arrives.",
+                    progress::short_error(&e)
+                );
+                agent_logic::out!("  Ethereum deposit transaction: {tx_link}");
+                looked.listed = true;
+            }
+            continue;
+        }
+        let (facts, attestation) = outside_facts(
+            ctx,
+            &looked.agreement,
+            observed,
+            depth,
+            &mut waiting,
+            &mut circle,
+            recent,
+        )
+        .await;
+        let verdict = outside_verdict(facts);
+        if verdict == Outside::Follow && !ctx.dry_run {
+            match record_outside(ctx, observed, &tx_nonces, ledger_offset, attestation).await {
+                Ok(Some(_)) => {}
+                // Another run recorded it meanwhile.
+                Ok(None) => continue,
+                Err(e) => {
+                    agent_logic::out!(
+                        "Found a deposit to this party that this agent did not send: {summary}; \
+                         it could not be recorded ({}), so run `usdcx track` again",
+                        progress::short_error(&e)
+                    );
+                    agent_logic::out!("  Ethereum deposit transaction: {tx_link}");
+                    looked.listed = true;
+                    continue;
+                }
+            }
+        }
+        for line in outside_lines(verdict, &looked.agreement, ctx.dry_run, &summary, &tx_link) {
+            agent_logic::out!("{line}");
+        }
+        if matches!(verdict, Outside::NotFollowed { listed: true, .. })
+            || (verdict == Outside::Follow && ctx.dry_run)
+        {
+            looked.listed = true;
+        }
+    }
+    Ok(looked)
 }
 
 /// `usdcx deposit --print-only`.
@@ -1323,11 +2023,13 @@ async fn print_instructions(
     );
     agent_logic::out!();
     agent_logic::out!(
-        "  Then follow it with `usdcx track --eth-tx <deposit tx hash> --wait`{}",
+        "  Then, once the deposit transaction is mined and before Circle confirms it (usually \
+         15-20 min after sending), run `usdcx track --wait`: it finds the deposit on Ethereum \
+         and follows it{}",
         if agreement.pre_approval {
-            " (DA mints directly)"
+            " until Digital Asset mints it directly"
         } else {
-            ", which mints it"
+            ", then mints it"
         }
     );
     Ok(())
@@ -1374,6 +2076,245 @@ mod tests {
     const ME: &str = "0x1111111111111111111111111111111111111111";
     const NONCE: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_NONCE: &str = "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const PARTY: &str =
+        "tester::12205e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
+
+    /// A 10 USDC deposit from `ME` to `PARTY`, the `log_index`th log of tx `tx`.
+    fn observed(tx: u8, log_index: u64) -> ObservedDeposit {
+        use super::super::chain::MAINNET;
+        use super::super::ethaddr::{DepositIntent, b256, deposit_nonce};
+        use alloy_primitives::{Address, B256, Bytes, U256};
+        let tx_hash = B256::repeat_byte(tx);
+        ObservedDeposit {
+            tx_hash,
+            block_number: 1_000_000,
+            log_index,
+            intent: DepositIntent {
+                amount: U256::from(10_000_000u64),
+                remote_domain: CANTON_DOMAIN,
+                remote_token: b256(MAINNET.canton_remote_token),
+                remote_recipient: party_hash(PARTY),
+                local_token: addr(MAINNET.usdc),
+                local_depositor: Address::repeat_byte(0x11),
+                max_fee: U256::ZERO,
+                nonce: deposit_nonce(tx_hash, log_index),
+                hook_data: Bytes::copy_from_slice(PARTY.as_bytes()),
+            },
+        }
+    }
+
+    fn facts(depth: u64, pending: Option<bool>, circle: Option<bool>) -> OutsideFacts {
+        OutsideFacts {
+            depth,
+            agreement: true,
+            pending,
+            circle,
+        }
+    }
+
+    #[test]
+    fn outside_deposits_are_followed_while_canton_cannot_have_them_or_their_mint_waits() {
+        let follow = Outside::Follow;
+        let not = |why, listed| Outside::NotFollowed { why, listed };
+        // Circle has not confirmed it: Canton cannot have it. Trusted for a
+        // deposit under an hour old.
+        assert_eq!(outside_verdict(facts(0, Some(false), Some(false))), follow);
+        assert_eq!(outside_verdict(facts(299, None, Some(false))), follow);
+        assert_eq!(
+            outside_verdict(facts(300, Some(false), Some(false))),
+            not(NotFollowed::Overdue, false)
+        );
+        // Circle has: Canton may have it, unless its mint waits there.
+        assert_eq!(
+            outside_verdict(facts(80, Some(false), Some(true))),
+            not(NotFollowed::MaybeOnCanton, true)
+        );
+        assert_eq!(
+            outside_verdict(facts(80, None, Some(true))),
+            not(NotFollowed::PendingUnread, true)
+        );
+        // A mint waiting on Canton is followed at any age, whatever Circle says.
+        assert_eq!(outside_verdict(facts(80, Some(true), Some(true))), follow);
+        assert_eq!(outside_verdict(facts(7_000, Some(true), None)), follow);
+        // Without Circle's answer, never followed, however fresh.
+        assert_eq!(
+            outside_verdict(facts(0, Some(false), None)),
+            not(NotFollowed::CircleUnread, true)
+        );
+        // Listed only while under an hour old.
+        assert_eq!(
+            outside_verdict(facts(299, Some(false), Some(true))),
+            not(NotFollowed::MaybeOnCanton, true)
+        );
+        assert_eq!(
+            outside_verdict(facts(300, Some(false), Some(true))),
+            not(NotFollowed::MaybeOnCanton, false)
+        );
+        // Without a bridge agreement, never followed.
+        let no_agreement = OutsideFacts {
+            agreement: false,
+            ..facts(0, Some(true), Some(false))
+        };
+        assert_eq!(
+            outside_verdict(no_agreement),
+            not(NotFollowed::Agreement, true)
+        );
+    }
+
+    #[test]
+    fn listed_deposits_say_why_they_are_not_followed_and_what_to_do() {
+        let on = AgreementView::Present { pre_approval: true };
+        let off = AgreementView::Present {
+            pre_approval: false,
+        };
+        let absent = AgreementView::Absent;
+        let unread = AgreementView::Unread("timeout".into());
+        let summary = "10 USDC from Ethereum address 0x1111, sent about 15 min ago";
+        let link = "https://etherscan.io/tx/0xabc";
+        let lines = |verdict: Outside, agreement: &AgreementView, dry: bool| {
+            outside_lines(verdict, agreement, dry, summary, link)
+        };
+        let follow = lines(Outside::Follow, &on, false);
+        assert!(follow[0].contains(summary), "{follow:?}");
+        assert!(follow[0].ends_with("; following it"), "{follow:?}");
+        assert_eq!(follow[1], format!("  Ethereum deposit transaction: {link}"));
+        let dry = lines(Outside::Follow, &on, true);
+        assert!(dry[0].starts_with("(dry run) would follow"), "{dry:?}");
+        assert!(dry[0].ends_with("nothing is recorded"), "{dry:?}");
+        let hidden = Outside::NotFollowed {
+            why: NotFollowed::MaybeOnCanton,
+            listed: false,
+        };
+        assert!(lines(hidden, &on, false).is_empty());
+        // A listed one never says this run follows or mints it, nor promises
+        // that a later run will.
+        for (why, agreement) in [
+            (NotFollowed::MaybeOnCanton, &on),
+            (NotFollowed::MaybeOnCanton, &off),
+            (NotFollowed::CircleUnread, &on),
+            (NotFollowed::PendingUnread, &off),
+            (NotFollowed::Overdue, &off),
+            (NotFollowed::Agreement, &absent),
+            (NotFollowed::Agreement, &unread),
+        ] {
+            let listed = Outside::NotFollowed { why, listed: true };
+            let text = lines(listed, agreement, false);
+            assert_eq!(text.len(), 3, "{text:?}");
+            assert!(text[0].ends_with("; not followed"), "{text:?}");
+            assert!(
+                text[2].starts_with("  ") && text[2].ends_with('.'),
+                "{text:?}"
+            );
+            assert!(!text[2].contains("following it"), "{text:?}");
+            assert!(!text[2].contains("to follow it"), "{text:?}");
+        }
+        let text = not_followed_text;
+        let on_text = text(NotFollowed::MaybeOnCanton, &on);
+        assert!(on_text.starts_with("Circle has confirmed it"), "{on_text}");
+        assert!(
+            on_text.contains("mints it directly (pre-approval is on)"),
+            "{on_text}"
+        );
+        let off_text = text(NotFollowed::MaybeOnCanton, &off);
+        assert!(
+            off_text.contains("`usdcx mint --wait` mints it"),
+            "{off_text}"
+        );
+        assert!(text(NotFollowed::CircleUnread, &on).starts_with("Circle could not be read"));
+        assert!(text(NotFollowed::Overdue, &off).starts_with("Circle has not confirmed it"));
+        // An unread attestation list never claims that nothing waits.
+        let unread_pending = text(NotFollowed::PendingUnread, &off);
+        assert!(
+            unread_pending.contains("whether its mint waits on Canton could not be read"),
+            "{unread_pending}"
+        );
+        assert!(text(NotFollowed::Agreement, &absent).contains("no bridge agreement"));
+        assert!(text(NotFollowed::Agreement, &unread).contains("could not be read (timeout)"));
+        assert_eq!(sentence("whether it waits"), "Whether it waits.");
+        assert_eq!(sentence(""), "");
+    }
+
+    #[test]
+    fn ago_reads_in_minutes_then_hours() {
+        assert_eq!(ago_text(0), "less than a minute ago");
+        assert_eq!(ago_text(2), "less than a minute ago");
+        assert_eq!(ago_text(3), "about 1 min ago");
+        assert_eq!(ago_text(235), "about 47 min ago");
+        assert_eq!(ago_text(445), "about 89 min ago");
+        assert_eq!(ago_text(450), "about 2 h ago");
+        assert_eq!(ago_text(7_200), "about 24 h ago");
+        assert!(ago_text(u64::MAX).starts_with("about "));
+    }
+
+    #[test]
+    fn an_outside_deposit_is_recorded_as_mined_and_not_signed_here() {
+        let seen = observed(0x9d, 2);
+        let e = outside_entry(&seen, 7).unwrap();
+        assert_eq!(e.amount, "10");
+        assert_eq!(e.depositor, ME);
+        assert!(!e.signed_here);
+        assert_eq!(e.status, DepositStatus::Confirmed);
+        assert_eq!(e.ledger_offset, 7);
+        assert_eq!(e.mined_block, Some(1_000_000));
+        assert_eq!(e.eth_block, 999_999);
+        assert_eq!(e.tx_hash, Some(seen.tx_hash.to_string()));
+        assert_eq!(e.deposit_nonce, Some(seen.intent.nonce.to_string()));
+        assert!(e.raw_tx.is_none() && e.tx_nonce.is_none() && e.approve_tx.is_none());
+    }
+
+    #[test]
+    fn a_deposit_is_known_by_its_transaction_and_nonce() {
+        let nonces = |list: &[&ObservedDeposit]| -> Vec<String> {
+            list.iter().map(|d| d.intent.nonce.to_string()).collect()
+        };
+        let seen = observed(0x9d, 2);
+        let mut log = DepositLog::default();
+        assert!(logged(&log, &seen, &nonces(&[&seen])).is_none());
+        log.deposits.push(outside_entry(&seen, 7).unwrap());
+        assert!(logged(&log, &seen, &nonces(&[&seen])).is_some());
+        // Another deposit of the same transaction is not that entry.
+        let other = observed(0x9d, 3);
+        assert!(logged(&log, &other, &nonces(&[&seen, &other])).is_none());
+        let elsewhere = observed(0x9e, 2);
+        assert!(logged(&log, &elsewhere, &nonces(&[&elsewhere])).is_none());
+        // A reorg moved it to another log index, so another nonce: the entry
+        // with the old one is still this deposit.
+        let moved = observed(0x9d, 5);
+        assert!(logged(&log, &moved, &nonces(&[&moved])).is_some());
+        // The agent's own deposit before its receipt is read has no nonce:
+        // its transaction alone decides, in any case.
+        let mut own = entry("10", ME, None);
+        own.tx_hash = Some(format!("0x{}", "AB".repeat(32)));
+        log.deposits.push(own);
+        let mine = observed(0xab, 0);
+        assert!(logged(&log, &mine, &nonces(&[&mine])).is_some());
+    }
+
+    #[test]
+    fn a_mint_finds_its_deposit_by_claim_then_by_nonce() {
+        let named = |id: &str, nonce: &str, status: DepositStatus, cid: Option<&str>| {
+            let mut e = entry("10", ME, Some(nonce));
+            e.id = id.into();
+            e.status = status;
+            e.attestation_cid = cid.map(str::to_string);
+            e
+        };
+        let mut log = DepositLog {
+            deposits: vec![
+                named("done", NONCE, DepositStatus::Minted, None),
+                named("claimed", OTHER_NONCE, DepositStatus::Attested, Some("c1")),
+                named("by-nonce", NONCE, DepositStatus::Confirmed, None),
+            ],
+        };
+        let found = |log: &mut DepositLog, cid: &str, reference: &str| {
+            entry_of_attestation(log, &att(cid, "10", ME, reference)).map(|e| e.id.clone())
+        };
+        assert_eq!(found(&mut log, "c1", NONCE).as_deref(), Some("claimed"));
+        // Minted with `usdcx mint` before a `usdcx track` pass claimed it: the
+        // open entry whose nonce is its reference, never a finished one.
+        assert_eq!(found(&mut log, "c2", NONCE).as_deref(), Some("by-nonce"));
+        assert_eq!(found(&mut log, "c3", "0xcc"), None);
+    }
 
     #[test]
     fn an_attestation_is_matched_by_nonce_first() {

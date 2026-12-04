@@ -20,12 +20,14 @@
 //! hook a second time and never blocks the main client mutex.
 //! A top-up walks `PREPAID_TRAFFIC_TOPUP_TOKENS` in order: CC is a `PrepayTraffic`;
 //! a USD stable buys the same CC through a purchase intent paid by a direct transfer.
+//! With the agent's liquidity manager it holds what it pays, from funds no settlement reserved.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -41,7 +43,7 @@ use tx_verifier::OperationExpectation;
 
 use agent_logic::clock;
 use agent_logic::config::{BaseConfig, CC_FEE_TOKEN};
-use agent_logic::liquidity::LiquidityManager;
+use agent_logic::liquidity::{HoldRefusal, LiquidityManager, ObservedBalance, CC_TOKEN};
 use agent_logic::shutdown::Shutdown;
 use agent_logic::supervise::{self, Policy};
 use agent_logic::sync;
@@ -87,6 +89,10 @@ pub const PAYMENT_FILE: &str = "traffic-topup-payment.json";
 const MAX_PAYMENT_FILE_BYTES: u64 = 16 * 1024;
 /// Longest text field of a payment file.
 const MAX_RECORD_FIELD_CHARS: usize = 512;
+/// Bound on each call to the liquidity manager, apart from the attempt's own deadline.
+const HOLD_CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// Hold ids unique within this process.
+static NEXT_HOLD: AtomicU64 = AtomicU64::new(0);
 
 /// The traffic-fee party in force, read by each walk.
 pub type PinSource = Arc<dyn Fn() -> Option<String> + Send + Sync>;
@@ -208,8 +214,8 @@ fn since_of(started_at_ms: u64) -> Instant {
 pub enum TopupToken {
     /// Canton Coin, through `PrepayTraffic`.
     Cc,
-    /// A USD stable bought through a purchase intent: its wire id and registry.
-    Stable { token: String, wire_id: String, registry: String },
+    /// A USD stable bought through a purchase intent: its wire id, registry and liquidity-manager key.
+    Stable { token: String, wire_id: String, registry: String, lm_key: String },
 }
 
 impl TopupToken {
@@ -244,7 +250,10 @@ pub fn topup_tokens(config: &BaseConfig) -> Vec<TopupToken> {
             continue;
         }
         match resolve_fee_token(config, token) {
-            Some((wire_id, registry)) => tokens.push(TopupToken::Stable { token: token.clone(), wire_id, registry }),
+            Some((wire_id, registry)) => {
+                let lm_key = config.internal_key_for_wire(&wire_id);
+                tokens.push(TopupToken::Stable { token: token.clone(), wire_id, registry, lm_key });
+            }
             None => warn!(token = %token, "Top-up token left out: the instrument registry does not list it"),
         }
     }
@@ -506,9 +515,78 @@ struct OpenPayment {
     checked: Option<Instant>,
     /// When it was last warned about.
     warned: Option<Instant>,
+    /// The id of the funds it holds in the liquidity manager; none after a restart.
+    funds: Option<String>,
 }
 
 type Paying = Arc<std::sync::Mutex<Option<OpenPayment>>>;
+
+/// Funds held in the agent's liquidity manager while a top-up pays.
+#[derive(Clone)]
+struct FundsHold {
+    lm: Arc<LiquidityManager>,
+    key: String,
+}
+
+impl FundsHold {
+    /// The payment finished: a balance read begun later shows the funds spent.
+    async fn paid(&self) {
+        let paid = self.lm.topup_paid(&self.key, std::time::Instant::now());
+        if tokio::time::timeout(HOLD_CALL_TIMEOUT, paid).await.is_err() {
+            warn!(hold = %self.key, "The top-up payment was not recorded in time; its hold expires in 30 min");
+        }
+    }
+
+    /// The payment was not made: the funds are free again.
+    async fn release(&self) {
+        if tokio::time::timeout(HOLD_CALL_TIMEOUT, self.lm.release_topup(&self.key)).await.is_err() {
+            warn!(hold = %self.key, "The top-up hold was not released in time; it expires in 30 min");
+        }
+    }
+
+    /// Settles on a payment's outcome; one of unknown outcome keeps its hold.
+    async fn settle(&self, paid: &Result<String>) {
+        match paid {
+            Ok(_) => self.paid().await,
+            Err(e) if !crate::ledger_client::is_ambiguous_execute_error(e) => self.release().await,
+            Err(_) => {}
+        }
+    }
+}
+
+async fn release_funds(funds: &Option<FundsHold>) {
+    if let Some(funds) = funds {
+        funds.release().await;
+    }
+}
+
+/// Why a token's funds could not be held.
+enum Unheld {
+    Refused(HoldRefusal),
+    NoAnswer,
+}
+
+impl Unheld {
+    /// Only funds accepted settlements will reserve stood in the way.
+    fn claimed(&self) -> bool {
+        matches!(self, Unheld::Refused(HoldRefusal::Claimed { .. }))
+    }
+}
+
+impl std::fmt::Display for Unheld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unheld::Refused(refusal) => write!(f, "{refusal}"),
+            Unheld::NoAnswer => write!(f, "no answer from the liquidity manager"),
+        }
+    }
+}
+
+/// A balance read and when it began.
+struct BalanceRead {
+    balances: Vec<TokenBalance>,
+    read_at: std::time::Instant,
+}
 
 /// Forgets `open`, its memo and, while it is the one in flight, its file.
 fn finish_payment(paying: &Paying, file: Option<&Path>, open: &OpenPayment) {
@@ -561,6 +639,10 @@ enum Tried {
     Done,
     /// This token could not top up; the next one is tried.
     Next(OwnedMutexGuard<()>, String),
+    /// Only funds accepted settlements will reserve stood in the way.
+    Claimed(OwnedMutexGuard<()>, String),
+    /// Asked for or paid and refused: the next token is decided on a new balance read.
+    Refused(OwnedMutexGuard<()>, String),
 }
 
 /// Shared state for the auto-topup hook.
@@ -645,7 +727,7 @@ impl TopupRunner {
                     "Resuming the wait for a top-up payment made before the restart"
                 );
                 let since = since_of(record.started_at_ms);
-                *sync::lock(&self.paying) = Some(OpenPayment { record, since, checked: None, warned: None });
+                *sync::lock(&self.paying) = Some(OpenPayment { record, since, checked: None, warned: None, funds: None });
             }
             Ok(None) => {}
             Err(e) => error!(error = %format!("{e:#}"), "The top-up payment file cannot be read; it is ignored and replaced by the next payment"),
@@ -675,7 +757,8 @@ impl TopupRunner {
         skipped.contains_key(token)
     }
 
-    /// Also top up when balance plus credit is below what in-flight settlements still hold in prepaid.
+    /// The agent's liquidity manager: also top up below what in-flight settlements hold in prepaid,
+    /// and pay only funds no settlement has reserved.
     pub fn with_fee_demand(mut self, lm: Arc<LiquidityManager>) -> Self {
         self.fee_demand = Some(lm);
         self
@@ -732,9 +815,9 @@ impl TopupRunner {
             return Ok(());
         }
         let pt = within(deadline, self.ledger.prepaid_balance()).await?;
-        let demand = match &self.fee_demand {
-            Some(lm) => within(deadline, async { Ok(lm.prepaid_demand().await) }).await?,
-            None => Decimal::ZERO,
+        let (demand, one_fill) = match &self.fee_demand {
+            Some(lm) => within(deadline, async { Ok((lm.prepaid_demand().await, lm.fill_needs().await.0)) }).await?,
+            None => (Decimal::ZERO, Decimal::ZERO),
         };
 
         if !needs_topup(pt.balance_cc, pt.available_cc, self.min_cc, demand) {
@@ -756,7 +839,9 @@ impl TopupRunner {
             topup_cc = %self.topup_cc,
             "Auto-topping up prepaid traffic balance"
         );
-        self.walk("auto-topup", guard, deadline).await
+        // Claimed funds go to prepaid that could not fund even one more settlement
+        let urgent = pt.available_cc < demand.saturating_add(one_fill);
+        self.walk("auto-topup", guard, deadline, urgent).await
     }
 
     /// Force a topup unconditionally (skips the balance < min check).
@@ -771,36 +856,107 @@ impl TopupRunner {
         if self.payment_in_flight(deadline).await {
             bail!("a top-up payment is still waiting for its credit");
         }
-        self.walk("first-topup", guard, deadline).await
+        self.walk("first-topup", guard, deadline, false).await
     }
 
-    /// The first token of the list that covers the top-up pays it.
-    async fn walk(&self, kind: &str, guard: OwnedMutexGuard<()>, deadline: Instant) -> Result<()> {
+    /// The ledger's balances, with the moment the read began.
+    async fn read_balances(&self, deadline: Instant) -> Result<BalanceRead> {
+        let read_at = std::time::Instant::now();
         let balances = within(deadline, self.ledger.balances()).await?;
+        Ok(BalanceRead { balances, read_at })
+    }
+
+    /// Holds `amount` under `lm_key` while a top-up pays; without the agent's liquidity manager
+    /// there is nothing to hold.
+    async fn hold_funds(
+        &self,
+        lm_key: &str,
+        amount: Decimal,
+        observed: ObservedBalance,
+        honor_claims: bool,
+    ) -> Result<Option<FundsHold>, Unheld> {
+        let Some(lm) = self.fee_demand.as_ref() else {
+            return Ok(None);
+        };
+        let key = format!("topup:{lm_key}:{}", NEXT_HOLD.fetch_add(1, AtomicOrdering::Relaxed));
+        let held = lm.try_hold_topup(&key, lm_key, amount, observed, honor_claims, std::time::Instant::now());
+        match tokio::time::timeout(HOLD_CALL_TIMEOUT, held).await {
+            Ok(Ok(())) => Ok(Some(FundsHold { lm: Arc::clone(lm), key })),
+            Ok(Err(refusal)) => Err(Unheld::Refused(refusal)),
+            Err(_) => Err(Unheld::NoAnswer),
+        }
+    }
+
+    /// The purchase of `open` ended: whatever its payment did, it did before now.
+    async fn funds_paid(&self, open: &OpenPayment) {
+        if let (Some(lm), Some(key)) = (self.fee_demand.as_ref(), open.funds.as_ref()) {
+            FundsHold { lm: Arc::clone(lm), key: key.clone() }.paid().await;
+        }
+    }
+
+    /// The first token of the list whose free funds cover the top-up pays it; funds accepted
+    /// settlements claimed are used only on a second pass, when prepaid is short of held fees.
+    async fn walk(&self, kind: &str, guard: OwnedMutexGuard<()>, deadline: Instant, urgent: bool) -> Result<()> {
+        let mut read = self.read_balances(deadline).await?;
         let mut guard = guard;
         let mut passed: Vec<String> = Vec::new();
-        for token in &self.tokens {
-            let name = token.name();
-            if self.skipping(name) {
-                passed.push(format!("{name}: left out after a refusal"));
-                continue;
-            }
-            match token {
-                TopupToken::Cc => {
-                    let cc = unlocked_cc(&balances);
-                    if cc >= self.topup_cc {
-                        return self.submit_topup(kind, guard, deadline).await;
-                    }
-                    passed.push(format!("CC: {cc} unlocked"));
+        let mut honor_claims = true;
+        let mut reread = false;
+        loop {
+            let mut claimed = false;
+            for token in &self.tokens {
+                let name = token.name();
+                if self.skipping(name) {
+                    passed.push(format!("{name}: left out after a refusal"));
+                    continue;
                 }
-                TopupToken::Stable { .. } => match self.try_stable(kind, token, &balances, guard, deadline).await {
-                    Tried::Done => return Ok(()),
-                    Tried::Next(back, why) => {
-                        guard = back;
-                        passed.push(format!("{name}: {why}"));
+                if reread {
+                    read = self.read_balances(deadline).await?;
+                    reread = false;
+                }
+                match token {
+                    TopupToken::Cc => {
+                        let cc = unlocked_cc(&read.balances);
+                        if cc < self.topup_cc {
+                            passed.push(format!("CC: {cc} unlocked"));
+                            continue;
+                        }
+                        let observed = ObservedBalance { amount: cc, read_at: read.read_at };
+                        match self.hold_funds(CC_TOKEN, self.topup_cc, observed, honor_claims).await {
+                            Ok(funds) => return self.submit_topup(kind, guard, funds, deadline).await,
+                            Err(why) => {
+                                claimed |= why.claimed();
+                                passed.push(format!("CC: {why}"));
+                            }
+                        }
                     }
-                },
+                    TopupToken::Stable { .. } => {
+                        match self.try_stable(kind, token, &read, honor_claims, guard, deadline).await {
+                            Tried::Done => return Ok(()),
+                            Tried::Next(back, why) => {
+                                guard = back;
+                                passed.push(format!("{name}: {why}"));
+                            }
+                            Tried::Claimed(back, why) => {
+                                guard = back;
+                                claimed = true;
+                                passed.push(format!("{name}: {why}"));
+                            }
+                            Tried::Refused(back, why) => {
+                                guard = back;
+                                reread = true;
+                                passed.push(format!("{name}: {why}"));
+                            }
+                        }
+                    }
+                }
             }
+            if !(honor_claims && claimed && urgent) {
+                break;
+            }
+            info!("Auto-topup: prepaid is short of held fees, so funds accepted settlements claimed are used");
+            honor_claims = false;
+            passed.clear();
         }
         drop(guard);
         self.hold_off();
@@ -817,11 +973,12 @@ impl TopupRunner {
         &self,
         kind: &str,
         token: &TopupToken,
-        balances: &[TokenBalance],
+        read: &BalanceRead,
+        honor_claims: bool,
         guard: OwnedMutexGuard<()>,
         deadline: Instant,
     ) -> Tried {
-        let TopupToken::Stable { token: name, wire_id, registry } = token else {
+        let TopupToken::Stable { token: name, wire_id, registry, lm_key } = token else {
             return Tried::Next(guard, "not a stable".into());
         };
         let Some(stable) = self.stable.as_ref() else {
@@ -836,10 +993,16 @@ impl TopupRunner {
         let Some(amount) = stable_amount(self.topup_cc, rate) else {
             return Tried::Next(guard, format!("no amount at rate {rate}"));
         };
-        let held = unlocked_of(balances, wire_id, registry);
+        let held = unlocked_of(&read.balances, wire_id, registry);
         if held < amount {
             return Tried::Next(guard, format!("{held} unlocked, {amount} needed"));
         }
+        let observed = ObservedBalance { amount: held, read_at: read.read_at };
+        let funds = match self.hold_funds(lm_key, amount, observed, honor_claims).await {
+            Ok(funds) => funds,
+            Err(why) if why.claimed() => return Tried::Claimed(guard, why.to_string()),
+            Err(why) => return Tried::Next(guard, why.to_string()),
+        };
         let want = IntentWant {
             recipient: &pin,
             instrument_id: wire_id,
@@ -850,10 +1013,12 @@ impl TopupRunner {
         let order = match buy_intent(stable.purchases.as_ref(), name, &want, deadline).await {
             Ok(order) => order,
             Err(Unbought::Skip(period, why)) => {
+                release_funds(&funds).await;
                 self.skip(name, period);
-                return Tried::Next(guard, why);
+                return Tried::Refused(guard, why);
             }
             Err(Unbought::HoldOff(why)) => {
+                release_funds(&funds).await;
                 self.skip(name, SHORT_SKIP);
                 self.hold_off();
                 warn!(token = %name, reason = %why, "Auto-topup refused the purchase intent and cancelled it");
@@ -869,13 +1034,15 @@ impl TopupRunner {
             started_at_ms: clock::now_millis(),
         };
         if let Some(Err(e)) = self.payment_file.as_deref().map(|file| save_payment(file, &record)) {
+            release_funds(&funds).await;
             crate::control::intent::remove_open_traffic_purchase(&order.memo);
             cancel_intent(stable.purchases.as_ref(), &order.purchase_id, deadline).await;
             self.skip(name, SHORT_SKIP);
             warn!(error = %format!("{e:#}"), token = %name, "Top-up payment not made: it cannot be kept on file");
-            return Tried::Next(guard, "the payment cannot be kept on file".into());
+            return Tried::Refused(guard, "the payment cannot be kept on file".into());
         }
-        let open = OpenPayment { record, since: Instant::now(), checked: Some(Instant::now()), warned: None };
+        let held_as = funds.as_ref().map(|f| f.key.clone());
+        let open = OpenPayment { record, since: Instant::now(), checked: Some(Instant::now()), warned: None, funds: held_as };
         *sync::lock(&self.paying) = Some(open.clone());
         info!(
             token = %name,
@@ -888,10 +1055,15 @@ impl TopupRunner {
         let payment = payment_for(&self.party_id, &want, &order);
         let ledger = Arc::clone(&self.ledger);
         let file = self.payment_file.clone();
+        let settle = funds.clone();
         let Some(mut task) = supervise::try_spawn("prepaid traffic payment", async move {
             let paid = ledger.pay(payment).await;
+            if let Some(funds) = &settle {
+                funds.settle(&paid).await;
+            }
             (guard, paid)
         }) else {
+            release_funds(&funds).await;
             finish_payment(&self.paying, file.as_deref(), &open);
             warn!("no tokio runtime for the top-up payment");
             return Tried::Done;
@@ -913,7 +1085,7 @@ impl TopupRunner {
                 cancel_intent(stable.purchases.as_ref(), &purchase_id, deadline).await;
                 self.skip(name, SHORT_SKIP);
                 warn!(error = %format!("{e:#}"), token = %name, "Top-up payment not made; trying the next token");
-                Tried::Next(back, "the payment was not made".into())
+                Tried::Refused(back, "the payment was not made".into())
             }
             Ok(Err(e)) => {
                 warn!(purchase_id = %log_safe(&purchase_id), "Top-up payment task ended: {e}");
@@ -976,12 +1148,14 @@ impl TopupRunner {
                 PurchaseState::Credited => {
                     let credited = purchase.credited_cc.as_deref().unwrap_or(&purchase.credit_cc);
                     info!(purchase_id = %purchase_id, credited_cc = %log_safe(credited), "Top-up purchase credited");
+                    self.funds_paid(&open).await;
                     finish_payment(&self.paying, file, &open);
                     return false;
                 }
                 PurchaseState::Rejected => {
                     let reason = purchase.reject_reason.as_deref().unwrap_or("");
                     warn!(purchase_id = %purchase_id, reason = %log_safe(reason), token = %open.record.token, "Top-up purchase rejected");
+                    self.funds_paid(&open).await;
                     finish_payment(&self.paying, file, &open);
                     self.skip(&open.record.token, SHORT_SKIP);
                     return false;
@@ -997,6 +1171,7 @@ impl TopupRunner {
                 "Top-up payment of unknown outcome not credited within {}s; topping up again",
                 UNKNOWN_OUTCOME_WAIT.as_secs()
             );
+            self.funds_paid(&open).await;
             finish_payment(&self.paying, file, &open);
             return false;
         }
@@ -1024,6 +1199,7 @@ impl TopupRunner {
         &self,
         command_prefix: &str,
         guard: OwnedMutexGuard<()>,
+        funds: Option<FundsHold>,
         deadline: Instant,
     ) -> Result<()> {
         let amount_str = self.topup_cc.to_string();
@@ -1047,8 +1223,21 @@ impl TopupRunner {
             controller_command: None,
         };
         let ledger = Arc::clone(&self.ledger);
-        let submit = async move { ledger.prepay(request, expectation).await };
-        let task = spawn_submit(guard, Arc::clone(&self.held_since), submit)?;
+        let settle = funds.clone();
+        let submit = async move {
+            let prepaid = ledger.prepay(request, expectation).await;
+            if let Some(funds) = &settle {
+                funds.settle(&prepaid).await;
+            }
+            prepaid
+        };
+        let task = match spawn_submit(guard, Arc::clone(&self.held_since), submit) {
+            Ok(task) => task,
+            Err(e) => {
+                release_funds(&funds).await;
+                return Err(e);
+            }
+        };
         wait_submit(command_prefix.to_string(), self.topup_cc, task, deadline).await
     }
 
@@ -1369,7 +1558,7 @@ mod tests {
         let runner = runner_at(&ledger.url);
         let guard = Arc::clone(&runner.in_flight).try_lock_owned().unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
-        runner.submit_topup("auto-topup", guard, deadline).await.unwrap();
+        runner.submit_topup("auto-topup", guard, None, deadline).await.unwrap();
         assert!(runner.in_flight.try_lock().is_err(), "the running submit holds the in-flight lock");
         let freed = tokio::time::timeout(Duration::from_secs(30), async {
             while runner.in_flight.try_lock().is_err() {
@@ -1564,28 +1753,54 @@ mod tests {
         payments: std::sync::Mutex<Vec<Payment>>,
         signed: std::sync::Mutex<Vec<String>>,
         prepays: AtomicUsize,
+        /// A settlement reserving `amount` of `token` while a payment or a prepay runs.
+        race: Option<(Arc<LiquidityManager>, &'static str, Decimal)>,
+        /// Whether each such reservation went through.
+        raced: std::sync::Mutex<Vec<bool>>,
+        /// A prepay that fails with this error.
+        prepay_error: Option<String>,
+        reads: AtomicUsize,
+        /// Available prepaid credit; 10 when unset.
+        prepaid: Option<Decimal>,
+    }
+
+    impl FakeBook {
+        async fn race(&self) {
+            if let Some((lm, token, amount)) = &self.race {
+                let reserved = lm.try_commit("race", token, *amount, Decimal::ZERO).await.is_ok();
+                lm.release("race").await;
+                sync::lock(&self.raced).push(reserved);
+            }
+        }
     }
 
     #[async_trait::async_trait]
     impl TopupLedger for FakeBook {
         async fn prepaid_balance(&self) -> Result<PrepaidTrafficBalance> {
+            let prepaid = self.prepaid.unwrap_or(Decimal::TEN);
             Ok(PrepaidTrafficBalance {
-                balance_cc: Decimal::TEN,
+                balance_cc: prepaid,
                 credit_limit_cc: Decimal::ZERO,
-                available_cc: Decimal::TEN,
+                available_cc: prepaid,
                 total_credited_cc: Decimal::ZERO,
                 total_debited_cc: Decimal::ZERO,
                 orderbook_fee_discount_pct: None,
             })
         }
         async fn balances(&self) -> Result<Vec<TokenBalance>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self.balances.clone())
         }
         async fn prepay(&self, _: PrepareTransactionRequest, _: OperationExpectation) -> Result<String> {
+            self.race().await;
             self.prepays.fetch_add(1, Ordering::SeqCst);
+            if let Some(error) = &self.prepay_error {
+                bail!("{error}");
+            }
             Ok("u-cc".into())
         }
         async fn pay(&self, payment: Payment) -> Result<String> {
+            self.race().await;
             let Some(Params::TransferCip56(p)) = payment.request.params.clone() else { bail!("not a transfer") };
             let kind = if self.pending_for == Some(p.instrument_id.as_str()) { FlowKind::PendingTransfer } else { FlowKind::Holding };
             let flow = ValueFlow {
@@ -1690,7 +1905,7 @@ mod tests {
     }
 
     fn stable(token: &str, wire: (&str, &str)) -> TopupToken {
-        TopupToken::Stable { token: token.into(), wire_id: wire.0.into(), registry: wire.1.into() }
+        TopupToken::Stable { token: token.into(), wire_id: wire.0.into(), registry: wire.1.into(), lm_key: token.into() }
     }
 
     /// 175 CC at 0.075 USD per CC is 13.125 of a stable; the prepaid balance (10) is under the 50 floor.
@@ -2115,6 +2330,244 @@ mod tests {
         assert!(format!("{err:#}").contains("was not made"), "{err:#}");
         assert_eq!(sync::lock(&api.cancelled).len(), 1);
         assert!(sync::lock(&pending.signed).is_empty());
+    }
+
+    // ---- funds held while a top-up pays ------------------------------------
+
+    /// One liquidity manager for the fee demand and the rate, as the agent wires it.
+    fn lm_runner(book: &Arc<FakeBook>, api: &Arc<FakePurchases>, lm: &Arc<LiquidityManager>, tokens: Vec<TopupToken>) -> TopupRunner {
+        let ledger: Arc<dyn TopupLedger> = book.clone();
+        let purchases: Arc<dyn PurchaseApi> = api.clone();
+        TopupRunner::over(ledger, "agent::1220ee".into(), Some(Decimal::from(50)), Some(Decimal::from(175)))
+            .unwrap()
+            .with_fee_demand(lm.clone())
+            .with_token_topups(tokens, Some(StableTopups { traffic_fee_party: fixed_pin(PIN), purchases, rates: lm.clone() }))
+    }
+
+    /// 12 of 14.776 TUSDT reserved for a settlement, 149.4 USDCx free;
+    /// 175 CC at 0.07029 is 12.30075 of a stable.
+    async fn reserved_tusdt() -> Arc<LiquidityManager> {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_usd_rate(d("0.07029")).await;
+        lm.update_cc_balance(Decimal::ZERO).await;
+        lm.update_token_balance("TUSDT", d("14.776")).await;
+        lm.update_token_balance("USDCx", d("149.4")).await;
+        lm.try_commit("s1", "TUSDT", Decimal::from(12), Decimal::ZERO).await.unwrap();
+        lm
+    }
+
+    fn both_stables() -> Vec<TopupToken> {
+        vec![stable("TUSDT", TUSDT_WIRE), stable("USDCx", USDCX_WIRE)]
+    }
+
+    fn fresh_read(lm_token: &str, amount: &str) -> [(String, Decimal); 1] {
+        [(lm_token.to_string(), d(amount))]
+    }
+
+    // A stable a settlement reserved is left to it while another one is free
+    #[tokio::test]
+    async fn the_stable_a_settlement_reserved_is_left_to_it() {
+        let lm = reserved_tusdt().await;
+        let book = Arc::new(book_with_cc("14.776", "149.4", "0"));
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        let mut tokens = both_stables();
+        tokens.push(TopupToken::Cc);
+        lm_runner(&book, &api, &lm, tokens).maybe_topup().await;
+        assert_eq!(*sync::lock(&api.asked), vec!["USDCx"], "no intent for the reserved TUSDT");
+        let payment = sync::lock(&book.payments)[0].clone();
+        let Some(Params::TransferCip56(p)) = payment.request.params else { panic!("a CIP-56 transfer") };
+        assert_eq!((p.instrument_id.as_str(), p.amount.as_str()), (USDCX_WIRE.0, "12.30075"));
+        assert!(lm.has_commitment("s1").await);
+        assert_eq!(lm.available("TUSDT").await, d("2.776"));
+        assert_eq!(lm.available("USDCx").await, d("137.09925"), "the paid USDCx counts until a read shows it");
+        lm.update_token_balances_as_of(&fresh_read("USDCx", "137.09925"), std::time::Instant::now()).await;
+        assert_eq!(lm.available("USDCx").await, d("137.09925"), "and is never subtracted twice");
+        forget_memos(&book);
+    }
+
+    #[tokio::test]
+    async fn a_settlement_cannot_reserve_the_stable_a_top_up_is_paying() {
+        let lm = reserved_tusdt().await;
+        let book = Arc::new(FakeBook { race: Some((lm.clone(), "USDCx", Decimal::from(140))), ..book_with_cc("14.776", "149.4", "0") });
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        lm_runner(&book, &api, &lm, both_stables()).maybe_topup().await;
+        assert_eq!(*sync::lock(&book.raced), vec![false], "140 of the 137.09925 left");
+        forget_memos(&book);
+    }
+
+    #[tokio::test]
+    async fn cc_reserved_for_a_settlement_is_not_prepaid() {
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+        lm.update_cc_balance(Decimal::from(300)).await;
+        lm.try_commit("p1", CC_TOKEN, Decimal::from(150), Decimal::ZERO).await.unwrap();
+        let book = Arc::new(FakeBook { race: Some((lm.clone(), CC_TOKEN, Decimal::from(130))), ..book_with_cc("0", "0", "300") });
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        let runner = lm_runner(&book, &api, &lm, vec![TopupToken::Cc]);
+        runner.maybe_topup().await;
+        assert_eq!(book.prepays.load(Ordering::SeqCst), 0, "300 - 150 reserved - 5 is short of 175");
+        lm.release("p1").await;
+        runner.maybe_topup().await;
+        assert_eq!(book.prepays.load(Ordering::SeqCst), 1);
+        assert_eq!(*sync::lock(&book.raced), vec![false], "300 - 175 held - 5 leaves 120");
+        assert_eq!(lm.available_cc().await, Decimal::from(120));
+        lm.update_cc_balance_as_of(Decimal::from(125), std::time::Instant::now()).await;
+        assert_eq!(lm.available_cc().await, Decimal::from(120), "the prepaid CC is never subtracted twice");
+    }
+
+    #[tokio::test]
+    async fn a_failed_prepay_releases_its_cc_and_one_of_unknown_outcome_keeps_it() {
+        let unknown = format!("{}: the execute timed out", crate::ledger_client::EXECUTE_OUTCOME_UNKNOWN);
+        for (error, left) in [("Transaction failed: rejected".to_string(), 295), (unknown, 120)] {
+            let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+            lm.update_cc_balance(Decimal::from(300)).await;
+            let book = Arc::new(FakeBook { prepay_error: Some(error.clone()), ..book_with_cc("0", "0", "300") });
+            let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+            lm_runner(&book, &api, &lm, vec![TopupToken::Cc]).maybe_topup().await;
+            assert_eq!(book.prepays.load(Ordering::SeqCst), 1, "{error}");
+            lm.update_cc_balance_as_of(Decimal::from(300), std::time::Instant::now()).await;
+            assert_eq!(lm.available_cc().await, Decimal::from(left), "{error}");
+        }
+    }
+
+    // A payment refused before signing releases its hold, and the next token pays on a new read
+    #[tokio::test]
+    async fn a_payment_refused_before_signing_releases_its_hold() {
+        let lm = reserved_tusdt().await;
+        lm.release("s1").await;
+        let book = Arc::new(FakeBook { pending_for: Some(TUSDT_WIRE.0), ..book_with_cc("14.776", "149.4", "0") });
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        lm_runner(&book, &api, &lm, both_stables()).maybe_topup().await;
+        assert_eq!(*sync::lock(&api.created), vec!["TUSDT", "USDCx"]);
+        assert_eq!(lm.available("TUSDT").await, d("14.776"), "nothing was paid in TUSDT");
+        assert_eq!(lm.available("USDCx").await, d("137.09925"));
+        assert_eq!(book.reads.load(Ordering::SeqCst), 2, "USDCx is decided on a new read");
+        forget_memos(&book);
+    }
+
+    #[tokio::test]
+    async fn a_refused_intent_or_an_unsaved_payment_releases_its_hold() {
+        let lm = reserved_tusdt().await;
+        lm.release("s1").await;
+        let book = Arc::new(book_with_cc("14.776", "149.4", "0"));
+        let mut fake = FakePurchases::new(Decimal::from(175));
+        fake.refuse = HashMap::from([("TUSDT", PurchaseError::Unimplemented)]);
+        let api = Arc::new(fake);
+        lm_runner(&book, &api, &lm, both_stables()).maybe_topup().await;
+        assert_eq!(lm.available("TUSDT").await, d("14.776"));
+        assert_eq!(lm.available("USDCx").await, d("137.09925"), "USDCx paid instead");
+        forget_memos(&book);
+        // An unfair quote holds off and pays nothing
+        let lm = reserved_tusdt().await;
+        let mut fake = FakePurchases::new(Decimal::from(175));
+        fake.credit_pct = Decimal::from(96);
+        let api = Arc::new(fake);
+        lm_runner(&book, &api, &lm, vec![stable("USDCx", USDCX_WIRE)]).maybe_topup().await;
+        assert_eq!(sync::lock(&api.cancelled).len(), 1);
+        assert_eq!(lm.available("USDCx").await, d("149.4"));
+        // A payment that cannot be kept on file is not made
+        let lm = reserved_tusdt().await;
+        let dir = std::env::temp_dir().join(format!("topup-missing-{}-{}", std::process::id(), NEXT_FAKE.fetch_add(1, Ordering::SeqCst)));
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        let runner = lm_runner(&book, &api, &lm, vec![stable("USDCx", USDCX_WIRE)]).with_payment_file(dir.join(PAYMENT_FILE));
+        runner.maybe_topup().await;
+        assert_eq!(sync::lock(&api.cancelled).len(), 1);
+        assert_eq!(lm.available("USDCx").await, d("149.4"));
+    }
+
+    // A payment of unknown outcome holds its funds until its purchase ends
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_outcome_keeps_the_hold_until_its_purchase_is_credited() {
+        let lm = reserved_tusdt().await;
+        let book = Arc::new(FakeBook { ambiguous: true, ..book_with_cc("0", "149.4", "0") });
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        let runner = lm_runner(&book, &api, &lm, vec![stable("USDCx", USDCX_WIRE)]);
+        runner.maybe_topup().await;
+        assert_eq!(sync::lock(&api.created).len(), 1);
+        lm.update_token_balances_as_of(&fresh_read("USDCx", "149.4"), std::time::Instant::now()).await;
+        assert_eq!(lm.available("USDCx").await, d("137.09925"), "it may still land");
+        *sync::lock(&api.status) = "credited";
+        tokio::time::advance(STATUS_POLL_EVERY).await;
+        assert!(!runner.payment_in_flight(Instant::now() + TOPUP_BUDGET).await);
+        lm.update_token_balances_as_of(&fresh_read("USDCx", "137.09925"), std::time::Instant::now()).await;
+        assert_eq!(lm.available("USDCx").await, d("137.09925"), "a read after the credit shows it spent");
+        forget_memos(&book);
+    }
+
+    // The liquidity manager keeps a stable under its internal id, as the agent's balance push does
+    #[test]
+    fn a_stable_is_held_under_its_internal_id() {
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.prepaid_traffic_topup_tokens = vec!["USDCx".into()];
+        config.instrument_wire_ids.insert("usdcx-internal".into(), USDCX_WIRE.0.into());
+        config.instrument_registries.insert("usdcx-internal".into(), USDCX_WIRE.1.into());
+        let tokens = topup_tokens(&config);
+        let [TopupToken::Stable { lm_key, wire_id, .. }] = tokens.as_slice() else { panic!("one stable: {tokens:?}") };
+        assert_eq!((lm_key.as_str(), wire_id.as_str()), ("usdcx-internal", USDCX_WIRE.0));
+    }
+
+    // Funds accepted settlements will reserve are left to them, unless prepaid cannot fund one more settlement
+    #[tokio::test]
+    async fn claimed_funds_pay_only_when_prepaid_cannot_fund_another_settlement() {
+        // One more settlement needs about 16.9 CC: $1 of fees at 0.07029 with the margin, and its traffic
+        for (prepaid, paid) in [(40, false), (10, true)] {
+            let lm = reserved_tusdt().await;
+            lm.claim("p2", "USDCx", Decimal::from(140), Duration::from_secs(900)).await;
+            let book = Arc::new(FakeBook { prepaid: Some(Decimal::from(prepaid)), ..book_with_cc("14.776", "149.4", "0") });
+            let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+            let runner = lm_runner(&book, &api, &lm, both_stables());
+            runner.maybe_topup().await;
+            let created = sync::lock(&api.created).clone();
+            if paid {
+                assert_eq!(created, vec!["USDCx"], "the second pass pays");
+            } else {
+                assert!(created.is_empty(), "TUSDT reserved, USDCx claimed: {created:?}");
+                assert!(runner.held_off());
+            }
+            forget_memos(&book);
+        }
+        // Prepaid short of the fees settlements already hold is urgent too
+        let lm = reserved_tusdt().await;
+        lm.claim("p2", "USDCx", Decimal::from(140), Duration::from_secs(900)).await;
+        lm.update_prepaid(Decimal::from(100), std::time::Instant::now()).await;
+        lm.try_commit("p3", "USDCx", Decimal::ZERO, Decimal::from(50)).await.unwrap();
+        let book = Arc::new(FakeBook { prepaid: Some(Decimal::from(40)), ..book_with_cc("14.776", "149.4", "0") });
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        lm_runner(&book, &api, &lm, both_stables()).maybe_topup().await;
+        assert_eq!(*sync::lock(&api.created), vec!["USDCx"]);
+        forget_memos(&book);
+    }
+
+    // CC an accepted settlement will reserve is prepaid only when prepaid cannot fund another settlement
+    #[tokio::test]
+    async fn claimed_cc_is_prepaid_only_when_prepaid_cannot_fund_another_settlement() {
+        for (prepaid, prepays) in [(40, 0), (10, 1)] {
+            let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+            lm.update_cc_usd_rate(d("0.07029")).await;
+            lm.update_cc_balance(Decimal::from(300)).await;
+            lm.claim("p2", CC_TOKEN, Decimal::from(200), Duration::from_secs(900)).await;
+            let book = Arc::new(FakeBook { prepaid: Some(Decimal::from(prepaid)), ..book_with_cc("0", "0", "300") });
+            let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+            lm_runner(&book, &api, &lm, vec![TopupToken::Cc]).maybe_topup().await;
+            assert_eq!(book.prepays.load(Ordering::SeqCst), prepays, "prepaid {prepaid}: 295 free, 200 claimed");
+        }
+    }
+
+    // The hold is taken under the liquidity manager's key for the stable, not its configured name
+    #[tokio::test]
+    async fn a_stable_is_held_under_its_manager_key() {
+        let lm = reserved_tusdt().await;
+        lm.update_token_balance("usdcx-internal", d("149.4")).await;
+        lm.try_commit("s2", "usdcx-internal", Decimal::from(140), Decimal::ZERO).await.unwrap();
+        let book = Arc::new(book_with_cc("0", "149.4", "0"));
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        let usdcx = TopupToken::Stable {
+            token: "USDCx".into(),
+            wire_id: USDCX_WIRE.0.into(),
+            registry: USDCX_WIRE.1.into(),
+            lm_key: "usdcx-internal".into(),
+        };
+        lm_runner(&book, &api, &lm, vec![usdcx]).maybe_topup().await;
+        assert!(sync::lock(&api.asked).is_empty(), "140 of the 149.4 USDCx are reserved");
     }
 
     #[test]

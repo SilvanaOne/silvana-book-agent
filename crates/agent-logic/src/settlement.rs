@@ -771,6 +771,18 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
         }
     }
 
+    /// Note what an accepted settlement will reserve within its allocate window, so a prepaid
+    /// top-up leaves it alone.
+    async fn note_claim(&self, proposal_id: &str) {
+        let (Some(lm), Some(state)) = (self.liquidity_manager.as_ref(), self.active_settlements.get(proposal_id)) else {
+            return;
+        };
+        let (token, amount, _) = reservation_inputs(&state.proposal, state.is_buyer, &self.config.cc_token_id);
+        let (allocate_window, _) =
+            expiry_windows(&state.proposal.origin, self.config.allocate_before_secs, self.config.settle_before_secs);
+        lm.claim(proposal_id, &token, amount, Duration::from_secs(allocate_window)).await;
+    }
+
     /// Record when this side's allocation finished, so a later balance read stops counting it twice.
     fn mark_allocated(&self, proposal_id: &str, at: Instant) {
         if let Some(ref lm) = self.liquidity_manager {
@@ -1384,6 +1396,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 }
                 let state = SettlementState::new(proposal, is_buyer);
                 self.active_settlements.insert(proposal_id.clone(), state);
+                self.note_claim(&proposal_id).await;
                 if self.config.auto_settle {
                     self.needs_readvance.insert(proposal_id.clone());
                 }
@@ -1413,6 +1426,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             let state = SettlementState::new(proposal, is_buyer);
             self.active_settlements.insert(proposal_id.clone(), state);
+            self.note_claim(&proposal_id).await;
             if self.config.auto_settle {
                 self.needs_readvance.insert(proposal_id.clone());
             }
@@ -1569,6 +1583,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             let state = SettlementState::new(proposal, is_buyer);
             self.active_settlements.insert(proposal_id.clone(), state);
+            self.note_claim(&proposal_id).await;
             self.cc_waits.remove(&proposal_id);
             if self.config.auto_settle {
                 self.needs_readvance.insert(proposal_id.clone());
@@ -1645,6 +1660,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
 
         let state = SettlementState::new(proposal, is_buyer);
         self.active_settlements.insert(proposal_id.clone(), state);
+        self.note_claim(&proposal_id).await;
         self.cc_waits.remove(&proposal_id);
 
         // Mark for advancement by the parallel thread pool
@@ -5936,6 +5952,106 @@ mod tests {
         assert!(settlement_orders.is_empty());
         assert_eq!(orders[0].pending_quantity, "500");
         assert!(!lm.has_commitment("p-restored").await);
+    }
+
+    // An accepted settlement claims the funds it will reserve, so a top-up leaves them alone
+    #[tokio::test]
+    async fn an_accepted_settlement_claims_its_funds_until_it_reserves() {
+        let config = BaseConfig::test_minimal().unwrap();
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
+        let lm = ready_lm().await;
+        exec.set_liquidity_manager(lm.clone());
+        exec.set_quoted_rfq_trades(Arc::new(Mutex::new(vec![QuotedTrade {
+            market_id: String::new(),
+            price: String::new(),
+            base_quantity: "1000".to_string(),
+            quote_quantity: "500".to_string(),
+        }])));
+        exec.handle_settlement_update(created_update(our_sale("p1"))).await.unwrap();
+        assert!(exec.active_settlements.contains_key("p1"));
+        let usdcx = Some(("USDCx".to_string(), Decimal::from(1000)));
+        assert_eq!(lm.claim_of("p1").await, usdcx);
+        // The reservation after the counterparty commits replaces the claim
+        let state = exec.active_settlements.get("p1").unwrap();
+        ensure_reserved(state, &config, &Some(lm.clone()), &tracker, "p1", PaidFees::default()).await.unwrap();
+        assert_eq!(lm.claim_of("p1").await, None);
+        // An unverified adoption claims too, and the settlement's end releases it
+        exec.set_no_reject(true);
+        exec.handle_settlement_update(created_update(our_sale("p2"))).await.unwrap();
+        assert_eq!(lm.claim_of("p2").await, usdcx);
+        lm.release("p2").await;
+        assert_eq!(lm.claim_of("p2").await, None);
+    }
+
+    // An order-book settlement claims for its own allocate window, hours longer than an RFQ one
+    #[tokio::test]
+    async fn an_order_book_settlement_claims_its_funds_for_its_allocate_window() {
+        use orderbook_proto::orderbook::{OrderMatch, OrderType};
+        let config = BaseConfig::test_minimal().unwrap();
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
+        let lm = ready_lm().await;
+        exec.set_liquidity_manager(lm.clone());
+        {
+            let mut t = tracker.lock().await;
+            let (signature, signed_data, nonce) = t.sign_order("USDCx-CCY", "offer", "0.5", "1000").unwrap();
+            t.track_order(42, "USDCx-CCY", OrderType::Offer as i32, "0.5", "1000", nonce, &signature, &signed_data);
+        }
+        let mut proposal = our_sale("p-book");
+        proposal.market_id = "USDCx-CCY".to_string();
+        proposal.order_match = Some(OrderMatch {
+            settlement_proposal_id: "p-book".to_string(),
+            bid_order_id: 7,
+            offer_order_id: 42,
+            matched_quantity: "1000".to_string(),
+            matched_price: "0.5".to_string(),
+            created_at: None,
+        });
+        exec.handle_settlement_update(created_update(proposal)).await.unwrap();
+        assert!(exec.active_settlements.contains_key("p-book"));
+        assert_eq!(lm.claim_of("p-book").await, Some(("USDCx".to_string(), Decimal::from(1000))));
+        let hours = Duration::from_secs(ORDERBOOK_ALLOCATE_BEFORE_SECS.saturating_sub(60));
+        assert!(lm.claim_lasts("p-book").await.is_some_and(|lasts| lasts > hours));
+    }
+
+    // A settlement restored from saved state re-reserves only at its next step: it claims meanwhile
+    #[tokio::test]
+    async fn a_restored_settlement_claims_its_funds() {
+        use crate::state::{SavedSettlementOrder, SavedTrackedOrder};
+        use orderbook_proto::orderbook::OrderType;
+        let config = BaseConfig::test_minimal().unwrap();
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
+        let lm = ready_lm().await;
+        exec.set_liquidity_manager(lm.clone());
+        tracker.lock().await.import_state(
+            vec![SavedTrackedOrder {
+                order_id: 42,
+                market_id: "USDCx-CCY".to_string(),
+                order_type: OrderType::Offer as i32,
+                price: "0.5".to_string(),
+                quantity: "5000".to_string(),
+                settled_quantity: "0".to_string(),
+                pending_quantity: "1000".to_string(),
+                nonce: 1,
+                signature: String::new(),
+                signed_data: String::new(),
+                placed_by: "test-party".to_string(),
+                is_active: true,
+            }],
+            vec![SavedSettlementOrder {
+                proposal_id: "p-restored".to_string(),
+                order_id: 42,
+                quantity: "1000".to_string(),
+                reserved: true,
+                terms: None,
+            }],
+        );
+        exec.feed_polled_proposals(vec![our_sale("p-restored")]).await;
+        assert!(exec.active_settlements.contains_key("p-restored"));
+        assert!(!lm.has_commitment("p-restored").await);
+        assert_eq!(lm.claim_of("p-restored").await, Some(("USDCx".to_string(), Decimal::from(1000))));
     }
 
     // A fee too large for fixed-precision formatting is logged capped

@@ -544,19 +544,30 @@ pub fn find_withdrawal(
     seen
 }
 
-/// A direct (pre-approved) mint of `amount` to the party after the scan's
-/// start: a USDCx holding of that amount created for the party in a
-/// transaction this agent did not submit. Returns (update id, holding cid).
-pub fn find_direct_mint(
+/// Who made a deposit's mint, as its transaction shows to this agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Minter {
+    /// Digital Asset, directly (pre-approval): no command id of this agent.
+    DigitalAsset,
+    /// This agent, minting the deposit's DepositAttestation.
+    ThisAgent,
+}
+
+/// A deposit's mint after the scan's start: a USDCx holding of `amount`
+/// created for the party in a transaction whose command id `accept` takes
+/// (empty for Digital Asset's direct mint, which this agent did not submit).
+/// Returns (update id, holding cid, who minted).
+pub fn find_mint(
     transactions: &[LedgerTransaction],
     net: &UsdcxNetwork,
     party: &str,
     amount: Decimal,
     skip_updates: &[String],
-) -> Option<(String, String)> {
+    accept: impl Fn(&str) -> bool,
+) -> Option<(String, String, Minter)> {
     transactions
         .iter()
-        .filter(|t| t.command_id.is_empty() && !skip_updates.contains(&t.update_id))
+        .filter(|t| accept(&t.command_id) && !skip_updates.contains(&t.update_id))
         .find_map(|t| {
             t.events.iter().find_map(|e| {
                 let Some(ledger_event::Event::Created(c)) = &e.event else {
@@ -566,18 +577,53 @@ pub fn find_direct_mint(
                     return None;
                 }
                 let args = c.create_arguments.as_ref().map(prost_struct_to_json)?;
+                let minter = if t.command_id.is_empty() {
+                    Minter::DigitalAsset
+                } else {
+                    Minter::ThisAgent
+                };
                 (usdcx_holding(&args, party, net) && decimal(&args, "amount").ok() == Some(amount))
-                    .then(|| (t.update_id.clone(), c.contract_id.clone()))
+                    .then(|| (t.update_id.clone(), c.contract_id.clone(), minter))
             })
         })
 }
 
-/// The holding filter, for direct-mint scans.
-pub fn holding_filters() -> Vec<String> {
-    vec![format!(
-        "#utility-registry-holding-v0:{}:{}",
-        T_HOLDING.0, T_HOLDING.1
-    )]
+/// The DepositAttestation created for the party with `reference` (a deposit
+/// nonce) in the scanned transactions: its contract id.
+pub fn find_attestation_created(
+    transactions: &[LedgerTransaction],
+    net: &UsdcxNetwork,
+    party: &str,
+    reference: &str,
+) -> Option<String> {
+    transactions
+        .iter()
+        .flat_map(|t| t.events.iter())
+        .find_map(|e| {
+            let Some(ledger_event::Event::Created(c)) = &e.event else {
+                return None;
+            };
+            if !is_bridge(&c.template_id, T_DEPOSIT_ATTESTATION) {
+                return None;
+            }
+            let args = c.create_arguments.as_ref().map(prost_struct_to_json)?;
+            (text(&args, "recipient").ok() == Some(party)
+                && parties_match(&args, net)
+                && text(&args, "reference").is_ok_and(|r| same_hex(r, reference)))
+            .then(|| c.contract_id.clone())
+        })
+}
+
+/// The filters of a deposit's Canton scan: the holdings its mint creates,
+/// and the DepositAttestations Digital Asset creates for deposits.
+pub fn deposit_filters() -> Vec<String> {
+    vec![
+        format!(
+            "#utility-registry-holding-v0:{}:{}",
+            T_HOLDING.0, T_HOLDING.1
+        ),
+        bridge_filter(T_DEPOSIT_ATTESTATION),
+    ]
 }
 
 #[cfg(test)]
@@ -638,6 +684,131 @@ mod tests {
         assert_eq!(valid_party(&v, "a").as_deref(), Some(PARTY));
         assert_eq!(valid_party(&v, "b").as_deref(), Some(PARTY));
         assert_eq!(valid_party(&v, "c"), None);
+    }
+
+    fn prost_value(v: &Value) -> prost_types::Value {
+        use prost_types::value::Kind;
+        let kind = match v {
+            Value::Null => Kind::NullValue(0),
+            Value::Bool(b) => Kind::BoolValue(*b),
+            Value::Number(n) => Kind::NumberValue(n.as_f64().unwrap()),
+            Value::String(s) => Kind::StringValue(s.clone()),
+            Value::Array(a) => Kind::ListValue(prost_types::ListValue {
+                values: a.iter().map(prost_value).collect(),
+            }),
+            Value::Object(o) => Kind::StructValue(prost_types::Struct {
+                fields: o.iter().map(|(k, v)| (k.clone(), prost_value(v))).collect(),
+            }),
+        };
+        prost_types::Value { kind: Some(kind) }
+    }
+
+    /// A transaction of `command_id` creating `(template id, contract id, arguments)`.
+    fn tx(command_id: &str, update_id: &str, created: &[(&str, &str, Value)]) -> LedgerTransaction {
+        use orderbook_proto::ledger::{LedgerCreatedEvent, LedgerEvent};
+        LedgerTransaction {
+            command_id: command_id.into(),
+            update_id: update_id.into(),
+            events: created
+                .iter()
+                .map(|(template_id, cid, args)| LedgerEvent {
+                    event: Some(ledger_event::Event::Created(LedgerCreatedEvent {
+                        contract_id: (*cid).into(),
+                        template_id: (*template_id).into(),
+                        create_arguments: match prost_value(args).kind {
+                            Some(prost_types::value::Kind::StructValue(s)) => Some(s),
+                            _ => None,
+                        },
+                    })),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn holding(amount: &str) -> Value {
+        json!({
+            "owner": PARTY,
+            "registrar": MAINNET.admin,
+            "instrument": {"source": MAINNET.admin, "id": "USDCx", "scheme": "RegistrarInternalScheme"},
+            "amount": amount,
+            "lock": null,
+        })
+    }
+
+    #[test]
+    fn a_mint_is_found_with_who_made_it() {
+        let h = format!("feed:{}:{}", T_HOLDING.0, T_HOLDING.1);
+        let txs = vec![
+            tx("other-command", "u1", &[(&h, "h1", holding("10.0"))]),
+            tx("", "u2", &[(&h, "h2", holding("10.0"))]),
+            tx("usdcx-mint-abc", "u3", &[(&h, "h3", holding("10.0"))]),
+        ];
+        let ten: Decimal = "10".parse().unwrap();
+        let found = |skip: &[String], accept: &dyn Fn(&str) -> bool| {
+            find_mint(&txs, &MAINNET, PARTY, ten, skip, accept)
+        };
+        // Digital Asset's direct mint: no command id of this agent.
+        assert_eq!(
+            found(&[], &str::is_empty),
+            Some(("u2".into(), "h2".into(), Minter::DigitalAsset))
+        );
+        // One another deposit holds is skipped; this agent's own mint is
+        // taken by its exact command id only.
+        assert_eq!(found(&["u2".into()], &str::is_empty), None);
+        assert_eq!(
+            found(&["u2".into()], &|c: &str| c == "usdcx-mint-abc"),
+            Some(("u3".into(), "h3".into(), Minter::ThisAgent))
+        );
+        let five: Decimal = "5".parse().unwrap();
+        assert_eq!(find_mint(&txs, &MAINNET, PARTY, five, &[], |_| true), None);
+    }
+
+    #[test]
+    fn the_attestation_created_for_a_nonce_is_found() {
+        let template = format!(
+            "{}:{}:{}",
+            BRIDGE_PACKAGE_IDS[0], T_DEPOSIT_ATTESTATION.0, T_DEPOSIT_ATTESTATION.1
+        );
+        let nonce = format!("0x{}", "ab".repeat(32));
+        let attestation = |recipient: &str, reference: &str| {
+            da(json!({"recipient": recipient, "reference": reference, "amount": "10.0"}))
+        };
+        let txs = vec![tx(
+            "",
+            "u1",
+            &[
+                (&template, "a-other", attestation("someone::1220ff", &nonce)),
+                (
+                    &template,
+                    "a-mine",
+                    attestation(PARTY, &nonce.to_uppercase().replace("0X", "0x")),
+                ),
+            ],
+        )];
+        assert_eq!(
+            find_attestation_created(&txs, &MAINNET, PARTY, &nonce).as_deref(),
+            Some("a-mine")
+        );
+        assert_eq!(
+            find_attestation_created(&txs, &MAINNET, PARTY, "0xcd"),
+            None
+        );
+        // Only from the pinned bridge package.
+        let fake = format!(
+            "feed:{}:{}",
+            T_DEPOSIT_ATTESTATION.0, T_DEPOSIT_ATTESTATION.1
+        );
+        let txs = vec![tx(
+            "",
+            "u1",
+            &[(&fake, "a-fake", attestation(PARTY, &nonce))],
+        )];
+        assert_eq!(
+            find_attestation_created(&txs, &MAINNET, PARTY, &nonce),
+            None
+        );
+        assert_eq!(deposit_filters().len(), 2);
     }
 
     #[test]

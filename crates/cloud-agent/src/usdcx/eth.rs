@@ -31,7 +31,7 @@ use rust_decimal::Decimal;
 use zeroize::Zeroizing;
 
 use super::chain::{CANTON_DOMAIN, EthNetwork};
-use super::ethaddr::{DepositIntent, addr, b256, deposit_nonce, party_hash, wei_to_eth};
+use super::ethaddr::{DepositIntent, addr, b256, deposit_nonce, party_hash, same_hex, wei_to_eth};
 
 /// ABI bindings. The 8-field events make clippy's argument count trip on generated code.
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +44,8 @@ mod abi {
             function approve(address spender, uint256 amount) external returns (bool);
             function allowance(address owner, address spender) external view returns (uint256);
             function balanceOf(address account) external view returns (uint256);
+
+            event Approval(address indexed owner, address indexed spender, uint256 value);
         }
 
         #[sol(rpc)]
@@ -158,31 +160,89 @@ pub struct ReceiptInfo {
     pub block_number: Option<u64>,
     pub block_hash: Option<B256>,
     pub success: bool,
-    /// The xReserve `DepositedToRemote` log, decoded, when the receipt has one.
-    pub deposit: Option<ObservedDeposit>,
+    /// The xReserve `DepositedToRemote` logs, decoded, in log order: usually
+    /// one, more when one transaction makes several deposits.
+    pub deposits: Vec<ObservedDeposit>,
+    /// Whether it approves USDC for xReserve: the step before a deposit.
+    pub approves_xreserve: bool,
 }
 
 impl ReceiptInfo {
-    /// The receipt's deposit; fails when the transaction reverted or is not an
-    /// xReserve deposit.
+    /// The receipt's first deposit; fails when the transaction reverted or is
+    /// not an xReserve deposit.
     pub fn deposit(&self) -> Result<&ObservedDeposit> {
         ensure!(self.success, "Ethereum tx {} reverted", self.tx_hash);
-        self.deposit.as_ref().ok_or_else(|| {
-            anyhow!(
-                "tx {} has no xReserve DepositedToRemote event — not an xReserve deposit",
+        if let Some(deposit) = self.deposits.first() {
+            return Ok(deposit);
+        }
+        if self.approves_xreserve {
+            bail!(
+                "Ethereum tx {} is the USDC approval that comes before a deposit, not the \
+                 deposit: use the deposit transaction sent after it (Digital Asset's deposit \
+                 page links it as \"View deposit tx\")",
                 self.tx_hash
-            )
-        })
+            );
+        }
+        bail!(
+            "Ethereum tx {} is not an xReserve deposit to Canton (it has no DepositedToRemote \
+             event)",
+            self.tx_hash
+        )
+    }
+
+    /// The receipt's deposits to `party`.
+    pub fn deposits_to(&self, party: &str) -> Vec<&ObservedDeposit> {
+        let recipient = party_hash(party);
+        self.deposits
+            .iter()
+            .filter(|d| d.intent.remote_recipient == recipient)
+            .collect()
+    }
+
+    /// The deposit a recorded one is: among those to `party`, the one with
+    /// its `nonce`; else the first of its `value` whose nonce no other entry
+    /// holds (`taken`), as deposits of one value to one party in one
+    /// transaction are interchangeable; none when all of those are taken.
+    /// When none has its value, the first to `party`, else the first deposit,
+    /// whose checks then fail. Fails as [`ReceiptInfo::deposit`] does.
+    pub fn deposit_for(
+        &self,
+        party: &str,
+        nonce: Option<&str>,
+        value: U256,
+        taken: &[String],
+    ) -> Result<Option<&ObservedDeposit>> {
+        let first = self.deposit()?;
+        let to_party = self.deposits_to(party);
+        if let Some(nonce) = nonce
+            && let Some(found) = to_party
+                .iter()
+                .find(|d| same_hex(&d.intent.nonce.to_string(), nonce))
+        {
+            return Ok(Some(found));
+        }
+        let mut of_value = to_party
+            .iter()
+            .copied()
+            .filter(|d| d.intent.amount == value)
+            .peekable();
+        if of_value.peek().is_none() {
+            return Ok(Some(to_party.first().copied().unwrap_or(first)));
+        }
+        Ok(of_value.find(|d| {
+            let own = d.intent.nonce.to_string();
+            !taken.iter().any(|t| same_hex(t, &own))
+        }))
     }
 }
 
 fn receipt_info(net: &EthNetwork, receipt: &TransactionReceipt) -> Result<ReceiptInfo> {
-    let deposit_log: Option<&Log> = receipt.inner.logs().iter().find(|l| {
+    let mut deposits = Vec::new();
+    for log in receipt.inner.logs().iter().filter(|l| {
         l.address() == addr(net.xreserve)
             && l.topics().first() == Some(&IXReserve::DepositedToRemote::SIGNATURE_HASH)
-    });
-    let deposit = match deposit_log {
-        Some(log) => Some(observed_from_log(
+    }) {
+        deposits.push(observed_from_log(
             net,
             receipt.transaction_hash,
             receipt
@@ -193,15 +253,20 @@ fn receipt_info(net: &EthNetwork, receipt: &TransactionReceipt) -> Result<Receip
             log.address(),
             log.topics(),
             &log.data().data,
-        )?),
-        None => None,
-    };
+        )?);
+    }
+    let approves_xreserve = receipt.inner.logs().iter().any(|l| {
+        l.address() == addr(net.usdc)
+            && l.topics().first() == Some(&IERC20::Approval::SIGNATURE_HASH)
+            && l.topics().get(2) == Some(&addr(net.xreserve).into_word())
+    });
     Ok(ReceiptInfo {
         tx_hash: receipt.transaction_hash,
         block_number: receipt.block_number,
         block_hash: receipt.block_hash,
         success: receipt.status(),
-        deposit,
+        deposits,
+        approves_xreserve,
     })
 }
 
@@ -344,13 +409,15 @@ pub trait EthChain: Send + Sync {
     /// xReserve state that would make a deposit revert or strand; returns
     /// warnings for checks that could not be made.
     async fn preflight(&self, party: &str) -> Result<Vec<String>>;
-    /// xReserve deposits from `depositor` to `party` since `from_block`.
+    /// xReserve deposits to `party` since `from_block`: from `depositor`, or
+    /// from any address when it is `None`. Also returns the latest block the
+    /// search went up to.
     async fn find_deposits(
         &self,
-        depositor: Address,
+        depositor: Option<Address>,
         party: &str,
         from_block: u64,
-    ) -> Result<Vec<ObservedDeposit>>;
+    ) -> Result<(u64, Vec<ObservedDeposit>)>;
     /// Canton-sourced USDC releases to `recipient` from `from_block` on, oldest
     /// first. One burn can be split across several releases.
     async fn find_releases(&self, recipient: Address, from_block: u64) -> Result<Vec<Release>>;
@@ -378,6 +445,21 @@ fn rpc_url(raw: &str) -> Result<reqwest::Url> {
     raw.trim()
         .parse()
         .map_err(|_| anyhow!("the Ethereum RPC URL is not a valid URL"))
+}
+
+/// The xReserve USDC deposits to `party`: from `depositor`, or from any
+/// address when it is `None` (the recipient is an indexed topic, so either
+/// is one narrow log query).
+fn deposit_filter(net: &EthNetwork, depositor: Option<Address>, party: &str) -> Filter {
+    let filter = Filter::new()
+        .address(addr(net.xreserve))
+        .event_signature(IXReserve::DepositedToRemote::SIGNATURE_HASH)
+        .topic1(addr(net.usdc).into_word())
+        .topic3(party_hash(party));
+    match depositor {
+        Some(depositor) => filter.topic2(depositor.into_word()),
+        None => filter,
+    }
 }
 
 /// A log's transaction, block and index; all three are required.
@@ -608,18 +690,13 @@ impl EthChain for AlloyChain {
 
     async fn find_deposits(
         &self,
-        depositor: Address,
+        depositor: Option<Address>,
         party: &str,
         from_block: u64,
-    ) -> Result<Vec<ObservedDeposit>> {
+    ) -> Result<(u64, Vec<ObservedDeposit>)> {
         let net = self.net;
         let latest = self.block_number().await?;
-        let filter = Filter::new()
-            .address(addr(net.xreserve))
-            .event_signature(IXReserve::DepositedToRemote::SIGNATURE_HASH)
-            .topic1(addr(net.usdc).into_word())
-            .topic2(depositor.into_word())
-            .topic3(party_hash(party));
+        let filter = deposit_filter(net, depositor, party);
         let mut out = Vec::new();
         for log in self
             .logs(&filter, from_block, latest, "DepositedToRemote")
@@ -636,7 +713,7 @@ impl EthChain for AlloyChain {
                 &log.data().data,
             )?);
         }
-        Ok(out)
+        Ok((latest, out))
     }
 
     async fn find_releases(&self, recipient: Address, from_block: u64) -> Result<Vec<Release>> {
@@ -1344,8 +1421,35 @@ mod tests {
 
         asserter.push_success(&receipt_with(vec![approval_like], true));
         let not_a_deposit = chain.receipt(TX_HASH).await.unwrap().unwrap();
-        assert!(not_a_deposit.deposit.is_none());
+        assert!(not_a_deposit.deposits.is_empty());
         assert!(not_a_deposit.deposit().is_err());
+        assert!(!not_a_deposit.approves_xreserve);
+
+        // The approval sent before a deposit is named as such; one for
+        // another spender is not that approval.
+        let approval = |spender: Address| {
+            rpc_log(
+                addr(MAINNET.usdc),
+                IERC20::Approval {
+                    owner: DEPOSITOR,
+                    spender,
+                    value: U256::from(10_000_000u64),
+                }
+                .encode_log_data(),
+                LOG_INDEX - 1,
+            )
+        };
+        asserter.push_success(&receipt_with(vec![approval(addr(MAINNET.xreserve))], true));
+        let approval_only = chain.receipt(TX_HASH).await.unwrap().unwrap();
+        assert!(approval_only.approves_xreserve);
+        let text = format!("{:#}", approval_only.deposit().unwrap_err());
+        assert!(text.contains("is the USDC approval"), "{text}");
+        assert!(text.contains("View deposit tx"), "{text}");
+        asserter.push_success(&receipt_with(vec![approval(DEPOSITOR)], true));
+        let other_spender = chain.receipt(TX_HASH).await.unwrap().unwrap();
+        assert!(!other_spender.approves_xreserve);
+        let text = format!("{:#}", other_spender.deposit().unwrap_err());
+        assert!(text.contains("not an xReserve deposit"), "{text}");
 
         asserter.push_success(&receipt_with(vec![deposit], false));
         let reverted = chain.wait_receipt(TX_HASH, RECEIPT_TIMEOUT).await.unwrap();
@@ -1367,12 +1471,111 @@ mod tests {
                 LOG_INDEX,
             ),
         ]);
-        let found = chain
-            .find_deposits(DEPOSITOR, PARTY, BLOCK_NUMBER)
+        let (latest, found) = chain
+            .find_deposits(Some(DEPOSITOR), PARTY, BLOCK_NUMBER)
             .await
             .unwrap();
+        assert_eq!(latest, BLOCK_NUMBER);
         assert_eq!(found, vec![observed()]);
         assert!(asserter.read_q().is_empty());
+    }
+
+    #[test]
+    fn a_deposit_is_picked_by_party_then_nonce_then_value() {
+        const OTHER: &str =
+            "other-party::1220fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let to_other = IXReserve::DepositedToRemote {
+            remoteRecipient: party_hash(OTHER),
+            hookData: Bytes::copy_from_slice(OTHER.as_bytes()),
+            ..deposit_event()
+        };
+        let smaller = IXReserve::DepositedToRemote {
+            value: U256::from(5_000_000u64),
+            ..deposit_event()
+        };
+        let log = |event: &IXReserve::DepositedToRemote, index: u64| {
+            rpc_log(addr(MAINNET.xreserve), event.encode_log_data(), index)
+        };
+        let value = U256::from(AMOUNT_UNITS);
+        // A deposit to another party comes first in the transaction.
+        let info = receipt_info(
+            &MAINNET,
+            &receipt_with(
+                vec![log(&to_other, 10), log(&deposit_event(), LOG_INDEX)],
+                true,
+            ),
+        )
+        .unwrap();
+        assert_eq!(info.deposits.len(), 2);
+        assert_eq!(info.deposits_to(PARTY).len(), 1);
+        assert_eq!(info.deposit().unwrap().log_index, 10);
+        assert_eq!(
+            info.deposit_for(PARTY, None, value, &[]).unwrap(),
+            Some(&observed())
+        );
+        // Two to the party: the nonce decides, else the value.
+        let info = receipt_info(
+            &MAINNET,
+            &receipt_with(
+                vec![log(&smaller, 7), log(&deposit_event(), LOG_INDEX)],
+                true,
+            ),
+        )
+        .unwrap();
+        let index = |picked: Option<&ObservedDeposit>| picked.map(|d| d.log_index);
+        assert_eq!(
+            index(info.deposit_for(PARTY, None, value, &[]).unwrap()),
+            Some(LOG_INDEX)
+        );
+        let nonce = deposit_nonce(TX_HASH, 7).to_string();
+        assert_eq!(
+            index(info.deposit_for(PARTY, Some(&nonce), value, &[]).unwrap()),
+            Some(7)
+        );
+        // Two of the same value, and a nonce that fits neither (a reorg moved
+        // both): one no other entry holds, else none.
+        let info = receipt_info(
+            &MAINNET,
+            &receipt_with(
+                vec![log(&deposit_event(), 7), log(&deposit_event(), LOG_INDEX)],
+                true,
+            ),
+        )
+        .unwrap();
+        let stale = deposit_nonce(TX_HASH, 99).to_string();
+        let first_moved = deposit_nonce(TX_HASH, 7).to_string();
+        let second_moved = deposit_nonce(TX_HASH, LOG_INDEX).to_string();
+        assert_eq!(
+            index(info.deposit_for(PARTY, Some(&stale), value, &[]).unwrap()),
+            Some(7)
+        );
+        let held = [first_moved.clone()];
+        assert_eq!(
+            index(info.deposit_for(PARTY, Some(&stale), value, &held).unwrap()),
+            Some(LOG_INDEX)
+        );
+        let both = [first_moved, second_moved];
+        assert_eq!(
+            index(info.deposit_for(PARTY, Some(&stale), value, &both).unwrap()),
+            None
+        );
+        // None to the party: the first, whose checks then fail.
+        let info = receipt_info(&MAINNET, &receipt_with(vec![log(&to_other, 10)], true)).unwrap();
+        let first = info.deposit_for(PARTY, None, value, &[]).unwrap().unwrap();
+        assert!(first.intent.verify_for(&MAINNET, PARTY).is_err());
+    }
+
+    #[test]
+    fn the_deposit_filter_names_the_depositor_only_when_given() {
+        let any = deposit_filter(&MAINNET, None, PARTY);
+        assert!(any.topics[0].contains(&IXReserve::DepositedToRemote::SIGNATURE_HASH));
+        assert!(any.topics[1].contains(&addr(MAINNET.usdc).into_word()));
+        assert!(any.topics[2].is_empty(), "any depositor");
+        assert!(any.topics[3].contains(&party_hash(PARTY)));
+        let one = deposit_filter(&MAINNET, Some(DEPOSITOR), PARTY);
+        assert!(one.topics[2].contains(&DEPOSITOR.into_word()));
+        assert_eq!(one.topics[2].len(), 1);
+        assert!(one.topics[3].contains(&party_hash(PARTY)));
     }
 
     fn release_log(source_depositor: Address, spec: u8, log_index: u64) -> Log {
