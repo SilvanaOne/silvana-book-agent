@@ -37,6 +37,10 @@ use crate::ledger_client::{PreSignContext, SubmitOptions};
 const BURN_WINDOW_MINUTES: i64 = 15;
 const SETTLE_POLL: Duration = Duration::from_secs(15);
 const OUTCOME_POLL: Duration = Duration::from_secs(20);
+/// How often an unchanged state is printed once the USDC has arrived.
+const PAID_HEARTBEAT: Duration = Duration::from_secs(5 * 60);
+/// What Digital Asset's confirmation usually takes after the burn (MainNet).
+const CONFIRMATION_USUALLY: &str = "about 20 minutes";
 const FEE_QUOTE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(crate) struct BurnArgs {
@@ -683,6 +687,10 @@ async fn wait_outcome(ctx: &mut Ctx, request_id: &str, timeout: Duration) -> Res
                     Some(e) => eth.payout(ctx, e).await,
                     None => None,
                 };
+                if paid.is_some() {
+                    // Only the confirmation is left: a line every few minutes is enough.
+                    progress.set_every(PAID_HEARTBEAT);
+                }
                 let text = state_text(&state, paid.is_some(), eth.note.as_deref(), waiting);
                 if !waiting {
                     agent_logic::out!("  {text}");
@@ -1191,6 +1199,7 @@ fn payout_of(releases: &[&Release], confirmed: bool) -> Option<Payout> {
         received: received.normalize().to_string(),
         spec_hashes: releases.iter().map(|r| r.owner_key()).collect(),
         confirmed,
+        block: releases.iter().map(|r| r.block_number).min(),
     })
 }
 
@@ -1311,15 +1320,17 @@ fn next_lines(eth: &EthNetwork, entry: &BurnEntry, timeout: Duration) -> Vec<Str
             "     See it arrive: {}",
             progress::address_link(eth, &entry.destination)
         ),
-        "  2. Digital Asset then confirms the payout on Canton; this command waits for that \
-         confirmation"
-            .to_string(),
         format!(
-            "     (checking every {}, for up to {}; --timeout-mins). Ctrl-C is safe: `usdcx track \
-             --wait` picks it up again.",
+            "  2. Digital Asset then confirms the payout on Canton, usually {CONFIRMATION_USUALLY} \
+             after the burn;"
+        ),
+        format!(
+            "     this command waits for that confirmation (checking every {}, for up to {}; \
+             --timeout-mins).",
             progress::duration_text(OUTCOME_POLL),
             progress::duration_text(timeout)
         ),
+        "     Ctrl-C is safe: `usdcx track --wait` picks it up again.".to_string(),
     ]
 }
 
@@ -1329,12 +1340,28 @@ fn paid_lines(eth: &EthNetwork, entry: &BurnEntry, payout: &Payout) -> Vec<Strin
     let fee = fee_of(&entry.amount, &payout.received)
         .map(|f| format!(" (fee {f} USDC)"))
         .unwrap_or_default();
+    let when = arrival_text(entry.eth_block, payout.block)
+        .map(|w| format!(" {w}"))
+        .unwrap_or_default();
     let mut lines = vec![format!(
-        "✓ Ethereum: {} USDC arrived at {}{fee}, matching this withdrawal",
+        "✓ Ethereum: {} USDC arrived at {}{when}{fee}, matching this withdrawal",
         payout.received, entry.destination
     )];
     lines.extend(tx_lines(eth, &payout.tx_hashes));
     lines
+}
+
+/// When a payout landed, from its block and the block before the burn:
+/// "within a minute of the burn" or "about N min after the burn". None when
+/// either block is unknown.
+fn arrival_text(burn_block: Option<u64>, payout_block: Option<u64>) -> Option<String> {
+    let blocks = payout_block?.saturating_sub(burn_block?);
+    let secs = blocks.saturating_mul(ETH_BLOCK_SECS);
+    if secs < 60 {
+        return Some("within a minute of the burn".to_string());
+    }
+    let minutes = secs.saturating_add(30).checked_div(60).unwrap_or(0);
+    Some(format!("about {minutes} min after the burn"))
 }
 
 /// The state line of a withdrawal Digital Asset has not confirmed yet;
@@ -1888,6 +1915,7 @@ mod tests {
             received: received.to_string(),
             spec_hashes: vec!["0xaa".to_string()],
             confirmed,
+            block: Some(105),
         }
     }
 
@@ -2088,6 +2116,9 @@ mod tests {
             next.iter()
                 .any(|l| l.contains("checking every 20s, for up to 1h 00m"))
         );
+        assert!(next.iter().any(|l| l.contains(
+            "Digital Asset then confirms the payout on Canton, usually about 20 minutes after the burn"
+        )));
         assert_eq!(
             state_text(&Outcome::Open, false, None, true),
             "waiting for Digital Asset's confirmation"
@@ -2105,11 +2136,44 @@ mod tests {
             ),
             "could not read the ledger (boom); retrying · Ethereum: could not read (x); retrying"
         );
+        // 5 blocks after the burn's block: about a minute.
         let matched = paid_lines(&MAINNET, &e, &paid("93", &[TX], false));
+        assert_eq!(
+            matched.first().unwrap(),
+            &format!(
+                "✓ Ethereum: 93 USDC arrived at {TO} about 1 min after the burn (fee 2 USDC), matching this withdrawal"
+            )
+        );
+        // Without the burn's block, no time is claimed.
+        let mut unknown = e.clone();
+        unknown.eth_block = None;
+        let matched = paid_lines(&MAINNET, &unknown, &paid("93", &[TX], false));
         assert_eq!(
             matched.first().unwrap(),
             &format!("✓ Ethereum: 93 USDC arrived at {TO} (fee 2 USDC), matching this withdrawal")
         );
+    }
+
+    #[test]
+    fn the_payout_time_is_counted_in_blocks_from_the_burn() {
+        assert_eq!(
+            arrival_text(Some(100), Some(102)).as_deref(),
+            Some("within a minute of the burn")
+        );
+        assert_eq!(
+            arrival_text(Some(100), Some(105)).as_deref(),
+            Some("about 1 min after the burn")
+        );
+        // 93 blocks: 18m 36s, about 19 minutes.
+        assert_eq!(
+            arrival_text(Some(100), Some(193)).as_deref(),
+            Some("about 19 min after the burn")
+        );
+        assert_eq!(arrival_text(None, Some(105)), None);
+        assert_eq!(arrival_text(Some(100), None), None);
+        // A payout is in the block of its first release.
+        let p = payout_of(&[&release(1, 0xa1, 5)], false).unwrap();
+        assert_eq!(p.block, Some(100));
     }
 
     #[test]

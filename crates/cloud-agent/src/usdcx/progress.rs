@@ -33,11 +33,16 @@ pub fn duration_text(d: Duration) -> String {
 }
 
 /// Whether a state line is due at `now` (time since the wait began): the
-/// first one, a changed state, or a heartbeat after [`HEARTBEAT`].
-pub fn line_due(last_print: Option<Duration>, now: Duration, changed: bool) -> bool {
+/// first one, a changed state, or a heartbeat `every` after the last line.
+pub fn line_due(
+    last_print: Option<Duration>,
+    now: Duration,
+    changed: bool,
+    every: Duration,
+) -> bool {
     match last_print {
         None => true,
-        Some(last) => changed || now.saturating_sub(last) >= HEARTBEAT,
+        Some(last) => changed || now.saturating_sub(last) >= every,
     }
 }
 
@@ -54,6 +59,7 @@ pub fn state_line(elapsed: Duration, limit: Duration, state: &str) -> String {
 pub struct Progress {
     start: Instant,
     limit: Duration,
+    every: Duration,
     last_print: Option<Duration>,
     last_state: Option<String>,
 }
@@ -63,6 +69,7 @@ impl Progress {
         Self {
             start: Instant::now(),
             limit,
+            every: HEARTBEAT,
             last_print: None,
             last_state: None,
         }
@@ -73,11 +80,17 @@ impl Progress {
         self.start.elapsed()
     }
 
-    /// Prints `state` when it changed, else at most once per [`HEARTBEAT`].
+    /// How often an unchanged state is printed again (a changed one is
+    /// printed at once).
+    pub fn set_every(&mut self, every: Duration) {
+        self.every = every;
+    }
+
+    /// Prints `state` when it changed, else at most once per `every`.
     pub fn update(&mut self, state: &str) {
         let now = self.elapsed();
         let changed = self.last_state.as_deref() != Some(state);
-        if line_due(self.last_print, now, changed) {
+        if line_due(self.last_print, now, changed, self.every) {
             agent_logic::out!("{}", state_line(now, self.limit, state));
             self.last_print = Some(now);
             self.last_state = Some(state.to_string());
@@ -131,14 +144,19 @@ mod tests {
     #[test]
     fn a_line_is_due_first_on_a_change_and_once_a_minute() {
         let s = Duration::from_secs;
-        assert!(line_due(None, s(0), false));
+        assert!(line_due(None, s(0), false, HEARTBEAT));
         // Unchanged: quiet until a minute has passed since the last line.
-        assert!(!line_due(Some(s(0)), s(20), false));
-        assert!(!line_due(Some(s(0)), s(59), false));
-        assert!(line_due(Some(s(0)), s(60), false));
-        assert!(!line_due(Some(s(60)), s(100), false));
+        assert!(!line_due(Some(s(0)), s(20), false, HEARTBEAT));
+        assert!(!line_due(Some(s(0)), s(59), false, HEARTBEAT));
+        assert!(line_due(Some(s(0)), s(60), false, HEARTBEAT));
+        assert!(!line_due(Some(s(60)), s(100), false, HEARTBEAT));
         // A changed state is printed at once.
-        assert!(line_due(Some(s(60)), s(61), true));
+        assert!(line_due(Some(s(60)), s(61), true, HEARTBEAT));
+        // A slower heartbeat: every 5 minutes, a change still at once.
+        let five = s(300);
+        assert!(!line_due(Some(s(60)), s(300), false, five));
+        assert!(line_due(Some(s(60)), s(360), false, five));
+        assert!(line_due(Some(s(60)), s(61), true, five));
     }
 
     #[test]

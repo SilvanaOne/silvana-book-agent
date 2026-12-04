@@ -262,6 +262,9 @@ pub struct Payout {
     /// it to the withdrawal while waiting for that confirmation).
     #[serde(default)]
     pub confirmed: bool,
+    /// The Ethereum block it landed in (the first, when it spans several).
+    #[serde(default)]
+    pub block: Option<u64>,
 }
 
 /// One withdrawal (one request id) and every signature given for it.
