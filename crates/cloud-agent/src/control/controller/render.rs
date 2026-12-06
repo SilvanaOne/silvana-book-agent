@@ -434,6 +434,20 @@ fn receipt_text(check: &ReceiptCheck) -> String {
                     result.sold, result.received, result.fee_cc, result.lp
                 ));
             }
+            if let Some(result) = receipt.burn_result() {
+                text.push_str(&format!(
+                    ", burned {} USDCx to {} (request {})",
+                    result.burned, result.destination, result.request_id
+                ));
+                if let Some(expected) = result.expected_received {
+                    text.push_str(&format!(
+                        ", about {expected} USDC expected after Circle's fee"
+                    ));
+                }
+                if let Some(attestation) = &result.attestation_cid {
+                    text.push_str(&format!(", attestation {}", attestation.as_str()));
+                }
+            }
             text
         }
         ReceiptCheck::Unverified(why) => format!("UNVERIFIED receipt: {why}"),
@@ -725,6 +739,52 @@ pub(crate) fn packages(out: &mut dyn Write, reply: &ListNodePackagesResponse, js
             out,
             "  {}  {} {}{removed}",
             package.package_id, package.package_name, package.package_version
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_control::{
+        Amount, AnyReceipt, BurnReceipt, BurnResult, EthAddress, Hash32, Network, PartyId, Receipt,
+        ReceiptOutcome, ReceiptSubject, Token, Uuid7, burn_request_id,
+    };
+
+    #[test]
+    fn a_burns_receipt_says_what_left_where_it_went_and_what_should_arrive() {
+        let party = PartyId::parse(&format!("agent-1::1220{}", "11".repeat(32))).unwrap();
+        let id = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
+        let receipt = Receipt {
+            network: Network::Devnet,
+            agent_party: party.clone(),
+            agent_key: [1; 32],
+            subject: ReceiptSubject::Command(id.clone()),
+            subject_hash: Hash32([7; 32]),
+            outcome: ReceiptOutcome::Executed,
+            update_id: Some(Token::parse("update-1").unwrap()),
+            reason_code: None,
+            code_source: None,
+            log_seq: 1,
+            issued_at: UtcTime::from_unix_secs(1_795_000_600).unwrap(),
+        };
+        let request_id = burn_request_id(Network::Devnet, &party, &id);
+        let result = BurnResult {
+            request_id: request_id.clone(),
+            attestation_cid: Some(Token::parse("00d9").unwrap()),
+            burned: Amount::parse("10.5").unwrap(),
+            destination: EthAddress([0x11; 20]),
+            expected_received: Some(Amount::parse("8.5").unwrap()),
+        };
+        let check =
+            ReceiptCheck::Verified(Box::new(AnyReceipt::V3(BurnReceipt { receipt, result })));
+        assert_eq!(
+            receipt_text(&check),
+            format!(
+                "verified receipt: executed, update update-1, burned 10.5 USDCx to 0x{} (request {request_id}), \
+                 about 8.5 USDC expected after Circle's fee, attestation 00d9",
+                "11".repeat(20)
+            )
         );
     }
 }

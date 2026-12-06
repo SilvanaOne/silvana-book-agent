@@ -1,5 +1,5 @@
 //! Intents read from transaction facts, the one mapping every enforcer uses, and the whole
-//! binding of a directed swap or transfer to the transaction about to be signed.
+//! binding of a directed swap, transfer or burn to the transaction about to be signed.
 
 use std::fmt;
 
@@ -7,7 +7,7 @@ use tx_verifier::facts::{Decimal, FlowKind, HoldingFact, QuoteSide, TxFacts, Val
 
 use crate::binding::{BindingError, RootExercise, check_command_id, check_directed_roots};
 use crate::canon::time::UtcTime;
-use crate::canon::values::{Amount, InstrumentId, InstrumentRef, MarketId};
+use crate::canon::values::{Amount, EthAddress, InstrumentId, InstrumentRef, MarketId};
 use crate::command::{Command, CommandOp, command_matches};
 use crate::error::CommandError;
 use crate::party::PartyId;
@@ -226,6 +226,49 @@ pub fn transfer_intent(
     })
 }
 
+/// A burn's flow keeps its destination when the address is `0x` and 40 lowercase hex; any
+/// other flow, or address, goes to `None`, which no command matches.
+fn burn_flow_of(flow: &ValueFlow) -> Result<Flow, BindingError> {
+    let to = if flow.kind == FlowKind::Burn {
+        EthAddress::parse(&flow.to).ok().map(Recipient::Eth)
+    } else {
+        None
+    };
+    Ok(Flow {
+        instrument: instrument(&flow.instrument_admin, &flow.instrument_id)?,
+        amount: amount(flow.amount)?,
+        to,
+    })
+}
+
+/// The intent of a directed USDCx burn: every outflow, none left out; only a burn has a
+/// known recipient, its Ethereum address.
+pub fn burn_intent(facts: &TxFacts, coverage: Coverage) -> Result<Intent, BindingError> {
+    if !facts.unmodelled.is_empty() {
+        return Err(BindingError::Unmodelled);
+    }
+    if !facts.dvp.is_empty() {
+        return Err(BindingError::UnexpectedDvp);
+    }
+    let outgoing = facts
+        .outflows
+        .iter()
+        .map(burn_flow_of)
+        .collect::<Result<Vec<_>, BindingError>>()?;
+    let mut instruments: Vec<InstrumentRef> = Vec::new();
+    for flow in &outgoing {
+        if !instruments.contains(&flow.instrument) {
+            instruments.push(flow.instrument.clone());
+        }
+    }
+    Ok(Intent {
+        outgoing,
+        instruments,
+        coverage,
+        ..Intent::new(OperationKind::UsdcxBurn)
+    })
+}
+
 /// Direct when every outflow is a holding of its recipient, pending when one is an offer.
 pub fn delivery_of(facts: &TxFacts) -> Option<Delivery> {
     if facts
@@ -385,10 +428,7 @@ pub fn authorize_directed_transfer(
     let command = bound_command(state, bytes, tx, ctx)?;
     match command.op {
         CommandOp::TransferCc { .. } | CommandOp::TransferToken { .. } => {}
-        CommandOp::UsdcxBurn { .. } => {
-            return Err(BindingRefusal::Binding(BindingError::NotExecuted));
-        }
-        CommandOp::Swap { .. } => {
+        CommandOp::UsdcxBurn { .. } | CommandOp::Swap { .. } => {
             return Err(BindingRefusal::Binding(BindingError::WrongOperation));
         }
     }
@@ -398,16 +438,47 @@ pub fn authorize_directed_transfer(
     authorize_bound(state, now, bytes, envelope, &intent, ctx)
 }
 
+/// The whole binding of a directed USDCx burn, in order: the command id, the one burn root,
+/// the intent from the facts, every outflow in `usdcx`, `authorize_directed`,
+/// `command_matches`. `usdcx` is USDCx as the enforcer's own config pins it; without it no
+/// burn is executed.
+pub fn authorize_directed_usdcx_burn(
+    state: &ControlState,
+    now: UtcTime,
+    bytes: &[u8],
+    envelope: &ProofEnvelope,
+    tx: &DirectedTx<'_>,
+    ctx: &EvalContext<'_>,
+    usdcx: Option<&InstrumentRef>,
+) -> Result<DirectedAuthorization, BindingRefusal> {
+    let command = bound_command(state, bytes, tx, ctx)?;
+    if !matches!(command.op, CommandOp::UsdcxBurn { .. }) {
+        return Err(BindingRefusal::Binding(BindingError::WrongOperation));
+    }
+    let usdcx = usdcx.ok_or(BindingRefusal::Binding(BindingError::NotExecuted))?;
+    bind_roots(&command, tx)?;
+    let intent = burn_intent(tx.facts, tx.coverage).map_err(BindingRefusal::Binding)?;
+    if intent.outgoing.iter().any(|flow| flow.instrument != *usdcx) {
+        return Err(BindingRefusal::Binding(BindingError::ContentMismatch));
+    }
+    authorize_bound(state, now, bytes, envelope, &intent, ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::binding::{SETTLE_CHOICE, TRANSFER_CHOICE, VENUE_TEMPLATE, canton_coin};
+    use crate::binding::{
+        BURN_CHOICE, BURN_TEMPLATE, SETTLE_CHOICE, TRANSFER_CHOICE, VENUE_TEMPLATE, canton_coin,
+    };
     use crate::canon::values::{EthAddress, Network, Text, Uuid7};
     use crate::command::{CommandKind, VerifiedCommand};
     use crate::policy::eval::{
         PlatformParties, ReasonCode, UsageBucket, UsageDelta, UsageTotals, evaluate,
     };
-    use crate::policy::{Allowlist, CommandScope, DEFAULT_LINKED_RULES};
+    use crate::policy::kinds::OperationClass;
+    use crate::policy::{
+        Allowlist, CommandScope, DEFAULT_LINKED_RULES, LimitItem, Limits, PolicyInstrument, Rules,
+    };
     use crate::proof::ProofOutcome;
     use crate::testkit::{self, Chain, DEVNET_DELAY, at};
     use tx_verifier::facts::{
@@ -1452,8 +1523,440 @@ mod tests {
         let (burn_bytes, burn_envelope) = signed(&chain, burn);
         assert_eq!(
             bind(&paid, &burn_bytes, &burn_envelope),
-            Err(binding(BindingError::NotExecuted))
+            Err(binding(BindingError::WrongOperation))
         );
+    }
+
+    const ETH: &str = "0x52908400098527886e0f7030069857d2e4169ee7";
+
+    fn eth() -> EthAddress {
+        EthAddress::parse(ETH).unwrap()
+    }
+
+    fn burn_op(value: &str) -> CommandOp {
+        CommandOp::UsdcxBurn {
+            amount: amt(value),
+            destination: eth(),
+        }
+    }
+
+    /// Burns 10.5 of the agent's 15 USDCx to `ETH`; 4.5 come back as change.
+    fn burning() -> TxFacts {
+        TxFacts {
+            act_as: vec![testkit::agent_party().to_string()],
+            command_id: format!("ctl-{COMMAND_ID}"),
+            roots: vec![ExerciseFact {
+                template: BURN_TEMPLATE.into(),
+                choice: BURN_CHOICE.into(),
+                contract_id: "agreement-1".into(),
+            }],
+            root_nodes: 1,
+            outflows: vec![out(ETH, &reg(), "USDCx", "10.5", FlowKind::Burn)],
+            inflows: vec![held("ch1", &reg(), "USDCx", "4.5")],
+            consumed: vec![held("in1", &reg(), "USDCx", "15")],
+            ..TxFacts::default()
+        }
+    }
+
+    /// A linked chain whose passkey accepted the edited default rules now.
+    fn ruled(edit: impl FnOnce(&mut Rules)) -> Chain {
+        let mut chain = Chain::linked();
+        let mut rules = DEFAULT_LINKED_RULES;
+        edit(&mut rules);
+        let doc = testkit::policy_doc(&chain.state, 1, now(), rules);
+        chain.accept_passkey(&doc, now());
+        chain
+    }
+
+    /// `op` signed at the chain's head, bound to `facts` with `usdcx` pinned.
+    fn bind_burn(
+        chain: &Chain,
+        op: CommandOp,
+        facts: &TxFacts,
+        ctx: &EvalContext<'_>,
+        usdcx: Option<&InstrumentRef>,
+    ) -> Result<DirectedAuthorization, BindingRefusal> {
+        let (bytes, envelope) = signed(chain, op);
+        let tx = DirectedTx {
+            facts,
+            coverage: Coverage::Fields,
+            venue_cid: None,
+        };
+        authorize_directed_usdcx_burn(&chain.state, now(), &bytes, &envelope, &tx, ctx, usdcx)
+    }
+
+    /// The reason and class of a refusal by the rules in force.
+    fn policy_refusal(refusal: &BindingRefusal) -> Option<(ReasonCode, OperationClass)> {
+        match refusal {
+            BindingRefusal::Directed(DirectedRefusal::Policy(d)) => Some((d.reason, d.class)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_burn_intent_keeps_only_a_burns_address() {
+        let facts = TxFacts {
+            outflows: vec![
+                out(ETH, &reg(), "USDCx", "10.5", FlowKind::Burn),
+                out(&ETH.to_uppercase(), &reg(), "USDCx", "1", FlowKind::Burn),
+                out("0xabc", &reg(), "USDCx", "1", FlowKind::Burn),
+                holding_to(&alice(), &reg(), "USDCx", "1"),
+                out(&alice(), &dso(), "Amulet", "2", FlowKind::PendingTransfer),
+                out(ETH, &reg(), "USDCx", "3", FlowKind::Lock),
+            ],
+            ..TxFacts::default()
+        };
+        let intent = burn_intent(&facts, Coverage::Fields).unwrap();
+        let flow = |instrument: InstrumentRef, value: &str, to: Option<Recipient>| Flow {
+            instrument,
+            amount: amt(value),
+            to,
+        };
+        assert_eq!(
+            intent.outgoing,
+            vec![
+                flow(usdc(), "10.5", Some(Recipient::Eth(eth()))),
+                flow(usdc(), "1", None),
+                flow(usdc(), "1", None),
+                flow(usdc(), "1", None),
+                flow(cc(), "2", None),
+                flow(usdc(), "3", None),
+            ]
+        );
+        assert_eq!(intent.kind, OperationKind::UsdcxBurn);
+        assert_eq!(intent.instruments, vec![usdc(), cc()]);
+        assert_eq!(intent.coverage, Coverage::Fields);
+        assert!(intent.settle.is_none() && intent.memos.is_empty() && intent.delivery.is_none());
+        let unverified = burn_intent(&burning(), Coverage::Unverified).unwrap();
+        assert_eq!(unverified.coverage, Coverage::Unverified);
+        let refused = |edit: fn(&mut TxFacts), error: BindingError| {
+            let mut facts = burning();
+            edit(&mut facts);
+            assert_eq!(burn_intent(&facts, Coverage::Fields), Err(error));
+        };
+        refused(
+            |f| f.unmodelled = vec!["Foo.Bar:Baz".into()],
+            BindingError::Unmodelled,
+        );
+        refused(|f| f.dvp = vec![planted_dvp()], BindingError::UnexpectedDvp);
+        refused(
+            |f| f.outflows[0].amount = dec("10.00000000001"),
+            BindingError::InexactAmount,
+        );
+        refused(
+            |f| f.outflows[0].instrument_id = "US DC".into(),
+            BindingError::BadInstrument,
+        );
+    }
+
+    #[test]
+    fn a_directed_burn_binds_end_to_end() {
+        let env = Env::new();
+        let ctx = env.ctx();
+        let chain = Chain::linked();
+        let usdcx = usdc();
+        let bind = |facts: &TxFacts| bind_burn(&chain, burn_op("10.5"), facts, &ctx, Some(&usdcx));
+        let done = bind(&burning()).unwrap();
+        assert_eq!(
+            (done.decision.allowed, done.decision.class),
+            (true, OperationClass::Transfers)
+        );
+        assert_eq!(
+            done.decision.usage,
+            vec![UsageDelta {
+                bucket: UsageBucket::Transfers,
+                instrument: usdc(),
+                amount: amt("10.5"),
+            }]
+        );
+        assert_eq!(
+            done.command.command().canton_command_id(),
+            burning().command_id
+        );
+        let binding = BindingRefusal::Binding;
+        let refused = |edit: fn(&mut TxFacts)| {
+            let mut facts = burning();
+            edit(&mut facts);
+            bind(&facts).unwrap_err()
+        };
+        // The command id of a burn the CLI runs for the same request is not the directed one.
+        let request = command_at(&chain, burn_op("10.5")).usdcx_request_id();
+        let mut by_request = burning();
+        by_request.command_id = tx_verifier::usdcx::burn_command_id(&request);
+        assert_eq!(
+            bind(&by_request).unwrap_err(),
+            binding(BindingError::CommandIdMismatch)
+        );
+        assert_eq!(
+            refused(|f| f.command_id = "ctl-01890a5d-ac96-774b-bcce-b302099a8058".into()),
+            binding(BindingError::CommandIdMismatch)
+        );
+        assert_eq!(
+            refused(|f| f.root_nodes = 2),
+            binding(BindingError::RootCount)
+        );
+        assert_eq!(
+            refused(|f| f.roots[0].choice = "BridgeUserAgreement_Mint".into()),
+            binding(BindingError::UnexpectedRoot)
+        );
+        assert_eq!(
+            refused(|f| f.roots[0].template = VENUE_TEMPLATE.into()),
+            binding(BindingError::UnexpectedRoot)
+        );
+        assert_eq!(
+            refused(|f| f.roots.clear()),
+            binding(BindingError::RootNotExercise)
+        );
+        assert_eq!(
+            refused(|f| f.act_as.push(key("eve", 0xf1))),
+            binding(BindingError::ActAs)
+        );
+        assert_eq!(refused(|f| f.act_as.clear()), binding(BindingError::ActAs));
+        assert_eq!(
+            refused(|f| f.act_as = vec![alice()]),
+            binding(BindingError::ActAs)
+        );
+        assert_eq!(
+            refused(|f| f.unmodelled = vec!["Foo.Bar:Baz".into()]),
+            binding(BindingError::Unmodelled)
+        );
+        assert_eq!(
+            refused(|f| f.dvp = vec![planted_dvp()]),
+            binding(BindingError::UnexpectedDvp)
+        );
+        // Value in anything but the pinned USDCx is not this burn.
+        assert_eq!(
+            refused(|f| f.outflows[0].instrument_admin = dso()),
+            binding(BindingError::ContentMismatch)
+        );
+        assert_eq!(
+            refused(|f| f.outflows.push(holding_to(&alice(), &dso(), "Amulet", "1"))),
+            binding(BindingError::ContentMismatch)
+        );
+        // Content that is not the command's burn is refused by the rules under the command.
+        for edit in [
+            (|f: &mut TxFacts| {
+                f.outflows[0].to = "0x0000000000000000000000000000000000000001".into()
+            }) as fn(&mut TxFacts),
+            |f| f.outflows[0].to = ETH.to_uppercase().replacen("0X", "0x", 1),
+            |f| f.outflows[0].amount = dec("10.4"),
+            |f| f.outflows[0].kind = FlowKind::Holding,
+            |f| f.outflows.push(holding_to(&alice(), &reg(), "USDCx", "1")),
+            |f| {
+                f.outflows
+                    .push(out(ETH, &reg(), "USDCx", "1", FlowKind::Burn))
+            },
+            |f| f.outflows.clear(),
+        ] {
+            let refusal = refused(edit);
+            assert_eq!(
+                policy_refusal(&refusal),
+                Some((ReasonCode::CommandMismatch, OperationClass::Transfers)),
+                "{refusal:?}"
+            );
+        }
+        // No pinned USDCx: no burn runs; another USDCx is another instrument.
+        assert_eq!(
+            bind_burn(&chain, burn_op("10.5"), &burning(), &ctx, None).unwrap_err(),
+            binding(BindingError::NotExecuted)
+        );
+        let look_alike = InstrumentRef {
+            admin: p(&dso()),
+            id: InstrumentId::parse("USDCx").unwrap(),
+        };
+        assert_eq!(
+            bind_burn(&chain, burn_op("10.5"), &burning(), &ctx, Some(&look_alike)).unwrap_err(),
+            binding(BindingError::ContentMismatch)
+        );
+        // Another amount in the command, or another operation, is not this burn.
+        let refusal =
+            bind_burn(&chain, burn_op("10.6"), &burning(), &ctx, Some(&usdcx)).unwrap_err();
+        assert_eq!(
+            policy_refusal(&refusal),
+            Some((ReasonCode::CommandMismatch, OperationClass::Transfers))
+        );
+        for op in [pay_alice(), sell_cc()] {
+            assert_eq!(
+                bind_burn(&chain, op, &burning(), &ctx, Some(&usdcx)).unwrap_err(),
+                binding(BindingError::WrongOperation)
+            );
+        }
+        let (bytes, envelope) = signed(&chain, burn_op("10.5"));
+        let facts = burning();
+        let tx = DirectedTx {
+            facts: &facts,
+            coverage: Coverage::Fields,
+            venue_cid: Some(VENUE),
+        };
+        assert_eq!(
+            authorize_directed_swap(&chain.state, now(), &bytes, &envelope, &tx, &ctx),
+            Err(binding(BindingError::WrongOperation))
+        );
+        assert_eq!(
+            authorize_directed_transfer(&chain.state, now(), &bytes, &envelope, &tx, &ctx),
+            Err(binding(BindingError::WrongOperation))
+        );
+        let eve = p(&key("eve", 0xf1));
+        let elsewhere = EvalContext {
+            agent_party: &eve,
+            ..ctx
+        };
+        assert_eq!(
+            bind_burn(
+                &chain,
+                burn_op("10.5"),
+                &burning(),
+                &elsewhere,
+                Some(&usdcx)
+            )
+            .unwrap_err(),
+            binding(BindingError::WrongAgent)
+        );
+        let unverified = DirectedTx {
+            facts: &facts,
+            coverage: Coverage::Unverified,
+            venue_cid: None,
+        };
+        let refusal = authorize_directed_usdcx_burn(
+            &chain.state,
+            now(),
+            &bytes,
+            &envelope,
+            &unverified,
+            &ctx,
+            Some(&usdcx),
+        )
+        .unwrap_err();
+        assert_eq!(
+            policy_refusal(&refusal),
+            Some((ReasonCode::ContentUnverifiable, OperationClass::Transfers))
+        );
+    }
+
+    #[test]
+    fn the_transfer_rules_and_the_usdcx_switch_judge_a_directed_burn() {
+        let env = Env::new();
+        let ctx = env.ctx();
+        let usdcx = usdc();
+        let other = EthAddress::parse("0x0000000000000000000000000000000000000001").unwrap();
+        let verdict = |chain: &Chain, ctx: &EvalContext<'_>| {
+            bind_burn(chain, burn_op("10.5"), &burning(), ctx, Some(&usdcx))
+                .map(|done| done.decision.usage.len())
+                .map_err(|refusal| policy_refusal(&refusal))
+        };
+        let refused = |reason: ReasonCode| Err(Some((reason, OperationClass::Transfers)));
+        let destinations = |items: Vec<EthAddress>| {
+            ruled(move |r| {
+                r.transfers.eth_destinations = Allowlist { any: false, items };
+            })
+        };
+        // An empty list is not `any`: it allows no address at all.
+        assert_eq!(
+            verdict(&destinations(Vec::new()), &ctx),
+            refused(ReasonCode::DestinationNotAllowed)
+        );
+        assert_eq!(
+            verdict(&destinations(vec![other]), &ctx),
+            refused(ReasonCode::DestinationNotAllowed)
+        );
+        assert_eq!(verdict(&destinations(vec![other, eth()]), &ctx), Ok(1));
+        // The caps count USDCx by its own ref, never under the CC alias.
+        let usdcx_cap = |value: &str| Limits {
+            unlisted: crate::policy::Unlisted::Unlimited,
+            items: vec![LimitItem {
+                instrument: PolicyInstrument::Token(usdc()),
+                amount: amt(value),
+            }],
+        };
+        let per_transfer = |value: &str| {
+            let caps = usdcx_cap(value);
+            ruled(move |r| r.transfers.per_transfer = caps)
+        };
+        assert_eq!(
+            verdict(&per_transfer("10.4999999999"), &ctx),
+            refused(ReasonCode::PerOperationCap)
+        );
+        assert_eq!(verdict(&per_transfer("10.5"), &ctx), Ok(1));
+        let cc_only = ruled(|r| {
+            r.transfers.per_transfer = Limits {
+                unlisted: crate::policy::Unlisted::Unlimited,
+                items: vec![LimitItem {
+                    instrument: PolicyInstrument::Cc,
+                    amount: amt("1"),
+                }],
+            }
+        });
+        assert_eq!(verdict(&cc_only, &ctx), Ok(1));
+        let deny_others = ruled(|r| {
+            r.transfers.per_transfer = Limits {
+                unlisted: crate::policy::Unlisted::Deny,
+                items: Vec::new(),
+            }
+        });
+        assert_eq!(
+            verdict(&deny_others, &ctx),
+            refused(ReasonCode::UnlistedInstrument)
+        );
+        let daily = {
+            let caps = usdcx_cap("20");
+            ruled(move |r| r.transfers.per_day = caps)
+        };
+        let mut used = UsageTotals::new();
+        used.insert(UsageBucket::Transfers, &usdc(), amt("9.5"));
+        let at_cap = EvalContext {
+            usage: &used,
+            ..ctx
+        };
+        assert_eq!(verdict(&daily, &at_cap), Ok(1));
+        let mut more = UsageTotals::new();
+        more.insert(UsageBucket::Transfers, &usdc(), amt("9.5000000001"));
+        let over = EvalContext {
+            usage: &more,
+            ..ctx
+        };
+        assert_eq!(verdict(&daily, &over), refused(ReasonCode::DailyCap));
+        // The switches: USDCx off refuses as USDCx, transfers off and a pause as transfers.
+        assert_eq!(
+            verdict(&ruled(|r| r.usdcx.enabled = false), &ctx),
+            Err(Some((ReasonCode::UsdcxDisabled, OperationClass::Usdcx)))
+        );
+        assert_eq!(
+            verdict(&ruled(|r| r.transfers.enabled = false), &ctx),
+            refused(ReasonCode::ClassDisabled)
+        );
+        assert_eq!(
+            verdict(&ruled(|r| r.paused = true), &ctx),
+            refused(ReasonCode::Paused)
+        );
+        // Undirected transfers allowed or not, a directed burn is directed.
+        assert_eq!(
+            verdict(&ruled(|r| r.transfers.directed_only = false), &ctx),
+            Ok(1)
+        );
+        // A scope that does not list `usdcx_burn` refuses the command itself.
+        let scoped = |commands: Vec<CommandKind>| {
+            ruled(move |r| {
+                r.scopes = vec![CommandScope {
+                    controller: testkit::passkey_id(),
+                    commands,
+                    pairs: Vec::new(),
+                    lps: Vec::new(),
+                }]
+            })
+        };
+        let transfers_only = scoped(vec![CommandKind::TransferCc, CommandKind::TransferToken]);
+        assert_eq!(
+            bind_burn(
+                &transfers_only,
+                burn_op("10.5"),
+                &burning(),
+                &ctx,
+                Some(&usdcx)
+            )
+            .unwrap_err(),
+            BindingRefusal::Directed(DirectedRefusal::Command(CommandError::OutOfScope))
+        );
+        assert_eq!(verdict(&scoped(vec![CommandKind::UsdcxBurn]), &ctx), Ok(1));
     }
 
     /// Directed swaps bound from prepared transaction bytes, read as every enforcer reads them.
@@ -1825,6 +2328,125 @@ mod tests {
                 matches!(&refusal, BindingRefusal::Directed(DirectedRefusal::Policy(d))
                     if d.reason == ReasonCode::CommandMismatch),
                 "{refusal:?}"
+            );
+        }
+
+        const WITHDRAW_ATTESTATION: &str =
+            "Utility.Bridge.V0.Attestation.Withdraw:WithdrawAttestation";
+
+        fn valid(party: &str) -> Value {
+            val(Sum::Variant(Box::new(v2::Variant {
+                variant_id: None,
+                constructor: "Valid".into(),
+                value: Some(Box::new(party_value(party))),
+            })))
+        }
+
+        /// The WithdrawAttestation a burn of `amount` USDCx by `depositor` to `to` creates.
+        fn withdrawal(contract_id: &str, depositor: &str, amount: &str, to: &str) -> Create {
+            let arg = record(vec![
+                ("sourceDepositor", valid(depositor)),
+                (
+                    "requestId",
+                    text_value("d0d71138-d7ad-4966-a439-7f83d23355b5"),
+                ),
+                ("amount", numeric(amount)),
+                ("destinationDomain", val(Sum::Int64(0))),
+                ("destinationRecipient", text_value(to)),
+                ("reference", text_value("")),
+                ("instrumentId", instrument_value(&reg(), "USDCx")),
+            ]);
+            create(WITHDRAW_ATTESTATION, contract_id, arg)
+        }
+
+        /// The agent burns `amount` of its 15 USDCx to `to` on its bridge agreement and
+        /// keeps `change`; `extra` runs after the attestation.
+        fn burn_bytes(amount: &str, change: &str, to: &str, extra: Vec<NodeType>) -> Vec<u8> {
+            let agent = testkit::agent_party().to_string();
+            let root = exercise(BURN_TEMPLATE, "agreement-1", BURN_CHOICE, false);
+            let mut steps = vec![
+                spent(HOLDING, "in1"),
+                made(usdcx("ch1", &agent, change)),
+                made(withdrawal("w1", &agent, amount, to)),
+            ];
+            steps.extend(extra);
+            settle_bytes(root, steps, vec![usdcx("in1", &agent, "15")])
+        }
+
+        /// Binds the burn command `op` to the facts of `tx_bytes`, USDCx pinned.
+        fn bind_burn_bytes(
+            op: CommandOp,
+            tx_bytes: &[u8],
+        ) -> Result<DirectedAuthorization, BindingRefusal> {
+            let env = Env::new();
+            let chain = Chain::linked();
+            let (bytes, envelope) = signed(&chain, op);
+            let facts = extract_facts(tx_bytes, testkit::agent_party().as_str()).unwrap();
+            let tx = DirectedTx {
+                facts: &facts,
+                coverage: Coverage::Fields,
+                venue_cid: None,
+            };
+            let usdcx = usdc();
+            authorize_directed_usdcx_burn(
+                &chain.state,
+                now(),
+                &bytes,
+                &envelope,
+                &tx,
+                &env.ctx(),
+                Some(&usdcx),
+            )
+        }
+
+        #[test]
+        fn a_burn_read_from_its_withdraw_attestation_binds() {
+            let agent = testkit::agent_party();
+            let bytes = burn_bytes("10.5", "4.5", ETH, vec![]);
+            let facts = extract_facts(&bytes, agent.as_str()).unwrap();
+            assert!(
+                facts.unmodelled.is_empty() && facts.unlisted_inputs.is_empty(),
+                "{facts:?}"
+            );
+            assert_eq!(facts.outflows, burning().outflows);
+            assert_eq!(facts.roots, burning().roots);
+            assert_eq!(facts.consumed, burning().consumed);
+            let done = bind_burn_bytes(burn_op("10.5"), &bytes).unwrap();
+            assert!(done.decision.allowed, "{:?}", done.decision);
+            // Another destination is not the command's burn.
+            let elsewhere = burn_bytes(
+                "10.5",
+                "4.5",
+                "0x0000000000000000000000000000000000000001",
+                vec![],
+            );
+            let refusal = bind_burn_bytes(burn_op("10.5"), &elsewhere).unwrap_err();
+            assert_eq!(
+                policy_refusal(&refusal),
+                Some((ReasonCode::CommandMismatch, OperationClass::Transfers)),
+                "{refusal:?}"
+            );
+            // Another depositor's attestation is no burn of the agent: nothing went out.
+            let other = {
+                let root = exercise(BURN_TEMPLATE, "agreement-1", BURN_CHOICE, false);
+                let steps = vec![made(withdrawal("w1", &alice(), "10.5", ETH))];
+                settle_bytes(root, steps, Vec::new())
+            };
+            let refusal = bind_burn_bytes(burn_op("10.5"), &other).unwrap_err();
+            assert_eq!(
+                policy_refusal(&refusal),
+                Some((ReasonCode::CommandMismatch, OperationClass::Transfers)),
+                "{refusal:?}"
+            );
+            // A template outside the model still refuses.
+            let thing = made(create("Some.Module:Thing", "t1", record(vec![])));
+            assert_eq!(
+                bind_burn_bytes(
+                    burn_op("10.5"),
+                    &burn_bytes("10.5", "4.5", ETH, vec![thing])
+                )
+                .unwrap_err(),
+                BindingRefusal::Binding(BindingError::Unmodelled)
             );
         }
     }

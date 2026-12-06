@@ -327,6 +327,16 @@ mod tests {
         assert!(endpoint("not a url", opts).is_err());
     }
 
+    #[test]
+    fn aws_lc_rs_offers_hybrid_ml_kem_group_first() {
+        // The client's group order decides the key exchange; the hybrid group must lead.
+        let first = rustls::crypto::aws_lc_rs::default_provider()
+            .kx_groups
+            .first()
+            .map(|group| group.name());
+        assert_eq!(first, Some(rustls::NamedGroup::X25519MLKEM768));
+    }
+
     #[tokio::test]
     async fn with_deadline_bounds_a_hung_server() {
         let url = spawn_server().await;

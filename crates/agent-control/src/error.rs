@@ -197,6 +197,8 @@ pub enum CanonErrorKind {
     OutcomeMismatch,
     InvalidHead,
     SameInstrument,
+    /// A burn receipt names another request id than its network, party and command derive.
+    RequestIdMismatch,
 }
 
 impl CanonErrorKind {
@@ -236,10 +238,11 @@ impl CanonErrorKind {
             Self::OutcomeMismatch => "outcome_mismatch",
             Self::InvalidHead => "invalid_head",
             Self::SameInstrument => "same_instrument",
+            Self::RequestIdMismatch => "request_id_mismatch",
         }
     }
 
-    /// Stable numeric code (100-131, or the value kind code).
+    /// Stable numeric code (100-132, or the value kind code).
     pub fn code(self) -> u16 {
         match self {
             Self::TooShort => 100,
@@ -275,6 +278,7 @@ impl CanonErrorKind {
             Self::OutcomeMismatch => 129,
             Self::InvalidHead => 130,
             Self::SameInstrument => 131,
+            Self::RequestIdMismatch => 132,
         }
     }
 }
@@ -912,10 +916,20 @@ pub enum CommandFailure {
     SubmitFailed,
     NoReferencePrice,
     PriceDeviation,
+    /// Another withdrawal of the agent may still commit.
+    WithdrawalOpen,
+    /// The amount is below the bridge's minimum.
+    BelowBridgeMinimum,
+    /// The amount does not exceed the bridge fee.
+    FeeNotCovered,
+    /// The agent or its ledger service cannot run USDCx withdrawals.
+    BridgeUnavailable,
+    /// The amount has more than six decimals, or the destination is the zero address.
+    InvalidBurnTerms,
 }
 
 impl CommandFailure {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 17] = [
         Self::NoAcceptableQuote,
         Self::BelowMinimum,
         Self::FeeAboveCap,
@@ -928,6 +942,11 @@ impl CommandFailure {
         Self::SubmitFailed,
         Self::NoReferencePrice,
         Self::PriceDeviation,
+        Self::WithdrawalOpen,
+        Self::BelowBridgeMinimum,
+        Self::FeeNotCovered,
+        Self::BridgeUnavailable,
+        Self::InvalidBurnTerms,
     ];
 
     /// Stable name of the failure.
@@ -945,10 +964,15 @@ impl CommandFailure {
             Self::SubmitFailed => "submit_failed",
             Self::NoReferencePrice => "no_reference_price",
             Self::PriceDeviation => "price_deviation",
+            Self::WithdrawalOpen => "withdrawal_open",
+            Self::BelowBridgeMinimum => "below_bridge_minimum",
+            Self::FeeNotCovered => "fee_not_covered",
+            Self::BridgeUnavailable => "bridge_unavailable",
+            Self::InvalidBurnTerms => "invalid_burn_terms",
         }
     }
 
-    /// Stable numeric code (1400-1411).
+    /// Stable numeric code (1400-1416).
     pub fn code(self) -> u16 {
         match self {
             Self::NoAcceptableQuote => 1400,
@@ -963,6 +987,11 @@ impl CommandFailure {
             Self::SubmitFailed => 1409,
             Self::NoReferencePrice => 1410,
             Self::PriceDeviation => 1411,
+            Self::WithdrawalOpen => 1412,
+            Self::BelowBridgeMinimum => 1413,
+            Self::FeeNotCovered => 1414,
+            Self::BridgeUnavailable => 1415,
+            Self::InvalidBurnTerms => 1416,
         }
     }
 
@@ -1209,6 +1238,7 @@ mod tests {
             CanonErrorKind::OutcomeMismatch,
             CanonErrorKind::InvalidHead,
             CanonErrorKind::SameInstrument,
+            CanonErrorKind::RequestIdMismatch,
         ];
         let values = [
             ValueKind::Hex16,
@@ -1252,6 +1282,11 @@ mod tests {
             ValueKind::PackageId,
         ];
         assert_eq!(CanonErrorKind::SameInstrument.code(), 131);
+        assert_eq!(CanonErrorKind::RequestIdMismatch.code(), 132);
+        assert_eq!(
+            CanonErrorKind::RequestIdMismatch.code_name(),
+            "request_id_mismatch"
+        );
         assert_eq!(ValueKind::PackageId.code(), 188);
         assert_eq!(ValueKind::PackageId.code_name(), "invalid_package_id");
         let all: Vec<CanonErrorKind> = canon
@@ -1462,7 +1497,7 @@ mod tests {
     }
 
     #[test]
-    fn command_failures_are_numbered_1400_to_1411_in_order() {
+    fn command_failures_are_numbered_1400_to_1416_in_order() {
         let named: Vec<(&str, u16)> = CommandFailure::ALL
             .iter()
             .map(|f| (f.code_name(), f.code()))
@@ -1482,6 +1517,11 @@ mod tests {
                 ("submit_failed", 1409),
                 ("no_reference_price", 1410),
                 ("price_deviation", 1411),
+                ("withdrawal_open", 1412),
+                ("below_bridge_minimum", 1413),
+                ("fee_not_covered", 1414),
+                ("bridge_unavailable", 1415),
+                ("invalid_burn_terms", 1416),
             ]
         );
         for failure in CommandFailure::ALL {
@@ -1491,7 +1531,7 @@ mod tests {
             );
         }
         assert_eq!(CommandFailure::from_code(1399), None);
-        assert_eq!(CommandFailure::from_code(1412), None);
+        assert_eq!(CommandFailure::from_code(1417), None);
         assert_eq!(CommandFailure::from_code(1108), None);
         assert_eq!(CommandFailure::WindowClosed.to_string(), "window_closed");
     }

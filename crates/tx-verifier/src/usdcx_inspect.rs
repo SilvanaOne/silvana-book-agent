@@ -1215,6 +1215,34 @@ mod tests {
     }
 
     #[test]
+    fn a_directed_burn_carries_the_commands_id_and_the_expectation_names_it() {
+        const DIRECTED: &str = "ctl-01890a5d-ac96-774b-bcce-b302099a8057";
+        let directed = mutated(|p| {
+            p.metadata
+                .as_mut()
+                .unwrap()
+                .submitter_info
+                .as_mut()
+                .unwrap()
+                .command_id = DIRECTED.into();
+        });
+        let mut named = burn_expectation();
+        if let OperationExpectation::UsdcxBurn { command_id, .. } = &mut named {
+            *command_id = DIRECTED.into();
+        }
+        let i = accepted(&directed, &named);
+        assert_eq!(i.burn_holding_cids, vec![H1.to_string(), H2.to_string()]);
+        // The id is compared as given: neither form stands in for the other.
+        rejected(&directed, &burn_expectation(), "command_id");
+        rejected(&burn_tx(), &named, "command_id");
+        let mut other = burn_expectation();
+        if let OperationExpectation::UsdcxBurn { command_id, .. } = &mut other {
+            *command_id = "ctl-01890a5d-ac96-774b-bcce-b302099a8058".into();
+        }
+        rejected(&directed, &other, "command_id");
+    }
+
+    #[test]
     fn a_burn_on_a_physical_id_of_the_pinned_synchronizer_is_accepted() {
         let e = burn_expectation();
         for suffix in ["::36-7", "::35-6"] {

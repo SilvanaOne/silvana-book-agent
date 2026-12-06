@@ -17,12 +17,13 @@
 
 pub mod acs;
 mod agreement;
-mod burn;
+pub(crate) mod burn;
 pub mod chain;
 pub mod circle;
 mod deposit;
 pub mod eth;
 pub mod ethaddr;
+pub mod follow;
 mod progress;
 pub mod rpc;
 pub mod state;
@@ -253,7 +254,55 @@ pub(crate) struct Ctx {
     pub confirm_all: bool,
 }
 
+/// Where the running agent's bridge state is: the network of its synchronizer and the party's
+/// folder in the agent folder, as the `usdcx` commands run there use them.
+#[derive(Debug, Clone)]
+pub(crate) struct Home {
+    pub net: &'static UsdcxNetwork,
+    pub eth: &'static EthNetwork,
+    pub dir: PathBuf,
+}
+
+/// The running agent's [`Home`]; an error says why it has none.
+pub(crate) fn agent_home(config: &BaseConfig) -> Result<Home> {
+    let net = network(&UsdcxOptions::default(), config)
+        .map_err(|e| anyhow!("no USDCx network: {e:#}"))?;
+    let eth = EthNetwork::by_name(net.name)?;
+    let folder =
+        agent_logic::agent_dir::current().ok_or_else(|| anyhow!("the agent folder is unknown"))?;
+    let dir = default_party_dir(&folder, net, &config.party_id)?;
+    Ok(Home { net, eth, dir })
+}
+
 impl Ctx {
+    /// The running agent's context at `home`: no prompts, nothing printed by the steps it
+    /// is used for.
+    pub(crate) async fn for_agent(config: &BaseConfig, home: &Home) -> Result<Self> {
+        let client = DAppProviderClient::new(
+            &config.orderbook_grpc_url,
+            &config.party_id,
+            &config.role,
+            &config.private_key,
+            config.token_ttl_secs,
+            Some(config.node_name.as_str()),
+            &config.ledger_service_public_key,
+            Some(config.connection_timeout_secs),
+            Some(REQUEST_TIMEOUT_SECS),
+        )
+        .await?;
+        Ok(Self {
+            client,
+            party: config.party_id.clone(),
+            net: home.net,
+            eth: home.eth,
+            dir: home.dir.clone(),
+            verbose: false,
+            dry_run: false,
+            yes: true,
+            confirm_all: false,
+        })
+    }
+
     pub fn reader(&mut self) -> acs::Reader<'_> {
         acs::Reader {
             client: &mut self.client,

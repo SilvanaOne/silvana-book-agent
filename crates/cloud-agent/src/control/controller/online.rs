@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use agent_control::policy::{Allowlist, PolicyInstrument};
 use agent_control::{
-    Amount, CommandKind, CommandOp, CommandScope, ControllerId, Hash32, InstrumentId,
+    Amount, CommandKind, CommandOp, CommandScope, ControllerId, EthAddress, Hash32, InstrumentId,
     InstrumentRef, MAX_PACKAGES, Network, PackageId, PartyId, PolicyDocument, ReceiptOutcome, RpId,
     Rules, SCHEME_POLICY, ScopePair, Text, UtcTime,
 };
@@ -188,6 +188,7 @@ fn online_args(command: &ControllerCommands) -> Option<&OnlineArgs> {
             CommandCommands::TransferCc { online, .. }
             | CommandCommands::TransferToken { online, .. }
             | CommandCommands::Swap { online, .. }
+            | CommandCommands::UsdcxBurn { online, .. }
             | CommandCommands::Show { online, .. } => Some(online),
         },
     }
@@ -809,6 +810,23 @@ fn instrument(admin: &str, id: &str) -> Result<InstrumentRef> {
     })
 }
 
+/// An Ethereum address as a burn names it: `0x` and 40 hex digits, never the zero address.
+fn eth_destination(text: &str) -> Result<EthAddress> {
+    let text = text.trim();
+    // Mixed case must carry a valid EIP-55 checksum where it can be checked.
+    #[cfg(feature = "usdcx")]
+    let lower = crate::usdcx::ethaddr::parse_eth_address(text)
+        .map(crate::usdcx::ethaddr::lower)
+        .map_err(|e| anyhow!("--to {text:?}: {e:#}"))?;
+    #[cfg(not(feature = "usdcx"))]
+    let lower = text.to_string();
+    let address = EthAddress::parse(&lower).map_err(|_| {
+        anyhow!("--to {text:?} is not an Ethereum address: 0x and 40 lowercase hex digits")
+    })?;
+    ensure!(address.0 != [0; 20], "--to must not be the zero address");
+    Ok(address)
+}
+
 fn text_140(text: Option<&String>, what: &str) -> Result<Option<Text<140>>> {
     text.map(|t| {
         Text::<140>::parse(t).map_err(|_| {
@@ -865,6 +883,19 @@ fn operation(command: &CommandCommands) -> Result<CommandOp> {
                 max_fee_cc: plain_amount(max_fee_cc, "--max-fee-cc")?,
             }
         }
+        CommandCommands::UsdcxBurn { amount, to, .. } => {
+            let amount = positive_amount(amount, "--amount")?;
+            ensure!(
+                amount.as_decimal().scale() <= agent_control::USDCX_MAX_DECIMALS,
+                "--amount {amount} has more than {} decimals (USDC has {})",
+                agent_control::USDCX_MAX_DECIMALS,
+                agent_control::USDCX_MAX_DECIMALS
+            );
+            CommandOp::UsdcxBurn {
+                amount,
+                destination: eth_destination(to)?,
+            }
+        }
         CommandCommands::Show { .. } => bail!("not a command to sign"),
     })
 }
@@ -887,6 +918,9 @@ async fn command_run(
             online, options, ..
         }
         | CommandCommands::Swap {
+            online, options, ..
+        }
+        | CommandCommands::UsdcxBurn {
             online, options, ..
         } => (online, options),
     };
@@ -1362,6 +1396,45 @@ mod tests {
             .await;
         result.unwrap();
         assert_eq!(env.rpc.state().commands.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_burn_is_drafted_with_its_typed_phrase_and_the_bridges_terms() {
+        let env = env(&[(KEY, "policy,direct,read")]).await;
+        let to = "0x52908400098527886e0f7030069857d2e4169ee7";
+        let words = ["command", "usdcx-burn", "--amount", "10.50", "--to", to];
+        let (result, _) = env.run(&words, &["burn 10.50 USDCx"]).await;
+        assert!(result.is_err(), "the phrase names the normalised amount");
+        let (result, text) = env.run(&words, &["burn 10.5 USDCx"]).await;
+        result.unwrap();
+        assert!(
+            text.contains("operation: usdcx_burn")
+                && text.contains(to)
+                && text.contains("Submitted CMD-"),
+            "{text}"
+        );
+        let view = env.rpc.state().commands[0].clone();
+        let command = agent_control::Command::decode(&view.command).unwrap();
+        assert_eq!(
+            command.op,
+            CommandOp::UsdcxBurn {
+                amount: Amount::parse("10.5").unwrap(),
+                destination: EthAddress::parse(to).unwrap(),
+            }
+        );
+        // What the bridge cannot carry is refused before anything is signed.
+        for (amount, to) in [
+            ("1.0000001", to),
+            ("0", to),
+            ("1", "0x0000000000000000000000000000000000000000"),
+            ("1", "0x5290840009852788"),
+            ("1", "52908400098527886e0f7030069857d2e4169ee7"),
+        ] {
+            let words = ["command", "usdcx-burn", "--amount", amount, "--to", to];
+            let (result, _) = env.run(&words, &["burn 1 USDCx"]).await;
+            assert!(result.is_err(), "{amount} to {to}");
+        }
+        assert_eq!(env.rpc.state().commands.len(), 1);
     }
 
     /// Waits that end at once, so no test sleeps out a validity.

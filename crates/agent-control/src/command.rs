@@ -1,8 +1,10 @@
-//! Controller commands (`silvana.agent.command.v1`): one directed transfer or swap.
+//! Controller commands (`silvana.agent.command.v1`): one directed transfer, swap or burn.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
+
+use rust_decimal::Decimal;
 
 use crate::SCHEME_COMMAND;
 use crate::canon::time::UtcTime;
@@ -16,7 +18,9 @@ use crate::error::{CanonError, CanonErrorKind, CommandError, ValueError, ValueKi
 use crate::log::HeadRef;
 use crate::party::PartyId;
 use crate::policy::Rules;
-use crate::policy::eval::{Coverage, EvalContext, Intent, Leg, Recipient, SettleFee, is_self};
+use crate::policy::eval::{
+    Coverage, EvalContext, Flow, Intent, Leg, Recipient, SettleFee, is_self,
+};
 use crate::policy::kinds::{OperationClass, OperationKind};
 use crate::policy::scopes::{command_allowed, scope_of};
 use crate::proof::{ProofEnvelope, ProofOutcome, verify_controller_proof};
@@ -30,6 +34,10 @@ pub const MAX_COMMAND_VALIDITY_SECS: u64 = 900;
 pub const COMMAND_CLOCK_SKEW_SECS: u64 = 120;
 /// Prefix of the Canton command id of a directed transaction.
 pub const CANTON_COMMAND_PREFIX: &str = "ctl-";
+/// Domain line hashed in front of the fields of a directed burn's request id.
+pub const BURN_REQUEST_DOMAIN: &str = "silvana.agent.usdcx-burn-request.v1\n";
+/// Most decimals of a USDCx amount the bridge carries.
+pub const USDCX_MAX_DECIMALS: u32 = 6;
 
 /// The operation a command directs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -295,6 +303,12 @@ impl Command {
     /// The Canton command id of the directed transaction.
     pub fn canton_command_id(&self) -> String {
         format!("{CANTON_COMMAND_PREFIX}{}", self.command_id)
+    }
+
+    /// The bridge request id of the burn this command directs: `burn_request_id` of its
+    /// network, agent party and command id.
+    pub fn usdcx_request_id(&self) -> String {
+        burn_request_id(self.network, &self.agent_party, &self.command_id)
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, CanonError> {
@@ -731,6 +745,100 @@ pub fn command_matches(command: &Command, intent: &Intent, ctx: &EvalContext<'_>
         legs = true;
     }
     legs && total == op.amount()
+}
+
+/// The bridge request id of a directed burn: a lowercase UUID v4 made from the first 16
+/// bytes of SHA-256 over the domain line, the network, the agent party and the command id.
+/// A retry of the command names the same withdrawal; any holder of its receipt can derive it.
+pub fn burn_request_id(network: Network, agent_party: &PartyId, command_id: &Uuid7) -> String {
+    let preimage = format!(
+        "{BURN_REQUEST_DOMAIN}network={}\nagent_party={}\ncommand_id={}\n",
+        network.as_str(),
+        agent_party.as_str(),
+        command_id.as_str()
+    );
+    let mut id = String::with_capacity(36);
+    for (i, byte) in sha256(preimage.as_bytes()).into_iter().take(16).enumerate() {
+        let byte = match i {
+            6 => 0x40 | (byte & 0x0f),
+            8 => 0x80 | (byte & 0x3f),
+            _ => byte,
+        };
+        if matches!(i, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push_str(&hex::encode([byte]));
+    }
+    id
+}
+
+/// A plain decimal, `[0-9]+(.[0-9]+)?`, read exactly; any other form is `None`.
+fn exact_decimal(s: &str) -> Option<Decimal> {
+    let (int, frac) = match s.split_once('.') {
+        Some((int, frac)) => (int, Some(frac)),
+        None => (s, None),
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if digits(int) && frac.is_none_or(digits) {
+        Decimal::from_str_exact(s).ok()
+    } else {
+        None
+    }
+}
+
+/// True when a burn request names exactly the command's burn: the amount as an exact
+/// decimal (any scale), the destination in its lowercase form and the request id the
+/// command derives.
+pub fn burn_request_matches(
+    command: &Command,
+    amount: &str,
+    destination: &str,
+    request_id: &str,
+) -> bool {
+    let CommandOp::UsdcxBurn {
+        amount: signed,
+        destination: to,
+    } = &command.op
+    else {
+        return false;
+    };
+    exact_decimal(amount).is_some_and(|value| value == signed.as_decimal())
+        && destination == to.to_string()
+        && request_id == command.usdcx_request_id()
+}
+
+/// The intent a burn command names before anything is prepared: its amount of `usdcx` to
+/// its destination, so each enforcer applies the destination and cap rules early. `None`
+/// for any other operation.
+pub fn burn_intent_of(command: &Command, usdcx: &InstrumentRef) -> Option<Intent> {
+    let CommandOp::UsdcxBurn {
+        amount,
+        destination,
+    } = &command.op
+    else {
+        return None;
+    };
+    Some(Intent {
+        outgoing: vec![Flow {
+            instrument: usdcx.clone(),
+            amount: *amount,
+            to: Some(Recipient::Eth(*destination)),
+        }],
+        instruments: vec![usdcx.clone()],
+        ..Intent::new(OperationKind::UsdcxBurn)
+    })
+}
+
+/// True for a burn the bridge can carry out: at most six decimals and a destination other
+/// than the zero address. Any other operation is false.
+pub fn burn_terms_ok(op: &CommandOp) -> bool {
+    match op {
+        CommandOp::UsdcxBurn {
+            amount,
+            destination,
+        } => amount.as_decimal().scale() <= USDCX_MAX_DECIMALS && destination.0 != [0; 20],
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -2022,5 +2130,199 @@ mod tests {
             ..buying
         };
         assert!(swap_request_matches(&buy_cc(), &barely, expires_at, &ctx));
+    }
+
+    /// A party spelled out, so the pinned request ids can be recomputed elsewhere.
+    fn spelled_party() -> PartyId {
+        PartyId::parse(&format!("agent-1::1220{}", "11".repeat(32))).unwrap()
+    }
+
+    fn burn_of(value: &str, destination: EthAddress) -> CommandOp {
+        CommandOp::UsdcxBurn {
+            amount: amount(value),
+            destination,
+        }
+    }
+
+    #[test]
+    fn a_burn_request_id_is_a_uuid_v4_of_the_network_party_and_command() {
+        let id = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
+        let agent = spelled_party();
+        let request = burn_request_id(Network::Devnet, &agent, &id);
+        // Pinned from an independent computation of the same preimage.
+        assert_eq!(request, "d0d71138-d7ad-4966-a439-7f83d23355b5");
+        assert_eq!(
+            burn_request_id(Network::Mainnet, &agent, &id),
+            "037cc4b8-ee88-4239-9a90-13801aa18b38"
+        );
+        assert_eq!(burn_request_id(Network::Devnet, &agent, &id), request);
+        let other_id = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8058").unwrap();
+        let others = [
+            burn_request_id(Network::Mainnet, &agent, &id),
+            burn_request_id(Network::Devnet, &party("agent", 9), &id),
+            burn_request_id(Network::Devnet, &agent, &other_id),
+        ];
+        for other in &others {
+            assert_ne!(*other, request);
+        }
+        // Always a canonical lowercase UUID v4 with the RFC 4122 variant.
+        for n in 0..64u32 {
+            let id = Uuid7::parse(&format!("01890a5d-ac96-774b-bcce-b302099a{n:04x}")).unwrap();
+            let request = burn_request_id(Network::Mainnet, &agent, &id);
+            let groups: Vec<&str> = request.split('-').collect();
+            let lengths: Vec<usize> = groups.iter().map(|g| g.len()).collect();
+            assert_eq!(lengths, [8, 4, 4, 4, 12], "{request}");
+            assert!(crate::canon::values::is_lower_hex(
+                &request.replace('-', "")
+            ));
+            assert!(groups[2].starts_with('4'), "{request}");
+            assert!(groups[3].starts_with(['8', '9', 'a', 'b']), "{request}");
+        }
+        let command = Command {
+            agent_party: agent.clone(),
+            ..command_of(burn_of("1", EthAddress([1; 20])))
+        };
+        assert_eq!(command.usdcx_request_id(), request);
+        assert_eq!(BURN_REQUEST_DOMAIN, "silvana.agent.usdcx-burn-request.v1\n");
+    }
+
+    #[test]
+    fn a_burn_request_names_exactly_the_commands_burn() {
+        let destination = EthAddress::parse("0x52908400098527886e0f7030069857d2e4169ee7").unwrap();
+        let command = command_of(burn_of("10.5", destination));
+        let to = destination.to_string();
+        let request = command.usdcx_request_id();
+        for same in ["10.5", "10.50", "10.500000", "010.5"] {
+            assert!(
+                burn_request_matches(&command, same, &to, &request),
+                "{same}"
+            );
+        }
+        for other in [
+            "10.4999999999",
+            "10.5000001",
+            "105",
+            "1.05e1",
+            "+10.5",
+            "-10.5",
+            " 10.5",
+            "10.5 ",
+            "10,5",
+            "10_5",
+            ".5",
+            "10.",
+            "",
+        ] {
+            assert!(
+                !burn_request_matches(&command, other, &to, &request),
+                "{other:?}"
+            );
+        }
+        let upper = format!("0x{}", hex::encode_upper(destination.0));
+        for other in [
+            upper.as_str(),
+            "0x52908400098527886e0f7030069857d2e4169ee8",
+            "52908400098527886e0f7030069857d2e4169ee7",
+            "",
+        ] {
+            assert!(
+                !burn_request_matches(&command, "10.5", other, &request),
+                "{other}"
+            );
+        }
+        let mainnet = burn_request_id(Network::Mainnet, &command.agent_party, &command.command_id);
+        let upper_id = request.to_uppercase();
+        let cli_id = tx_verifier::usdcx::burn_command_id(&request);
+        for other in [mainnet.as_str(), upper_id.as_str(), cli_id.as_str(), ""] {
+            assert!(
+                !burn_request_matches(&command, "10.5", &to, other),
+                "{other}"
+            );
+        }
+        let pay = command_of(pay_alice());
+        assert!(!burn_request_matches(
+            &pay,
+            "10",
+            &to,
+            &pay.usdcx_request_id()
+        ));
+    }
+
+    #[test]
+    fn a_burn_commands_intent_brings_the_destination_and_cap_rules_forward() {
+        let destination = EthAddress([7; 20]);
+        let command = command_of(burn_of("25", destination));
+        let intent = burn_intent_of(&command, &usdc()).unwrap();
+        assert_eq!(
+            intent,
+            Intent {
+                outgoing: vec![Flow {
+                    instrument: usdc(),
+                    amount: amount("25"),
+                    to: Some(Recipient::Eth(destination)),
+                }],
+                instruments: vec![usdc()],
+                ..Intent::new(OperationKind::UsdcxBurn)
+            }
+        );
+        assert_eq!(burn_intent_of(&command_of(pay_alice()), &usdc()), None);
+        assert_eq!(burn_intent_of(&command_of(sell_cc()), &usdc()), None);
+        let agent = testkit::agent_party();
+        let cc = cc();
+        let platform = PlatformParties::NONE;
+        let usage = UsageTotals::new();
+        let ctx = EvalContext {
+            agent_party: &agent,
+            cc: &cc,
+            platform: &platform,
+            now: at(0),
+            usage: &usage,
+        };
+        assert!(command_matches(&command, &intent, &ctx));
+        let outcome = ProofOutcome {
+            sign_count: None,
+            backup_eligible: false,
+            backup_state: false,
+        };
+        let verified = VerifiedCommand::stub(
+            &command.encode().unwrap(),
+            ControllerId([2; 32]),
+            outcome,
+            at(0),
+        );
+        let verdict = |rules: &Rules| {
+            crate::policy::eval::evaluate(rules, &ctx, &intent, Some(&verified)).reason
+        };
+        let mut rules = crate::policy::DEFAULT_LINKED_RULES;
+        assert_eq!(verdict(&rules), crate::policy::ReasonCode::Allowed);
+        rules.transfers.eth_destinations = crate::policy::Allowlist {
+            any: false,
+            items: Vec::new(),
+        };
+        assert_eq!(
+            verdict(&rules),
+            crate::policy::ReasonCode::DestinationNotAllowed
+        );
+        rules.transfers.eth_destinations.items = vec![destination];
+        assert_eq!(verdict(&rules), crate::policy::ReasonCode::Allowed);
+        rules.transfers.per_transfer.items = vec![crate::policy::LimitItem {
+            instrument: crate::policy::PolicyInstrument::Token(usdc()),
+            amount: amount("24.999999"),
+        }];
+        assert_eq!(verdict(&rules), crate::policy::ReasonCode::PerOperationCap);
+    }
+
+    #[test]
+    fn burn_terms_need_six_decimals_and_a_destination_other_than_zero() {
+        let to = EthAddress([1; 20]);
+        for value in ["1", "0.000001", "123456.123456", "99999999999999999"] {
+            assert!(burn_terms_ok(&burn_of(value, to)), "{value}");
+        }
+        for value in ["0.0000001", "1.1234567", "1.0000000001"] {
+            assert!(!burn_terms_ok(&burn_of(value, to)), "{value}");
+        }
+        assert!(!burn_terms_ok(&burn_of("1", EthAddress([0; 20]))));
+        assert!(!burn_terms_ok(&pay_alice()));
+        assert!(!burn_terms_ok(&sell_cc()));
     }
 }

@@ -1713,7 +1713,7 @@ async fn the_poller_executes_only_with_auto_execute_and_always_refuses_what_cann
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn burns_are_answered_as_not_supported_yet_and_swaps_wait_for_their_desk() {
+async fn a_burn_and_a_swap_wait_and_run_only_through_their_desks() {
     let (_rpc, agent) = linked(0x79, "exec-kinds").await;
     let ctx = agent.context().await;
     let cc = canton_coin_of(&ctx.config).unwrap();
@@ -1721,7 +1721,6 @@ async fn burns_are_answered_as_not_supported_yet_and_swaps_wait_for_their_desk()
         admin: PartyId::parse(&fixture::registry()).unwrap(),
         id: InstrumentId::parse("USDCx").unwrap(),
     };
-    let failure = BindingError::NotExecuted.failure();
     let burn = CommandOp::UsdcxBurn {
         amount: amount("1"),
         destination: EthAddress([0x11; 20]),
@@ -1735,21 +1734,29 @@ async fn burns_are_answered_as_not_supported_yet_and_swaps_wait_for_their_desk()
         End::Executed("never"),
         &counts,
     );
-    let mut exec = Executor {
-        ctx: &ctx,
-        rpc: receipts.as_ref(),
-        ledger: &mut ledger,
-    };
-    let handled = run_pending(&mut exec, &item, Mode::Waiting).await.unwrap();
-    assert_eq!(
-        handled,
-        Handled::Refused {
-            code: failure.code(),
-            name: failure.code_name(),
-            delivered: true
+    // A burn is valid: it waits like any command, and without a USDCx desk it is left
+    // received, unsigned and unanswered.
+    for (mode, waits) in [(Mode::Waiting, true), (Mode::Automatic, false)] {
+        let mut exec = Executor {
+            ctx: &ctx,
+            rpc: receipts.as_ref(),
+            ledger: &mut ledger,
+        };
+        let handled = run_pending(&mut exec, &item, mode).await.unwrap();
+        if waits {
+            assert_eq!(handled, Handled::Waiting);
+        } else {
+            assert!(
+                matches!(&handled, Handled::NotYet(why) if why.contains("USDCx")),
+                "{handled:?}"
+            );
         }
+    }
+    assert_eq!(
+        record(&agent, &item.command_id).await.map(|r| r.status),
+        Some(CommandStatus::Received)
     );
-    assert_eq!(receipts.last(&agent.party).outcome, ReceiptOutcome::Refused);
+    assert!(receipts.posted().is_empty());
     assert_eq!(counts.get(), (0, 0));
     // A swap is valid: it waits, and without an RFQ desk it is left received, unsigned.
     let swap = CommandOp::Swap {
@@ -1784,7 +1791,7 @@ async fn burns_are_answered_as_not_supported_yet_and_swaps_wait_for_their_desk()
         record(&agent, &item.command_id).await.map(|r| r.status),
         Some(CommandStatus::Received)
     );
-    assert_eq!((counts.get(), receipts.posted().len()), ((0, 0), 1));
+    assert_eq!((counts.get(), receipts.posted().len()), ((0, 0), 0));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2665,4 +2672,727 @@ fn a_package_refusal_before_the_binding_is_answered_as_the_binding_answers_it() 
     // The same words untyped are tried again, as any other failure before a signature.
     let untyped = classify(Ok(Err(anyhow!("package_not_allowed: package 03 is outside [vetted_packages]"))), false, None);
     assert!(matches!(untyped, Submitted::Again(_)), "{untyped:?}");
+}
+
+/// Drills of the burn command on a fake bridge: one signature recorded in the burn log before
+/// it is made, a v3 receipt once it executed, and the bridge's terms answered unsigned.
+#[cfg(feature = "usdcx")]
+mod burns {
+    use std::path::PathBuf;
+
+    use agent_control::policy::Allowlist;
+    use agent_control::{AnyReceipt, BurnResult, CommandFailure, ReasonCode};
+
+    use super::*;
+    use crate::control::test_support::burn_desk::{BurnCounts, BurnEnd, BurnLedger, FakeBurnDesk};
+    use crate::usdcx::burn::Settled;
+    use crate::usdcx::state::{BurnLog, BurnStatus, Signature};
+
+    const TO: &str = "0x52908400098527886e0f7030069857d2e4169ee7";
+
+    fn burn(how_much: &str) -> CommandOp {
+        CommandOp::UsdcxBurn {
+            amount: amount(how_much),
+            destination: EthAddress::parse(TO).unwrap(),
+        }
+    }
+
+    fn usdcx() -> InstrumentRef {
+        InstrumentRef {
+            admin: PartyId::parse(&fixture::registry()).unwrap(),
+            id: InstrumentId::parse("USDCx").unwrap(),
+        }
+    }
+
+    fn dir_of(agent: &TestAgent, tag: &str) -> PathBuf {
+        agent.base.join("usdcx").join(tag)
+    }
+
+    /// A ledger with an honest bridge on the agent's network, its burn log under `tag`.
+    fn ledger(agent: &TestAgent, tag: &str, counts: &Arc<BurnCounts>) -> BurnLedger {
+        let desk = FakeBurnDesk::new(
+            agent.party.as_str(),
+            &fixture::registry(),
+            "devnet",
+            dir_of(agent, tag),
+            counts,
+        );
+        BurnLedger { desk, found: None }
+    }
+
+    fn request_of(item: &PendingCommand) -> String {
+        Command::decode(&item.command).unwrap().usdcx_request_id()
+    }
+
+    /// The last receipt, of any version, verified for `party`.
+    fn last_any(receipts: &Receipts, party: &PartyId) -> AnyReceipt {
+        let (bytes, signature) = receipts
+            .posted()
+            .last()
+            .cloned()
+            .expect("a receipt was posted");
+        AnyReceipt::verify(&bytes, &signature, party).unwrap()
+    }
+
+    fn burned(receipt: &AnyReceipt) -> BurnResult {
+        receipt.burn_result().cloned().expect("a v3 receipt")
+    }
+
+    async fn run(
+        ctx: &ControlContext,
+        receipts: &Receipts,
+        ledger: &mut BurnLedger,
+        item: &PendingCommand,
+    ) -> Handled {
+        let mut exec = Executor {
+            ctx,
+            rpc: receipts,
+            ledger,
+        };
+        run_pending(&mut exec, item, Mode::Automatic).await.unwrap()
+    }
+
+    async fn settle_round(
+        ctx: &ControlContext,
+        receipts: &Receipts,
+        ledger: &mut BurnLedger,
+    ) -> Vec<(String, Handled)> {
+        let mut exec = Executor {
+            ctx,
+            rpc: receipts,
+            ledger,
+        };
+        settle_open(&mut exec, &BTreeSet::new()).await.unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_directed_burn_executes_once_with_a_v3_receipt_and_a_replay_only_reposts_it() {
+        let (_rpc, agent) = linked(0xd6, "burn-exec").await;
+        let ctx = agent.context().await;
+        let item = command_item(&agent, burn("10.5"), now(), 600, agent.head().unwrap());
+        let request_id = request_of(&item);
+        let receipts = Receipts::listing(vec![item.clone()]);
+        let counts = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "exec", &counts);
+        // The execute returns no attestation: it is looked up before the receipt is signed.
+        ledger.desk.end = BurnEnd::Executed {
+            update_id: "update-burn",
+            attestation: None,
+        };
+        ledger.desk.attestation = Some("00d9".into());
+        // The prepare reports another command id than the transaction carries: the burn log
+        // keeps the one the binding checked.
+        ledger.desk.reported_command_id = Some("usdcx-burn-reported".into());
+        let mut out = Vec::new();
+        let handled = run_execute(
+            &ctx,
+            receipts.as_ref(),
+            &mut ledger,
+            &Scripted::new(["burn 10.5 USDCx"]),
+            &mut out,
+            &code(&item),
+        )
+        .await
+        .unwrap();
+        let text = String::from_utf8_lossy(&out).into_owned();
+        assert_eq!(
+            handled,
+            Handled::Executed {
+                update_id: "update-burn".into(),
+                delivered: true
+            },
+            "{text}"
+        );
+        assert!(
+            text.contains("Type 'burn 10.5 USDCx'")
+                && text.contains(TO)
+                && text.contains(&format!("Request id: {request_id}"))
+                && text.contains("Circle takes its fee"),
+            "{text}"
+        );
+        assert_eq!(counts.get(), (1, 1));
+        assert_eq!(counts.lookups.load(Ordering::SeqCst), 1);
+        let receipt = last_any(&receipts, &agent.party);
+        assert_eq!(receipt.scheme(), agent_control::SCHEME_RECEIPT_V3);
+        assert_eq!(
+            receipt.receipt().update_id.as_ref().map(Token::as_str),
+            Some("update-burn")
+        );
+        let result = burned(&receipt);
+        assert_eq!(result.request_id, request_id);
+        assert_eq!(result.burned, amount("10.5"));
+        assert_eq!(result.destination.to_string(), TO);
+        assert_eq!(
+            result.attestation_cid.as_ref().map(Token::as_str),
+            Some("00d9")
+        );
+        // Circle's fee of 2 comes out of the amount.
+        assert_eq!(result.expected_received, Some(amount("8.5")));
+        // The burn log holds the one signature under the command's Canton id, and its outcome.
+        let log = BurnLog::load(&dir_of(&agent, "exec")).unwrap();
+        let entry = log.get(&request_id).unwrap();
+        assert_eq!(entry.status, BurnStatus::Committed);
+        assert_eq!(
+            entry.control_command_id.as_deref(),
+            Some(item.command_id.as_str())
+        );
+        assert_eq!(entry.command_ids, vec![format!("ctl-{}", item.command_id)]);
+        assert_eq!(
+            (entry.amount.as_str(), entry.destination.as_str()),
+            ("10.5", TO)
+        );
+        assert_eq!(
+            (
+                entry.expected_usdc.as_deref(),
+                entry.eth_block,
+                entry.ledger_offset
+            ),
+            (Some("8.5"), Some(100), 42)
+        );
+        assert_eq!(
+            (entry.update_id.as_deref(), entry.attestation_cid.as_deref()),
+            (Some("update-burn"), Some("00d9"))
+        );
+        // Its use counts against the daily transfer caps, in USDCx.
+        let totals = usage_totals(&ctx.store, now()).await.unwrap();
+        assert_eq!(
+            totals.get(UsageBucket::Transfers, &usdcx()),
+            Some(amount("10.5"))
+        );
+        // A replay signs nothing and posts the same receipt again, byte for byte.
+        let mut out = Vec::new();
+        let again = run_execute(
+            &ctx,
+            receipts.as_ref(),
+            &mut ledger,
+            &Scripted::new(["burn 10.5 USDCx"]),
+            &mut out,
+            &code(&item),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            again,
+            Handled::Settled {
+                status: CommandStatus::Executed,
+                delivered: true
+            }
+        );
+        assert_eq!(counts.get(), (1, 1), "never prepared or signed again");
+        let posted = receipts.posted();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted.first(), posted.last());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_crash_after_signing_reconciles_a_burn_without_a_second_signature() {
+        let (_rpc, agent) = linked(0xd7, "burn-crash").await;
+        let item = command_item(&agent, burn("3"), now(), 600, agent.head().unwrap());
+        let request_id = request_of(&item);
+        let receipts = Receipts::listing(vec![item.clone()]);
+        let counts = Arc::new(BurnCounts::default());
+        {
+            let ctx = agent.context().await;
+            let mut ledger = ledger(&agent, "crash", &counts);
+            ledger.desk.end = BurnEnd::Ambiguous;
+            let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+            assert!(matches!(handled, Handled::Unsettled(_)), "{handled:?}");
+            assert!(
+                receipts.posted().is_empty(),
+                "no receipt while the outcome is open"
+            );
+        }
+        assert_eq!(counts.get(), (1, 1));
+        let kept = record(&agent, &item.command_id).await.unwrap();
+        assert!(kept.status == CommandStatus::Executing && kept.may_be_signed());
+        let log = BurnLog::load(&dir_of(&agent, "crash")).unwrap();
+        assert_eq!(
+            log.get(&request_id).map(|e| e.status),
+            Some(BurnStatus::Signed)
+        );
+        // A restart: a new context and ledger. The burn is only reconciled.
+        let ctx = agent.context().await;
+        let later = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "crash", &later);
+        ledger.found = Some("update-found".into());
+        ledger.desk.attestation = Some("00d9".into());
+        let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+        assert_eq!(
+            handled,
+            Handled::Executed {
+                update_id: "update-found".into(),
+                delivered: true
+            }
+        );
+        assert_eq!(later.get(), (0, 0), "never prepared or signed again");
+        assert_eq!(later.scans.load(Ordering::SeqCst), 1);
+        let receipt = last_any(&receipts, &agent.party);
+        assert_eq!(
+            receipt.receipt().update_id.as_ref().map(Token::as_str),
+            Some("update-found")
+        );
+        let result = burned(&receipt);
+        assert_eq!(
+            (result.burned, result.expected_received),
+            (amount("3"), Some(amount("1")))
+        );
+        let log = BurnLog::load(&dir_of(&agent, "crash")).unwrap();
+        assert_eq!(
+            log.get(&request_id).map(|e| e.status),
+            Some(BurnStatus::Committed)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_burn_is_settled_by_a_later_round_from_the_ledger_or_the_bridge() {
+        let (_rpc, agent) = linked(0xd8, "burn-later").await;
+        let ctx = agent.context().await;
+        let receipts = Receipts::listing(vec![]);
+        let counts = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "later", &counts);
+        ledger.desk.end = BurnEnd::Ambiguous;
+        let first = command_item(&agent, burn("4"), now(), 600, agent.head().unwrap());
+        let handled = run(&ctx, &receipts, &mut ledger, &first).await;
+        assert!(matches!(handled, Handled::Unsettled(_)), "{handled:?}");
+        // Pending: not on the ledger yet, and its deadline is ahead. No receipt.
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        assert!(
+            matches!(done.as_slice(), [(_, Handled::Unsettled(_))]),
+            "{done:?}"
+        );
+        assert!(receipts.posted().is_empty());
+        assert_eq!(counts.settles.load(Ordering::SeqCst), 0);
+        // A later round finds it.
+        ledger.found = Some("update-late".into());
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        assert!(
+            matches!(done.as_slice(), [(_, Handled::Executed { update_id, delivered: true })] if update_id == "update-late"),
+            "{done:?}"
+        );
+        assert_eq!(
+            burned(&last_any(&receipts, &agent.party)).burned,
+            amount("4")
+        );
+        // A burn the bridge refused after its signature fails, once the bridge settles it as
+        // never burned, with the code its answer gave.
+        ledger.found = None;
+        ledger.desk.end = BurnEnd::Failing(
+            "USDCX_NOT_SUBMITTED: another burn of the party is open: USDCX_BURN_PENDING request_id=r9 command_id=c9",
+        );
+        let second = command_item(&agent, burn("5"), now(), 600, agent.head().unwrap());
+        let handled = run(&ctx, &receipts, &mut ledger, &second).await;
+        assert!(matches!(handled, Handled::Unsettled(_)), "{handled:?}");
+        let kept = record(&agent, &second.command_id).await.unwrap();
+        assert_eq!(
+            kept.attempt.and_then(|a| a.verdict).map(|v| v.code),
+            Some(CommandFailure::WithdrawalOpen.code())
+        );
+        // Two hours on, past the expiry, the grace and the bridge's window.
+        receipts.ahead.store(2 * 3600, Ordering::SeqCst);
+        ledger.desk.settled = Some(Settled::NotCommitted(
+            "no transaction since offset 42".into(),
+        ));
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        let failure = CommandFailure::WithdrawalOpen;
+        assert_eq!(
+            done,
+            vec![(
+                second.command_id.clone(),
+                Handled::Failed {
+                    code: failure.code(),
+                    name: failure.code_name(),
+                    delivered: true
+                }
+            )]
+        );
+        let receipt = last_any(&receipts, &agent.party);
+        assert_eq!(
+            (receipt.receipt().outcome, receipt.receipt().reason_code),
+            (ReceiptOutcome::Failed, Some(u64::from(failure.code())))
+        );
+        assert_eq!(receipt.scheme(), agent_control::SCHEME_RECEIPT);
+        let log = BurnLog::load(&dir_of(&agent, "later")).unwrap();
+        assert_eq!(
+            log.get(&request_of(&second)).map(|e| e.status),
+            Some(BurnStatus::Failed)
+        );
+        assert_eq!(counts.signatures.load(Ordering::SeqCst), 2);
+    }
+
+    /// Records an earlier withdrawal `request_id` of the agent as signed in `dir`.
+    fn signed_elsewhere(dir: &std::path::Path, request_id: &str) {
+        let mut log = BurnLog::load(dir).unwrap();
+        let holdings = vec!["00h9".to_string()];
+        log.record_signature(&Signature {
+            request_id,
+            amount: "1",
+            destination: TO,
+            holdings: &holdings,
+            command_id: "usdcx-burn-elsewhere",
+            ledger_offset: 7,
+            at: agent_logic::clock::now_utc(),
+            eth_block: None,
+            expected_usdc: None,
+            control_command_id: None,
+        })
+        .unwrap();
+        log.save(dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_bridges_terms_fail_a_burn_unsigned_with_their_codes() {
+        let (_rpc, agent) = linked(0xd9, "burn-terms").await;
+        let ctx = agent.context().await;
+        type Setup = fn(&mut BurnLedger);
+        let cases: Vec<(&str, &str, CommandFailure, Setup, u32)> = vec![
+            (
+                "terms-decimals",
+                "1.0000001",
+                CommandFailure::InvalidBurnTerms,
+                |_| {},
+                0,
+            ),
+            (
+                "no-bridge",
+                "10.5",
+                CommandFailure::BridgeUnavailable,
+                |l| {
+                    l.desk.bridge = Err("no USDCx network: devnet has no bridge".into());
+                },
+                0,
+            ),
+            (
+                "other-network",
+                "10.5",
+                CommandFailure::BridgeUnavailable,
+                |l| {
+                    if let Ok(bridge) = l.desk.bridge.as_mut() {
+                        bridge.network = "mainnet";
+                    }
+                },
+                0,
+            ),
+            (
+                "not-onboarded",
+                "10.5",
+                CommandFailure::BridgeUnavailable,
+                |l| l.desk.min_burn = None,
+                0,
+            ),
+            (
+                "minimum",
+                "10.5",
+                CommandFailure::BelowBridgeMinimum,
+                |l| l.desk.min_burn = Some(Decimal::from(20)),
+                0,
+            ),
+            (
+                "holdings",
+                "10.5",
+                CommandFailure::InsufficientHoldings,
+                |l| l.desk.unlocked = Decimal::from(5),
+                0,
+            ),
+            (
+                "fee",
+                "10.5",
+                CommandFailure::FeeNotCovered,
+                |l| {
+                    l.desk.fee = Some(Decimal::from_str_exact("10.5").unwrap());
+                },
+                0,
+            ),
+            (
+                "open",
+                "10.5",
+                CommandFailure::WithdrawalOpen,
+                |l| {
+                    if let Ok(bridge) = &l.desk.bridge {
+                        signed_elsewhere(&bridge.dir, "6f1c2c7e-4b8a-4c41-9a3e-2d5b7f0c9e11");
+                    }
+                    l.desk.settled = Some(Settled::Unsettled(
+                        "signed 10s ago and not on the ledger yet".into(),
+                    ));
+                },
+                0,
+            ),
+            (
+                "disabled",
+                "10.5",
+                CommandFailure::BridgeUnavailable,
+                |l| {
+                    l.desk.prepare_refusal =
+                        Some("USDCx is not enabled on this ledger service".into());
+                },
+                1,
+            ),
+            (
+                "guard",
+                "10.5",
+                CommandFailure::WithdrawalOpen,
+                |l| {
+                    l.desk.prepare_refusal = Some(
+                    "USDCX_NOT_SUBMITTED: another burn of the party is open: USDCX_BURN_PENDING request_id=r9 command_id=c9".into(),
+                );
+                },
+                1,
+            ),
+        ];
+        for (tag, how_much, failure, setup, prepares) in cases {
+            let item = command_item(&agent, burn(how_much), now(), 600, agent.head().unwrap());
+            let receipts = Receipts::listing(vec![]);
+            let counts = Arc::new(BurnCounts::default());
+            let mut ledger = ledger(&agent, tag, &counts);
+            setup(&mut ledger);
+            let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+            assert_eq!(
+                handled,
+                Handled::Failed {
+                    code: failure.code(),
+                    name: failure.code_name(),
+                    delivered: true
+                },
+                "{tag}"
+            );
+            assert_eq!(counts.get(), (prepares, 0), "{tag}: never signed");
+            let receipt = last_any(&receipts, &agent.party);
+            assert_eq!(
+                (
+                    receipt.scheme(),
+                    receipt.receipt().outcome,
+                    receipt.receipt().reason_code
+                ),
+                (
+                    agent_control::SCHEME_RECEIPT,
+                    ReceiptOutcome::Failed,
+                    Some(u64::from(failure.code()))
+                ),
+                "{tag}"
+            );
+            assert_eq!(
+                record(&agent, &item.command_id).await.unwrap().status,
+                CommandStatus::Failed,
+                "{tag}"
+            );
+            let log = BurnLog::load(&dir_of(&agent, tag)).unwrap();
+            assert!(
+                log.get(&request_of(&item)).is_none(),
+                "{tag}: no signature recorded"
+            );
+        }
+        // The zero address is no destination.
+        let zero = CommandOp::UsdcxBurn {
+            amount: amount("1"),
+            destination: EthAddress([0; 20]),
+        };
+        let item = command_item(&agent, zero, now(), 600, agent.head().unwrap());
+        let receipts = Receipts::listing(vec![]);
+        let counts = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "zero", &counts);
+        let failure = CommandFailure::InvalidBurnTerms;
+        assert_eq!(
+            run(&ctx, &receipts, &mut ledger, &item).await,
+            Handled::Failed {
+                code: failure.code(),
+                name: failure.code_name(),
+                delivered: true
+            }
+        );
+        assert_eq!(counts.get(), (0, 0));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_transfer_rules_and_the_usdcx_switch_refuse_a_burn_before_anything_is_prepared() {
+        let mut none = DEFAULT_LINKED_RULES;
+        none.transfers.eth_destinations = Allowlist {
+            any: false,
+            items: Vec::new(),
+        };
+        let mut off = DEFAULT_LINKED_RULES;
+        off.usdcx.enabled = false;
+        let mut capped = DEFAULT_LINKED_RULES;
+        capped.transfers.per_transfer.items = vec![LimitItem {
+            instrument: PolicyInstrument::Token(usdcx()),
+            amount: amount("5"),
+        }];
+        let cases = [
+            (0xda, none, ReasonCode::DestinationNotAllowed),
+            (0xf5, off, ReasonCode::UsdcxDisabled),
+            (0xf6, capped, ReasonCode::PerOperationCap),
+        ];
+        for (seed, rules, reason) in cases {
+            let rpc = FakeRpc::start().await;
+            let mut agent = TestAgent::new([seed; 32], &rpc, "burn-rules");
+            agent.config.dso_party = fixture::dso();
+            let (chain, document) = accepting(agent.seed, &agent.party, rules);
+            agent.linked_chain(&rpc, chain, &[document]).await;
+            let ctx = agent.context().await;
+            let item = command_item(&agent, burn("10.5"), now(), 600, agent.head().unwrap());
+            let receipts = Receipts::listing(vec![]);
+            let counts = Arc::new(BurnCounts::default());
+            let mut ledger = ledger(&agent, "rules", &counts);
+            let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+            assert_eq!(
+                handled,
+                Handled::Refused {
+                    code: reason.as_u16(),
+                    name: reason.code_name(),
+                    delivered: true
+                },
+                "{reason:?}"
+            );
+            assert_eq!(counts.get(), (0, 0), "{reason:?}");
+            let receipt = last_any(&receipts, &agent.party);
+            assert_eq!(
+                (receipt.receipt().outcome, receipt.receipt().reason_code),
+                (ReceiptOutcome::Refused, Some(u64::from(reason.as_u16()))),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burn_the_bridge_already_holds_is_reconciled_never_signed() {
+        let (_rpc, agent) = linked(0xf7, "burn-held").await;
+        let ctx = agent.context().await;
+        let item = command_item(&agent, burn("6"), now(), 600, agent.head().unwrap());
+        let request_id = request_of(&item);
+        let receipts = Receipts::listing(vec![]);
+        let counts = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "held", &counts);
+        ledger.desk.prepare_refusal = Some(format!(
+            "USDCX_BURN_COMMITTED request_id={request_id} update_id=- attestation_cid=00d9 status=burned"
+        ));
+        let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+        assert!(matches!(handled, Handled::Unsettled(_)), "{handled:?}");
+        assert_eq!(counts.get(), (1, 0));
+        let kept = record(&agent, &item.command_id).await.unwrap();
+        assert!(
+            kept.status == CommandStatus::Executing && kept.may_be_signed(),
+            "{kept:?}"
+        );
+        assert!(receipts.posted().is_empty());
+        ledger.found = Some("update-held".into());
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        assert!(
+            matches!(done.as_slice(), [(_, Handled::Executed { update_id, .. })] if update_id == "update-held"),
+            "{done:?}"
+        );
+        assert_eq!(counts.get(), (1, 0), "never signed");
+    }
+
+    /// A withdrawal the bridge holds but the burn log never recorded may have burned before the
+    /// offset its scans start from: the bridge not seeing it never fails the command, and a
+    /// burn the bridge sees still executes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burn_the_burn_log_lacks_is_never_failed_from_the_bridge() {
+        let (_rpc, agent) = linked(0xf9, "burn-unlogged").await;
+        let ctx = agent.context().await;
+        let item = command_item(&agent, burn("6"), now(), 600, agent.head().unwrap());
+        let request_id = request_of(&item);
+        let receipts = Receipts::listing(vec![]);
+        let counts = Arc::new(BurnCounts::default());
+        let mut ledger = ledger(&agent, "unlogged", &counts);
+        ledger.desk.prepare_refusal = Some(format!(
+            "USDCX_BURN_COMMITTED request_id={request_id} update_id=- attestation_cid=00d9 status=burned"
+        ));
+        let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+        assert!(matches!(handled, Handled::Unsettled(_)), "{handled:?}");
+        let log = BurnLog::load(&dir_of(&agent, "unlogged")).unwrap();
+        assert!(log.get(&request_id).is_none());
+        // Two hours on, past every deadline, the bridge finds nothing from the offset read then.
+        receipts.ahead.store(2 * 3600, Ordering::SeqCst);
+        ledger.desk.settled = Some(Settled::NotCommitted(
+            "no transaction since offset 42".into(),
+        ));
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        assert!(
+            matches!(done.as_slice(), [(_, Handled::Unsettled(_))]),
+            "{done:?}"
+        );
+        assert_eq!(counts.settles.load(Ordering::SeqCst), 1);
+        assert!(receipts.posted().is_empty(), "never failed");
+        let kept = record(&agent, &item.command_id).await.unwrap();
+        assert!(
+            kept.status == CommandStatus::Executing && kept.may_be_signed(),
+            "{kept:?}"
+        );
+        // The bridge sees the burn: it executes.
+        ledger.desk.settled = Some(Settled::Committed(crate::usdcx::acs::WithdrawalSeen {
+            burn_update: Some("update-seen".into()),
+            attestation_cid: Some("00d9".into()),
+            ..Default::default()
+        }));
+        let done = settle_round(&ctx, &receipts, &mut ledger).await;
+        assert!(
+            matches!(done.as_slice(), [(_, Handled::Executed { update_id, delivered: true })] if update_id == "update-seen"),
+            "{done:?}"
+        );
+        assert_eq!(
+            burned(&last_any(&receipts, &agent.party)).burned,
+            amount("6")
+        );
+        assert_eq!(counts.get(), (1, 0), "never signed");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_burn_that_moves_anything_else_is_refused_unsigned_and_records_nothing() {
+        let (_rpc, agent) = linked(0xf8, "burn-content").await;
+        let ctx = agent.context().await;
+        let failure = CommandFailure::ContentRefused;
+        let eve = fixture::eve();
+        // Each drill, and whether the content check refuses it before the binding does.
+        let drills: Vec<(&str, crate::control::test_support::burn_desk::Alter, bool)> = vec![
+            (
+                "extra holding",
+                Arc::new(move |s| s.extra = Some((eve.clone(), "1".into()))),
+                true,
+            ),
+            (
+                "other address",
+                Arc::new(|s| s.destination = "0x00000000000000000000000000000000000000bb".into()),
+                true,
+            ),
+            (
+                "more burned",
+                Arc::new(|s| {
+                    s.amount = "11".into();
+                    s.change = "4".into();
+                }),
+                true,
+            ),
+            (
+                "cli command id",
+                Arc::new(|s| s.command_id = "usdcx-burn-x".into()),
+                true,
+            ),
+            ("second root", Arc::new(|s| s.second_root = true), false),
+        ];
+        for (name, alter, by_content) in drills {
+            let item = command_item(&agent, burn("10.5"), now(), 600, agent.head().unwrap());
+            let receipts = Receipts::listing(vec![]);
+            let counts = Arc::new(BurnCounts::default());
+            let tag = name.replace(' ', "-");
+            let mut ledger = ledger(&agent, &tag, &counts);
+            ledger.desk.alter = alter;
+            let handled = run(&ctx, &receipts, &mut ledger, &item).await;
+            assert_eq!(
+                handled,
+                Handled::Failed {
+                    code: failure.code(),
+                    name: failure.code_name(),
+                    delivered: true
+                },
+                "{name}"
+            );
+            assert_eq!(counts.get(), (1, 0), "{name}: prepared, never signed");
+            assert_eq!(
+                agent_logic::sync::lock(&counts.refusals).len(),
+                usize::from(by_content),
+                "{name}"
+            );
+            let log = BurnLog::load(&dir_of(&agent, &tag)).unwrap();
+            assert!(log.burns.is_empty(), "{name}: nothing recorded");
+        }
+    }
 }

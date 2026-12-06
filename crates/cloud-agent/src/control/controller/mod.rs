@@ -217,6 +217,19 @@ pub enum CommandCommands {
         #[command(flatten)]
         options: CommandOptions,
     },
+    /// Withdraw USDCx from the agent to an Ethereum address; Circle takes its fee from the amount
+    UsdcxBurn {
+        #[command(flatten)]
+        online: OnlineArgs,
+        /// The USDCx that leaves the agent, a plain decimal with at most 6 decimals
+        #[arg(long)]
+        amount: String,
+        /// The Ethereum address that receives the USDC
+        #[arg(long, value_name = "0x…")]
+        to: String,
+        #[command(flatten)]
+        options: CommandOptions,
+    },
     /// A command and its receipt (CMD-<id>)
     Show {
         #[command(flatten)]

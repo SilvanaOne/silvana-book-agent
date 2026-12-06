@@ -169,7 +169,10 @@ pub fn describe_rules(rules: &Rules) -> Vec<String> {
             switch(rules.locks.enabled),
             limits(&rules.locks.per_lock)
         ),
-        format!("USDCx: {}.", switch(rules.usdcx.enabled)),
+        format!(
+            "USDCx bridge, withdrawals included: {}.",
+            switch(rules.usdcx.enabled)
+        ),
         format!(
             "Fees: {} per consent; {} per day.",
             cap(rules.fees.cc_per_consent, "CC"),
@@ -211,7 +214,7 @@ mod tests {
                 "Per transfer: unlimited.",
                 "Transfers per day: unlimited.",
                 "Locks and venues: allowed; per lock: unlimited.",
-                "USDCx: allowed.",
+                "USDCx bridge, withdrawals included: allowed.",
                 "Fees: unlimited per consent; unlimited per day.",
                 "Packages: any.",
                 "Command scopes: none; every direct controller may send every command.",
@@ -323,6 +326,7 @@ mod tests {
         };
         rules.transfers.directed_only = false;
         rules.transfers.enabled = false;
+        rules.usdcx.enabled = false;
         rules.fees.cc_per_consent = Some(Amount::parse("0.5").unwrap());
         let lines = describe_rules(&rules);
         assert_eq!(
@@ -350,6 +354,7 @@ mod tests {
             )
         );
         assert_eq!(lines[8], "Transfers: disabled.");
+        assert_eq!(lines[14], "USDCx bridge, withdrawals included: disabled.");
         assert_eq!(
             lines[15],
             "Fees: up to 0.5 CC per consent; unlimited per day."

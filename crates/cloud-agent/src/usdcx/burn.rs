@@ -86,7 +86,7 @@ fn parse_request_id(raw: &str) -> Result<String> {
 }
 
 /// The `key=value` tokens that follow `marker` in an error text.
-fn marker_fields(text: &str, marker: &str) -> Option<Vec<(String, String)>> {
+pub(crate) fn marker_fields(text: &str, marker: &str) -> Option<Vec<(String, String)>> {
     let (_, rest) = text.split_once(marker)?;
     let fields = rest
         .split_whitespace()
@@ -100,7 +100,7 @@ fn marker_fields(text: &str, marker: &str) -> Option<Vec<(String, String)>> {
     Some(fields)
 }
 
-fn field(fields: &[(String, String)], key: &str) -> Option<String> {
+pub(crate) fn field(fields: &[(String, String)], key: &str) -> Option<String> {
     fields
         .iter()
         .find(|(k, _)| k == key)
@@ -109,7 +109,8 @@ fn field(fields: &[(String, String)], key: &str) -> Option<String> {
 }
 
 /// What the ledger says about one withdrawal.
-pub(crate) enum Settled {
+#[derive(Clone, Debug)]
+pub enum Settled {
     Committed(WithdrawalSeen),
     /// None of its signatures committed or ever can.
     NotCommitted(String),
@@ -211,7 +212,7 @@ pub(crate) async fn settle(ctx: &mut Ctx, entry: &BurnEntry) -> Result<Settled> 
 }
 
 /// Records what the ledger said about a withdrawal in the log.
-fn apply(log: &mut BurnLog, request_id: &str, settled: &Settled) {
+pub(crate) fn apply(log: &mut BurnLog, request_id: &str, settled: &Settled) {
     let Some(entry) = log.get_mut(request_id) else {
         return;
     };
@@ -349,6 +350,13 @@ pub(crate) async fn burn(ctx: &mut Ctx, args: BurnArgs) -> Result<()> {
         apply(&mut log, &other.request_id, &settled);
         log.save(&ctx.dir)?;
         if let Settled::Unsettled(why) = settled {
+            if let Some(code) = other.command_code() {
+                return Err(pending(format!(
+                    "withdrawal {} of direct command {code} may still commit ({why}). The agent \
+                     settles it and `usdcx track` follows it; do not start another withdrawal",
+                    other.request_id
+                )));
+            }
             return Err(pending(format!(
                 "withdrawal {} may still commit ({why}). Finish it with `usdcx burn --request-id {} \
                  --amount {} --to {}` or `usdcx track`; do not start another withdrawal",
@@ -360,6 +368,7 @@ pub(crate) async fn burn(ctx: &mut Ctx, args: BurnArgs) -> Result<()> {
     // A known request id is continued, never repeated with other terms.
     let mut inputs: Vec<String> = Vec::new();
     if let Some(entry) = log.get(&request_id).cloned() {
+        ensure_not_directed(&entry)?;
         if entry.status.is_committed() {
             agent_logic::out!("✓ Withdrawal {request_id} has already burned");
             drop(lock);
@@ -517,6 +526,7 @@ pub(crate) async fn burn(ctx: &mut Ctx, args: BurnArgs) -> Result<()> {
                 at: clock::now_utc(),
                 eth_block,
                 expected_usdc: expected.as_deref(),
+                control_command_id: None,
             })?;
             next.save(&dir)?;
             signed = true;
@@ -622,7 +632,7 @@ async fn settle_until_known(ctx: &mut Ctx, request_id: &str) -> Result<()> {
 }
 
 /// What one look at the ledger says about a burned withdrawal.
-enum Outcome {
+pub(crate) enum Outcome {
     /// Digital Asset confirmed the payout.
     Confirmed(WithdrawalSeen),
     /// Digital Asset cancelled the withdrawal.
@@ -723,7 +733,11 @@ async fn wait_outcome(ctx: &mut Ctx, request_id: &str, timeout: Duration) -> Res
 }
 
 /// Records Digital Asset's answer in the burn log.
-async fn record_outcome(ctx: &Ctx, request_id: &str, seen: WithdrawalSeen) -> Result<()> {
+pub(crate) async fn record_outcome(
+    ctx: &Ctx,
+    request_id: &str,
+    seen: WithdrawalSeen,
+) -> Result<()> {
     let _lock = LogLock::acquire(&ctx.dir, BURNS_FILE).await?;
     let mut log = BurnLog::load(&ctx.dir)?;
     apply(&mut log, request_id, &Settled::Committed(seen));
@@ -740,7 +754,13 @@ async fn outcome(ctx: &mut Ctx, request_id: &str, entry: Option<&BurnEntry>) -> 
     }
 }
 
-async fn look_up(ctx: &mut Ctx, request_id: &str, entry: Option<&BurnEntry>) -> Result<Outcome> {
+/// Digital Asset's answer for a withdrawal, from the ACS, else from the transactions since its
+/// first signature.
+pub(crate) async fn look_up(
+    ctx: &mut Ctx,
+    request_id: &str,
+    entry: Option<&BurnEntry>,
+) -> Result<Outcome> {
     let mut reader = ctx.reader();
     if let Some(w) = reader
         .accepted_withdrawals()
@@ -799,7 +819,7 @@ async fn look_up(ctx: &mut Ctx, request_id: &str, entry: Option<&BurnEntry>) -> 
 
 /// Why the amount of a confirmed withdrawal's payout is not known.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PayoutError {
+pub(crate) enum PayoutError {
     /// Ethereum or Circle could not be read; a later `track` tries again.
     Unreadable(String),
     /// Looked for and not found; it is not looked for again.
@@ -860,7 +880,7 @@ async fn finish_confirmed(
 /// The payout Digital Asset's confirmation names (`trace`): the releases to
 /// the destination in that Ethereum transaction, or those a Circle
 /// withdrawal id tags.
-async fn confirmed_payout(
+pub(crate) async fn confirmed_payout(
     ctx: &Ctx,
     eth: &mut EthWatch,
     entry: &BurnEntry,
@@ -1005,7 +1025,7 @@ impl Window {
 
 /// Ethereum as a withdrawal's wait sees it: for information only.
 #[derive(Default)]
-struct EthWatch {
+pub(crate) struct EthWatch {
     chain: Option<AlloyChain>,
     /// The last connection attempt failed.
     unreachable: bool,
@@ -1207,7 +1227,7 @@ fn payout_of(releases: &[&Release], confirmed: bool) -> Option<Payout> {
 /// never takes a release another withdrawal holds; one Digital Asset's
 /// confirmation names does, and the other withdrawal's match is dropped.
 /// Returns whether it was kept.
-async fn save_payout(ctx: &Ctx, request_id: &str, payout: &Payout) -> Result<bool> {
+pub(crate) async fn save_payout(ctx: &Ctx, request_id: &str, payout: &Payout) -> Result<bool> {
     let _lock = LogLock::acquire(&ctx.dir, BURNS_FILE).await?;
     let mut log = BurnLog::load(&ctx.dir)?;
     let overlaps = |p: &Payout| p.spec_hashes.iter().any(|h| payout.spec_hashes.contains(h));
@@ -1236,7 +1256,7 @@ async fn save_payout(ctx: &Ctx, request_id: &str, payout: &Payout) -> Result<boo
 
 /// Records that a confirmed withdrawal's payout was looked for and not
 /// found, so `track` does not look again.
-async fn save_missing(ctx: &Ctx, request_id: &str, why: &str) -> Result<()> {
+pub(crate) async fn save_missing(ctx: &Ctx, request_id: &str, why: &str) -> Result<()> {
     let _lock = LogLock::acquire(&ctx.dir, BURNS_FILE).await?;
     let mut log = BurnLog::load(&ctx.dir)?;
     if let Some(entry) = log.get_mut(request_id)
@@ -1513,7 +1533,7 @@ fn timeout_lines(
 
 /// The latest Ethereum block, where the payout of a burn signed now is
 /// looked for; none when Ethereum cannot be read within a few seconds.
-async fn latest_eth_block(ctx: &Ctx) -> Option<u64> {
+pub(crate) async fn latest_eth_block(ctx: &Ctx) -> Option<u64> {
     let read = async {
         let chain = super::deposit::chain(ctx).await.ok()??;
         chain.block_number().await.ok()
@@ -1525,12 +1545,38 @@ async fn latest_eth_block(ctx: &Ctx) -> Option<u64> {
 }
 
 /// Circle's fee for this withdrawal (the request DA's page sends).
-async fn fee_quote(ctx: &Ctx, to: &str, amount: Decimal, fee_on_top: bool) -> Result<Decimal> {
+pub(crate) async fn fee_quote(
+    ctx: &Ctx,
+    to: &str,
+    amount: Decimal,
+    fee_on_top: bool,
+) -> Result<Decimal> {
     let http = reqwest::Client::builder()
         .timeout(FEE_QUOTE_TIMEOUT)
         .build()
         .context("HTTP client")?;
     circle::quote_withdrawal_fee(&http, ctx.eth, &ctx.party, to, amount, !fee_on_top).await
+}
+
+/// ` for CMD-<id>` after a withdrawal a direct command carries out; empty otherwise.
+pub(crate) fn directed_note(entry: &BurnEntry) -> String {
+    entry
+        .command_code()
+        .map(|code| format!(" for {code}"))
+        .unwrap_or_default()
+}
+
+/// A withdrawal a direct command carries out is settled by the agent and never continued by
+/// `usdcx burn`.
+fn ensure_not_directed(entry: &BurnEntry) -> Result<()> {
+    match entry.command_code() {
+        Some(code) => bail!(
+            "withdrawal {} belongs to direct command {code}: the agent settles it, and `usdcx track` \
+             follows it; `usdcx burn` never continues it",
+            entry.request_id
+        ),
+        None => Ok(()),
+    }
 }
 
 /// `usdcx track` for withdrawals: settles signed ones, follows burned ones,
@@ -1562,8 +1608,9 @@ pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Resul
     let mut eth = EthWatch::default();
     for entry in unread {
         agent_logic::out!(
-            "--- withdrawal {} ({} USDCx to {}): {}",
+            "--- withdrawal {}{} ({} USDCx to {}): {}",
             entry.request_id,
+            directed_note(&entry),
             entry.amount,
             entry.destination,
             entry.status.describe()
@@ -1595,8 +1642,9 @@ pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Resul
     let mut failed = 0usize;
     for entry in open {
         agent_logic::out!(
-            "--- withdrawal {} ({} USDCx to {}): {}",
+            "--- withdrawal {}{} ({} USDCx to {}): {}",
             entry.request_id,
+            directed_note(&entry),
             entry.amount,
             entry.destination,
             entry.status.describe()
@@ -1906,6 +1954,7 @@ mod tests {
             expected_usdc: expected.map(str::to_string),
             payout,
             payout_missing: None,
+            control_command_id: None,
         }
     }
 
@@ -2218,6 +2267,23 @@ mod tests {
         assert!(cancelled.contains("(release failed): Circle did not pay it"));
         assert!(
             cancelled.ends_with("Get the 95 USDCx back with `usdcx reclaim --revoked-cid 00cid`")
+        );
+    }
+
+    #[test]
+    fn a_withdrawal_of_a_direct_command_is_never_continued_by_usdcx_burn() {
+        let mut e = entry("10", Some("8"), None);
+        assert!(ensure_not_directed(&e).is_ok());
+        assert_eq!(directed_note(&e), "");
+        e.control_command_id = Some("01890a5d-ac96-774b-bcce-b302099a8057".into());
+        let err = ensure_not_directed(&e).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("direct command CMD-01890a5d-ac96-774b-bcce-b302099a8057"),
+            "{err:#}"
+        );
+        assert_eq!(
+            directed_note(&e),
+            " for CMD-01890a5d-ac96-774b-bcce-b302099a8057"
         );
     }
 

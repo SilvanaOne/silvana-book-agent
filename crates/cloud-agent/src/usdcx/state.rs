@@ -93,8 +93,19 @@ pub struct LogLock {
 }
 
 impl LogLock {
-    /// Waits up to [`LOCK_WAIT`] for the lock of `dir/file`.
-    pub async fn acquire(dir: &Path, file: &str) -> Result<Self> {
+    /// The lock of `dir/file` when no one holds it; `None` when another holds it.
+    pub fn try_acquire(dir: &Path, file: &str) -> Result<Option<Self>> {
+        let (path, handle) = Self::open(dir, file)?;
+        match handle.try_lock() {
+            Ok(()) => Ok(Some(Self { file: handle })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("lock {}", path.display()))
+            }
+        }
+    }
+
+    fn open(dir: &Path, file: &str) -> Result<(PathBuf, File)> {
         create_private_dir(dir)?;
         let path = dir.join(format!("{file}.lock"));
         let handle = OpenOptions::new()
@@ -104,6 +115,12 @@ impl LogLock {
             .write(true)
             .open(&path)
             .with_context(|| format!("open {}", path.display()))?;
+        Ok((path, handle))
+    }
+
+    /// Waits up to [`LOCK_WAIT`] for the lock of `dir/file`.
+    pub async fn acquire(dir: &Path, file: &str) -> Result<Self> {
+        let (path, handle) = Self::open(dir, file)?;
         let deadline = tokio::time::Instant::now().checked_add(LOCK_WAIT);
         loop {
             match handle.try_lock() {
@@ -306,6 +323,19 @@ pub struct BurnEntry {
     /// (it is not looked for again).
     #[serde(default)]
     pub payout_missing: Option<String>,
+    /// The direct command this withdrawal carries out, when a controller sent it; the agent
+    /// settles it, and `usdcx burn` never continues it.
+    #[serde(default)]
+    pub control_command_id: Option<String>,
+}
+
+impl BurnEntry {
+    /// `CMD-<command id>` of the direct command it carries out, if any.
+    pub fn command_code(&self) -> Option<String> {
+        self.control_command_id
+            .as_deref()
+            .map(|id| format!("{}{id}", crate::control::commands::CODE_PREFIX))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -327,6 +357,8 @@ pub struct Signature<'a> {
     pub eth_block: Option<u64>,
     /// What Circle is expected to pay, when its fee was quoted.
     pub expected_usdc: Option<&'a str>,
+    /// The direct command signing it, if any.
+    pub control_command_id: Option<&'a str>,
 }
 
 impl BurnLog {
@@ -389,12 +421,22 @@ impl BurnLog {
                     expected_usdc: s.expected_usdc.map(str::to_string),
                     payout: None,
                     payout_missing: None,
+                    control_command_id: s.control_command_id.map(str::to_string),
                 });
                 Ok(())
             }
             Some(entry) => {
                 if entry.status.is_committed() {
                     bail!("withdrawal {} has already burned", entry.request_id);
+                }
+                if entry.control_command_id.as_deref() != s.control_command_id {
+                    bail!(
+                        "withdrawal {} was signed for {}; a request id is never shared",
+                        entry.request_id,
+                        entry
+                            .command_code()
+                            .unwrap_or_else(|| "a `usdcx burn`".to_string())
+                    );
                 }
                 if entry.amount != s.amount || entry.destination != s.destination {
                     bail!(
@@ -589,6 +631,7 @@ mod tests {
             at: at(0),
             eth_block: None,
             expected_usdc: None,
+            control_command_id: None,
         }
     }
 
@@ -703,6 +746,57 @@ mod tests {
             "eth_block":5,"ledger_offset":7,"status":"confirmed","created_at":"2026-12-04T10:00:00Z"}]}"#;
         let log: DepositLog = serde_json::from_str(deposits).unwrap();
         assert_eq!(log.deposits.first().unwrap().mined_block, None);
+    }
+
+    #[test]
+    fn a_log_written_before_direct_burns_still_loads_and_a_command_keeps_its_request() {
+        let burns = r#"{"burns":[{"request_id":"r1","amount":"10","destination":"0x1234567890abcdef1234567890abcdef12345678",
+            "shared_holdings":["h1"],"command_ids":["usdcx-burn-r1"],"ledger_offset":7,
+            "first_signed_at":"2026-12-04T10:00:00Z","last_signed_at":"2026-12-04T10:00:00Z",
+            "status":"failed","eth_block":5,"expected_usdc":"8"}]}"#;
+        let mut log: BurnLog = serde_json::from_str(burns).unwrap();
+        let e = log.get("r1").unwrap();
+        assert_eq!(
+            (e.control_command_id.as_deref(), e.command_code()),
+            (None, None)
+        );
+        // A direct command never takes over a request id `usdcx burn` used, nor the reverse.
+        let h1 = cids(&["h1"]);
+        let mut directed = sig("r1", &h1, "ctl-01890a5d-ac96-774b-bcce-b302099a8057");
+        directed.control_command_id = Some("01890a5d-ac96-774b-bcce-b302099a8057");
+        let err = log.record_signature(&directed).unwrap_err();
+        assert!(format!("{err:#}").contains("a `usdcx burn`"), "{err:#}");
+        directed.request_id = "r2";
+        log.record_signature(&directed).unwrap();
+        assert_eq!(
+            log.get("r2").unwrap().command_code().as_deref(),
+            Some("CMD-01890a5d-ac96-774b-bcce-b302099a8057")
+        );
+        log.get_mut("r2").unwrap().status = BurnStatus::Failed;
+        let err = log
+            .record_signature(&sig("r2", &h1, "usdcx-burn-r2"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("CMD-01890a5d-ac96-774b-bcce-b302099a8057"),
+            "{err:#}"
+        );
+        // Saved and read again, the command stays with its withdrawal.
+        let text = serde_json::to_string(&log).unwrap();
+        let back: BurnLog = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.get("r2").unwrap().control_command_id.as_deref(),
+            Some("01890a5d-ac96-774b-bcce-b302099a8057")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_held_log_lock_is_not_taken_without_waiting() {
+        let base = std::env::temp_dir().join(format!("usdcx-try-lock-{}", std::process::id()));
+        let held = LogLock::acquire(&base, BURNS_FILE).await.unwrap();
+        assert!(LogLock::try_acquire(&base, BURNS_FILE).unwrap().is_none());
+        drop(held);
+        assert!(LogLock::try_acquire(&base, BURNS_FILE).unwrap().is_some());
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
