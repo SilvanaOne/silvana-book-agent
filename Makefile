@@ -1,6 +1,9 @@
-.PHONY: help lint build-arm build-x86 build-mac build-all release-archives github-release
+.PHONY: help lint build-arm build-x86 build-mac build-all release-archives release-check release
 
 .DEFAULT_GOAL := help
+
+# One target at a time, also under make -j: the builds share a container name and the release steps run in order.
+.NOTPARALLEL:
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
@@ -53,10 +56,14 @@ build-x86: ## Build cloud-agent for Ubuntu Linux x86_64 (amd64) using Docker
 	@echo "cloud-agent built successfully for x86_64"
 	@echo "Binary location: docker/release/x86/cloud-agent"
 
+# build-mac removes target/release/cloud-agent before the build, so it never copies an older binary:
+# with build.target or CARGO_BUILD_TARGET set, cargo writes target/<target>/release/cloud-agent instead.
 build-mac: ## Build cloud-agent for macOS Apple Silicon (M1/M2/M3) natively
 	@echo "Building cloud-agent for macOS Apple Silicon..."
 	@mkdir -p docker/release/mac
-	@cargo build --release --bin cloud-agent
+	@rm -f target/release/cloud-agent
+	@CARGO_TARGET_DIR=target cargo build --locked --release --bin cloud-agent
+	@test -f target/release/cloud-agent || { echo "Failed: cargo build did not write target/release/cloud-agent; build.target (in a .cargo/config.toml) or CARGO_BUILD_TARGET sends it to target/<target>/release. Remove that setting (unset CARGO_BUILD_TARGET), then run make again." >&2; exit 1; }
 	@cp target/release/cloud-agent docker/release/mac/cloud-agent
 	@echo "cloud-agent built successfully for macOS Apple Silicon"
 	@echo "Binary location: docker/release/mac/cloud-agent"
@@ -79,35 +86,28 @@ release-archives: build-all ## Build and create release archives for all platfor
 	@echo "Release archives created:"
 	@ls -lh docker/release/github/
 
-# Usage: make github-release VERSION=v1.0.0
-github-release: release-archives ## Create a GitHub release (usage: make github-release VERSION=v1.0.0)
-	@if [ -z "$(VERSION)" ]; then \
-		echo "Error: VERSION is required"; \
-		echo "Usage: make github-release VERSION=v1.0.0"; \
-		exit 1; \
-	fi
-	@echo "Creating GitHub release $(VERSION)"
-	@if ! command -v gh >/dev/null 2>&1; then \
-		echo "Error: GitHub CLI (gh) is not installed"; \
-		echo "Install from: https://cli.github.com/"; \
-		exit 1; \
-	fi
-	@echo "Fetching latest main branch..."
-	@git fetch origin main
-	@echo "Creating git tag $(VERSION) from origin/main..."
-	@git tag -a $(VERSION) -m "Release $(VERSION)" origin/main 2>/dev/null || echo "Tag already exists"
-	@git push origin $(VERSION) 2>/dev/null || echo "Tag already pushed"
-	@echo "Creating GitHub release..."
-	@notes=$$(printf '%s\n' "Install or update (macOS Apple Silicon, Linux x86_64 and ARM64; no sudo, no Rust):" "" \
-		"    curl -fsSL https://github.com/SilvanaOne/silvana-book-agent/releases/download/$(VERSION)/install.sh | VERSION=$(VERSION) sh" "" \
-		"It installs into ~/.local/bin and puts that folder on PATH in your shell profile; see the README."); \
-	gh release create $(VERSION) \
-		--title "Cloud Agent $(VERSION)" \
-		--notes "$$notes" \
-		--generate-notes \
-		docker/release/github/cloud-agent-arm64-linux.tar.gz \
-		docker/release/github/cloud-agent-x86_64-linux.tar.gz \
-		docker/release/github/cloud-agent-macos-silicon.tar.gz \
-		docker/release/github/install.sh \
-		docker/release/github/checksums.txt
-	@echo "Release $(VERSION) created successfully!"
+# Usage: make release-check, then make release (SIGN=1 signs the tag with git tag -s). The version
+# is [workspace.package] version in Cargo.toml; VERSION= on the command line is refused. The checks,
+# the tag and the GitHub release are in scripts/release.sh, next to this Makefile (so
+# make -f path/to/Makefile works too).
+RELEASE_MAKEFILE := $(lastword $(MAKEFILE_LIST))
+RELEASE_SH := $(dir $(RELEASE_MAKEFILE))scripts/release.sh
+# The commit that is checked, built, tagged and published: HEAD when make starts.
+RELEASE_COMMIT := $(shell git rev-parse --verify -q HEAD 2>/dev/null)
+
+# make -i (--ignore-errors, also MAKEFLAGS=i) would run the publish line after a failed check or build,
+# with archives left from an earlier build, so make release refuses it before anything runs.
+ifneq ($(filter release,$(MAKECMDGOALS)),)
+ifneq ($(findstring i,$(filter-out --%,$(firstword -$(MAKEFLAGS)))),)
+$(error Refused: make release cannot run with -i (--ignore-errors), because a failed check or build would then not stop it from publishing. Run it without -i: make release)
+endif
+endif
+
+release-check: ## Run every release check for the version in Cargo.toml; tags and publishes nothing
+	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
+
+# Three separate lines: make -n runs only the $(MAKE) line (itself as make -n), so it never publishes.
+release: ## Check, build the archives, tag HEAD and publish Cloud Agent v<version in Cargo.toml> on GitHub (SIGN=1 signs the tag)
+	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
+	@$(MAKE) --no-print-directory -f "$(RELEASE_MAKEFILE)" release-archives
+	@sh "$(RELEASE_SH)" publish "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
