@@ -13,6 +13,10 @@ pub const SETTLE_CHOICE: &str = "AtomicDVP_Settle";
 pub const VENUE_TEMPLATE: &str = "AtomicDVP:AtomicDVP";
 /// The root choice of a CC or CIP-56 transfer.
 pub const TRANSFER_CHOICE: &str = "TransferFactory_Transfer";
+/// The template of a USDCx burn's root, the party's bridge agreement, as `module:entity`.
+pub const BURN_TEMPLATE: &str = "Utility.Bridge.V0.Agreement.User:BridgeUserAgreement";
+/// The root choice of a USDCx burn.
+pub const BURN_CHOICE: &str = "BridgeUserAgreement_Burn";
 /// The instrument id of Canton Coin holdings, whose admin is the DSO party.
 pub const CC_INSTRUMENT_ID: &str = "Amulet";
 
@@ -34,7 +38,7 @@ pub enum BindingError {
     NoVenue,
     /// The settle runs on another venue.
     WrongVenue,
-    /// The operation is not executed by directed commands.
+    /// This enforcer does not execute the operation, such as a burn with no USDCx pinned.
     NotExecuted,
     /// The command directs another operation than the one bound.
     WrongOperation,
@@ -149,16 +153,14 @@ pub struct RootExercise<'a> {
 }
 
 /// A directed transaction has one root node, the exercise its operation runs: a swap settles
-/// on the venue the caller requested, a transfer runs the transfer factory.
+/// on the venue the caller requested, a transfer runs the transfer factory, a burn runs the
+/// burn choice of a bridge agreement.
 pub fn check_directed_roots(
     op: &CommandOp,
     roots: &[RootExercise<'_>],
     root_nodes: usize,
     venue_cid: Option<&str>,
 ) -> Result<(), BindingError> {
-    if let CommandOp::UsdcxBurn { .. } = op {
-        return Err(BindingError::NotExecuted);
-    }
     if root_nodes != 1 || roots.len() > 1 {
         return Err(BindingError::RootCount);
     }
@@ -186,7 +188,13 @@ pub fn check_directed_roots(
                 Err(BindingError::UnexpectedRoot)
             }
         }
-        CommandOp::UsdcxBurn { .. } => Err(BindingError::NotExecuted),
+        CommandOp::UsdcxBurn { .. } => {
+            if root.template == BURN_TEMPLATE && root.choice == BURN_CHOICE {
+                Ok(())
+            } else {
+                Err(BindingError::UnexpectedRoot)
+            }
+        }
     }
 }
 
@@ -346,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transfer_has_one_transfer_factory_root_and_a_burn_is_not_executed() {
+    fn a_transfer_has_one_transfer_factory_root() {
         let factory = root(
             "Splice.ExternalPartyAmuletRules:ExternalPartyAmuletRules",
             TRANSFER_CHOICE,
@@ -378,14 +386,86 @@ mod tests {
                 Err(BindingError::UnexpectedRoot)
             );
         }
-        let burn = CommandOp::UsdcxBurn {
+        let burn = root(BURN_TEMPLATE, BURN_CHOICE, "agreement-1");
+        assert_eq!(
+            check_directed_roots(&pay(), &[burn], 1, None),
+            Err(BindingError::UnexpectedRoot)
+        );
+    }
+
+    #[test]
+    fn a_burn_has_one_root_the_burn_choice_of_a_bridge_agreement() {
+        let op = CommandOp::UsdcxBurn {
             amount: amount("1"),
             destination: EthAddress([1; 20]),
         };
+        let burn = root(BURN_TEMPLATE, BURN_CHOICE, "agreement-1");
+        assert_eq!(check_directed_roots(&op, &[burn], 1, None), Ok(()));
+        // Any contract of the template: the venue is never consulted.
+        let elsewhere = root(BURN_TEMPLATE, BURN_CHOICE, "agreement-2");
         assert_eq!(
-            check_directed_roots(&burn, &[factory], 1, None),
-            Err(BindingError::NotExecuted)
+            check_directed_roots(&op, &[elsewhere], 1, Some("venue-1")),
+            Ok(())
         );
+        let factory = root(
+            "Splice.ExternalPartyAmuletRules:ExternalPartyAmuletRules",
+            TRANSFER_CHOICE,
+            "rules-1",
+        );
+        let refused = [
+            (vec![burn, burn], 2, BindingError::RootCount),
+            (vec![burn], 2, BindingError::RootCount),
+            (vec![], 0, BindingError::RootCount),
+            (vec![], 1, BindingError::RootNotExercise),
+            (vec![factory], 1, BindingError::UnexpectedRoot),
+            (
+                vec![root(
+                    BURN_TEMPLATE,
+                    "BridgeUserAgreement_Mint",
+                    "agreement-1",
+                )],
+                1,
+                BindingError::UnexpectedRoot,
+            ),
+            (
+                vec![root(BURN_TEMPLATE, TRANSFER_CHOICE, "agreement-1")],
+                1,
+                BindingError::UnexpectedRoot,
+            ),
+            (
+                vec![root(
+                    "Utility.Bridge.V0.Agreement.User:BridgeUserAgreementRequest",
+                    BURN_CHOICE,
+                    "agreement-1",
+                )],
+                1,
+                BindingError::UnexpectedRoot,
+            ),
+            (
+                vec![root("BridgeUserAgreement", BURN_CHOICE, "agreement-1")],
+                1,
+                BindingError::UnexpectedRoot,
+            ),
+            (
+                vec![root(VENUE_TEMPLATE, SETTLE_CHOICE, "venue-1")],
+                1,
+                BindingError::UnexpectedRoot,
+            ),
+        ];
+        for (roots, nodes, error) in refused {
+            assert_eq!(
+                check_directed_roots(&op, &roots, nodes, None),
+                Err(error),
+                "{roots:?} {nodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_burn_root_names_are_the_bridge_readers() {
+        let (module, entity) = tx_verifier::usdcx::T_AGREEMENT;
+        assert_eq!(BURN_TEMPLATE, format!("{module}:{entity}"));
+        assert_eq!(BURN_CHOICE, tx_verifier::usdcx::CHOICE_BURN);
     }
 
     #[test]

@@ -1329,6 +1329,7 @@ async fn settle_one(
                 pending.hash,
                 end,
                 false,
+                None,
             )
             .await?;
             Ok(Settled::Done(Handled::Executed {
@@ -1359,6 +1360,7 @@ async fn settle_one(
                 pending.hash,
                 end,
                 from_ledger,
+                None,
             )
             .await?;
             Ok(Settled::Done(if refused {
@@ -1472,6 +1474,7 @@ async fn fail(
         pending.hash,
         CommandEnd::Failed { code },
         false,
+        None,
     )
     .await?;
     Ok(Handled::Failed {

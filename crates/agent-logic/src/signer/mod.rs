@@ -1679,6 +1679,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_v3_receipt_signs_only_for_an_executed_burn_of_this_agent() {
+        use agent_control::{
+            Amount, AnyReceipt, BurnReceipt, BurnResult, EthAddress, Hash32, Receipt,
+            ReceiptOutcome, ReceiptSubject, Token, UtcTime, Uuid7, burn_request_id,
+            verify_ed25519_strict,
+        };
+        let seed = [0x6f; 32];
+        let (signer, _, chain) = linked_signer(seed, 1, "receipt-v3").await;
+        let id = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
+        let party = chain.state.agent_party().clone();
+        let receipt = Receipt {
+            network: Network::Devnet,
+            agent_party: party.clone(),
+            agent_key: public(seed),
+            subject: ReceiptSubject::Command(id.clone()),
+            subject_hash: Hash32([7; 32]),
+            outcome: ReceiptOutcome::Executed,
+            update_id: Some(Token::parse("1220update").unwrap()),
+            reason_code: None,
+            code_source: None,
+            log_seq: 1,
+            issued_at: UtcTime::from_unix_secs(1_795_000_600).unwrap(),
+        };
+        let result = BurnResult {
+            request_id: burn_request_id(Network::Devnet, &party, &id),
+            attestation_cid: Some(Token::parse("00attestation").unwrap()),
+            burned: Amount::parse("10.5").unwrap(),
+            destination: EthAddress([0x11; 20]),
+            expected_received: Some(Amount::parse("8.5").unwrap()),
+        };
+        let v3 = AnyReceipt::V3(BurnReceipt {
+            receipt: receipt.clone(),
+            result: result.clone(),
+        });
+        let signature = signer.sign_any_receipt(&v3).unwrap();
+        verify_ed25519_strict(&public(seed), &v3.encode().unwrap(), &signature).unwrap();
+        // A v3 receipt of a failure does not even encode.
+        let failed = Receipt {
+            outcome: ReceiptOutcome::Failed,
+            update_id: None,
+            reason_code: Some(1413),
+            code_source: Some(agent_control::CodeSource::Agent),
+            ..receipt.clone()
+        };
+        let not_executed = AnyReceipt::V3(BurnReceipt {
+            receipt: failed,
+            result: result.clone(),
+        });
+        assert!(
+            signer
+                .sign_any_receipt(&not_executed)
+                .unwrap_err()
+                .to_string()
+                .contains("does not encode")
+        );
+        // Another agent's v3 receipt is refused by the guard.
+        let foreign = BurnReceipt {
+            receipt: Receipt {
+                agent_key: public([0x70; 32]),
+                ..receipt
+            },
+            result,
+        };
+        let err = signer
+            .sign_any_receipt(&AnyReceipt::V3(foreign))
+            .unwrap_err();
+        assert!(err.to_string().contains("another agent"), "{err}");
+    }
+
+    #[tokio::test]
     async fn jwt_head_claims_only_when_linked() {
         let unlinked = signer_for([0x61; 32]);
         let party = party_for([0x61; 32], "agent-1").unwrap();

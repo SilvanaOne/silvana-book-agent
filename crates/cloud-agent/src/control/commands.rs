@@ -28,12 +28,11 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_control::binding::BindingError;
 use agent_control::{
-    Amount, AnyReceipt, CodeSource, Command, CommandError, CommandOp, ControlState, EvalContext,
-    Hash32, InstrumentId, InstrumentRef, PartyId, ProofEnvelope, Receipt, ReceiptOutcome,
-    ReceiptSubject, SwapReceipt, SwapResult, Token, UsageBucket, UsageDelta, UsageRecord,
-    UsageTotals, UtcTime, Uuid7, canton_coin, precheck, verify_command,
+    Amount, AnyReceipt, BurnReceipt, BurnResult, CodeSource, Command, CommandError, CommandOp,
+    ControlState, EvalContext, Hash32, InstrumentId, InstrumentRef, PartyId, ProofEnvelope,
+    Receipt, ReceiptOutcome, ReceiptSubject, SwapReceipt, SwapResult, Token, UsageBucket,
+    UsageDelta, UsageRecord, UsageTotals, UtcTime, Uuid7, canton_coin, precheck, verify_command,
 };
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::{
@@ -160,6 +159,11 @@ pub trait DirectedLedger: Send {
     fn swaps(&mut self) -> Option<&mut dyn swap::SwapDesk> {
         None
     }
+    /// The USDCx bridge a burn uses, if this ledger has it.
+    #[cfg(feature = "usdcx")]
+    fn usdcx(&mut self) -> Option<&mut dyn burn::BurnDesk> {
+        None
+    }
     /// Drops the connected clients, so the next call mints a new ledger token.
     fn remint(&mut self);
 }
@@ -169,12 +173,16 @@ pub struct LazyLedger {
     config: BaseConfig,
     client: Option<DAppProviderClient>,
     desk: swap::LiveDesk,
+    #[cfg(feature = "usdcx")]
+    burns: burn::LiveBurnDesk,
 }
 
 impl LazyLedger {
     pub fn new(config: BaseConfig) -> Self {
         let desk = swap::LiveDesk::new(config.clone());
         Self {
+            #[cfg(feature = "usdcx")]
+            burns: burn::LiveBurnDesk::new(config.clone()),
             config,
             client: None,
             desk,
@@ -238,9 +246,16 @@ impl DirectedLedger for LazyLedger {
         Some(&mut self.desk)
     }
 
+    #[cfg(feature = "usdcx")]
+    fn usdcx(&mut self) -> Option<&mut dyn burn::BurnDesk> {
+        Some(&mut self.burns)
+    }
+
     fn remint(&mut self) {
         self.client = None;
         swap::SwapDesk::remint(&mut self.desk);
+        #[cfg(feature = "usdcx")]
+        burn::BurnDesk::remint(&mut self.burns);
     }
 }
 
@@ -373,10 +388,20 @@ impl Ready {
         matches!(self.command.op, CommandOp::Swap { .. })
     }
 
-    /// The typed confirmation: `transfer <amount> <asset>`, or `swap <amount> <asset>` for
-    /// a swap of that amount of the sold asset.
+    fn is_burn(&self) -> bool {
+        matches!(self.command.op, CommandOp::UsdcxBurn { .. })
+    }
+
+    /// The typed confirmation: `transfer <amount> <asset>`, `swap <amount> <asset>` for a
+    /// swap of that amount of the sold asset, or `burn <amount> USDCx`.
     pub fn phrase(&self) -> String {
-        let verb = if self.is_swap() { "swap" } else { "transfer" };
+        let verb = if self.is_swap() {
+            "swap"
+        } else if self.is_burn() {
+            "burn"
+        } else {
+            "transfer"
+        };
         format!("{verb} {} {}", self.command.op.amount(), self.asset())
     }
 
@@ -432,7 +457,19 @@ impl Ready {
                 let _ = writeln!(out, "  Max fee:    {max_fee_cc} CC");
                 let _ = writeln!(out, "  Through:    RFQ V2 quotes, one atomic settle");
             }
-            CommandOp::UsdcxBurn { .. } => {}
+            CommandOp::UsdcxBurn {
+                amount,
+                destination,
+            } => {
+                let _ = writeln!(out, "  Asset:      USDCx, withdrawn as USDC on Ethereum");
+                let _ = writeln!(out, "  Amount:     {amount} USDCx leaves the agent");
+                let _ = writeln!(out, "  To:         {destination} on Ethereum");
+                let _ = writeln!(out, "  Request id: {}", command.usdcx_request_id());
+                let _ = writeln!(
+                    out,
+                    "  Fee:        Circle takes its fee from the amount: less than {amount} USDC arrives"
+                );
+            }
         }
         let _ = writeln!(out, "  Signed by:  {} \"{}\"", self.fingerprint, self.label);
         let _ = writeln!(out, "  Expires:    {}", command.expires_at);
@@ -549,7 +586,18 @@ fn record_of(store: &ControlStore, lock: &ControlLock, id: &str) -> Result<Optio
     Ok(store.commands(lock)?.get(id).cloned())
 }
 
-/// The agent's receipt of `end` for command `id`, signed; an executed swap's is v2.
+/// What an executed command's receipt carries beyond v1.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiptResult {
+    /// v2: the quote a swap settled.
+    Swap(SwapResult),
+    /// v3: what a burn withdrew.
+    #[cfg_attr(not(feature = "usdcx"), allow(dead_code))]
+    Burn(BurnResult),
+}
+
+/// The agent's receipt of `end` for command `id`, signed; an executed swap's is v2, an
+/// executed burn's v3.
 #[allow(clippy::too_many_arguments)]
 fn sign_receipt(
     ctx: &ControlContext,
@@ -559,7 +607,7 @@ fn sign_receipt(
     end: &CommandEnd,
     from_ledger: bool,
     now: UtcTime,
-    swap: Option<SwapResult>,
+    result: Option<ReceiptResult>,
 ) -> Result<(Vec<u8>, [u8; 64])> {
     let source = Some(if from_ledger {
         CodeSource::Ledger
@@ -595,8 +643,11 @@ fn sign_receipt(
         log_seq: state.head().map_or(0, |head| head.seq),
         issued_at: now,
     };
-    if let (Some(result), ReceiptOutcome::Executed) = (swap, receipt.outcome) {
-        let receipt = AnyReceipt::V2(SwapReceipt { receipt, result });
+    if let (Some(result), ReceiptOutcome::Executed) = (result, receipt.outcome) {
+        let receipt = match result {
+            ReceiptResult::Swap(result) => AnyReceipt::V2(SwapReceipt { receipt, result }),
+            ReceiptResult::Burn(result) => AnyReceipt::V3(BurnReceipt { receipt, result }),
+        };
         let bytes = receipt
             .encode()
             .map_err(|e| anyhow!("the receipt does not encode ({})", e.code_name()))?;
@@ -627,12 +678,31 @@ fn swap_result_of(record: &CommandRecord) -> Result<Option<SwapResult>> {
     swap::result_of(recorded).map(Some)
 }
 
-/// [`swap_result_of`] for the record of command `id`, read under `lock`.
-fn swap_result(store: &ControlStore, lock: &ControlLock, id: &str) -> Result<Option<SwapResult>> {
-    match record_of(store, lock, id)? {
-        Some(record) => swap_result_of(&record),
-        None => Ok(None),
+/// The result an executed command's receipt carries: the one given, else a swap's from the
+/// quote its record holds, read under `lock`. An executed burn without one is an error: it
+/// never gets v1.
+fn receipt_result(
+    store: &ControlStore,
+    lock: &ControlLock,
+    id: &str,
+    given: Option<ReceiptResult>,
+) -> Result<Option<ReceiptResult>> {
+    if given.is_some() {
+        return Ok(given);
     }
+    let Some(record) = record_of(store, lock, id)? else {
+        return Ok(None);
+    };
+    let burn = BASE64
+        .decode(&record.canonical_b64)
+        .ok()
+        .and_then(|bytes| Command::decode(&bytes).ok())
+        .is_some_and(|c| matches!(c.op, CommandOp::UsdcxBurn { .. }));
+    ensure!(
+        !burn,
+        "the executed burn has no result its receipt can carry"
+    );
+    swap_result_of(&record).map(|swap| swap.map(ReceiptResult::Swap))
 }
 
 /// An executed swap whose v2 receipt cannot be built from its recorded attempt: its uses
@@ -818,7 +888,9 @@ fn usage_entries(usage: &[UsageDelta]) -> Vec<CommandUsage> {
 }
 
 /// Signs the receipt of `end`, settles the record under `lock`, then delivers the receipt;
-/// an execution's uses then count against the caps.
+/// an execution's uses then count against the caps. A burn's executed `result` is computed
+/// before the lock is taken; a swap's is read from its record.
+#[allow(clippy::too_many_arguments)]
 async fn settle(
     desk: Answers<'_>,
     lock: ControlLock,
@@ -827,13 +899,15 @@ async fn settle(
     hash: Hash32,
     end: CommandEnd,
     from_ledger: bool,
+    result: Option<ReceiptResult>,
 ) -> Result<bool> {
     let now = desk.rpc.checked_now()?;
-    let swap = match &end {
-        CommandEnd::Executed { .. } => swap_result(&desk.ctx.store, &lock, id.as_str())?,
+    let result = match &end {
+        CommandEnd::Executed { .. } => receipt_result(&desk.ctx.store, &lock, id.as_str(), result)?,
         CommandEnd::Refused { .. } | CommandEnd::Failed { .. } => None,
     };
-    let (bytes, signature) = sign_receipt(desk.ctx, state, id, hash, &end, from_ledger, now, swap)?;
+    let (bytes, signature) =
+        sign_receipt(desk.ctx, state, id, hash, &end, from_ledger, now, result)?;
     let at = now.unix_secs();
     let stored = StoredReceipt::new(&bytes, &signature);
     // Counted under the lock and before the record ends: no other run reads the totals
@@ -858,6 +932,22 @@ async fn refuse(
     code: u16,
     name: &'static str,
 ) -> Result<Handled> {
+    answer(desk, lock, state, pending, true, code, name).await
+}
+
+/// A refusal, or a failure when not `refused`, under `lock`, signed and delivered, of a
+/// command nothing was signed for; a record another run has signed or settled meanwhile is
+/// never answered.
+async fn answer(
+    desk: Answers<'_>,
+    lock: ControlLock,
+    state: &ControlState,
+    pending: &Pending,
+    refused: bool,
+    code: u16,
+    name: &'static str,
+) -> Result<Handled> {
+    let what = if refused { "refused" } else { "failed" };
     match record_of(&desk.ctx.store, &lock, pending.id.as_str())? {
         Some(record) if record.status.is_final() => {
             drop(lock);
@@ -866,34 +956,48 @@ async fn refuse(
         Some(record) if record.may_be_signed() => {
             drop(lock);
             warn!(
-                "agent control: command {} is not refused ({name}, code {code}): another run may have signed it; it is reconciled",
+                "agent control: command {} is not {what} ({name}, code {code}): another run may have signed it; it is reconciled",
                 pending.id
             );
             return Ok(Handled::Unsettled(format!(
-                "command {} may be signed by another run; it is reconciled, never refused",
+                "command {} may be signed by another run; it is reconciled, never {what}",
                 pending.id
             )));
         }
         _ => {}
     }
     info!(
-        "agent control: command {} refused: {name} (code {code})",
+        "agent control: command {} {what}: {name} (code {code})",
         pending.id
     );
+    let end = if refused {
+        CommandEnd::Refused { code }
+    } else {
+        CommandEnd::Failed { code }
+    };
     let delivered = settle(
         desk,
         lock,
         state,
         &pending.id,
         pending.hash,
-        CommandEnd::Refused { code },
+        end,
         false,
+        None,
     )
     .await?;
-    Ok(Handled::Refused {
-        code,
-        name,
-        delivered,
+    Ok(if refused {
+        Handled::Refused {
+            code,
+            name,
+            delivered,
+        }
+    } else {
+        Handled::Failed {
+            code,
+            name,
+            delivered,
+        }
     })
 }
 
@@ -920,7 +1024,10 @@ async fn reconcile(exec: &mut Executor<'_>, id: &str) -> Result<Handled> {
         .decode(&record.canonical_b64)
         .context("the stored command is not base64")?;
     let hash = document_hash(&canonical);
-    let quoting = Command::decode(&canonical).is_ok_and(|c| matches!(c.op, CommandOp::Swap { .. }));
+    let command = Command::decode(&canonical).ok();
+    let quoting = command
+        .as_ref()
+        .is_some_and(|c| matches!(c.op, CommandOp::Swap { .. }));
     if !attempt.signing && quoting && exec.rpc.checked_now()?.unix_secs() <= record.expires_at {
         // A swap still taking quotes, here or in another run, has signed nothing; it ends by its expiry.
         drop(lock);
@@ -943,6 +1050,7 @@ async fn reconcile(exec: &mut Executor<'_>, id: &str) -> Result<Handled> {
                 code: failure.code(),
             },
             false,
+            None,
         )
         .await?;
         return Ok(Handled::Failed {
@@ -952,6 +1060,9 @@ async fn reconcile(exec: &mut Executor<'_>, id: &str) -> Result<Handled> {
         });
     }
     drop(lock);
+    if let Some(command) = command.filter(|c| matches!(c.op, CommandOp::UsdcxBurn { .. })) {
+        return reconcile_burn(exec, &record, &attempt, hash, &command).await;
+    }
     let bound = scan_timeout(&ctx.config);
     let search = tokio::time::timeout(
         bound,
@@ -1040,6 +1151,7 @@ async fn reconcile(exec: &mut Executor<'_>, id: &str) -> Result<Handled> {
         hash,
         end.clone(),
         from_ledger,
+        None,
     )
     .await?;
     Ok(match end {
@@ -1155,24 +1267,6 @@ async fn admit(exec: &mut Executor<'_>, item: &PendingCommand, mode: Mode) -> Re
         }
     };
     let command = verified.command().clone();
-    if matches!(command.op, CommandOp::UsdcxBurn { .. }) {
-        // Until this agent runs burns, they are answered at once.
-        let failure = BindingError::NotExecuted.failure();
-        info!(
-            "agent control: command {id} ({}) is not supported by this agent yet",
-            command.op.name()
-        );
-        return refuse(
-            exec.answers(),
-            lock,
-            &state,
-            &pending,
-            failure.code(),
-            failure.code_name(),
-        )
-        .await
-        .map(Admission::Done);
-    }
     if mode == Mode::Waiting {
         return Ok(Admission::Done(Handled::Waiting));
     }
@@ -1609,6 +1703,7 @@ async fn attempt(exec: &mut Executor<'_>, ready: Ready) -> Result<Handled> {
                 pending.hash,
                 end,
                 false,
+                None,
             )
             .await?;
             Ok(Handled::Executed {
@@ -1639,6 +1734,7 @@ async fn attempt(exec: &mut Executor<'_>, ready: Ready) -> Result<Handled> {
                 pending.hash,
                 end,
                 from_ledger,
+                None,
             )
             .await?;
             Ok(if refused {
@@ -1732,13 +1828,55 @@ async fn dispatch(exec: &mut Executor<'_>, ready: Ready) -> Result<Handled> {
     }
 }
 
-/// One attempt: a swap through its RFQ rounds, a transfer directly.
+/// One attempt: a swap through its RFQ rounds, a burn through the bridge, a transfer directly.
 async fn dispatch_once(exec: &mut Executor<'_>, ready: Ready) -> Result<Handled> {
     if ready.is_swap() {
         swap::attempt(exec, ready).await
+    } else if ready.is_burn() {
+        burn_attempt(exec, ready).await
     } else {
         attempt(exec, ready).await
     }
+}
+
+#[cfg(feature = "usdcx")]
+async fn burn_attempt(exec: &mut Executor<'_>, ready: Ready) -> Result<Handled> {
+    burn::attempt(exec, ready).await
+}
+
+/// Without the bridge, a burn is never signed here; it stays received.
+#[cfg(not(feature = "usdcx"))]
+async fn burn_attempt(_exec: &mut Executor<'_>, _ready: Ready) -> Result<Handled> {
+    Ok(Handled::NotYet(
+        "this build has no USDCx bridge for burns".into(),
+    ))
+}
+
+/// A signed burn, settled from the ledger and the bridge.
+#[cfg(feature = "usdcx")]
+async fn reconcile_burn(
+    exec: &mut Executor<'_>,
+    record: &CommandRecord,
+    attempt: &CommandAttempt,
+    hash: Hash32,
+    command: &Command,
+) -> Result<Handled> {
+    burn::reconcile(exec, record, attempt, hash, command).await
+}
+
+/// Without the bridge, a signed burn stays executing until a build with it settles it.
+#[cfg(not(feature = "usdcx"))]
+async fn reconcile_burn(
+    _exec: &mut Executor<'_>,
+    record: &CommandRecord,
+    _attempt: &CommandAttempt,
+    _hash: Hash32,
+    _command: &Command,
+) -> Result<Handled> {
+    Ok(Handled::Unsettled(format!(
+        "burn {} is settled only by a build with the USDCx bridge",
+        record.command_id
+    )))
 }
 
 /// The open records of the local book, beyond what the rpc lists: executing ones are
@@ -2137,6 +2275,10 @@ impl CommandExecutor for DaemonExecutor {
 
 #[path = "swap.rs"]
 pub(crate) mod swap;
+
+#[cfg(feature = "usdcx")]
+#[path = "burn.rs"]
+pub(crate) mod burn;
 
 #[cfg(test)]
 pub(crate) mod tests;

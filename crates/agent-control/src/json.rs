@@ -13,10 +13,10 @@ use crate::policy::scopes::{CommandScope, ScopePair};
 use crate::policy::{Allowlist, Limits, PolicyDocument, PolicyInstrument, Rules};
 use crate::proof::{ControllerProof, ProofEnvelope};
 use crate::read_session::{ReadRequest, ReadSessionRequest};
-use crate::receipt::{AnyReceipt, Receipt, SwapReceipt, SwapResult};
+use crate::receipt::{AnyReceipt, BurnReceipt, BurnResult, Receipt, SwapReceipt, SwapResult};
 use crate::{
     SCHEME_COMMAND, SCHEME_CONTROL, SCHEME_HEAD, SCHEME_LINK, SCHEME_POLICY, SCHEME_PROOF,
-    SCHEME_READ_REQUEST, SCHEME_READ_SESSION, SCHEME_RECEIPT, SCHEME_RECEIPT_V2,
+    SCHEME_READ_REQUEST, SCHEME_READ_SESSION, SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -716,6 +716,9 @@ pub struct ReceiptJson {
     /// Only in a v2 receipt.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<SwapResultJson>,
+    /// Only in a v3 receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn: Option<BurnResultJson>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -740,6 +743,28 @@ impl From<&SwapResult> for SwapResultJson {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BurnResultJson {
+    pub request_id: String,
+    pub attestation_cid: Option<String>,
+    pub burned: String,
+    pub destination: String,
+    pub expected_received: Option<String>,
+}
+
+impl From<&BurnResult> for BurnResultJson {
+    fn from(r: &BurnResult) -> Self {
+        Self {
+            request_id: r.request_id.clone(),
+            attestation_cid: r.attestation_cid.as_ref().map(ToString::to_string),
+            burned: r.burned.to_string(),
+            destination: r.destination.to_string(),
+            expected_received: r.expected_received.map(|a| a.to_string()),
+        }
+    }
+}
+
 impl From<&Receipt> for ReceiptJson {
     fn from(r: &Receipt) -> Self {
         Self {
@@ -757,6 +782,7 @@ impl From<&Receipt> for ReceiptJson {
             log_seq: r.log_seq.to_string(),
             issued_at: r.issued_at.to_string(),
             result: None,
+            burn: None,
         }
     }
 }
@@ -771,11 +797,22 @@ impl From<&SwapReceipt> for ReceiptJson {
     }
 }
 
+impl From<&BurnReceipt> for ReceiptJson {
+    fn from(r: &BurnReceipt) -> Self {
+        Self {
+            scheme: SCHEME_RECEIPT_V3,
+            burn: Some((&r.result).into()),
+            ..(&r.receipt).into()
+        }
+    }
+}
+
 impl From<&AnyReceipt> for ReceiptJson {
     fn from(r: &AnyReceipt) -> Self {
         match r {
             AnyReceipt::V1(receipt) => receipt.into(),
             AnyReceipt::V2(receipt) => receipt.into(),
+            AnyReceipt::V3(receipt) => receipt.into(),
         }
     }
 }
@@ -1015,6 +1052,47 @@ mod tests {
         without["scheme"] = json!("silvana.agent.receipt.v1");
         assert_eq!(without, v1);
         assert_eq!(value(&ReceiptJson::from(&AnyReceipt::V2(swap))), v2);
-        assert_eq!(value(&ReceiptJson::from(&AnyReceipt::V1(receipt))), v1);
+        assert_eq!(
+            value(&ReceiptJson::from(&AnyReceipt::V1(receipt.clone()))),
+            v1
+        );
+        assert!(v2.get("burn").is_none());
+        let ReceiptSubject::Command(id) = &receipt.subject else {
+            unreachable!("a command receipt");
+        };
+        let request_id = crate::command::burn_request_id(receipt.network, &agent, id);
+        let mut burn = BurnReceipt {
+            receipt: receipt.clone(),
+            result: BurnResult {
+                request_id: request_id.clone(),
+                attestation_cid: Some(Token::parse("00a1").unwrap()),
+                burned: amount("10.5"),
+                destination: crate::canon::values::EthAddress([0xab; 20]),
+                expected_received: Some(amount("10.3")),
+            },
+        };
+        let v3 = value(&ReceiptJson::from(&burn));
+        assert_eq!(v3["scheme"], "silvana.agent.receipt.v3");
+        assert!(v3.get("result").is_none());
+        assert_eq!(
+            v3["burn"],
+            json!({
+                "requestId": request_id,
+                "attestationCid": "00a1",
+                "burned": "10.5",
+                "destination": format!("0x{}", "ab".repeat(20)),
+                "expectedReceived": "10.3",
+            })
+        );
+        let mut without = v3.clone();
+        without.as_object_mut().unwrap().remove("burn");
+        without["scheme"] = json!("silvana.agent.receipt.v1");
+        assert_eq!(without, v1);
+        assert_eq!(value(&ReceiptJson::from(&AnyReceipt::V3(burn.clone()))), v3);
+        burn.result.attestation_cid = None;
+        burn.result.expected_received = None;
+        let bare = value(&ReceiptJson::from(&burn));
+        assert_eq!(bare["burn"]["attestationCid"], Value::Null);
+        assert_eq!(bare["burn"]["expectedReceived"], Value::Null);
     }
 }

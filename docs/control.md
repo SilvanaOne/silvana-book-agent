@@ -36,7 +36,7 @@ written.
 | --- | --- |
 | `.env` | the key, the settings and the marker `AGENT_CONTROL_HEAD` |
 | `control/` | `log.json`, `head.json`, `pending.json`, `policies/`, `evidence/`, `commands.json`, `counters.json`, their locks, and `moved_from.json` after a move |
-| `usdcx/<network>/<party>/` | the `usdcx` burns and deposits |
+| `usdcx/<network>/<party>/` | the burn log, shared by `usdcx burn` and direct burns, and the deposit log |
 
 - One folder holds one agent. A control store whose files name another party or network than the
   agent's is refused, and so is registration evidence of another key.
@@ -224,7 +224,14 @@ Agent page show.
   `splice-api-token-transfer-instruction-v1` and `splice-api-token-holding-v1` besides
   `splice-amulet`. A linked agent checks the rule in force before every signature, a direct
   command's or its own, and refuses a transaction outside it with `package_not_allowed` (reason 19
-  in a direct command's receipt).
+  in a direct command's receipt). A `usdcx_burn` command uses the USDCx bridge's packages and the
+  registry and token-standard packages its burn runs through, so a rule that selects packages must
+  list them for burns to run.
+- An allowlist that lists nothing allows nothing: an empty list of Ethereum destinations refuses
+  every burn with `destination_not_allowed` (reason 7). Only `any` allows every destination.
+- A burn is judged by the transfers rules (enabled, the Ethereum destinations, and the per-transfer
+  and daily caps of USDCx under its admin) and needs the USDCx switch on as well: with USDCx off it
+  is refused with `usdcx_disabled` (reason 21).
 
 ### The agent's own polling
 
@@ -236,9 +243,10 @@ this clock allows, cannot be read or fails to settle, or more than 8 are listed,
 command in that round. `control execute` is not held this way. With `auto_execute_commands = true`
 the agent runs each valid one. Otherwise each waits for `cloud-agent control execute`, and only a
 command that can never run (malformed, badly signed, expired, for another agent, network or log head,
-or from an unknown controller) is answered with a refusal. A `usdcx_burn` command is refused at once: the
-agent does not run burns yet. The agent re-reads its control log before each step, never polls under
-`--dry-run`, and an agent that is not linked does nothing here.
+or from an unknown controller) is answered with a refusal. A `usdcx_burn` command waits and runs like
+the others. The agent re-reads its control log before each step, never polls under `--dry-run`, and an
+agent that is not linked does nothing here. On MainNet and TestNet the running agent also follows its
+USDCx withdrawals every 2 minutes while one is open, as `usdcx track` does (see the README).
 
 ### agent.toml
 
@@ -306,10 +314,13 @@ whose outcome is not settled yet or whose receipt the rpc has not taken yet.
 verifies the command against it: network, party, a signer holding `direct` now, the log head the
 command names, its validity and proof, and the signer's command scope. It then checks the rules in
 force, shows the command (asset, amount and recipient; for a swap, what it sells and buys, the least
-it must receive and the fee cap; then the signer, expiry and summary) and asks for a typed phrase:
+it must receive and the fee cap; for a burn, the amount, the Ethereum address, the bridge request id
+and a note that Circle takes its fee from the amount; then the signer, expiry and summary) and asks
+for a typed phrase:
 
 - a transfer: `transfer <amount> <asset>`, such as `transfer 5 CC` or `transfer 10 USDCx`;
-- a swap: `swap <amount> <asset>`, the exact amount and asset it sells, such as `swap 100 CC`.
+- a swap: `swap <amount> <asset>`, the exact amount and asset it sells, such as `swap 100 CC`;
+- a burn: `burn <amount> USDCx`, such as `burn 10.5 USDCx`.
 
 There is no `--yes`, and `--dry-run` is refused. Each command gets at most one signed attempt:
 
@@ -325,6 +336,21 @@ There is no `--yes`, and `--dry-run` is refused. Each command gets at most one s
   fee. The settle is one atomic transaction, bound to the command before its signature. Under a
   policy whose trading rule lists markets instead of allowing any, every swap command is refused
   with reason 9 (`market_not_allowed`).
+- A burn withdraws the amount from the agent's USDCx to the Ethereum address through the bridge of
+  its network (MainNet). The amount is what leaves the agent; Circle takes its fee from it, so less
+  arrives. Its bridge request id comes from the network, the agent party and the command id, so a
+  retry names the same withdrawal and the bridge never burns it twice; anyone holding the receipt
+  can work it out. Before anything is signed the agent checks: at most 6 decimals and not the zero
+  address (else 1416); a bridge on the control network that the agent is onboarded to (else 1415);
+  the rules in force; no other withdrawal of the agent that may still commit (else 1412); at least
+  the agreement's minimum burn (else 1413); enough unlocked USDCx (else 1405); and an amount above
+  Circle's fee quote (else 1414; without a quote it goes on, with no expected amount). The burn is
+  then prepared with the command attached, checked against it right before the signature, and
+  recorded in the burn log, `usdcx/<network>/<party>/burns.json`, before it is signed. A burn
+  whose outcome is open has no receipt yet: each later round looks for its transaction, and past
+  its expiry plus 10 minutes, and at least 16 minutes after its signature, asks the bridge whether
+  the withdrawal committed; then the one receipt is signed. When the burn log has no entry for the
+  withdrawal, the bridge not seeing it does not fail the command: it stays executing, with an alert.
 - When the outcome is not known after the signature, the command is never signed again. Run the
   same `control execute` later, or let the running agent settle it.
 
@@ -340,7 +366,7 @@ code.
 
 | Outcome | Meaning |
 | --- | --- |
-| `executed` | The transaction committed. The receipt (version 1) names its update id. An executed swap's receipt is version 2: it adds the accepted quote, the LP, the amounts sold and received, and the CC fee. |
+| `executed` | The transaction committed. The receipt (version 1) names its update id. An executed swap's receipt is version 2: it adds the accepted quote, the LP, the amounts sold and received, and the CC fee. An executed burn's receipt is version 3: it adds the bridge request id, the withdrawal attestation when the agent read it, the amount burned, the Ethereum address and, when Circle quoted its fee, the USDC expected to arrive. |
 | `refused` | A check refused the command and it did not run. The code is the agent's (source `agent`): a command, proof or policy reason code, such as 1106 for an expired command or 1108 for a kind outside the signer's scope. Or it is the ledger service's (source `ledger`), relayed as given. |
 | `failed` | The command was valid but could not be carried out, and nothing was transferred. The code is one of the table below. |
 
@@ -351,16 +377,24 @@ code.
 | 1402 | `fee_above_cap` | The quotes charged more than `max_fee_cc`, or a fee that is not CC to `PARTY_FEE` |
 | 1403 | `inexact_size` | The quotes did not sell exactly the signed amount |
 | 1404 | `lp_rejected` | The LP refused or did not complete the accepted quote |
-| 1405 | `insufficient_holdings` | The agent's holdings could not cover the sold amount |
+| 1405 | `insufficient_holdings` | The agent's holdings could not cover the sold amount, or its unlocked USDCx the burned amount |
 | 1406 | `preapproval_unavailable` | The agent could not set up receiving the bought instrument |
 | 1407 | `content_refused` | The prepared transaction is not the one the command directs, so it was not signed |
 | 1408 | `window_closed` | A quote's signed window, or the command's validity, ended before the settle |
 | 1409 | `submit_failed` | The attempt stopped before its signature, or its transaction was not on the ledger 10 minutes after the command expired |
 | 1410 | `no_reference_price` | The price guard is on and no reference mid at most `swap_reference_max_age_secs` old (300 seconds by default) was available |
 | 1411 | `price_deviation` | The price was worse than the reference mid by more than `swap_max_deviation_bps` |
+| 1412 | `withdrawal_open` | Another USDCx withdrawal of the agent may still commit |
+| 1413 | `below_bridge_minimum` | The amount is below the minimum burn of the agent's bridge agreement |
+| 1414 | `fee_not_covered` | The amount does not exceed Circle's fee quote |
+| 1415 | `bridge_unavailable` | The agent has no USDCx bridge on the control network, is not onboarded to it, or its ledger service does not run it |
+| 1416 | `invalid_burn_terms` | The amount has more than 6 decimals, or the address is the zero address |
 
-A `usdcx_burn` command is refused with 1407. When the quotes of a swap failed for different reasons,
-the receipt names the one that came closest to settling.
+A signed burn whose withdrawal never committed is answered with the code its submission got: the
+ledger service's (refused, source `ledger`), 1412 when the bridge named another open withdrawal, or
+1415 when the ledger service had no bridge; else it fails with 1409. When the quotes of a swap failed
+for different reasons, the receipt names the one that came closest to settling. An agent older than
+burns refuses a `usdcx_burn` command with 1407, and an older ledger service with 4123.
 
 ## Keeping the copies in step
 
@@ -456,6 +490,7 @@ cloud-agent controller command transfer-token --to <party> --instrument-admin <p
     --instrument-id USDCx --amount 10
 cloud-agent controller command swap --sell-admin <party> --sell-id Amulet --sell-amount 100 \
     --buy-admin <party> --buy-id USDCx --min-receive 15 --max-fee-cc 0.5
+cloud-agent controller command usdcx-burn --amount 10.5 --to 0x<40 hex> --wait
 cloud-agent controller command show --code CMD-<id> --wait
 ```
 
@@ -478,8 +513,11 @@ cloud-agent controller command show --code CMD-<id> --wait
   check it before it is signed, and nothing is signed when this clock and the rpc's differ by more
   than 60 s.
 - Type `sign policy v<N>` to sign a policy; `--yes` skips it only when the policy widens nothing.
-  A command needs `transfer <amount> <asset>` or `swap <amount> <sold> for <minimum> <bought>`
-  typed, and never takes `--yes`.
+  A command needs `transfer <amount> <asset>`, `swap <amount> <sold> for <minimum> <bought>` or
+  `burn <amount> USDCx` typed, and never takes `--yes`. A burn's amount has at most 6 decimals; its
+  address is `0x` and 40 hex digits (a mixed-case one must carry a valid checksum).
+- `command show` shows what an executed burn's verified receipt says: the amount burned, the
+  address, the bridge request id, the USDC expected after Circle's fee and the attestation.
 - `--dry-run` shows the draft and its document and signs and sends nothing (the sign-in still
   signs its challenge). `--wait` follows the policy or command until the agent answers; it exits 3
   while it is still pending. A receipt counts only when the agent key signed it for that command:

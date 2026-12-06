@@ -309,10 +309,12 @@ pub enum ReasonCode {
     /// The command's signer may not send it under these rules, or it was verified at
     /// another clock.
     CommandOutOfScope,
+    /// A USDCx burn while the USDCx switch is off.
+    UsdcxDisabled,
 }
 
 impl ReasonCode {
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 22] = [
         Self::Allowed,
         Self::Paused,
         Self::ClassDisabled,
@@ -334,6 +336,7 @@ impl ReasonCode {
         Self::ContentUnverifiable,
         Self::PackageNotAllowed,
         Self::CommandOutOfScope,
+        Self::UsdcxDisabled,
     ];
 
     pub fn as_u16(self) -> u16 {
@@ -359,6 +362,7 @@ impl ReasonCode {
             Self::ContentUnverifiable => 18,
             Self::PackageNotAllowed => 19,
             Self::CommandOutOfScope => 20,
+            Self::UsdcxDisabled => 21,
         }
     }
 
@@ -389,6 +393,7 @@ impl ReasonCode {
             Self::ContentUnverifiable => "content_unverifiable",
             Self::PackageNotAllowed => "package_not_allowed",
             Self::CommandOutOfScope => "command_out_of_scope",
+            Self::UsdcxDisabled => "usdcx_disabled",
         }
     }
 }
@@ -553,6 +558,15 @@ fn class_enabled(rules: &Rules, class: OperationClass) -> bool {
     }
 }
 
+/// A USDCx burn needs the USDCx switch as well as its own class; the refusal names the
+/// USDCx class.
+fn usdcx_gate(rules: &Rules, kind: OperationKind) -> Result<(), Refusal> {
+    if kind == OperationKind::UsdcxBurn && !rules.usdcx.enabled {
+        return Err(refuse(ReasonCode::UsdcxDisabled, OperationClass::Usdcx));
+    }
+    Ok(())
+}
+
 fn passes_pause(class: OperationClass, kind: OperationKind) -> bool {
     kind.is_unwind()
         || match class {
@@ -687,6 +701,7 @@ fn gates(
     if !part.kind.is_unwind() && !class_enabled(rules, class) {
         return Err(refuse(ReasonCode::ClassDisabled, class));
     }
+    usdcx_gate(rules, part.kind)?;
     if part.kind.requires_lp() && !rules.trading.lp_enabled {
         return Err(refuse(ReasonCode::LpDisabled, class));
     }
@@ -1117,6 +1132,7 @@ fn kind_gates(
     if !kind.is_unwind() && !class_enabled(rules, class) {
         return Err(refuse(ReasonCode::ClassDisabled, class));
     }
+    usdcx_gate(rules, kind)?;
     if kind.requires_lp() && !rules.trading.lp_enabled {
         return Err(refuse(ReasonCode::LpDisabled, class));
     }
@@ -1585,6 +1601,7 @@ mod tests {
             (K::SplitCc, R::ClassDisabled),
             (K::CancelTickets, R::Allowed),
             (K::TransferCc, R::ClassDisabled),
+            (K::UsdcxBurn, R::ClassDisabled),
         ];
         for (kind, expected) in cases {
             assert_eq!(verdict(&rules, &ctx, &minimal(kind)), expected, "{kind}");
@@ -1592,6 +1609,82 @@ mod tests {
         assert_eq!(
             verdict(&rules, &ctx, &fee_consent(K::TxFeesAuthorization, "1")),
             R::Allowed
+        );
+    }
+
+    #[test]
+    fn a_burn_needs_the_usdcx_switch_as_well_as_transfers() {
+        let f = Fixture::new();
+        let ctx = f.ctx();
+        let destination = EthAddress([1; 20]);
+        let burn = f.command(CommandOp::UsdcxBurn {
+            amount: amount("5"),
+            destination,
+        });
+        let pay = f.command(CommandOp::TransferCc {
+            receiver: f.alice.clone(),
+            amount: amount("10"),
+            description: None,
+            settlement_proposal_id: None,
+        });
+        let burned = with_flows(
+            K::UsdcxBurn,
+            vec![Flow {
+                instrument: f.usdc.clone(),
+                amount: amount("5"),
+                to: Some(Recipient::Eth(destination)),
+            }],
+        );
+        let paid = with_flows(K::TransferCc, vec![f.flow(&f.cc, "10", &f.alice)]);
+        let decision = |rules: &Rules, intent: &Intent, command: &VerifiedCommand| {
+            let d = evaluate(rules, &ctx, intent, Some(command));
+            (d.reason, d.class)
+        };
+        let mut off = DEFAULT_LINKED_RULES;
+        off.usdcx.enabled = false;
+        assert_eq!(
+            decision(&DEFAULT_LINKED_RULES, &burned, &burn),
+            (R::Allowed, OperationClass::Transfers)
+        );
+        assert_eq!(
+            decision(&off, &burned, &burn),
+            (R::UsdcxDisabled, OperationClass::Usdcx)
+        );
+        assert_eq!(verdict(&off, &ctx, &burned), R::UsdcxDisabled);
+        // The switch is about withdrawals only: transfers still run.
+        assert_eq!(
+            decision(&off, &paid, &pay),
+            (R::Allowed, OperationClass::Transfers)
+        );
+        // Transfers off refuses first, as the class of the command; a pause before that.
+        let mut both = off.clone();
+        both.transfers.enabled = false;
+        assert_eq!(
+            decision(&both, &burned, &burn),
+            (R::ClassDisabled, OperationClass::Transfers)
+        );
+        let mut paused = off.clone();
+        paused.paused = true;
+        assert_eq!(
+            decision(&paused, &burned, &burn),
+            (R::Paused, OperationClass::Transfers)
+        );
+        // The prechecks apply the same switch.
+        let pre = precheck(&off, K::UsdcxBurn, Some(&burn));
+        assert_eq!(
+            (pre.reason, pre.class),
+            (R::UsdcxDisabled, OperationClass::Usdcx)
+        );
+        assert_eq!(
+            precheck_intent(&off, &ctx, &burned, Some(&burn)).reason,
+            R::UsdcxDisabled
+        );
+        assert_eq!(precheck(&off, K::UsdcxBurn, None).reason, R::UsdcxDisabled);
+        assert_eq!(precheck(&off, K::TransferCc, Some(&pay)).reason, R::Allowed);
+        // Minting is the USDCx class itself.
+        assert_eq!(
+            verdict(&off, &ctx, &minimal(K::UsdcxMint)),
+            R::ClassDisabled
         );
     }
 
@@ -2256,6 +2349,18 @@ mod tests {
         for (intent, expected) in &cases {
             assert_eq!(verdict(&rules, &ctx, intent), *expected, "{intent:?}");
         }
+        // An empty list is not `any`: it allows no address at all.
+        let mut none = rules.clone();
+        none.transfers.eth_destinations = Allowlist {
+            any: false,
+            items: Vec::new(),
+        };
+        for to in [eth, other] {
+            assert_eq!(verdict(&none, &ctx, &burn(to)), R::DestinationNotAllowed);
+        }
+        let mut any = rules.clone();
+        any.transfers.eth_destinations = Allowlist::ANY;
+        assert_eq!(verdict(&any, &ctx, &burn(other)), R::Allowed);
         let mut trading = DEFAULT_LINKED_RULES;
         trading.trading.markets = Allowlist {
             any: false,
@@ -3149,8 +3254,11 @@ mod tests {
         assert_eq!(R::CommandOutOfScope.as_u16(), 20);
         assert_eq!(R::CommandOutOfScope.code_name(), "command_out_of_scope");
         assert_eq!(ReasonCode::from_u16(20), Some(R::CommandOutOfScope));
-        assert_eq!(ReasonCode::from_u16(21), None);
-        assert_eq!(ReasonCode::ALL.len(), 21);
+        assert_eq!(R::UsdcxDisabled.as_u16(), 21);
+        assert_eq!(R::UsdcxDisabled.code_name(), "usdcx_disabled");
+        assert_eq!(ReasonCode::from_u16(21), Some(R::UsdcxDisabled));
+        assert_eq!(ReasonCode::from_u16(22), None);
+        assert_eq!(ReasonCode::ALL.len(), 22);
         let names: std::collections::HashSet<&str> =
             ReasonCode::ALL.iter().map(|r| r.code_name()).collect();
         assert_eq!(names.len(), ReasonCode::ALL.len());

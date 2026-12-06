@@ -417,8 +417,9 @@ pub(crate) async fn status(ctx: &mut Ctx) -> Result<()> {
             .map(|p| format!("; {p}"))
             .unwrap_or_default();
         agent_logic::out!(
-            "  Local withdrawal: {} {} USDCx to {} — {}{paid}",
+            "  Local withdrawal: {}{} {} USDCx to {} — {}{paid}",
             b.request_id,
+            burn::directed_note(b),
             b.amount,
             b.destination,
             b.status.describe()

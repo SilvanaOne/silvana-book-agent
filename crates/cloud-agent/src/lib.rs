@@ -728,6 +728,9 @@ pub async fn run_cloud_agent(
         lp_shutdown.clone(),
         Arc::new(control::commands::DaemonExecutor::default()),
     );
+    // Open USDCx withdrawals, direct burns' and `usdcx burn`'s, followed every 120 s.
+    #[cfg(feature = "usdcx")]
+    usdcx::follow::spawn(&config, dry_run, lp_shutdown.clone());
 
     // Issuance forecast poller — keeps the process-global coefficient fresh for
     // the RFQ overload gates and the DvpProposal GC.

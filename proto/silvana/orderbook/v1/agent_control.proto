@@ -234,7 +234,7 @@ message ControllerView {
 }
 
 message ControlReceipt {
-  bytes canonical = 1;   // silvana.agent.receipt.v1, or v2 for an executed swap
+  bytes canonical = 1;   // silvana.agent.receipt.v1, or v2 for an executed swap, v3 for an executed USDCx burn
   bytes signature = 2;   // 64-byte Ed25519 by the agent key
   ControlReceiptOutcome outcome = 3;
   optional string update_id = 4;
@@ -572,7 +572,7 @@ message GetPolicyResponse {
 }
 
 message PostReceiptRequest {
-  bytes receipt = 1;     // silvana.agent.receipt.v1, or v2 for an executed swap
+  bytes receipt = 1;     // silvana.agent.receipt.v1, or v2 for an executed swap, v3 for an executed USDCx burn
   bytes signature = 2;   // 64-byte Ed25519 by the agent key
 }
 

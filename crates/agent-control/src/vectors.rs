@@ -24,8 +24,8 @@ use crate::challenge::{
     MAX_CHALLENGE_SECS, check_challenge, verify_challenge_proof,
 };
 use crate::command::{
-    COMMAND_CLOCK_SKEW_SECS, Command, CommandKind, CommandOp, MAX_COMMAND_BYTES,
-    MAX_COMMAND_VALIDITY_SECS, VerifiedCommand, verify_command,
+    BURN_REQUEST_DOMAIN, COMMAND_CLOCK_SKEW_SECS, Command, CommandKind, CommandOp,
+    MAX_COMMAND_BYTES, MAX_COMMAND_VALIDITY_SECS, VerifiedCommand, burn_request_id, verify_command,
 };
 use crate::controller::{
     BackupPolicy, Capability, CapabilitySet, ControllerDescriptor, ControllerId, ControllerKey,
@@ -70,8 +70,8 @@ use crate::read_session::{
     SessionId, VerifiedReadSession, verify_read_request, verify_read_session,
 };
 use crate::receipt::{
-    AnyReceipt, CodeSource, MAX_RECEIPT_BYTES, MAX_RECEIPT_V2_BYTES, Receipt, ReceiptOutcome,
-    ReceiptSubject, SwapReceipt, SwapResult,
+    AnyReceipt, BurnReceipt, BurnResult, CodeSource, MAX_RECEIPT_BYTES, MAX_RECEIPT_V2_BYTES,
+    MAX_RECEIPT_V3_BYTES, Receipt, ReceiptOutcome, ReceiptSubject, SwapReceipt, SwapResult,
 };
 use crate::sig::ed25519::verify_ed25519_strict;
 use crate::sig::p256::{P256_SPKI_PREFIX, parse_p256_spki, verify_p256_p1363};
@@ -100,11 +100,11 @@ const DEVICE: u8 = FLAG_UP | FLAG_UV;
 const DEVNET_RPC: &str = "orderbook-devnet.silvana.dev";
 const MAINNET_RPC: &str = "orderbook-mainnet.silvana.dev";
 
-const NOTES: [&str; 17] = [
+const NOTES: [&str; 18] = [
     "Every key here is a deterministic test key; never use one for anything else.",
     "Bytes are UTF-8 text in a field such as `canonical`, or hex in `canonicalHex` when they are not UTF-8.",
     "u64 values and times are strings; `code` is the number of `codeName`; a decoding line is not part of conformance.",
-    "A document's `fields` is its JSON view; a log entry's is the signed-entry view; a receipt is v1 or v2 by its scheme line.",
+    "A document's `fields` is its JSON view; a log entry's is the signed-entry view; a receipt is v1, v2 or v3 by its scheme line.",
     "Log cases decode the pool rows, verify them under the case's network and agentParty, then replay them with the listed policy documents stored under keyHex.",
     "`entries`, `base`, `appended`, `local` and `remote` list pool row ids; `stage` is decode, verify, replay, compare, fork or minimum_rule.",
     "A state is reported as of its last entry; each probe, at or after that entry, queries the replayed state at its time.",
@@ -118,6 +118,7 @@ const NOTES: [&str; 17] = [
     "An intent's `memos` are the memos its transaction carries; `delivery` is direct or pending, absent when not read.",
     "`decisions`, `packageChecks` and `controllerChallenges` exercise checks that only the agent, the ledger-service and the rpc run.",
     "order-book vendors a verbatim copy at test-vectors/agent-control-vectors.json.",
+    "A burn request id is the UUID v4 of SHA-256 over `usdcxBurnRequestDomain` and the network, agent_party and command_id lines; a v3 receipt must name it.",
 ];
 
 // ---------------------------------------------------------------------------
@@ -641,6 +642,7 @@ const SECTIONS: &[(&str, Run)] = &[
     ("widening", run_widening),
     ("policySubmissions", run_submission),
     ("commands", run_command),
+    ("burnRequestIds", run_burn_request_id),
     ("readSessions", run_read_session),
     ("readRequests", run_read_request),
     ("receipts", run_receipt),
@@ -1149,6 +1151,15 @@ fn command_case(c: &Value, ctx: &Ctx) -> Result<Value, Value> {
 
 fn run_command(c: &Value, ctx: &Ctx) -> Obj {
     expect(either(command_case(c, ctx)))
+}
+
+fn run_burn_request_id(c: &Value, _: &Ctx) -> Obj {
+    let command_id = Uuid7::parse(st(c, "commandId")).unwrap();
+    let party = party_at(c, "agentParty");
+    one(
+        "requestId",
+        burn_request_id(network(c), &party, &command_id),
+    )
 }
 
 fn run_read_session(c: &Value, ctx: &Ctx) -> Obj {
@@ -2684,6 +2695,7 @@ fn inputs() -> Value {
         submission_cases(&mut pool, &all).into(),
     );
     set("commands", command_cases(&all).into());
+    set("burnRequestIds", burn_request_cases().into());
     let (sessions, requests) = read_cases(&mut pool);
     set("readSessions", sessions.into());
     set("readRequests", requests.into());
@@ -2746,6 +2758,7 @@ fn constants() -> Value {
             "readRequest": MAX_READ_REQUEST_BYTES,
             "receipt": MAX_RECEIPT_BYTES,
             "receiptV2": MAX_RECEIPT_V2_BYTES,
+            "receiptV3": MAX_RECEIPT_V3_BYTES,
             "controlHead": MAX_HEAD_CLAIM_BYTES,
             "controllerChallenge": MAX_CHALLENGE_BYTES,
         },
@@ -2774,6 +2787,7 @@ fn constants() -> Value {
         "readSessionClockSkewSecs": READ_SESSION_CLOCK_SKEW_SECS,
         "readRequestWindowMs": READ_REQUEST_WINDOW_MS,
         "cantonCommandPrefix": crate::command::CANTON_COMMAND_PREFIX,
+        "usdcxBurnRequestDomain": BURN_REQUEST_DOMAIN,
         "controllerIdDomain": CONTROLLER_ID_DOMAIN,
         "p256SpkiPrefixHex": hex::encode(P256_SPKI_PREFIX),
     })
@@ -3409,6 +3423,51 @@ fn swap_receipt(main: &Main) -> SwapReceipt {
     }
 }
 
+/// The burn of `burn()` at the main head, as the documents and receipts name it.
+fn main_burn(main: &Main) -> Command {
+    command_at(
+        main.head(12),
+        &testkit::agent_party(),
+        BURN_CMD_ID,
+        main_command_time(),
+        600,
+        burn(),
+        "Burn 100 USDCx",
+    )
+}
+
+/// The withdrawal attestation the main burn created.
+fn attestation_cid() -> String {
+    format!("00{}ca1220{}", "8a".repeat(32), "4d".repeat(32))
+}
+
+/// The v3 receipt of the main burn: 100 USDCx to `eth()`, 99.8 USDC expected after the fee.
+fn burn_receipt(main: &Main) -> BurnReceipt {
+    let command = main_burn(main);
+    BurnReceipt {
+        receipt: Receipt {
+            network: Network::Devnet,
+            agent_party: testkit::agent_party(),
+            agent_key: ed_public(1),
+            subject: ReceiptSubject::Command(command.command_id.clone()),
+            subject_hash: command.hash().unwrap(),
+            outcome: ReceiptOutcome::Executed,
+            update_id: Some(Token::parse("update-0003").unwrap()),
+            reason_code: None,
+            code_source: None,
+            log_seq: main.head(12).seq,
+            issued_at: main_receipt_time(),
+        },
+        result: BurnResult {
+            request_id: command.usdcx_request_id(),
+            attestation_cid: Some(Token::parse(&attestation_cid()).unwrap()),
+            burned: amount("100"),
+            destination: eth(),
+            expected_received: Some(amount("99.8")),
+        },
+    }
+}
+
 fn receipts(main: &Main) -> Vec<(&'static str, Receipt)> {
     let head = main.head(12);
     let party = testkit::agent_party();
@@ -3533,6 +3592,32 @@ fn receipts(main: &Main) -> Vec<(&'static str, Receipt)> {
                 None,
                 Some((
                     u64::from(CommandError::OutOfScope.code()),
+                    CodeSource::Agent,
+                )),
+            ),
+        ),
+        (
+            "receipt.burn_failed",
+            receipt(
+                subject(&burn_command),
+                burn_command.hash().unwrap(),
+                ReceiptOutcome::Failed,
+                None,
+                Some((
+                    u64::from(CommandFailure::BelowBridgeMinimum.code()),
+                    CodeSource::Agent,
+                )),
+            ),
+        ),
+        (
+            "receipt.burn_refused",
+            receipt(
+                subject(&burn_command),
+                burn_command.hash().unwrap(),
+                ReceiptOutcome::Refused,
+                None,
+                Some((
+                    u64::from(ReasonCode::UsdcxDisabled.as_u16()),
                     CodeSource::Agent,
                 )),
             ),
@@ -3695,6 +3780,12 @@ fn documents(main: &Main) -> Vec<Value> {
         &swap_receipt(main).encode().unwrap(),
         &testkit::agent_key(),
     ));
+    out.push(signed_by_agent(
+        "receipt.burn_executed",
+        "receipt",
+        &burn_receipt(main).encode().unwrap(),
+        &testkit::agent_key(),
+    ));
     let empty = HeadClaim::for_state(&testkit::empty_state(), at(0));
     out.push(signed_by_agent(
         "head_claim.empty",
@@ -3749,6 +3840,7 @@ fn negative_cases(documents: &[Value]) -> Vec<Value> {
     let ps = base("policy.scopes");
     let cs = base("command.swap");
     let rv = base("receipt.swap_executed");
+    let rb = base("receipt.burn_executed");
     let head_value = line_value(&h, "head").to_owned();
     let party_line = line_value(&h, "agent_party").to_owned();
     let (hint, namespace) = party_line.split_once("::").unwrap();
@@ -4733,14 +4825,97 @@ fn negative_cases(documents: &[Value]) -> Vec<Value> {
         mutate(&rv, "receipt.v2", "receipt.v1").into_bytes(),
     );
     add(
-        "wrong_scheme: a v3 receipt",
+        "unexpected_key: a swap result under the v3 scheme",
         xk,
         mutate(&rv, "receipt.v2", "receipt.v3").into_bytes(),
+    );
+    add(
+        "wrong_scheme: a v4 receipt",
+        xk,
+        mutate(&rv, "receipt.v2", "receipt.v4").into_bytes(),
     );
     add(
         "too_large: a v2 receipt",
         xk,
         format!("{rv}{}", "x".repeat(3100)).into_bytes(),
+    );
+    // The v3 receipt of an executed burn.
+    add(
+        "outcome_mismatch: a v3 receipt that failed",
+        xk,
+        set_line(&rb, "outcome", "failed").into_bytes(),
+    );
+    let burn_subject = line_value(&rb, "subject_id").to_owned();
+    let burn_request = line_value(&rb, "result.request_id").to_owned();
+    let other_network = burn_request_id(
+        Network::Mainnet,
+        &PartyId::parse(line_value(&rb, "agent_party")).unwrap(),
+        &Uuid7::parse(&burn_subject).unwrap(),
+    );
+    add(
+        "request_id_mismatch: another network's request id",
+        xk,
+        set_line(&rb, "result.request_id", &other_network).into_bytes(),
+    );
+    add(
+        "request_id_mismatch: the request id in upper case",
+        xk,
+        set_line(&rb, "result.request_id", &burn_request.to_uppercase()).into_bytes(),
+    );
+    add(
+        "request_id_mismatch: another command's request id",
+        xk,
+        set_line(&rb, "subject_id", "01890a5d-ac96-774b-bcce-b302099a8057").into_bytes(),
+    );
+    add(
+        "invalid_amount: a v3 receipt that burned nothing",
+        xk,
+        set_line(&rb, "result.burned", "0").into_bytes(),
+    );
+    add(
+        "invalid_amount: nothing expected on Ethereum",
+        xk,
+        set_line(&rb, "result.expected_received", "0").into_bytes(),
+    );
+    add(
+        "invalid_eth_address: a destination in upper case",
+        xk,
+        set_line(
+            &rb,
+            "result.destination",
+            &format!("0x{}", hex::encode_upper(eth().0)),
+        )
+        .into_bytes(),
+    );
+    add(
+        "invalid_token: an attestation id with a space",
+        xk,
+        set_line(&rb, "result.attestation_cid", "00 8a").into_bytes(),
+    );
+    add(
+        "unexpected_key: a burn result under the v2 scheme",
+        xk,
+        mutate(&rb, "receipt.v3", "receipt.v2").into_bytes(),
+    );
+    add(
+        "trailing_line: a v1 receipt with a burn result",
+        xk,
+        mutate(&rb, "receipt.v3", "receipt.v1").into_bytes(),
+    );
+    let unburned: String = rb
+        .lines()
+        .filter(|line| !line.starts_with("result."))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    add(
+        "missing_line: a v3 receipt without its result",
+        xk,
+        unburned.into_bytes(),
+    );
+    add(
+        "too_large: a v3 receipt",
+        xk,
+        format!("{rb}{}", "x".repeat(3100)).into_bytes(),
     );
     out.into_iter()
         .map(|(name, kind, bytes)| {
@@ -8634,7 +8809,103 @@ fn receipt_cases(main: &Main) -> Vec<Value> {
         agent_key.sign(&executed).to_bytes(),
         &agent1,
     ));
+    let burn = burn_receipt(main);
+    let burned = burn.encode().unwrap();
+    out.push(case(
+        "receipt.burn_executed",
+        &burned,
+        agent_key.sign(&burned).to_bytes(),
+        &agent1,
+    ));
+    let mut bare = burn.clone();
+    bare.result.attestation_cid = None;
+    bare.result.expected_received = None;
+    let bare = bare.encode().unwrap();
+    out.push(case(
+        "receipt.burn_executed: without the attestation or a fee quote",
+        &bare,
+        agent_key.sign(&bare).to_bytes(),
+        &agent1,
+    ));
+    let burned_text = text(&burned);
+    let mainnet_request = burn_request_id(
+        Network::Mainnet,
+        &testkit::agent_party(),
+        &main_burn(main).command_id,
+    );
+    let mismatch = set_line(&burned_text, "result.request_id", &mainnet_request).into_bytes();
+    out.push(case(
+        "request_id_mismatch: a v3 receipt with another network's request id",
+        &mismatch,
+        agent_key.sign(&mismatch).to_bytes(),
+        &agent1,
+    ));
+    let refused_burn = mutate(
+        &burned_text,
+        "\noutcome=executed\nupdate_id=update-0003\nreason_code=\ncode_source=\n",
+        "\noutcome=refused\nupdate_id=\nreason_code=21\ncode_source=agent\n",
+    )
+    .into_bytes();
+    out.push(case(
+        "outcome_mismatch: a refused v3 receipt",
+        &refused_burn,
+        agent_key.sign(&refused_burn).to_bytes(),
+        &agent1,
+    ));
+    out.push(case(
+        "wrong_party: a v3 receipt",
+        &burned,
+        agent_key.sign(&burned).to_bytes(),
+        &agent(2).to_string(),
+    ));
+    let mut foreign_burn = burn.clone();
+    foreign_burn.receipt.agent_key = intruder.verifying_key().to_bytes();
+    let foreign_burn = foreign_burn.encode().unwrap();
+    out.push(case(
+        "key_party_mismatch: a v3 receipt",
+        &foreign_burn,
+        intruder.sign(&foreign_burn).to_bytes(),
+        &agent1,
+    ));
+    out.push(case(
+        "bad_signature: a v2 signature over a v3 receipt",
+        &burned,
+        agent_key.sign(&swapped).to_bytes(),
+        &agent1,
+    ));
     out
+}
+
+/// The request ids of directed burns: a network, an agent party and a command id each.
+fn burn_request_cases() -> Vec<Value> {
+    let spelled = PartyId::parse(&format!("agent-1::1220{}", "11".repeat(32))).unwrap();
+    let main = testkit::agent_party();
+    let case = |name: &str, network: Network, party: &PartyId, id: &str| {
+        json!({
+            "name": name,
+            "network": network.as_str(),
+            "agentParty": party.to_string(),
+            "commandId": id,
+        })
+    };
+    vec![
+        case("the main burn command", Network::Devnet, &main, BURN_CMD_ID),
+        case(
+            "the same command on mainnet",
+            Network::Mainnet,
+            &main,
+            BURN_CMD_ID,
+        ),
+        case("another agent", Network::Devnet, &agent(2), BURN_CMD_ID),
+        case("another command", Network::Devnet, &main, CMD_ID),
+        case("a party spelled out", Network::Devnet, &spelled, CMD_ID),
+        case(
+            "a party spelled out, on mainnet",
+            Network::Mainnet,
+            &spelled,
+            CMD_ID,
+        ),
+    ]
 }
 
 fn head_claim_cases(main: &Main) -> Vec<Value> {
@@ -8863,6 +9134,25 @@ fn decision_cases(pool: &mut Pool) -> Vec<Value> {
             }),
         ),
         ("rules.locks_off", edit(&|x| x.locks.enabled = false)),
+        ("rules.usdcx_off", edit(&|x| x.usdcx.enabled = false)),
+        (
+            "rules.eth_none",
+            edit(&|x| {
+                x.transfers.eth_destinations = Allowlist {
+                    any: false,
+                    items: Vec::new(),
+                };
+            }),
+        ),
+        (
+            "rules.usdcx_cap_50",
+            edit(&|x| {
+                x.transfers.per_transfer = Limits {
+                    unlisted: Unlisted::Unlimited,
+                    items: vec![limit(PolicyInstrument::Token(usdc_ref()), "50")],
+                }
+            }),
+        ),
         (
             "rules.swap_scope",
             edit(&|x| {
@@ -9443,7 +9733,116 @@ fn decision_cases(pool: &mut Pool) -> Vec<Value> {
     ]
     .into_iter()
     .chain(swap_decision_cases(&pay_text))
+    .chain(burn_decision_cases())
     .collect()
+}
+
+/// A directed burn: a USDCx transfer to an Ethereum address under the transfer rules, which
+/// the USDCx switch must allow as well.
+fn burn_decision_cases() -> Vec<Value> {
+    let usdc = usdc_ref();
+    let head = HeadRef {
+        seq: 1,
+        hash: Hash32([1; 32]),
+    };
+    let burn_text = text(
+        &command_at(
+            head,
+            &testkit::agent_party(),
+            BURN_CMD_ID,
+            at(0),
+            600,
+            burn(),
+            "Burn 100 USDCx",
+        )
+        .encode()
+        .unwrap(),
+    );
+    let burned = |to: &str, value: &str| json!({"kind": "usdcx_burn", "outgoing": [{"admin": usdc.admin.to_string(), "id": usdc.id.as_str(), "amount": value, "toEth": to}]});
+    let to = eth().to_string();
+    let elsewhere = "0x0000000000000000000000000000000000000001";
+    let case = |name: &str, rules: &str, intent: Value, directed: bool, precheck: bool| {
+        let mut c = json!({"name": name, "rules": rules, "platform": "pinned", "now": at(0).to_string(), "intent": intent});
+        if directed {
+            put(&mut c, "command", burn_text.clone());
+        }
+        if precheck {
+            put(&mut c, "precheck", true);
+        }
+        c
+    };
+    vec![
+        case(
+            "burn: a directed burn is a USDCx transfer",
+            "default",
+            burned(&to, "100"),
+            true,
+            false,
+        ),
+        case(
+            "burn: an undirected burn is refused",
+            "default",
+            burned(&to, "100"),
+            false,
+            false,
+        ),
+        case(
+            "usdcx_disabled: a directed burn",
+            "rules.usdcx_off",
+            burned(&to, "100"),
+            true,
+            false,
+        ),
+        case(
+            "usdcx_disabled: the precheck of a directed burn",
+            "rules.usdcx_off",
+            burned(&to, "100"),
+            true,
+            true,
+        ),
+        case(
+            "destination_not_allowed: an empty list allows no address",
+            "rules.eth_none",
+            burned(&to, "100"),
+            true,
+            false,
+        ),
+        case(
+            "destination_not_allowed: a listed address is no other",
+            "rules.eth_list",
+            burned(elsewhere, "100"),
+            false,
+            false,
+        ),
+        case(
+            "burn: the listed address",
+            "rules.eth_list",
+            burned(&to, "100"),
+            true,
+            false,
+        ),
+        case(
+            "per_operation_cap: a burn over its USDCx cap",
+            "rules.usdcx_cap_50",
+            burned(&to, "100"),
+            true,
+            false,
+        ),
+        case(
+            "command_mismatch: a burn to another address",
+            "default",
+            burned(elsewhere, "100"),
+            true,
+            false,
+        ),
+        case(
+            "command_mismatch: a burn of another amount",
+            "default",
+            burned(&to, "99.8"),
+            true,
+            false,
+        ),
+    ]
 }
 
 /// The swap binding: exactly the command's swap, CC fees to the pinned party within the cap,

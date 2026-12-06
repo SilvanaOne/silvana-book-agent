@@ -970,6 +970,748 @@ pub(crate) fn link_cmd(code: &str) -> ControlCommands {
     ControlCommands::Link { code: code.to_string(), yes: false }
 }
 
+/// USDCx burns in the shape the bridge builds them: the agent's agreement root, the registry's
+/// burn-mint step and the withdrawal attestation, with numbered nodes so their hash computes.
+pub(crate) mod burn_tx {
+    use prost::Message;
+    use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2;
+    use v2::interactive::metadata::input_contract::Contract as InputContractOneof;
+    use v2::interactive::metadata::{InputContract, SubmitterInfo};
+    use v2::interactive::transaction::v1::{
+        Create, Exercise, Fetch, Node as V1Node, node::NodeType,
+    };
+    use v2::interactive::{DamlTransaction, Metadata, PreparedTransaction, daml_transaction};
+    use v2::value::Sum;
+    use v2::{Identifier, Record, RecordField, Value};
+
+    const PKG: &str = "5f6c3e7d9a1b2c4d8e0f1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d";
+    const AGREEMENT_T: (&str, &str) = ("Utility.Bridge.V0.Agreement.User", "BridgeUserAgreement");
+    const WITHDRAW_T: (&str, &str) = (
+        "Utility.Bridge.V0.Attestation.Withdraw",
+        "WithdrawAttestation",
+    );
+    const HOLDING_T: (&str, &str) = ("Utility.Registry.Holding.V0.Holding", "Holding");
+    const FACTORY_T: (&str, &str) = (
+        "Utility.Registry.App.V0.Service.AllocationFactory",
+        "AllocationFactory",
+    );
+    const CREDENTIAL_T: (&str, &str) = ("Utility.Credential.V0.Credential", "Credential");
+    const CONFIGURATION_T: (&str, &str) = (
+        "Utility.Registry.V0.Configuration.Instrument",
+        "InstrumentConfiguration",
+    );
+    /// The agent's two USDCx holdings every burn spends, of 10 and 5.
+    pub(crate) const INPUTS: [&str; 2] = ["00b1", "00b2"];
+    /// What the inputs hold together.
+    pub(crate) const HELD: &str = "15";
+
+    /// One burn and what a ledger service may change in it.
+    #[derive(Clone, Debug)]
+    pub(crate) struct BurnShape {
+        pub agent: String,
+        /// The USDCx admin, which registers the holdings and names the instrument.
+        pub admin: String,
+        /// The bridge operator, which issues the bridge credential.
+        pub operator: String,
+        pub amount: String,
+        pub destination: String,
+        /// What goes back to the agent from [`HELD`]; zero returns nothing.
+        pub change: String,
+        pub request_id: String,
+        pub command_id: String,
+        /// The depositor the attestation names.
+        pub depositor: String,
+        /// A further USDCx holding the burn-mint creates: (owner, amount).
+        pub extra: Option<(String, String)>,
+        /// A second root that moves nothing.
+        pub second_root: bool,
+    }
+
+    impl BurnShape {
+        /// The honest burn of `amount` to `destination` under `command_id`.
+        pub(crate) fn honest(
+            agent: &str,
+            admin: &str,
+            amount: &str,
+            destination: &str,
+            command_id: &str,
+        ) -> Self {
+            let change = rust_decimal::Decimal::from_str_exact(HELD).unwrap()
+                - rust_decimal::Decimal::from_str_exact(amount).unwrap();
+            Self {
+                agent: agent.into(),
+                admin: admin.into(),
+                operator: admin.into(),
+                amount: amount.into(),
+                destination: destination.into(),
+                change: change.normalize().to_string(),
+                request_id: "6f1c2c7e-4b8a-4c41-9a3e-2d5b7f0c9e11".into(),
+                command_id: command_id.into(),
+                depositor: agent.into(),
+                extra: None,
+                second_root: false,
+            }
+        }
+    }
+
+    fn ident((module, entity): (&str, &str)) -> Identifier {
+        Identifier {
+            package_id: PKG.into(),
+            module_name: module.into(),
+            entity_name: entity.into(),
+        }
+    }
+
+    fn val(sum: Sum) -> Value {
+        Value { sum: Some(sum) }
+    }
+
+    fn record(fields: Vec<(&str, Value)>) -> Value {
+        val(Sum::Record(Record {
+            record_id: None,
+            fields: fields
+                .into_iter()
+                .map(|(label, value)| RecordField {
+                    label: label.into(),
+                    value: Some(value),
+                })
+                .collect(),
+        }))
+    }
+
+    fn party(p: &str) -> Value {
+        val(Sum::Party(p.into()))
+    }
+
+    fn text(t: &str) -> Value {
+        val(Sum::Text(t.into()))
+    }
+
+    fn numeric(n: &str) -> Value {
+        val(Sum::Numeric(n.into()))
+    }
+
+    fn create(
+        contract_id: &str,
+        template: (&str, &str),
+        argument: Value,
+        signatories: &[&str],
+    ) -> Create {
+        Create {
+            lf_version: "2.1".into(),
+            contract_id: contract_id.into(),
+            package_name: "pkg".into(),
+            template_id: Some(ident(template)),
+            argument: Some(argument),
+            signatories: signatories.iter().map(|p| p.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn exercise(
+        contract_id: &str,
+        template: (&str, &str),
+        choice: &str,
+        acting: &[&str],
+        consuming: bool,
+        children: &[&str],
+    ) -> Exercise {
+        Exercise {
+            lf_version: "2.1".into(),
+            contract_id: contract_id.into(),
+            package_name: "pkg".into(),
+            template_id: Some(ident(template)),
+            acting_parties: acting.iter().map(|p| p.to_string()).collect(),
+            choice_id: choice.into(),
+            chosen_value: Some(record(vec![])),
+            consuming,
+            children: children.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn fetch(contract_id: &str, template: (&str, &str), acting: &str) -> NodeType {
+        NodeType::Fetch(Fetch {
+            lf_version: "2.1".into(),
+            contract_id: contract_id.into(),
+            package_name: "pkg".into(),
+            template_id: Some(ident(template)),
+            acting_parties: vec![acting.to_string()],
+            ..Default::default()
+        })
+    }
+
+    fn node(id: &str, node_type: NodeType) -> daml_transaction::Node {
+        daml_transaction::Node {
+            node_id: id.into(),
+            versioned_node: Some(daml_transaction::node::VersionedNode::V1(V1Node {
+                node_type: Some(node_type),
+            })),
+        }
+    }
+
+    fn holding(contract_id: &str, s: &BurnShape, owner: &str, amount: &str) -> Create {
+        let instrument = record(vec![
+            ("source", party(&s.admin)),
+            ("id", text("USDCx")),
+            ("scheme", text("RegistrarInternalScheme")),
+        ]);
+        let argument = record(vec![
+            ("registrar", party(&s.admin)),
+            ("owner", party(owner)),
+            ("instrument", instrument),
+            ("amount", numeric(amount)),
+        ]);
+        create(contract_id, HOLDING_T, argument, &[&s.admin, owner])
+    }
+
+    fn agreement(s: &BurnShape) -> Create {
+        let argument = record(vec![
+            ("user", party(&s.agent)),
+            ("preApproval", val(Sum::Bool(false))),
+        ]);
+        create("00a1", AGREEMENT_T, argument, &[&s.operator, &s.agent])
+    }
+
+    fn attestation(s: &BurnShape) -> Create {
+        let depositor = val(Sum::Variant(Box::new(v2::Variant {
+            variant_id: None,
+            constructor: "Valid".into(),
+            value: Some(Box::new(party(&s.depositor))),
+        })));
+        let argument = record(vec![
+            ("sourceDepositor", depositor),
+            ("requestId", text(&s.request_id)),
+            ("amount", numeric(&s.amount)),
+            ("destinationDomain", val(Sum::Int64(0))),
+            ("destinationRecipient", text(&s.destination)),
+            ("reference", text("")),
+            (
+                "instrumentId",
+                record(vec![("admin", party(&s.admin)), ("id", text("USDCx"))]),
+            ),
+        ]);
+        create(
+            "00d9",
+            WITHDRAW_T,
+            argument,
+            &[&s.admin, &s.operator, &s.agent],
+        )
+    }
+
+    /// The burn of `s`: on the agent's agreement, the inputs fetched, the bridge credential
+    /// made and archived around the registry's burn-mint, then the withdrawal attestation.
+    pub(crate) fn usdcx_burn(s: &BurnShape) -> Vec<u8> {
+        let (agent, admin, operator) = (s.agent.as_str(), s.admin.as_str(), s.operator.as_str());
+        let [in1, in2] = INPUTS;
+        let change =
+            rust_decimal::Decimal::from_str_exact(&s.change).map_or(true, |d| !d.is_zero());
+        // The burn-mint step: 4 → 5 → 6..; its outputs are the change and any extra holding.
+        let mut inner = vec!["6", "7", "8", "9"];
+        if change {
+            inner.push("10");
+        }
+        if s.extra.is_some() {
+            inner.push("16");
+        }
+        inner.extend(["11", "12", "13"]);
+        let mut factory = exercise(
+            "00f1",
+            FACTORY_T,
+            "BurnMintFactory_BurnMint",
+            &[agent],
+            false,
+            &["5"],
+        );
+        factory.interface_id = Some(ident(("Splice.Api.Token.BurnMintV1", "BurnMintFactory")));
+        let internal = exercise(
+            "00f1",
+            FACTORY_T,
+            "AllocationFactory_InternalBurnMint",
+            &[agent],
+            false,
+            &inner,
+        );
+        let anchor = if change { "00c9" } else { in1 };
+        let mut log = exercise(
+            anchor,
+            HOLDING_T,
+            "EventLog_HoldingsChange",
+            &[admin],
+            false,
+            &[],
+        );
+        log.interface_id = Some(ident(("Splice.Api.Token.TransferEventsV2", "EventLog")));
+        let credential = create(
+            "00e1",
+            CREDENTIAL_T,
+            record(vec![("issuer", party(operator)), ("holder", party(agent))]),
+            &[operator],
+        );
+        let root = exercise(
+            "00a1",
+            AGREEMENT_T,
+            "BridgeUserAgreement_Burn",
+            &[agent],
+            false,
+            &["1", "2", "3", "4", "14", "15"],
+        );
+        let mut nodes = vec![
+            node("0", NodeType::Exercise(root)),
+            node("1", fetch(in1, HOLDING_T, agent)),
+            node("2", fetch(in2, HOLDING_T, agent)),
+            node("3", NodeType::Create(credential)),
+            node("4", NodeType::Exercise(factory)),
+            node("5", NodeType::Exercise(internal)),
+            node("6", fetch("00c1", CONFIGURATION_T, agent)),
+            node(
+                "7",
+                NodeType::Exercise(exercise(
+                    "00e1",
+                    CREDENTIAL_T,
+                    "Credential_Get",
+                    &[admin],
+                    false,
+                    &[],
+                )),
+            ),
+            node("8", fetch(in1, HOLDING_T, agent)),
+            node("9", fetch(in2, HOLDING_T, agent)),
+            node("11", NodeType::Exercise(log)),
+            node(
+                "12",
+                NodeType::Exercise(exercise(
+                    in1,
+                    HOLDING_T,
+                    "Archive",
+                    &[admin, agent],
+                    true,
+                    &[],
+                )),
+            ),
+            node(
+                "13",
+                NodeType::Exercise(exercise(
+                    in2,
+                    HOLDING_T,
+                    "Archive",
+                    &[admin, agent],
+                    true,
+                    &[],
+                )),
+            ),
+            node(
+                "14",
+                NodeType::Exercise(exercise(
+                    "00e1",
+                    CREDENTIAL_T,
+                    "Archive",
+                    &[operator],
+                    true,
+                    &[],
+                )),
+            ),
+            node("15", NodeType::Create(attestation(s))),
+        ];
+        if change {
+            nodes.push(node(
+                "10",
+                NodeType::Create(holding("00c9", s, agent, &s.change)),
+            ));
+        }
+        if let Some((owner, amount)) = &s.extra {
+            nodes.push(node(
+                "16",
+                NodeType::Create(holding("00c8", s, owner, amount)),
+            ));
+        }
+        let mut roots = vec!["0"];
+        if s.second_root {
+            roots.push("17");
+            nodes.push(node("17", fetch("00a1", AGREEMENT_T, agent)));
+        }
+        let inputs = vec![
+            agreement(s),
+            holding(in1, s, agent, "10"),
+            holding(in2, s, agent, "5"),
+        ];
+        let mut prepared = PreparedTransaction {
+            transaction: Some(DamlTransaction {
+                version: "2.1".into(),
+                roots: roots.iter().map(|r| r.to_string()).collect(),
+                nodes,
+                node_seeds: Vec::new(),
+            }),
+            metadata: Some(Metadata {
+                submitter_info: Some(SubmitterInfo {
+                    act_as: vec![agent.to_string()],
+                    command_id: s.command_id.clone(),
+                }),
+                input_contracts: inputs
+                    .into_iter()
+                    .map(|c| InputContract {
+                        created_at: 1,
+                        event_blob: vec![1, 2, 3],
+                        contract: Some(InputContractOneof::V1(c)),
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        };
+        if let Some(tx) = prepared.transaction.as_mut() {
+            tx.node_seeds = tx
+                .nodes
+                .iter()
+                .map(|n| daml_transaction::NodeSeed {
+                    node_id: n.node_id.parse().unwrap(),
+                    seed: vec![7u8; 32],
+                })
+                .collect();
+        }
+        prepared.encode_to_vec()
+    }
+
+    #[test]
+    fn a_burn_is_read_as_one_burn_to_its_destination_and_hashes() {
+        let agent = "agent::1220aa";
+        let shape = BurnShape::honest(
+            agent,
+            "reg::1220ab",
+            "10.5",
+            "0x00000000000000000000000000000000000000aa",
+            "ctl-x",
+        );
+        let bytes = usdcx_burn(&shape);
+        tx_verifier::hasher::try_compute_hash(&bytes, "V2").unwrap();
+        let facts = tx_verifier::facts::extract_facts(&bytes, agent).unwrap();
+        assert!(
+            facts.unmodelled.is_empty() && facts.unlisted_inputs.is_empty(),
+            "{facts:?}"
+        );
+        assert_eq!(facts.command_id, "ctl-x");
+        let burns: Vec<_> = facts.outflows.iter().filter(|f| f.to != agent).collect();
+        assert_eq!(burns.len(), 1, "{facts:?}");
+        let burn = burns.first().unwrap();
+        assert_eq!(
+            (
+                burn.to.as_str(),
+                burn.instrument_admin.as_str(),
+                burn.instrument_id.as_str(),
+                burn.kind
+            ),
+            (
+                "0x00000000000000000000000000000000000000aa",
+                "reg::1220ab",
+                "USDCx",
+                tx_verifier::facts::FlowKind::Burn
+            )
+        );
+        assert_eq!(
+            burn.amount,
+            rust_decimal::Decimal::from_str_exact("10.5").unwrap()
+        );
+        // All of it burned: no change comes back.
+        let all = BurnShape {
+            change: "0".into(),
+            amount: "15".into(),
+            ..shape
+        };
+        let facts = tx_verifier::facts::extract_facts(&usdcx_burn(&all), agent).unwrap();
+        assert!(facts.unmodelled.is_empty(), "{facts:?}");
+    }
+}
+
+/// A burn desk on the fake's terms, and a ledger that holds it, for the burn command's drills.
+#[cfg(feature = "usdcx")]
+pub(crate) mod burn_desk {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use agent_control::{Command, InstrumentId, InstrumentRef, PartyId};
+    use anyhow::{Context, Result, anyhow, bail};
+    use orderbook_proto::ledger::prepare_transaction_request::Params;
+    use orderbook_proto::ledger::{ExecuteTransactionResponse, PrepareTransactionRequest};
+    use rust_decimal::Decimal;
+    use tx_verifier::{Coverage, HashCheck, OperationExpectation, VerificationResult};
+
+    use super::burn_tx::{self, BurnShape};
+    use crate::control::commands::DirectedLedger;
+    use crate::control::commands::burn::{Bridge, BurnDesk};
+    use crate::control::intent::{self, OwnRequest};
+    use crate::ledger_client::{CommandSearch, EXECUTE_OUTCOME_UNKNOWN, PreSign, PreSignContext};
+    use crate::usdcx::burn::Settled;
+    use crate::usdcx::state::BurnEntry;
+
+    /// What the fake desk saw.
+    #[derive(Default)]
+    pub(crate) struct BurnCounts {
+        pub prepares: AtomicU32,
+        pub signatures: AtomicU32,
+        pub settles: AtomicU32,
+        pub lookups: AtomicU32,
+        pub scans: AtomicU32,
+        /// Why each refused burn was refused before its signature.
+        pub refusals: Mutex<Vec<String>>,
+    }
+
+    impl BurnCounts {
+        /// (prepares, signatures).
+        pub(crate) fn get(&self) -> (u32, u32) {
+            (
+                self.prepares.load(Ordering::SeqCst),
+                self.signatures.load(Ordering::SeqCst),
+            )
+        }
+    }
+
+    /// How the submission ends after the signature.
+    #[derive(Clone, Debug)]
+    pub(crate) enum BurnEnd {
+        Executed {
+            update_id: &'static str,
+            attestation: Option<&'static str>,
+        },
+        Ambiguous,
+        Failing(&'static str),
+    }
+
+    pub(crate) type Alter = Arc<dyn Fn(&mut BurnShape) + Send + Sync>;
+
+    /// A bridge with the fake's agreement, holdings and fee; its burns are built honestly from
+    /// the request, then changed by `alter`.
+    pub(crate) struct FakeBurnDesk {
+        pub party: String,
+        pub bridge: Result<Bridge, String>,
+        pub min_burn: Option<Decimal>,
+        pub unlocked: Decimal,
+        pub fee: Option<Decimal>,
+        pub end: BurnEnd,
+        /// The prepare only fails with this.
+        pub prepare_refusal: Option<String>,
+        /// What a settle answers; none is a read failure.
+        pub settled: Option<Settled>,
+        pub attestation: Option<String>,
+        pub alter: Alter,
+        /// The command id the prepare reports, when not the one the transaction carries.
+        pub reported_command_id: Option<String>,
+        pub counts: Arc<BurnCounts>,
+    }
+
+    impl FakeBurnDesk {
+        /// The honest desk of `party` on `network`, its burn log in `dir`: onboarded with a
+        /// minimum of 1, 15 USDCx unlocked and a fee of 2.
+        pub(crate) fn new(
+            party: &str,
+            admin: &str,
+            network: &'static str,
+            dir: PathBuf,
+            counts: &Arc<BurnCounts>,
+        ) -> Self {
+            let usdcx = InstrumentRef {
+                admin: PartyId::parse(admin).unwrap(),
+                id: InstrumentId::parse("USDCx").unwrap(),
+            };
+            Self {
+                party: party.to_string(),
+                bridge: Ok(Bridge {
+                    network,
+                    usdcx,
+                    dir,
+                }),
+                min_burn: Some(Decimal::ONE),
+                unlocked: Decimal::from(15),
+                fee: Some(Decimal::TWO),
+                end: BurnEnd::Executed {
+                    update_id: "update-burn",
+                    attestation: Some("00d9"),
+                },
+                prepare_refusal: None,
+                settled: None,
+                attestation: None,
+                alter: Arc::new(|_| {}),
+                reported_command_id: None,
+                counts: Arc::clone(counts),
+            }
+        }
+
+        fn admin(&self) -> String {
+            self.bridge
+                .as_ref()
+                .map(|b| b.usdcx.admin.to_string())
+                .unwrap_or_default()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BurnDesk for FakeBurnDesk {
+        fn bridge(&mut self) -> std::result::Result<Bridge, String> {
+            self.bridge.clone()
+        }
+
+        async fn min_burn(&mut self) -> Result<Option<Decimal>> {
+            Ok(self.min_burn)
+        }
+
+        async fn unlocked(&mut self) -> Result<Decimal> {
+            Ok(self.unlocked)
+        }
+
+        async fn fee_quote(&mut self, _to: &str, _amount: Decimal) -> Result<Decimal> {
+            self.fee
+                .ok_or_else(|| anyhow!("prepare-withdrawal failed (HTTP 503)"))
+        }
+
+        async fn eth_block(&mut self) -> Option<u64> {
+            Some(100)
+        }
+
+        async fn ledger_end(&mut self) -> Result<i64> {
+            Ok(42)
+        }
+
+        async fn settle(&mut self, _entry: &BurnEntry) -> Result<Settled> {
+            self.counts.settles.fetch_add(1, Ordering::SeqCst);
+            self.settled
+                .clone()
+                .ok_or_else(|| anyhow!("the ledger could not be read"))
+        }
+
+        async fn attestation(&mut self, _request_id: &str) -> Result<Option<String>> {
+            self.counts.lookups.fetch_add(1, Ordering::SeqCst);
+            Ok(self.attestation.clone())
+        }
+
+        async fn submit_directed(
+            &mut self,
+            req: PrepareTransactionRequest,
+            expectation: &OperationExpectation,
+            command: &Command,
+            bind: PreSign<'_>,
+        ) -> Result<ExecuteTransactionResponse> {
+            self.counts.prepares.fetch_add(1, Ordering::SeqCst);
+            if let Some(text) = &self.prepare_refusal {
+                bail!("PrepareTransaction failed: {text}");
+            }
+            let Some(Params::UsdcxBurn(p)) = &req.params else {
+                bail!("not a burn: {:?}", req.params);
+            };
+            assert!(
+                req.controller_command.is_some(),
+                "a directed request carries its command"
+            );
+            assert!(
+                p.input_holding_cids.is_empty(),
+                "the ledger service picks the inputs"
+            );
+            let mut shape = BurnShape::honest(
+                &self.party,
+                &self.admin(),
+                &p.amount,
+                &p.destination_recipient,
+                &command.canton_command_id(),
+            );
+            shape.request_id = p.request_id.clone();
+            (self.alter)(&mut shape);
+            let bytes = burn_tx::usdcx_burn(&shape);
+            let verification = VerificationResult {
+                accepted: true,
+                computed_hash: tx_verifier::hasher::try_compute_hash(&bytes, "V2")?,
+                summary: "UsdcxBurn VERIFIED".into(),
+                warnings: Vec::new(),
+                rejection_reason: None,
+                burn_holding_cids: burn_tx::INPUTS.iter().map(|c| c.to_string()).collect(),
+                hash_check: HashCheck::Match,
+                coverage: Coverage::Fields,
+                would_refuse: Vec::new(),
+            };
+            let facts =
+                tx_verifier::facts::extract_facts(&bytes, &self.party).map_err(|e| e.to_string());
+            let platform = crate::control::platform_parties()?;
+            let request = OwnRequest::Ledger(req.params.as_ref());
+            intent::check_before_signing_directed(
+                &self.party,
+                &platform,
+                expectation,
+                request,
+                &verification,
+                &facts,
+                command,
+            )
+            .map_err(|refusal| {
+                agent_logic::sync::lock(&self.counts.refusals).push(refusal.to_string());
+                anyhow!(refusal)
+            })?;
+            bind(&PreSignContext {
+                command_id: self
+                    .reported_command_id
+                    .as_deref()
+                    .unwrap_or(&shape.command_id),
+                transaction_id: "tx-burn",
+                verification: &verification,
+                facts: &facts,
+                prepared_transaction: &bytes,
+            })
+            .context("refused before signing")?;
+            self.counts.signatures.fetch_add(1, Ordering::SeqCst);
+            match &self.end {
+                BurnEnd::Executed {
+                    update_id,
+                    attestation,
+                } => Ok(ExecuteTransactionResponse {
+                    success: true,
+                    update_id: update_id.to_string(),
+                    contract_id: attestation.map(str::to_string),
+                    ..Default::default()
+                }),
+                BurnEnd::Ambiguous => Err(anyhow!(
+                    "{EXECUTE_OUTCOME_UNKNOWN}: ledger scan incomplete (timeout); not retried"
+                )),
+                BurnEnd::Failing(text) => Err(anyhow!("ExecuteTransaction failed: {text}")),
+            }
+        }
+
+        fn remint(&mut self) {}
+    }
+
+    /// A ledger whose burns go through its desk, and whose scans find `found`.
+    pub(crate) struct BurnLedger {
+        pub desk: FakeBurnDesk,
+        pub found: Option<String>,
+    }
+
+    #[async_trait::async_trait]
+    impl DirectedLedger for BurnLedger {
+        async fn ledger_end(&mut self) -> Result<i64> {
+            Ok(42)
+        }
+
+        async fn submit_directed(
+            &mut self,
+            _req: PrepareTransactionRequest,
+            _expectation: &OperationExpectation,
+            _command: &Command,
+            _bind: PreSign<'_>,
+        ) -> Result<ExecuteTransactionResponse> {
+            bail!("a burn goes through its desk")
+        }
+
+        async fn find_command(&mut self, _command_id: &str, _from_offset: i64) -> CommandSearch {
+            self.desk.counts.scans.fetch_add(1, Ordering::SeqCst);
+            match &self.found {
+                Some(update) => CommandSearch::Found(update.clone()),
+                None => CommandSearch::NotFound,
+            }
+        }
+
+        fn usdcx(&mut self) -> Option<&mut dyn BurnDesk> {
+            Some(&mut self.desk)
+        }
+
+        fn remint(&mut self) {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

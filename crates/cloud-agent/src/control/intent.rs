@@ -9,8 +9,8 @@ use std::fmt;
 use agent_control::binding::{CC_INSTRUMENT_ID as AMULET, SETTLE_CHOICE, VENUE_TEMPLATE};
 use agent_control::{
     BindingRefusal, Command, CommandError, ControlState, Coverage, DirectedAuthorization, DirectedTx, EvalContext,
-    PackageId, PartyId, ProofEnvelope, ReasonCode, UtcTime, authorize_directed_swap, authorize_directed_transfer,
-    check_command_id, check_packages,
+    InstrumentRef, PackageId, PartyId, ProofEnvelope, ReasonCode, UtcTime, authorize_directed_swap,
+    authorize_directed_transfer, authorize_directed_usdcx_burn, check_command_id, check_packages,
 };
 use orderbook_proto::ledger::multi_call_op::Op as McOp;
 use orderbook_proto::ledger::prepare_transaction_request::Params;
@@ -1107,7 +1107,7 @@ pub fn check_signature_packages(
 }
 
 /// The crate's end-to-end binding of one directed operation.
-type Authorize = fn(
+type Authorize<'a> = &'a dyn Fn(
     &ControlState,
     UtcTime,
     &[u8],
@@ -1134,7 +1134,7 @@ fn check_directed(
     prepared: &Prepared<'_>,
     directed: &DirectedSignature<'_>,
     venue_cid: Option<&str>,
-    authorize: Authorize,
+    authorize: Authorize<'_>,
 ) -> Result<DirectedAuthorization, SignatureRefusal> {
     let command = Command::decode(directed.command).map_err(|e| {
         SignatureRefusal::Binding(BindingRefusal::Directed(agent_control::DirectedRefusal::Command(
@@ -1170,7 +1170,7 @@ pub fn check_directed_transfer(
     directed: &DirectedSignature<'_>,
 ) -> Result<DirectedAuthorization, SignatureRefusal> {
     let prepared = Prepared { expectation, request, verification, facts, prepared_transaction };
-    check_directed(agent, platform, &prepared, directed, None, authorize_directed_transfer)
+    check_directed(agent, platform, &prepared, directed, None, &authorize_directed_transfer)
 }
 
 /// The directed swap binding on the locally hashed bytes: the content check, the crate's
@@ -1182,7 +1182,27 @@ pub fn check_directed_swap(
     directed: &DirectedSignature<'_>,
     venue_cid: &str,
 ) -> Result<DirectedAuthorization, SignatureRefusal> {
-    check_directed(agent, platform, prepared, directed, Some(venue_cid), authorize_directed_swap)
+    check_directed(agent, platform, prepared, directed, Some(venue_cid), &authorize_directed_swap)
+}
+
+/// The directed burn binding on the locally hashed bytes: the content check, the crate's
+/// end-to-end burn binding with the bridge's USDCx pinned, then the packages rule.
+pub fn check_directed_usdcx_burn(
+    agent: &str,
+    platform: &PlatformParties,
+    prepared: &Prepared<'_>,
+    directed: &DirectedSignature<'_>,
+    usdcx: &InstrumentRef,
+) -> Result<DirectedAuthorization, SignatureRefusal> {
+    let authorize = |state: &ControlState,
+                     now: UtcTime,
+                     bytes: &[u8],
+                     envelope: &ProofEnvelope,
+                     tx: &DirectedTx<'_>,
+                     ctx: &EvalContext<'_>| {
+        authorize_directed_usdcx_burn(state, now, bytes, envelope, tx, ctx, Some(usdcx))
+    };
+    check_directed(agent, platform, prepared, directed, None, &authorize)
 }
 
 #[cfg(test)] #[path = "intent_captured_tests.rs"] mod captured_tests;
@@ -2451,6 +2471,204 @@ mod tests {
                 assert_eq!(refused.package(), None);
                 assert_eq!(refused.signature_refusal().receipt_code(), unreadable);
             }
+        }
+
+        // --- directed burns, on the bridge's burn trees ---
+
+        use crate::control::test_support::burn_tx::{self, BurnShape};
+
+        const ETH: &str = "0x52908400098527886e0f7030069857d2e4169ee7";
+
+        fn usdcx_of(admin: &str) -> InstrumentRef {
+            InstrumentRef {
+                admin: PartyId::parse(admin).unwrap(),
+                id: agent_control::InstrumentId::parse("USDCx").unwrap(),
+            }
+        }
+
+        /// A linked state (with an accepted policy of `rules`) and `op`, signed by its controller.
+        fn case_of(rules: Option<Rules>, op: CommandOp) -> (PartyId, ControlState, PendingCommand) {
+            let party = party_for(SEED, "agent-1").unwrap();
+            let chain = match rules {
+                Some(rules) => accepting(SEED, &party, rules).0,
+                None => TestChain::build(SEED, &party, Network::Devnet, 1).unwrap(),
+            };
+            let item = signed_command(&party, op, now(), 600, chain.state.head().unwrap());
+            (party, chain.state, item)
+        }
+
+        fn burn_op() -> CommandOp {
+            CommandOp::UsdcxBurn {
+                amount: Amount::parse("10.5").unwrap(),
+                destination: agent_control::EthAddress::parse(ETH).unwrap(),
+            }
+        }
+
+        /// The burn binding of `item` on the bridge's burn of 10.5 USDCx to [`ETH`] under
+        /// `alter`, with the USDCx of `pinned` pinned.
+        fn burn_bound(
+            party: &PartyId,
+            state: &ControlState,
+            item: &PendingCommand,
+            pinned: &str,
+            alter: impl Fn(&mut BurnShape),
+        ) -> Result<DirectedAuthorization, SignatureRefusal> {
+            let command = Command::decode(&item.command).unwrap();
+            let mut shape = BurnShape::honest(
+                party.as_str(),
+                &fixture::registry(),
+                "10.5",
+                ETH,
+                &command.canton_command_id(),
+            );
+            shape.request_id = command.usdcx_request_id();
+            alter(&mut shape);
+            let bytes = burn_tx::usdcx_burn(&shape);
+            let expectation = OperationExpectation::UsdcxBurn {
+                party: party.to_string(),
+                network: "devnet".into(),
+                amount: "10.5".into(),
+                destination_recipient: ETH.into(),
+                request_id: command.usdcx_request_id(),
+                command_id: command.canton_command_id(),
+            };
+            let verification = VerificationResult {
+                computed_hash: tx_verifier::hasher::try_compute_hash(&bytes, "V2").unwrap(),
+                burn_holding_cids: burn_tx::INPUTS.iter().map(|c| c.to_string()).collect(),
+                ..super::matched()
+            };
+            let facts = tx_verifier::facts::extract_facts(&bytes, party.as_str())
+                .map_err(|e| e.to_string());
+            let envelope = ProofEnvelope::decode(&item.proof).unwrap();
+            let cc = canton_coin(&PartyId::parse(&fixture::dso()).unwrap()).unwrap();
+            let (platform, usage, now) = (
+                agent_control::PlatformParties::NONE,
+                UsageTotals::new(),
+                now(),
+            );
+            let ctx = EvalContext {
+                agent_party: party,
+                cc: &cc,
+                platform: &platform,
+                now,
+                usage: &usage,
+            };
+            let directed = DirectedSignature {
+                state,
+                now,
+                command: &item.command,
+                envelope: &envelope,
+                ctx: &ctx,
+            };
+            let prepared = Prepared {
+                expectation: &expectation,
+                request: OwnRequest::Ledger(None),
+                verification: &verification,
+                facts: &facts,
+                prepared_transaction: &bytes,
+            };
+            check_directed_usdcx_burn(
+                party.as_str(),
+                &PlatformParties::default(),
+                &prepared,
+                &directed,
+                &usdcx_of(pinned),
+            )
+        }
+
+        #[test]
+        fn an_honest_burn_binds_and_every_rewrite_is_refused_by_its_own_rule() {
+            let (party, state, item) = case_of(None, burn_op());
+            let registry = fixture::registry();
+            let done = burn_bound(&party, &state, &item, &registry, |_| {}).unwrap();
+            assert!(done.decision.allowed, "{:?}", done.decision);
+            assert_eq!(done.decision.usage.len(), 1, "{:?}", done.decision.usage);
+            let content = |refused: &Result<DirectedAuthorization, SignatureRefusal>| {
+                matches!(refused, Err(SignatureRefusal::Content(_)))
+            };
+            let eve = fixture::eve();
+            // The content check refuses whatever else the transaction moves, or under another id.
+            let extra = burn_bound(&party, &state, &item, &registry, |s| {
+                s.extra = Some((eve.clone(), "1".into()))
+            });
+            assert!(
+                matches!(&extra, Err(SignatureRefusal::Content(ContentRefusal::UnexpectedOutflow { flow, .. })) if flow.to == eve),
+                "{extra:?}"
+            );
+            let elsewhere = burn_bound(&party, &state, &item, &registry, |s| {
+                s.destination = "0x00000000000000000000000000000000000000bb".into()
+            });
+            assert!(
+                matches!(&elsewhere, Err(SignatureRefusal::Content(ContentRefusal::UnexpectedOutflow { flow, .. })) if flow.kind == FlowKind::Burn),
+                "{elsewhere:?}"
+            );
+            for id in [
+                "usdcx-burn-6f1c2c7e",
+                "ctl-00000000-0000-7000-8000-000000000000",
+            ] {
+                let refused = burn_bound(&party, &state, &item, &registry, |s| {
+                    s.command_id = id.into()
+                });
+                assert!(content(&refused), "{id}: {refused:?}");
+            }
+            // The binding refuses a second root, and a burn of USDCx other than the pinned one.
+            let second = burn_bound(&party, &state, &item, &registry, |s| s.second_root = true);
+            assert!(
+                matches!(
+                    &second,
+                    Err(SignatureRefusal::Binding(BindingRefusal::Binding(_)))
+                ),
+                "{second:?}"
+            );
+            assert_eq!(
+                second.unwrap_err().receipt_code(),
+                (false, 1407, "content_refused")
+            );
+            let other_admin = fixture::party("other-registry", 0xc1);
+            let unpinned = burn_bound(&party, &state, &item, &other_admin, |_| {});
+            assert_eq!(
+                unpinned.unwrap_err(),
+                SignatureRefusal::Binding(BindingRefusal::Binding(BindingError::ContentMismatch))
+            );
+            // A transfer command is never bound to a burn.
+            let transfer = CommandOp::TransferCc {
+                receiver: PartyId::parse(&fixture::bob()).unwrap(),
+                amount: Amount::parse("10.5").unwrap(),
+                description: None,
+                settlement_proposal_id: None,
+            };
+            let (party, state, item) = case_of(None, transfer);
+            let wrong = burn_bound(&party, &state, &item, &registry, |_| {});
+            assert_eq!(
+                wrong.unwrap_err(),
+                SignatureRefusal::Binding(BindingRefusal::Binding(BindingError::WrongOperation))
+            );
+        }
+
+        #[test]
+        fn the_transfer_rules_in_force_judge_a_directed_burn_at_its_signature() {
+            let mut none = DEFAULT_LINKED_RULES;
+            none.transfers.eth_destinations = Allowlist {
+                any: false,
+                items: Vec::new(),
+            };
+            let (party, state, item) = case_of(Some(none), burn_op());
+            let refused =
+                burn_bound(&party, &state, &item, &fixture::registry(), |_| {}).unwrap_err();
+            assert_eq!(refused.receipt_code(), (true, 7, "destination_not_allowed"));
+            let mut listed = DEFAULT_LINKED_RULES;
+            listed.transfers.eth_destinations = Allowlist {
+                any: false,
+                items: vec![agent_control::EthAddress::parse(ETH).unwrap()],
+            };
+            let (party, state, item) = case_of(Some(listed), burn_op());
+            assert!(burn_bound(&party, &state, &item, &fixture::registry(), |_| {}).is_ok());
+            let mut off = DEFAULT_LINKED_RULES;
+            off.usdcx.enabled = false;
+            let (party, state, item) = case_of(Some(off), burn_op());
+            let refused =
+                burn_bound(&party, &state, &item, &fixture::registry(), |_| {}).unwrap_err();
+            assert_eq!(refused.receipt_code(), (true, 21, "usdcx_disabled"));
         }
     }
 

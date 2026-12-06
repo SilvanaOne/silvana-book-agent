@@ -52,7 +52,8 @@ pub(crate) mod testkit;
 mod vectors;
 
 pub use binding::{
-    BindingError, RootExercise, canton_coin, check_command_id, check_directed_roots,
+    BURN_CHOICE, BURN_TEMPLATE, BindingError, RootExercise, canton_coin, check_command_id,
+    check_directed_roots,
 };
 pub use builder::{BuildError, EntryBuilder, PendingEntry};
 pub use canon::codes::{format_invite_code, format_link_code, parse_link_code, split_invite_code};
@@ -61,14 +62,16 @@ pub use challenge::{
     MAX_CHALLENGE_BYTES, MAX_CHALLENGE_SECS, check_challenge, verify_challenge_proof,
 };
 pub use command::{
-    CANTON_COMMAND_PREFIX, Command, CommandKind, CommandOp, SwapRequest, VerifiedCommand,
-    check_swap_bounds, check_swap_lp, command_matches, swap_lp_allowed, swap_request_matches,
-    verify_command,
+    BURN_REQUEST_DOMAIN, CANTON_COMMAND_PREFIX, Command, CommandKind, CommandOp, SwapRequest,
+    USDCX_MAX_DECIMALS, VerifiedCommand, burn_intent_of, burn_request_id, burn_request_matches,
+    burn_terms_ok, check_swap_bounds, check_swap_lp, command_matches, swap_lp_allowed,
+    swap_request_matches, verify_command,
 };
 #[cfg(feature = "facts")]
 pub use facts_map::{
     BindingRefusal, DirectedTx, authorize_directed_swap, authorize_directed_transfer,
-    delivery_of, settle_terms, swap_intent, transfer_intent,
+    authorize_directed_usdcx_burn, burn_intent, delivery_of, settle_terms, swap_intent,
+    transfer_intent,
 };
 /// The facts reader the binding takes; name its types through here to get the same crate.
 #[cfg(feature = "facts")]
@@ -79,7 +82,8 @@ pub use read_session::{
     verify_read_request, verify_read_session,
 };
 pub use receipt::{
-    AnyReceipt, CodeSource, Receipt, ReceiptOutcome, ReceiptSubject, SwapReceipt, SwapResult,
+    AnyReceipt, BurnReceipt, BurnResult, CodeSource, MAX_RECEIPT_V3_BYTES, Receipt, ReceiptOutcome,
+    ReceiptSubject, SwapReceipt, SwapResult,
 };
 pub use canon::time::UtcTime;
 pub use canon::values::{
@@ -145,6 +149,8 @@ pub const SCHEME_READ_REQUEST: &str = "silvana.agent.read-request.v1";
 pub const SCHEME_RECEIPT: &str = "silvana.agent.receipt.v1";
 /// First-line scheme of the receipt of an executed swap: v1 plus its result.
 pub const SCHEME_RECEIPT_V2: &str = "silvana.agent.receipt.v2";
+/// First-line scheme of the receipt of an executed burn: v1 plus its result.
+pub const SCHEME_RECEIPT_V3: &str = "silvana.agent.receipt.v3";
 /// First-line scheme of a head claim.
 pub const SCHEME_HEAD: &str = "silvana.agent.control-head.v1";
 /// First-line scheme of a controller proof envelope.

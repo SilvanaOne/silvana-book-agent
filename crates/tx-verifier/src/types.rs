@@ -270,7 +270,8 @@ pub enum OperationExpectation {
         /// `0x` + 40 lowercase hex.
         destination_recipient: String,
         request_id: String,
-        /// `usdcx::burn_command_id(request_id)`.
+        /// `usdcx::burn_command_id(request_id)`; for a burn a controller directs, the
+        /// command's `ctl-<command id>`. Compared as given, never derived here.
         command_id: String,
     },
     /// USDCx bridge: take back the USDCx of a revoked withdrawal.
