@@ -1,0 +1,230 @@
+# Builds and publishes Cloud Agent vX.Y.Z on GitHub Releases when an annotated
+# v* tag is pushed (by `make release`) or manually dispatched on a v* tag.
+#
+# Every check and build job runs with `contents: read` and drops checkout
+# credentials; only `publish` (after `release-tag`, `test` and all three native
+# `build` jobs succeed) gets job-level `contents: write` on `GITHUB_TOKEN`. No
+# secret is needed.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release-tag:
+    name: release-tag
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out with history and tag object
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag
+        run: sh scripts/ci/release-tag.sh "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
+  test:
+    name: test
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      AWS_LC_SYS_USE_SYSTEM: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential pkg-config protobuf-compiler libprotobuf-dev perl cmake
+          protoc --version
+      - name: Install stable Rust with clippy
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --component clippy
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install stable --profile minimal --component clippy
+            rustup default stable
+          fi
+          rustc -vV
+          cargo -vV
+      - name: Cargo.lock resolves cleanly
+        run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Clippy no-panic gates
+        run: cargo clippy --locked -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto --lib --bins
+      - name: Workspace tests
+        run: cargo test --workspace --locked
+
+  build:
+    name: build (${{ matrix.archive }})
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-tag]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            archive: cloud-agent-x86_64-linux.tar.gz
+            expected_arch: x86_64
+          - os: ubuntu-24.04-arm
+            archive: cloud-agent-arm64-linux.tar.gz
+            expected_arch: aarch64
+          - os: macos-15
+            archive: cloud-agent-macos-silicon.tar.gz
+            expected_arch: arm64
+    env:
+      AWS_LC_SYS_USE_SYSTEM: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TARGET_DIR: target
+    steps:
+      - name: Check out with git history for vergen-gitcl
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify runner architecture
+        env:
+          EXPECTED_ARCH: ${{ matrix.expected_arch }}
+        run: |
+          set -euo pipefail
+          arch=$(uname -m)
+          echo "Runner: $(uname -s) $arch (expected $EXPECTED_ARCH)"
+          [ "$arch" = "$EXPECTED_ARCH" ]
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential pkg-config protobuf-compiler libprotobuf-dev perl cmake
+          protoc --version
+          cmake --version
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          if ! command -v protoc >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install protobuf
+          fi
+          if ! command -v cmake >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install cmake
+          fi
+          protoc --version
+          cmake --version
+      - name: Install stable Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          rustc -vV
+          cargo -vV
+      - name: Build cloud-agent release binary
+        run: cargo build --locked --release --bin cloud-agent
+      - name: Smoke-test binary and package ${{ matrix.archive }}
+        env:
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          test -f target/release/cloud-agent
+          ver_out=$(./target/release/cloud-agent --version)
+          echo "Built binary reports: $ver_out"
+          want_ver="cloud-agent ${GITHUB_REF_NAME#v}"
+          if [ "$ver_out" != "$want_ver" ]; then
+            echo "::error::expected '$want_ver' from --version, got '$ver_out'"
+            exit 1
+          fi
+          rm -rf stage dist
+          mkdir -p stage dist
+          cp target/release/cloud-agent stage/cloud-agent
+          chmod 755 stage/cloud-agent
+          if [ "$(uname -s)" = "Darwin" ]; then
+            (cd stage && COPYFILE_DISABLE=1 tar --no-xattrs -czf "../dist/$ARCHIVE" cloud-agent)
+          else
+            (cd stage && tar -czf "../dist/$ARCHIVE" cloud-agent)
+          fi
+          ls -lh "dist/$ARCHIVE"
+      - name: Upload ${{ matrix.archive }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: archive-${{ matrix.archive }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    name: publish
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-tag, test, build]
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out with history and tag object
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Download platform archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: archive-*
+          path: docker/release/github
+          merge-multiple: true
+      - name: Add install.sh and generate checksums.txt
+        run: |
+          set -euo pipefail
+          cp install.sh docker/release/github/install.sh
+          chmod 755 docker/release/github/install.sh
+          (
+            cd docker/release/github
+            sha256sum \
+              cloud-agent-arm64-linux.tar.gz \
+              cloud-agent-macos-silicon.tar.gz \
+              cloud-agent-x86_64-linux.tar.gz \
+              install.sh > checksums.txt
+            sha256sum -c checksums.txt
+          )
+          ls -lh docker/release/github/
+          cat docker/release/github/checksums.txt
+      - name: Publish Cloud Agent GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh scripts/ci/release-publish.sh "$GITHUB_REF_NAME" "$GITHUB_SHA" docker/release/github

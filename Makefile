@@ -87,9 +87,9 @@ release-archives: build-all ## Build and create release archives for all platfor
 	@ls -lh docker/release/github/
 
 # Usage: make release-check, then make release (SIGN=1 signs the tag with git tag -s). The version
-# is [workspace.package] version in Cargo.toml; VERSION= on the command line is refused. The checks,
-# the tag and the GitHub release are in scripts/release.sh, next to this Makefile (so
-# make -f path/to/Makefile works too).
+# is [workspace.package] version in Cargo.toml; VERSION= on the command line is refused. The checks
+# and the tag push are in scripts/release.sh, next to this Makefile (so make -f path/to/Makefile
+# works too); .github/workflows/release.yml builds the archives and publishes the GitHub release.
 RELEASE_MAKEFILE := $(lastword $(MAKEFILE_LIST))
 RELEASE_SH := $(dir $(RELEASE_MAKEFILE))scripts/release.sh
 # The commit that is checked, built, tagged and published: HEAD when make starts.
@@ -106,8 +106,5 @@ endif
 release-check: ## Run every release check for the version in Cargo.toml; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
 
-# Three separate lines: make -n runs only the $(MAKE) line (itself as make -n), so it never publishes.
-release: ## Check, build the archives, tag HEAD and publish Cloud Agent v<version in Cargo.toml> on GitHub (SIGN=1 signs the tag)
-	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
-	@$(MAKE) --no-print-directory -f "$(RELEASE_MAKEFILE)" release-archives
+release: ## Check, tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)
 	@sh "$(RELEASE_SH)" publish "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
