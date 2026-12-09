@@ -38,6 +38,7 @@ pub const COUNTERS_FILE: &str = "counters.json";
 pub const POLICIES_DIR: &str = "policies";
 pub const EVIDENCE_DIR: &str = "evidence";
 pub const REGISTER_EVIDENCE_FILE: &str = "register_agent.json";
+pub const PENDING_INVITE_LINK_FILE: &str = "pending_invite_link.json";
 const CONTROL_LOCK: &str = "control.lock";
 const COUNTERS_LOCK: &str = "counters.lock";
 
@@ -231,7 +232,7 @@ impl ControlEnv {
     }
 
     /// Whether the marker covers `public_key`: always, unless `PARTY_AGENT` names another key.
-    pub fn marker_covers(&self, public_key: &[u8; 32]) -> bool {
+    pub fn marker_covers(&self, public_key: &[u8]) -> bool {
         match self
             .party
             .as_deref()
@@ -417,13 +418,18 @@ impl EntryFile {
         }
     }
 
-    fn row(&self) -> Result<(Vec<u8>, [u8; 64])> {
+    fn row(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let bytes = BASE64
             .decode(&self.canonical_b64)
             .map_err(|_| anyhow!("entry {} is not base64", self.seq))?;
-        let mut signature = [0u8; 64];
-        hex::decode_to_slice(&self.signature_hex, &mut signature)
-            .map_err(|_| anyhow!("entry {} has no 64-byte signature", self.seq))?;
+        let signature = hex::decode(&self.signature_hex)
+            .map_err(|_| anyhow!("entry {} has an invalid hex signature", self.seq))?;
+        ensure!(
+            (8..=8192).contains(&signature.len()),
+            "entry {} signature length {} out of bounds",
+            self.seq,
+            signature.len()
+        );
         Ok((bytes, signature))
     }
 
@@ -564,12 +570,12 @@ pub struct CommandAttempt {
 #[serde(deny_unknown_fields)]
 pub struct StoredReceipt {
     pub bytes_b64: String,
-    /// 64 bytes as lowercase hex.
+    /// Lowercase hex signature (64 bytes for Ed25519; variable-length ASN.1 DER for P-384).
     pub signature_hex: String,
 }
 
 impl StoredReceipt {
-    pub fn new(bytes: &[u8], signature: &[u8; 64]) -> Self {
+    pub fn new(bytes: &[u8], signature: &[u8]) -> Self {
         Self {
             bytes_b64: BASE64.encode(bytes),
             signature_hex: hex::encode(signature),
@@ -577,13 +583,17 @@ impl StoredReceipt {
     }
 
     /// The receipt bytes and the signature.
-    pub fn decode(&self) -> Result<(Vec<u8>, [u8; 64])> {
+    pub fn decode(&self) -> Result<(Vec<u8>, Vec<u8>)> {
         let bytes = BASE64
             .decode(&self.bytes_b64)
             .context("a stored receipt is not base64")?;
-        let mut signature = [0u8; 64];
-        hex::decode_to_slice(&self.signature_hex, &mut signature)
-            .context("a stored receipt signature is not 64 hex bytes")?;
+        let signature = hex::decode(&self.signature_hex)
+            .context("a stored receipt signature is not valid hex")?;
+        ensure!(
+            (8..=8192).contains(&signature.len()),
+            "a stored receipt signature length {} is out of bounds",
+            signature.len()
+        );
         Ok((bytes, signature))
     }
 }
@@ -972,6 +982,13 @@ pub struct RegisterEvidence {
     pub recorded_at: i64,
 }
 
+/// Invite-link commitment kept before ledger onboarding so a rerun can finish linking.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingInviteLink {
+    pub invite_with_commitment: String,
+}
+
 /// The control directory of one party on one network.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ControlStore {
@@ -1007,7 +1024,7 @@ impl ControlStore {
     pub fn locate_for_key(
         env: &ControlEnv,
         network: Network,
-        public_key: &[u8; 32],
+        public_key: &[u8],
     ) -> Result<Option<Self>> {
         let party = match Self::find(&env.base()?, network, public_key)? {
             Some(store) => store.party,
@@ -1027,7 +1044,7 @@ impl ControlStore {
 
     /// The store in `base/control` when it is `public_key`'s; another key's store is
     /// none of this key's, and this key's store for another network is refused.
-    pub fn find(base: &Path, network: Network, public_key: &[u8; 32]) -> Result<Option<Self>> {
+    pub fn find(base: &Path, network: Network, public_key: &[u8]) -> Result<Option<Self>> {
         let dir = base.join(CONTROL_DIR);
         let Some((stored_network, party)) = stored_identity(&dir)? else {
             return Ok(None);
@@ -1057,7 +1074,7 @@ impl ControlStore {
     pub fn find_legacy(
         base: &Path,
         network: Network,
-        public_key: &[u8; 32],
+        public_key: &[u8],
     ) -> Result<Option<Self>> {
         let root = base.join(network.as_str());
         let suffix = format!("__{}", namespace_for_key(public_key));
@@ -1680,6 +1697,26 @@ impl ControlStore {
     pub fn read_evidence(&self) -> Result<Option<RegisterEvidence>> {
         read_json(&self.dir.join(EVIDENCE_DIR).join(REGISTER_EVIDENCE_FILE))
     }
+
+    /// Persists a pending invite link atomically (mode 0600) so onboarding reruns can finish linking.
+    pub fn write_pending_invite_link(&self, pending: &PendingInviteLink) -> Result<()> {
+        save_json(
+            &self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE),
+            pending,
+        )
+    }
+
+    pub fn read_pending_invite_link(&self) -> Result<Option<PendingInviteLink>> {
+        read_json(&self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE))
+    }
+
+    pub fn clear_pending_invite_link(&self) -> Result<()> {
+        let path = self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE);
+        if !path.exists() {
+            return Ok(());
+        }
+        remove_file(&path)
+    }
 }
 
 fn pending_refusal(pending: &PendingRecord) -> String {
@@ -1777,6 +1814,11 @@ fn save_bytes(path: &Path, json: &[u8]) -> Result<()> {
 /// fsync), through a symlink; an existing file keeps its mode, a new one gets `mode`.
 pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     replace_file(path, bytes, FileMode::KeepOr(mode))
+}
+
+/// [`write_atomic`] for a file that holds a secret: it always ends up with mode 0600.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace_file(path, bytes, FileMode::Exactly(0o600))
 }
 
 /// The mode [`replace_file`] gives the file it writes.
@@ -2387,7 +2429,7 @@ mod tests {
         assert_eq!(record.update_id.as_deref(), Some("u1"));
         assert_eq!(record.attempt.as_ref().map(|a| (a.ledger_offset, a.usage.clone())), Some((9, usage)));
         assert!(record.receipt_posted && record.may_be_signed());
-        assert_eq!(record.receipt.unwrap().decode().unwrap(), (b"receipt".to_vec(), [5u8; 64]));
+        assert_eq!(record.receipt.unwrap().decode().unwrap(), (b"receipt".to_vec(), vec![5u8; 64]));
         // Seven days after expiry the record is pruned.
         let later = 1000 + COMMAND_RETENTION_SECS;
         assert!(store.update_commands(&lock, later, |b| Ok(b.get("c1").is_none())).unwrap());
@@ -2798,6 +2840,23 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|n| n.ends_with(".tmp"))
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_private_always_leaves_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("atomic-private");
+        let path = dir.join(".env");
+        fs::write(&path, b"A=1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_atomic_private(&path, b"A=1\nK=2\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"A=1\nK=2\n");
+        assert_eq!(mode(&path), 0o600);
+        let fresh = dir.join("fresh.env");
+        write_atomic_private(&fresh, b"K=3\n").unwrap();
+        assert_eq!(mode(&fresh), 0o600);
+        assert!(leftovers(&dir).is_empty(), "{:?}", leftovers(&dir));
     }
 
     #[test]

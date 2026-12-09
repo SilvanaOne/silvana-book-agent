@@ -6,8 +6,7 @@ use crate::canon::time::UtcTime;
 use crate::canon::values::{Hash32, Network};
 use crate::entry::SignedEntry;
 use crate::error::{LogError, LogErrorKind};
-use crate::party::{PartyId, verify_party_key};
-use crate::sig::ed25519::verify_ed25519_strict;
+use crate::party::{AgentKey, PartyId, verify_party_key};
 
 /// Most entries one log may hold; the agent refuses to sign beyond it.
 pub const MAX_LOG_ENTRIES: usize = 4096;
@@ -41,7 +40,7 @@ impl HeadRef {
 pub struct VerifiedLog {
     network: Network,
     agent_party: PartyId,
-    agent_key: [u8; 32],
+    agent_key: AgentKey,
     entries: Vec<SignedEntry>,
     head: HeadRef,
 }
@@ -55,7 +54,7 @@ impl VerifiedLog {
         &self.agent_party
     }
 
-    pub fn agent_key(&self) -> &[u8; 32] {
+    pub fn agent_key(&self) -> &AgentKey {
         &self.agent_key
     }
 
@@ -78,7 +77,7 @@ impl VerifiedLog {
 struct Chain<'a> {
     network: Network,
     party: &'a PartyId,
-    key: Option<[u8; 32]>,
+    key: Option<AgentKey>,
     head: Option<HeadRef>,
     last_created_at: Option<UtcTime>,
 }
@@ -108,7 +107,7 @@ impl<'a> Chain<'a> {
             return fail(LogErrorKind::WrongParty);
         }
         match self.key {
-            None if !verify_party_key(self.party, entry.agent_key()) => {
+            None if !verify_party_key(self.party, entry.agent_key().as_bytes()) => {
                 return fail(LogErrorKind::KeyPartyMismatch);
             }
             Some(key) if key != *entry.agent_key() => return fail(LogErrorKind::KeyChanged),
@@ -127,8 +126,7 @@ impl<'a> Chain<'a> {
         {
             return fail(LogErrorKind::TimeRegression);
         }
-        if let Err(e) = verify_ed25519_strict(entry.agent_key(), signed.bytes(), signed.signature())
-        {
+        if let Err(e) = entry.agent_key().verify(signed.bytes(), signed.signature()) {
             return fail(LogErrorKind::Signature(e));
         }
         self.key = Some(*entry.agent_key());
@@ -142,14 +140,14 @@ impl<'a> Chain<'a> {
 }
 
 /// Decodes stored rows; a refusal names the row's position as its seq.
-pub fn decode_entries(rows: &[(Vec<u8>, [u8; 64])]) -> Result<Vec<SignedEntry>, LogError> {
+pub fn decode_entries(rows: &[(Vec<u8>, Vec<u8>)]) -> Result<Vec<SignedEntry>, LogError> {
     let mut out = Vec::with_capacity(rows.len().min(MAX_LOG_ENTRIES));
     for (index, (bytes, signature)) in rows.iter().enumerate() {
         let seq = u64::try_from(index)
             .ok()
             .and_then(|i| i.checked_add(1))
             .unwrap_or(u64::MAX);
-        let entry = SignedEntry::new(bytes.clone(), *signature)
+        let entry = SignedEntry::new(bytes.clone(), signature.clone())
             .map_err(|e| LogError::new(seq, LogErrorKind::Canon(e)))?;
         out.push(entry);
     }
@@ -261,15 +259,13 @@ impl ForkEvidence {
             if entry.agent_party() != party {
                 return fail(LogErrorKind::WrongParty);
             }
-            if !verify_party_key(party, entry.agent_key()) {
+            if !verify_party_key(party, entry.agent_key().as_bytes()) {
                 return fail(LogErrorKind::KeyPartyMismatch);
             }
             if entry.seq() != self.seq {
                 return fail(LogErrorKind::UnexpectedSeq);
             }
-            if let Err(e) =
-                verify_ed25519_strict(entry.agent_key(), signed.bytes(), signed.signature())
-            {
+            if let Err(e) = entry.agent_key().verify(signed.bytes(), signed.signature()) {
                 return fail(LogErrorKind::Signature(e));
             }
         }
@@ -424,7 +420,7 @@ mod tests {
 
     fn resign(entry: &LogEntry, key: &SigningKey) -> SignedEntry {
         let bytes = entry.encode().unwrap();
-        let signature = key.sign(&bytes).to_bytes();
+        let signature = key.sign(&bytes).to_bytes().to_vec();
         SignedEntry::new(bytes, signature).unwrap()
     }
 
@@ -454,10 +450,10 @@ mod tests {
         assert_eq!(log.entry(1).unwrap().seq(), 1);
         assert!(log.entry(0).is_none() && log.entry(7).is_none());
         assert_eq!(replay(&log, &chain.docs).unwrap(), chain.state);
-        let rows: Vec<(Vec<u8>, [u8; 64])> = chain
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = chain
             .entries
             .iter()
-            .map(|e| (e.bytes().to_vec(), *e.signature()))
+            .map(|e| (e.bytes().to_vec(), e.signature().to_vec()))
             .collect();
         assert_eq!(decode_entries(&rows).unwrap(), chain.entries);
     }
@@ -493,16 +489,16 @@ mod tests {
         let intruder = testkit::ed_key(0x77);
         let mut unbound = entries.clone();
         let mut entry = entries[0].entry().clone();
-        entry.agent_key = intruder.verifying_key().to_bytes();
+        entry.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
         unbound[0] = resign(&entry, &intruder);
         assert_eq!(refusal(&unbound), (1, "key_party_mismatch"));
         let mut changed = entries.clone();
         let mut entry = entries[1].entry().clone();
-        entry.agent_key = intruder.verifying_key().to_bytes();
+        entry.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
         changed[1] = resign(&entry, &intruder);
         assert_eq!(refusal(&changed), (2, "key_changed"));
         let mut bad_signature = entries.clone();
-        let mut signature = *entries[2].signature();
+        let mut signature = entries[2].signature().to_vec();
         signature[10] ^= 1;
         bad_signature[2] = SignedEntry::new(entries[2].bytes().to_vec(), signature).unwrap();
         assert_eq!(refusal(&bad_signature), (3, "bad_signature"));
@@ -515,12 +511,12 @@ mod tests {
             1,
         );
         assert_ne!(edited, text);
-        tampered[3] = SignedEntry::new(edited.into_bytes(), *entries[3].signature()).unwrap();
+        tampered[3] = SignedEntry::new(edited.into_bytes(), entries[3].signature()).unwrap();
         assert_eq!(refusal(&tampered), (4, "bad_signature"));
         // A changed byte that does not decode is caught when the rows are decoded.
-        let mut rows: Vec<(Vec<u8>, [u8; 64])> = entries
+        let mut rows: Vec<(Vec<u8>, Vec<u8>)> = entries
             .iter()
-            .map(|e| (e.bytes().to_vec(), *e.signature()))
+            .map(|e| (e.bytes().to_vec(), e.signature().to_vec()))
             .collect();
         rows[4].0.push(b'x');
         let error = decode_entries(&rows).unwrap_err();
@@ -670,5 +666,95 @@ mod tests {
             let error = HeadRef::from_jwt_claims(seq, head).unwrap_err();
             assert_eq!(error.code_name(), "invalid_head_claim", "{seq:?} {head:?}");
         }
+    }
+
+    #[test]
+    fn p384_agent_log_head_claim_and_receipt_verify_end_to_end() {
+        use crate::head::HeadClaim;
+        use crate::receipt::{Receipt, ReceiptOutcome, ReceiptSubject};
+        use crate::signable::sign_agent_p384;
+
+        let p384_sk = testkit::p384_key();
+        let spki = testkit::p384_spki(&p384_sk);
+        let agent_key = AgentKey::EcP384(spki);
+        let party = testkit::p384_agent_party();
+        assert!(verify_party_key(&party, agent_key.as_bytes()));
+        assert_eq!(AgentKey::parse_hex(&agent_key.to_hex()), Ok(agent_key));
+
+        let empty = crate::state::ControlState::empty(Network::Devnet, party.clone(), agent_key);
+        let invite = testkit::invite_descriptor();
+        let pending = EntryBuilder::new(&empty)
+            .link(
+                &invite.encode().unwrap(),
+                &invite.commitment().unwrap(),
+                &testkit::rp(),
+                true,
+                at(0),
+            )
+            .unwrap();
+        let sig1 = sign_agent_p384(&p384_sk, pending.signable());
+        assert!(sig1.len() >= 8 && sig1.len() <= 104);
+        let entry1 = pending.finish(&sig1).unwrap();
+        assert_eq!(entry1.entry().agent_key(), &agent_key);
+
+        let state1 = pending.state_after().clone();
+        let add = EntryBuilder::new(&state1)
+            .add_ed25519(
+                testkit::ed_key(0x81).verifying_key().to_bytes(),
+                Label::parse("Backup key").unwrap(),
+                read_only(),
+                at(DAY),
+            )
+            .unwrap();
+        let sig2 = sign_agent_p384(&p384_sk, add.signable());
+        let entry2 = add.finish(&sig2).unwrap();
+
+        let rows = vec![
+            (entry1.bytes().to_vec(), entry1.signature().to_vec()),
+            (entry2.bytes().to_vec(), entry2.signature().to_vec()),
+        ];
+        let decoded = decode_entries(&rows).unwrap();
+        let verified = verify_log(Network::Devnet, &party, &decoded).unwrap();
+        assert_eq!(verified.agent_key(), &agent_key);
+        let replayed = replay(&verified, &crate::state::PolicyDocuments::new()).unwrap();
+        assert_eq!(replayed, *add.state_after());
+
+        // Tampered DER signature is refused.
+        let mut bad_sig = sig2.clone();
+        if let Some(last) = bad_sig.last_mut() {
+            *last ^= 0x01;
+        }
+        let bad_entry = SignedEntry::new(entry2.bytes().to_vec(), bad_sig).unwrap();
+        assert!(verify_log(Network::Devnet, &party, &[entry1.clone(), bad_entry]).is_err());
+
+        // HeadClaim signed with P-384 verifies.
+        let claim = HeadClaim::for_state(&replayed, at(DAY + 30));
+        let claim_signable = claim.signable().unwrap();
+        let claim_sig = sign_agent_p384(&p384_sk, &claim_signable);
+        assert_eq!(
+            HeadClaim::verify(claim_signable.bytes(), &claim_sig, Network::Devnet, &party).unwrap(),
+            claim
+        );
+
+        // Receipt signed with P-384 verifies.
+        let receipt = Receipt {
+            network: Network::Devnet,
+            agent_party: party.clone(),
+            agent_key,
+            subject: ReceiptSubject::Policy(Hash32([5; 32])),
+            subject_hash: Hash32([5; 32]),
+            outcome: ReceiptOutcome::Refused,
+            update_id: None,
+            reason_code: Some(4111),
+            code_source: Some(crate::receipt::CodeSource::Ledger),
+            log_seq: verified.head().seq,
+            issued_at: at(DAY + 60),
+        };
+        let receipt_signable = receipt.signable().unwrap();
+        let receipt_sig = sign_agent_p384(&p384_sk, &receipt_signable);
+        assert_eq!(
+            Receipt::verify(receipt_signable.bytes(), &receipt_sig, &party).unwrap(),
+            receipt
+        );
     }
 }

@@ -758,7 +758,7 @@ mod tests {
         let receipt = Receipt {
             network: Network::Devnet,
             agent_party: party.clone(),
-            agent_key: [1; 32],
+            agent_key: agent_control::AgentKey::Ed25519([1; 32]),
             subject: ReceiptSubject::Command(id.clone()),
             subject_hash: Hash32([7; 32]),
             outcome: ReceiptOutcome::Executed,

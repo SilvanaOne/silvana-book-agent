@@ -208,6 +208,21 @@ async fn a_command_is_submitted_and_its_receipt_checked() {
     assert!(
         matches!(waited.receipt, ReceiptCheck::Unverified(ref why) if why.contains("other command bytes"))
     );
+    // A receipt signature of the wrong length for the agent key is refused before verification.
+    for len in [63, 65, 104] {
+        let mut resized = agent
+            .receipt(&id, &submitted.bytes, ReceiptOutcome::Executed, None)
+            .unwrap();
+        resized.signature.resize(len, 0);
+        rpc.state()
+            .settle(id.as_str(), ControlCommandStatus::Executed, Some(resized));
+        let waited = client.command(&verified, &id).await.unwrap();
+        assert!(
+            matches!(waited.receipt, ReceiptCheck::Unverified(ref why) if why.contains("signature length")),
+            "{len}: {:?}",
+            waited.receipt
+        );
+    }
     let genuine = agent
         .receipt(&id, &submitted.bytes, ReceiptOutcome::Executed, None)
         .unwrap();
@@ -620,6 +635,18 @@ async fn withheld_or_edited_rows_and_missing_documents_do_not_verify() {
         client.agent().await.unwrap_err(),
         ControllerError::Log(_)
     ));
+
+    // A row signature of the wrong length for its key is refused before verification.
+    for len in [63, 65, 104, 105] {
+        rpc.publish(&agent);
+        rpc.state().rows[0].signature.resize(len, 0);
+        let err = client.agent().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("seq 1 has invalid length ({len} bytes)")),
+            "{err}"
+        );
+    }
 
     rpc.publish(&agent);
     rpc.state().rows.remove(0);

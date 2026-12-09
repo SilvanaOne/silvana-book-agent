@@ -31,12 +31,21 @@ An Atomic DVP LP uses **two different keys**. Keep both secret; neither ever lea
 
 | Key | Env var | What it is | How you get it |
 | --- | --- | --- | --- |
-| **Party key** | `PARTY_AGENT_PRIVATE_KEY` | Ed25519 — your Canton party identity | **Created automatically** by `cloud-agent onboard` |
+| **Party key** | `PARTY_AGENT_PRIVATE_KEY` | Ed25519 or NIST P-384 (server-advertised default, or `--key-spec ed25519` / `--key-spec p384`) — your Canton party identity | **Created automatically** by `cloud-agent onboard` |
 | **Quote key** | `ATOMIC_QUOTE_PRIVATE_KEY` | secp256k1 — signs every Atomic DVP quote | **You generate it** with `cloud-agent atomic keygen` and paste it into `.env` |
 
 The quote key is **only** needed for Atomic DVP. If `[liquidity_provider.rfq_v2].enabled = true` but
 `ATOMIC_QUOTE_PRIVATE_KEY` is missing from `.env`, the agent refuses to start. The key can also be
 passed on the command line as `cloud-agent --quote-private-key <HEX> agent` instead of `.env`.
+
+**Back up both keys** and keep the copies private: only the party key can act as your party, and
+it cannot be recovered from the server. A party key that onboarding generates is written to `.env`,
+which is then readable by its owner only (mode 0600). The party key formats:
+
+- **Ed25519** (`--key-spec ed25519`, and the default unless the server advertises P-384): Base58, the 64-byte keypair as generated or the 32-byte seed. Tokens
+  are signed EdDSA (RFC 8037) and requests `ed25519-sha256-v1`.
+- **NIST P-384** (`cloud-agent onboard --key-spec p384`): unencrypted PKCS#8 as Base64 (as
+  generated), PEM or Base58. Tokens are signed ES384 (RFC 7518) and requests `ecdsa-p384-sha256-v1`.
 
 ---
 
@@ -75,7 +84,9 @@ cloud-agent onboard --network devnet --agent-name my-lp --invite-code INVITE1
 ```
 
 This can take a minute or two — it waits for the network to set up your account (you'll see it
-poll every few seconds). That's normal.
+poll every few seconds). That's normal. It waits up to 30 minutes (`--timeout <SECS>` changes
+this); if the time runs out, it stops with your waiting-list id, and re-running the same command
+picks up where it left off without using another invite.
 
 When it finishes it creates two files in the current folder for you: **`.env`** (your identity,
 private key, and network settings) and a starter **`agent.toml`** (you'll replace it in Step A5).
@@ -736,6 +747,19 @@ agent does not enforce `[vetted_packages]` yet: the packages rule of its signed 
   `cloud-agent atomic keygen` and paste the printed line. Confirm it's loaded by re‑running
   `atomic keygen` (it should say "is set and valid") — and make sure you're in the directory that
   contains `.env`.
+
+- **Onboarding stops with a key error.** If the rpc refuses a P-384 key that this run generated,
+  `onboard` comments out the new `PARTY_AGENT_PRIVATE_KEY` and `PARTY_AGENT_PUBLIC_KEY` lines (the
+  key was never registered): rerun with `--key-spec ed25519`. If a registered key in `.env` reaches
+  status `REFUSED` on the server, rerun `cloud-agent onboard --replace-refused-key` (add
+  `--key-spec ed25519` to switch to Ed25519) to back up the refused key under a commented timestamp
+  and generate a fresh one. To start over with a new Ed25519 key when you passed `--private-key` or
+  want a separate file, keep a copy of the current `.env`, then run
+  `cloud-agent onboard --key-spec ed25519 --env-file <new file>` with your other flags. If the
+  server already took the invite, a new invite may be needed.
+
+- **Onboarding stops after 30 minutes, still waiting.** Re-run the same command: it resumes with
+  the same key and waiting-list entry, without using another invite.
 
 - **`atomic status` says a venue's key DOES NOT MATCH.** Your local quote key differs from the one
   the venue was created with. Point the venue at your current key:

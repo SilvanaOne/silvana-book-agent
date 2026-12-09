@@ -153,7 +153,7 @@ fn write_page_check(out: &mut dyn Write, ctx: &ControlContext, descriptor: &Link
     );
     let _ = writeln!(
         out,
-        "You have {} min to type 'link'. It is the only chance to link with this invite: a re-run of `onboard` does not link.",
+        "You have {} min to type 'link'. Re-running `cloud-agent onboard` in a terminal resumes an unfinished invite link while the code remains valid, unless declined.",
         PROMPT_TIMEOUT.as_secs().checked_div(60).unwrap_or_default()
     );
 }

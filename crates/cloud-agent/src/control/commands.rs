@@ -108,7 +108,7 @@ pub trait CommandRpc: Send + Sync {
     /// Now, while this clock agrees with the rpc's.
     fn checked_now(&self) -> Result<UtcTime>;
     async fn pending_commands(&self) -> Result<Vec<PendingCommand>, RpcError>;
-    async fn post_receipt(&self, receipt: Vec<u8>, signature: [u8; 64]) -> Result<(), RpcError>;
+    async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<(), RpcError>;
     /// Uploads what the rpc's copy of the control log lacks and settles a pending entry.
     async fn sync_log(&self, ctx: &ControlContext) -> Result<()>;
 }
@@ -123,7 +123,7 @@ impl CommandRpc for ControlRpc {
         self.pending().await.map(|listing| listing.commands)
     }
 
-    async fn post_receipt(&self, receipt: Vec<u8>, signature: [u8; 64]) -> Result<(), RpcError> {
+    async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<(), RpcError> {
         ControlRpc::post_receipt(self, receipt, signature)
             .await
             .map(|_| ())
@@ -608,7 +608,7 @@ fn sign_receipt(
     from_ledger: bool,
     now: UtcTime,
     result: Option<ReceiptResult>,
-) -> Result<(Vec<u8>, [u8; 64])> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let source = Some(if from_ledger {
         CodeSource::Ledger
     } else {
@@ -739,7 +739,7 @@ async fn withhold(
 }
 
 /// Posts a receipt; true once the rpc took it. A failure leaves it for the next round.
-async fn deliver(desk: Answers<'_>, id: &str, bytes: Vec<u8>, signature: [u8; 64]) -> bool {
+async fn deliver(desk: Answers<'_>, id: &str, bytes: Vec<u8>, signature: Vec<u8>) -> bool {
     match tokio::time::timeout(RPC_TIMEOUT, desk.rpc.post_receipt(bytes, signature)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {

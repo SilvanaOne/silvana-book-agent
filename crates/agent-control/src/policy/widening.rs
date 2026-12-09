@@ -455,7 +455,7 @@ mod tests {
         entry.effective_at = effective_at;
         let bytes = entry.encode().unwrap();
         let signature = testkit::agent_key().sign(&bytes).to_bytes();
-        SignedEntry::from_parts(entry, bytes, signature)
+        SignedEntry::from_parts(entry, bytes, signature.to_vec())
     }
 
     fn doc_on(chain: &Chain, version: u64, when: UtcTime, rules: Rules) -> PolicyDocument {

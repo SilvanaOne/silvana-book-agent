@@ -2,12 +2,11 @@
 
 use crate::SCHEME_HEAD;
 use crate::canon::time::UtcTime;
-use crate::canon::values::{Hash32, Network, parse_hex_array, parse_u64};
+use crate::canon::values::{Hash32, Network, parse_u64};
 use crate::canon::{Reader, Writer, decode_exact};
-use crate::error::{CanonError, CanonErrorKind, SignedDocError, ValueError, ValueKind};
+use crate::error::{CanonError, CanonErrorKind, SignedDocError};
 use crate::log::HeadRef;
-use crate::party::{PartyId, verify_party_key};
-use crate::sig::ed25519::verify_ed25519_strict;
+use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::state::ControlState;
 
@@ -19,7 +18,7 @@ pub const MAX_HEAD_CLAIM_BYTES: usize = 1024;
 pub struct HeadClaim {
     pub network: Network,
     pub agent_party: PartyId,
-    pub agent_key: [u8; 32],
+    pub agent_key: AgentKey,
     /// `None` for an empty log, written as seq 0 and a zero hash.
     pub head: Option<HeadRef>,
     pub issued_at: UtcTime,
@@ -41,7 +40,7 @@ impl HeadClaim {
         let mut w = Writer::new(SCHEME_HEAD, MAX_HEAD_CLAIM_BYTES);
         w.line("network", self.network.as_str());
         w.line("agent_party", self.agent_party.as_str());
-        w.line("agent_key", &hex::encode(self.agent_key));
+        w.line("agent_key", &self.agent_key.to_hex());
         let (seq, hash) = self
             .head
             .map_or((0, Hash32([0; 32])), |head| (head.seq, head.hash));
@@ -76,7 +75,7 @@ impl HeadClaim {
     /// Decodes and checks the network, the party, the key binding and the signature.
     pub fn verify(
         bytes: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
         network: Network,
         expected_party: &PartyId,
     ) -> Result<Self, SignedDocError> {
@@ -87,10 +86,12 @@ impl HeadClaim {
         if claim.agent_party != *expected_party {
             return Err(SignedDocError::WrongParty);
         }
-        if !verify_party_key(&claim.agent_party, &claim.agent_key) {
+        if !verify_party_key(&claim.agent_party, claim.agent_key.as_bytes()) {
             return Err(SignedDocError::KeyPartyMismatch);
         }
-        verify_ed25519_strict(&claim.agent_key, bytes, signature)
+        claim
+            .agent_key
+            .verify(bytes, signature)
             .map_err(SignedDocError::Signature)?;
         Ok(claim)
     }
@@ -98,9 +99,7 @@ impl HeadClaim {
     fn read(r: &mut Reader<'_>) -> Result<Self, CanonError> {
         let network = r.value("network", Network::parse)?;
         let agent_party = r.value("agent_party", PartyId::parse)?;
-        let agent_key = r.value("agent_key", |s| {
-            parse_hex_array::<32>(s).ok_or(ValueError(ValueKind::Hex32))
-        })?;
+        let agent_key = r.value("agent_key", AgentKey::parse_hex)?;
         let seq = r.value("seq", parse_u64)?;
         let hash = r.value("head", Hash32::parse)?;
         let zero = hash == Hash32([0; 32]);

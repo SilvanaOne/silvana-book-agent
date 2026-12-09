@@ -4,9 +4,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agent_control::{
-    AgentSignable, AnyReceipt, ControlState, HeadClaim, HeadRef, Network, PartyId, SCHEME_CONTROL,
-    SCHEME_HEAD, SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3, SignablePurpose,
-    VerifiedLog, replay,
+    AgentKey, AgentSignable, AnyReceipt, ControlState, HeadClaim, HeadRef, Network, PartyId,
+    SCHEME_CONTROL, SCHEME_HEAD, SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3,
+    SignablePurpose, VerifiedLog, replay,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::Engine;
@@ -28,7 +28,7 @@ static NEXT_GUARD_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub struct ControlGuard {
     id: u64,
-    public_key: [u8; 32],
+    public_key: AgentKey,
     mode: RwLock<Mode>,
 }
 
@@ -77,7 +77,7 @@ pub enum Reload {
 /// The linked view of `stored`, checked against the key and the marker.
 fn view_from(
     store: &ControlStore,
-    public_key: [u8; 32],
+    public_key: AgentKey,
     stored: StoredLog,
     marker: Option<&ControlMarker>,
 ) -> Result<LinkedView> {
@@ -122,7 +122,7 @@ fn ensure_forward(current: &VerifiedLog, next: &VerifiedLog) -> Result<()> {
 }
 
 impl ControlGuard {
-    fn with_mode(public_key: [u8; 32], mode: Mode) -> Self {
+    fn with_mode(public_key: AgentKey, mode: Mode) -> Self {
         Self {
             id: NEXT_GUARD_ID.fetch_add(1, Ordering::Relaxed),
             public_key,
@@ -131,17 +131,18 @@ impl ControlGuard {
     }
 
     /// The guard of an agent without a control log.
-    pub fn unlinked(public_key: [u8; 32]) -> Self {
-        Self::with_mode(public_key, Mode::Unlinked)
+    pub fn unlinked(public_key: impl Into<AgentKey>) -> Self {
+        Self::with_mode(public_key.into(), Mode::Unlinked)
     }
 
     /// A linked guard from the store's verified log; it must be at or past `marker`.
     /// Reads without the lock and repairs nothing.
     pub fn load(
         store: ControlStore,
-        public_key: [u8; 32],
+        public_key: impl Into<AgentKey>,
         marker: Option<&ControlMarker>,
     ) -> Result<Self> {
+        let public_key = public_key.into();
         let stored = store
             .snapshot()?
             .ok_or_else(|| anyhow!("no control log in {}", store.dir().display()))?;
@@ -149,7 +150,7 @@ impl ControlGuard {
         Ok(Self::with_mode(public_key, Mode::Linked(Arc::new(view))))
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
+    pub fn public_key(&self) -> AgentKey {
         self.public_key
     }
 
@@ -399,7 +400,7 @@ impl ControlGuard {
         Ok(())
     }
 
-    /// A JWT signing input: `header.claims`, EdDSA, carrying this key; linked tokens name
+    /// A JWT signing input: `header.claims`, EdDSA or ES384, carrying this key; linked tokens name
     /// the agent's party and carry the control head.
     fn check_jwt(&self, input: &[u8]) -> Result<()> {
         let mut parts = input.split(|b| *b == b'.');
@@ -407,13 +408,7 @@ impl ControlGuard {
             bail!("signing refused: not a JWT");
         };
         let header = decode_segment(header)?;
-        let x = URL_SAFE_NO_PAD.encode(self.public_key);
-        ensure!(
-            header.get("alg").and_then(|v| v.as_str()) == Some("EdDSA")
-                && header.get("typ").and_then(|v| v.as_str()) == Some("JWT")
-                && header.pointer("/jwk/x").and_then(|v| v.as_str()) == Some(x.as_str()),
-            "signing refused: not a JWT for this key"
-        );
+        super::jwt::check_jwt_header(&header, &self.public_key)?;
         let claims = decode_segment(claims)?;
         ensure!(claims.is_object(), "signing refused: not a JWT");
         let seq = claims.get("ctl_seq");

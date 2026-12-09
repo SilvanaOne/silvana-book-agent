@@ -1,6 +1,5 @@
 use super::*;
 use agent_logic::control_store::testing::{TestChain, party_for};
-use agent_logic::secret::Secret;
 use std::path::PathBuf;
 
 enum Fake {
@@ -22,7 +21,7 @@ impl LogSource for Fake {
 
 fn remote(entries: &[agent_control::SignedEntry]) -> Fake {
     Fake::Log(RemoteLog {
-        entries: entries.iter().map(|e| (e.bytes().to_vec(), *e.signature())).collect(),
+        entries: entries.iter().map(|e| (e.bytes().to_vec(), e.signature().to_vec())).collect(),
         ..Default::default()
     })
 }
@@ -46,7 +45,7 @@ struct Agent {
 async fn agent(seed: [u8; 32], built: usize, stored: usize, tag: &str) -> Agent {
     let party = party_for(seed, "agent-1").unwrap();
     let mut config = BaseConfig::test_minimal().unwrap();
-    config.private_key = Secret::seal(&mut { seed }).unwrap();
+    config.private_key = agent_logic::secret::SealedPartyKey::seal_ed25519(&mut { seed }).unwrap();
     config.party_id = party.to_string();
     config.canton_chain = Some("devnet".into());
     let base = temp_base(tag);
@@ -146,7 +145,7 @@ async fn a_remote_log_without_a_local_copy_needs_a_restore() {
     assert!(!guard.is_linked());
     let mut bad = a.chain.entries[0].bytes().to_vec();
     bad.push(b'x');
-    let garbled = Fake::Log(RemoteLog { entries: vec![(bad, *a.chain.entries[0].signature())], ..Default::default() });
+    let garbled = Fake::Log(RemoteLog { entries: vec![(bad, a.chain.entries[0].signature().to_vec())], ..Default::default() });
     assert!(!attach_with(&a.config, DAEMON, &a.env(None), &garbled).await.unwrap().is_linked());
 }
 
@@ -267,7 +266,7 @@ async fn an_accepted_entry_is_appended_and_marked() {
 fn tampered(entries: &[agent_control::SignedEntry], seq: u64, drop_it: bool) -> RemoteLog {
     let mut log = RemoteLog::default();
     for entry in entries {
-        let (mut bytes, signature) = (entry.bytes().to_vec(), *entry.signature());
+        let (mut bytes, signature) = (entry.bytes().to_vec(), entry.signature().to_vec());
         if entry.seq() == seq {
             if drop_it {
                 log.gap_at = Some(seq);
@@ -321,7 +320,7 @@ async fn a_validly_signed_divergent_row_past_a_broken_one_stops_startup() {
     let third = fork.add_pending(0x99).unwrap();
     let third = fork.push(&third).unwrap();
     let mut log = tampered(&a.chain.entries, 2, false);
-    log.entries[2] = (third.bytes().to_vec(), *third.signature());
+    log.entries[2] = (third.bytes().to_vec(), third.signature().to_vec());
     let err = refusal(&a, DAEMON, &env, &Fake::Log(log)).await;
     assert!(err.contains("diverges from the local one at seq 3"), "{err}");
     // Rows past the local head that no key signed refuse too.

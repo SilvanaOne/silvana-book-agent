@@ -116,12 +116,15 @@ refused, as it has no rpc yet. No email is sent: the account that owns the invit
 Only `AGT-<invite>` is sent for registration. Once the agent is onboarded, it shows the owner
 account and the controllers of the invite, then what to check on the Agent page: under Create
 agent, the invite's row shows the same party fingerprint, owner account and passkey fingerprint.
-It then asks you to type `link` and waits 15 min: this is the only chance to link with the invite.
-After the link it prints the party fingerprint again.
+It then asks you to type `link` and waits 15 min. After the link it prints the party fingerprint
+again.
 
-The link part is used only when `onboard` registers the agent (not with `--party`, nor when the env
-file already records `PARTY_AGENT`), and only once you type `link`. Without a terminal nothing is
-linked, and a later `onboard` does not link the agent either: it then cannot be linked yet (below).
+The link part is stored while `onboard` registers the agent (not with `--party`, nor when the env
+file already records `PARTY_AGENT`), and linking runs only once you type `link`. If onboarding
+stops before linking (for example without a terminal or after a timeout), re-running
+`cloud-agent onboard` in a terminal resumes the pending invite link while the invite remains valid.
+Declining the prompt or letting the code expire clears the pending link; once cleared, link with
+`cloud-agent control link --code LNK-…` (below).
 
 ### An existing agent
 

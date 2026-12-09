@@ -14,7 +14,7 @@ use crate::entry::{
 use crate::error::{CanonError, ReplayError, ReplayErrorKind};
 use crate::link::{LinkDescriptor, LinkPurpose};
 use crate::log::{HeadRef, VerifiedLog};
-use crate::party::PartyId;
+use crate::party::{AgentKey, PartyId};
 use crate::policy::{
     DEFAULT_LINKED_RULES, POLICY_CLOCK_SKEW_SECS, PolicyDocument, Rules, expected_effective_at,
 };
@@ -299,7 +299,7 @@ impl MinimumRuleOutcome {
 pub struct ControlState {
     network: Network,
     agent_party: PartyId,
-    agent_key: [u8; 32],
+    agent_key: AgentKey,
     head: Option<HeadRef>,
     last_created_at: Option<UtcTime>,
     owner_account: Option<OwnerAccount>,
@@ -312,11 +312,11 @@ pub struct ControlState {
 
 impl ControlState {
     /// The state of an agent with no log.
-    pub fn empty(network: Network, agent_party: PartyId, agent_key: [u8; 32]) -> Self {
+    pub fn empty(network: Network, agent_party: PartyId, agent_key: impl Into<AgentKey>) -> Self {
         Self {
             network,
             agent_party,
-            agent_key,
+            agent_key: agent_key.into(),
             head: None,
             last_created_at: None,
             owner_account: None,
@@ -335,7 +335,7 @@ impl ControlState {
         &self.agent_party
     }
 
-    pub fn agent_key(&self) -> &[u8; 32] {
+    pub fn agent_key(&self) -> &AgentKey {
         &self.agent_key
     }
 
@@ -612,8 +612,8 @@ fn refuse_agent_key(
     state: &ControlState,
     controller: &ControllerDescriptor,
 ) -> Result<(), ReplayErrorKind> {
-    match controller.key() {
-        ControllerKey::Ed25519(key) if *key == state.agent_key => {
+    match (controller.key(), state.agent_key) {
+        (ControllerKey::Ed25519(key), AgentKey::Ed25519(agent_key)) if *key == agent_key => {
             Err(ReplayErrorKind::AgentKeyAsController)
         }
         _ => Ok(()),
@@ -947,7 +947,7 @@ mod tests {
         };
         let bytes = entry.encode().unwrap();
         let signature = testkit::agent_key().sign(&bytes).to_bytes();
-        SignedEntry::from_parts(entry, bytes, signature)
+        SignedEntry::from_parts(entry, bytes, signature.to_vec())
     }
 
     fn replay_with(
@@ -1732,7 +1732,7 @@ mod tests {
         entry.effective_at = entry.created_at().checked_add_secs(delay).unwrap();
         let bytes = entry.encode().unwrap();
         let signature = testkit::agent_key().sign(&bytes).to_bytes();
-        SignedEntry::from_parts(entry, bytes, signature)
+        SignedEntry::from_parts(entry, bytes, signature.to_vec())
     }
 
     #[test]

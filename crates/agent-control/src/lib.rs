@@ -105,7 +105,9 @@ pub use log::{
     ForkEvidence, HeadCheck, HeadRef, LogComparison, MAX_LOG_ENTRIES, VerifiedLog, check_head,
     compare_logs, decode_entries, verify_extension, verify_log,
 };
-pub use party::{PartyId, namespace_for_key, verify_party_key};
+pub use party::{
+    AgentKey, MAX_AGENT_SIGNATURE_BYTES, PartyId, namespace_for_key, verify_party_key,
+};
 pub use policy::eval::{
     Delivery, DirectedAuthorization, DirectedRefusal, Leg, SettleFee, SettleTerms,
     TRAFFIC_PURCHASE_MEMO_PREFIX, authorize_directed, is_traffic_purchase_memo,
@@ -123,10 +125,14 @@ pub use policy::{
 pub use proof::{ControllerProof, ProofEnvelope, ProofOutcome, ProofType, verify_controller_proof};
 pub use sig::ed25519::{parse_ed25519_public_key, verify_ed25519_strict};
 pub use sig::p256::{P256PublicKey, parse_p256_spki, verify_p256_p1363};
+pub use sig::p384::{
+    MAX_P384_DER_SIGNATURE, MIN_P384_DER_SIGNATURE, P384_SPKI_LEN, P384_SPKI_PREFIX, P384PublicKey,
+    parse_p384_spki, verify_p384_der,
+};
 pub use sig::webauthn::{
     AssertionInfo, WebAuthnAssertion, WebAuthnParams, check_sign_count, verify_assertion,
 };
-pub use signable::{AgentSignable, SignablePurpose, sign_agent};
+pub use signable::{AgentSignable, SignablePurpose, sign_agent, sign_agent_p384};
 pub use state::{
     AcceptedPolicy, ControlState, ControllerChange, ControllerRecord, EffectiveRules,
     MAX_AGENT_CONTROLLERS, MinimumRuleOutcome, PendingChange, PendingTarget, PolicyDocuments,
@@ -164,6 +170,9 @@ pub const CONTROLLER_ID_DOMAIN: &str = "silvana.agent.controller-id.v1\n";
 pub const MIN_DOCUMENT_BYTES: usize = 64;
 /// Largest link descriptor, in bytes.
 pub const MAX_LINK_BYTES: usize = 3584;
+/// Largest invite link descriptor, in bytes: `MAX_ENTRY_BYTES` (4096) minus the
+/// P-384 `link` entry overhead (449) and the longest valid party id (255).
+pub const MAX_INVITE_DESCRIPTOR_BYTES: usize = 3392;
 /// Largest proof envelope, in bytes.
 pub const MAX_PROOF_BYTES: usize = 4096;
 /// Largest control log entry, in bytes.

@@ -241,7 +241,7 @@ pub(crate) fn refusal_receipt(
     candidate: &Candidate,
     code: u16,
     now: UtcTime,
-) -> Result<(Vec<u8>, [u8; 64])> {
+) -> Result<(Vec<u8>, Vec<u8>)> {
     let receipt = Receipt {
         network: ctx.network,
         agent_party: ctx.party.clone(),

@@ -1,20 +1,27 @@
-//! Shared Ed25519 signing utilities for CLI sign subcommands
-//!
-//! Used by both `orderbook-agent` and `orderbook-cloud-agent`.
+//! Shared agent-key signing utilities for CLI sign subcommands,
+//! used by both `orderbook-agent` and `orderbook-cloud-agent`.
 
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use ed25519_dalek::SigningKey;
+use message_signing::PartyKeySpec;
+use p384::pkcs8::{EncodePrivateKey, EncodePublicKey};
 use rand::RngCore;
 use zeroize::Zeroize;
 
-use crate::secret::Secret;
+use crate::secret::{IntoSealedPartyKey, Zeroizing};
 use crate::signer::{AgentSigner, ONBOARDING_MULTIHASH_LEN};
 
+/// Most random scalars drawn for one P-384 key before key generation gives up.
+const P384_KEYGEN_MAX_DRAWS: usize = 64;
+
 /// The signer for the override key if one is given, else for the configured key.
-pub fn resolve_signer(config_key: Option<&Secret<32>>, private_key_override: Option<&str>) -> Result<AgentSigner> {
+pub fn resolve_signer<K: IntoSealedPartyKey>(
+    config_key: Option<&K>,
+    private_key_override: Option<&str>,
+) -> Result<AgentSigner> {
     match (private_key_override, config_key) {
-        (Some(pk), _) => AgentSigner::from_base58(pk),
+        (Some(pk), _) => AgentSigner::from_private_key(pk),
         (None, Some(key)) => crate::signer::resolve(key),
         (None, None) => Err(anyhow!("no signing key configured")),
     }
@@ -54,11 +61,50 @@ pub fn sign_binary(signer: &AgentSigner, hex_input: &str) -> Result<String> {
 }
 
 /// Generate a new Ed25519 keypair. Returns (private_key_base58, public_key_base58).
-pub fn generate_keypair() -> Result<(String, String)> {
+pub fn generate_keypair() -> Result<(Zeroizing<String>, String)> {
     generate_keypair_with(&mut rand::rngs::OsRng)
 }
 
-fn generate_keypair_with<R: RngCore>(rng: &mut R) -> Result<(String, String)> {
+/// A new NIST P-384 keypair: (Base64 PKCS#8 private key, Base58 SPKI public key).
+pub fn generate_p384_keypair() -> Result<(Zeroizing<String>, String)> {
+    generate_p384_keypair_with(&mut rand::rngs::OsRng)
+}
+
+/// A new keypair for `spec`: (private key, Base58 public key).
+pub fn generate_keypair_for_spec(spec: PartyKeySpec) -> Result<(Zeroizing<String>, String)> {
+    match spec {
+        PartyKeySpec::Ed25519 => generate_keypair(),
+        PartyKeySpec::EcP384 => generate_p384_keypair(),
+    }
+}
+
+fn generate_p384_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
+    let mut scalar = Zeroizing::new([0u8; 48]);
+    let mut drawn = None;
+    for _ in 0..P384_KEYGEN_MAX_DRAWS {
+        rng.try_fill_bytes(scalar.as_mut_slice())
+            .map_err(|e| anyhow!("random source failed: {e}"))?;
+        if let Ok(sk) = p384::SecretKey::from_slice(scalar.as_slice()) {
+            drawn = Some(sk);
+            break;
+        }
+    }
+    let secret_key = drawn.ok_or_else(|| {
+        anyhow!("the random source gave no valid P-384 key in {P384_KEYGEN_MAX_DRAWS} draws")
+    })?;
+    let pkcs8_der = secret_key
+        .to_pkcs8_der()
+        .map_err(|e| anyhow!("failed to encode P-384 private key as PKCS#8: {e}"))?;
+    let private_key_b64 = Zeroizing::new(BASE64.encode(pkcs8_der.as_bytes()));
+    let spki_der = secret_key
+        .public_key()
+        .to_public_key_der()
+        .map_err(|e| anyhow!("failed to encode P-384 public key as SPKI: {e}"))?;
+    let public_key_b58 = bs58::encode(spki_der.as_bytes()).into_string();
+    Ok((private_key_b64, public_key_b58))
+}
+
+fn generate_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
     let mut seed = [0u8; 32];
     if let Err(e) = rng.try_fill_bytes(&mut seed) {
         seed.zeroize();
@@ -69,7 +115,7 @@ fn generate_keypair_with<R: RngCore>(rng: &mut R) -> Result<(String, String)> {
 
     // Full 64-byte keypair (32-byte seed + 32-byte public key) as base58
     let mut keypair_bytes = signing_key.to_keypair_bytes();
-    let private_key_b58 = bs58::encode(&keypair_bytes).into_string();
+    let private_key_b58 = Zeroizing::new(bs58::encode(&keypair_bytes).into_string());
     keypair_bytes.zeroize();
 
     let public_key_b58 = bs58::encode(signing_key.verifying_key().as_bytes()).into_string();
@@ -98,17 +144,65 @@ mod tests {
         }
     }
 
+    /// A source that always succeeds with zeros, which is never a valid P-384 scalar.
+    struct ZeroRng(usize);
+
+    impl RngCore for ZeroRng {
+        fn next_u32(&mut self) -> u32 {
+            0
+        }
+        fn next_u64(&mut self) -> u64 {
+            0
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.fill(0);
+        }
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+            self.0 += 1;
+            dest.fill(0);
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_failing_random_source_is_an_error() {
         let err = generate_keypair_with(&mut FailingRng).unwrap_err();
         assert!(err.to_string().contains("random source failed"), "{err}");
+        let err = generate_p384_keypair_with(&mut FailingRng).unwrap_err();
+        assert!(err.to_string().contains("random source failed"), "{err}");
+    }
+
+    #[test]
+    fn p384_key_generation_stops_after_a_bounded_number_of_draws() {
+        let mut rng = ZeroRng(0);
+        let err = generate_p384_keypair_with(&mut rng).unwrap_err();
+        assert!(
+            err.to_string().contains("no valid P-384 key in 64 draws"),
+            "{err}"
+        );
+        assert_eq!(rng.0, P384_KEYGEN_MAX_DRAWS);
+    }
+
+    #[test]
+    fn generated_keys_have_the_requested_spec() {
+        use crate::config::{decode_party_private_key, derive_party_public_key};
+        for (spec, public_len) in [(PartyKeySpec::Ed25519, 32), (PartyKeySpec::EcP384, 120)] {
+            let (private_key, public_b58) = generate_keypair_for_spec(spec).unwrap();
+            let sealed = decode_party_private_key(&private_key).unwrap();
+            assert_eq!(sealed.key_spec(), spec);
+            let public = derive_party_public_key(&sealed).unwrap();
+            assert_eq!(public.as_bytes().len(), public_len);
+            assert_eq!(bs58::encode(public.as_bytes()).into_string(), public_b58);
+        }
+        let (p384_private, _) = generate_p384_keypair().unwrap();
+        assert!(p384_private.starts_with("MIG"), "Base64 PKCS#8");
     }
 
     #[test]
     fn the_sign_helpers_use_the_override_or_the_configured_key() {
         use ed25519_dalek::Signer;
         let seed = [11u8; 32];
-        let configured = Secret::seal(&mut { seed }).unwrap();
+        let configured = crate::secret::Secret::seal(&mut { seed }).unwrap();
         let expected = |msg: &[u8]| BASE64.encode(SigningKey::from_bytes(&seed).sign(msg).to_bytes());
         let signer = resolve_signer(Some(&configured), None).unwrap();
         assert_eq!(sign_message(&signer, "hi").unwrap(), expected(b"hi"));
@@ -120,8 +214,8 @@ mod tests {
 
         let other = bs58::encode([12u8; 32]).into_string();
         let overridden = resolve_signer(Some(&configured), Some(&other)).unwrap();
-        assert_eq!(overridden.public_key(), SigningKey::from_bytes(&[12u8; 32]).verifying_key().to_bytes());
-        assert!(resolve_signer(None, None).is_err());
+        assert_eq!(overridden.public_key().as_bytes(), &SigningKey::from_bytes(&[12u8; 32]).verifying_key().to_bytes()[..]);
+        assert!(resolve_signer::<crate::secret::Secret<32>>(None, None).is_err());
     }
 
     #[test]
@@ -133,6 +227,6 @@ mod tests {
         assert_eq!(bs58::encode(derived.as_bytes()).into_string(), public_b58);
         let full = bs58::decode(&private_b58).into_vec().unwrap();
         assert_eq!(full.get(32..), Some(derived.as_bytes().as_slice()));
-        assert_ne!(generate_keypair().unwrap().0, private_b58);
+        assert_ne!(*generate_keypair().unwrap().0, *private_b58);
     }
 }

@@ -10264,6 +10264,210 @@
         "ok": true
       },
       "signatureHex": "73f047c899c1e273e05514444a971174d71363e52f53cfc93d2cc5960c464f46c63987d92a8fbca7956b0ad6af104980ddad43a352186722f07bd6f57c0f2402"
+    },
+    {
+      "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=1\nprev=0000000000000000000000000000000000000000000000000000000000000000\ncreated_at=2026-11-22T12:00:00Z\nkind=link\neffective_at=2026-11-22T13:00:00Z\nowner_account=42\ninvite=true\nnonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nexpires_at=2026-11-29T12:00:00Z\ncommitment=fbc6bc1c6bdd1ec04b08d0fe4e163048\ncontrollers.count=2\ncontrollers.0.controller_id=cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15\ncontrollers.0.type=ed25519\ncontrollers.0.label=Recovery key\ncontrollers.0.capabilities=read\ncontrollers.0.public_key=e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0\ncontrollers.1.controller_id=d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd\ncontrollers.1.type=webauthn\ncontrollers.1.label=Laptop passkey\ncontrollers.1.capabilities=policy,direct\ncontrollers.1.public_key=3059301306072a8648ce3d020106082a8648ce3d03010703420004261efbd3550cf068ef013ed7366ba32f5d6fe557b4b2abce8ade58cba168a55e1788a0b29a56a6abec4084c0c96bd3dcbca6b507f35dbea9e985708479d8bdc9\ncontrollers.1.credential_id=wcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-A\ncontrollers.1.rp_id=silvana.link\ncontrollers.1.origins.count=1\ncontrollers.1.origins.0=https://app.silvana.link\ncontrollers.1.require_uv=true\ncontrollers.1.backup_policy=any\n",
+      "fields": {
+        "entry": {
+          "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+          "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+          "body": {
+            "commitment": "fbc6bc1c6bdd1ec04b08d0fe4e163048",
+            "controllers": [
+              {
+                "capabilities": "read",
+                "controllerId": "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15",
+                "fingerprint": "CC57 6A6F 27AD 7873 7510",
+                "label": "Recovery key",
+                "publicKey": "e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0",
+                "type": "ed25519"
+              },
+              {
+                "backupPolicy": "any",
+                "capabilities": "policy,direct",
+                "controllerId": "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd",
+                "credentialId": "wcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-A",
+                "fingerprint": "D9E5 D4B1 F243 62D5 C846",
+                "label": "Laptop passkey",
+                "origins": [
+                  "https://app.silvana.link"
+                ],
+                "publicKey": "3059301306072a8648ce3d020106082a8648ce3d03010703420004261efbd3550cf068ef013ed7366ba32f5d6fe557b4b2abce8ade58cba168a55e1788a0b29a56a6abec4084c0c96bd3dcbca6b507f35dbea9e985708479d8bdc9",
+                "requireUv": true,
+                "rpId": "silvana.link",
+                "type": "webauthn"
+              }
+            ],
+            "expiresAt": "2026-11-29T12:00:00Z",
+            "invite": true,
+            "nonce": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+            "ownerAccount": "42"
+          },
+          "createdAt": "2026-11-22T12:00:00Z",
+          "effectiveAt": "2026-11-22T13:00:00Z",
+          "kind": "link",
+          "network": "devnet",
+          "prev": "0000000000000000000000000000000000000000000000000000000000000000",
+          "scheme": "silvana.agent.control.v1",
+          "seq": "1"
+        },
+        "entryHash": "362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d",
+        "signature": "306502310098b3c24884c22a7c16529c24819f1c3a16ddb608d229e4692bcca2d735a426d3a479988325aff7d4f2b2b4a1f54ea102023022c6addf6a66ffbb9a78108d9c950c8f9224f343b9d3ef88d744ed892333dd4a9ea35e5275adfac8e36916d0293a9738"
+      },
+      "kind": "log_entry",
+      "name": "log_entry.p384.1",
+      "sha256Hex": "362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "306502310098b3c24884c22a7c16529c24819f1c3a16ddb608d229e4692bcca2d735a426d3a479988325aff7d4f2b2b4a1f54ea102023022c6addf6a66ffbb9a78108d9c950c8f9224f343b9d3ef88d744ed892333dd4a9ea35e5275adfac8e36916d0293a9738"
+    },
+    {
+      "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+      "fields": {
+        "entry": {
+          "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+          "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+          "body": {
+            "commitment": null,
+            "controller": {
+              "capabilities": "read",
+              "controllerId": "06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976",
+              "fingerprint": "06FC DF71 03C1 7D7C 5CA7",
+              "label": "Backup key",
+              "publicKey": "020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29",
+              "type": "ed25519"
+            },
+            "expiresAt": null,
+            "nonce": null,
+            "ownerAccount": "42"
+          },
+          "createdAt": "2026-11-22T13:00:10Z",
+          "effectiveAt": "2026-11-22T14:00:10Z",
+          "kind": "add_controller",
+          "network": "devnet",
+          "prev": "362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d",
+          "scheme": "silvana.agent.control.v1",
+          "seq": "2"
+        },
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "signature": "306402307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      "kind": "log_entry",
+      "name": "log_entry.p384.2",
+      "sha256Hex": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "306402307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a8057\nsubject_hash=c8b22eda708386d984cc4167f8cf1a7256fb445ccc5d79d418b95c522f344f8c\noutcome=executed\nupdate_id=update-0001\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\n",
+      "fields": {
+        "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+        "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+        "codeSource": null,
+        "issuedAt": "2026-11-22T14:03:20Z",
+        "logSeq": "2",
+        "network": "devnet",
+        "outcome": "executed",
+        "reasonCode": null,
+        "scheme": "silvana.agent.receipt.v1",
+        "subject": "command",
+        "subjectHash": "c8b22eda708386d984cc4167f8cf1a7256fb445ccc5d79d418b95c522f344f8c",
+        "subjectId": "01890a5d-ac96-774b-bcce-b302099a8057",
+        "updateId": "update-0001"
+      },
+      "kind": "receipt",
+      "name": "receipt.p384.executed",
+      "sha256Hex": "27916d1f1f7539515ddd31b8df63c105c17c4290cebe17337bd7840de7369680",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "3066023100b60c54cfa8113cd264d27d56f32e73be6b081afda092d4f93e569befd1f3425a6bdd8dfe6b565a61f755313763c9ff10023100e09b5fde0a8ab58c55905b691bb8b51e9eb4ccf0873277883ecb046ab77171b7375d3922785655e464faf230460168d0"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v2\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a805a\nsubject_hash=4d0dd3edb71eaffc1417245e87c212a91ecd8ad9be2e823757907595d71a8e56\noutcome=executed\nupdate_id=update-0002\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\nresult.quote_id=quote-7f3a\nresult.lp=lp-a::1220da89275c963dd4d13eaf97e0117ab1375f95fea62404eca8bc8c61e81fc79d5f\nresult.sold=1000\nresult.received=151\nresult.fee_cc=1.5\n",
+      "fields": {
+        "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+        "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+        "codeSource": null,
+        "issuedAt": "2026-11-22T14:03:20Z",
+        "logSeq": "2",
+        "network": "devnet",
+        "outcome": "executed",
+        "reasonCode": null,
+        "result": {
+          "feeCc": "1.5",
+          "lp": "lp-a::1220da89275c963dd4d13eaf97e0117ab1375f95fea62404eca8bc8c61e81fc79d5f",
+          "quoteId": "quote-7f3a",
+          "received": "151",
+          "sold": "1000"
+        },
+        "scheme": "silvana.agent.receipt.v2",
+        "subject": "command",
+        "subjectHash": "4d0dd3edb71eaffc1417245e87c212a91ecd8ad9be2e823757907595d71a8e56",
+        "subjectId": "01890a5d-ac96-774b-bcce-b302099a805a",
+        "updateId": "update-0002"
+      },
+      "kind": "receipt",
+      "name": "receipt.p384.swap_executed",
+      "sha256Hex": "c007e0c0d5168befac26ddc21b7bad573af67cca7be81dc55879ffdec1b31a45",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "3065023100ee47de79ed33072e65352a4232cc7b7e93880646f466edbe645856f6cbf24811f5006c7c5e9dea38936125868d4727ed0230701ec1f3d3430efe0a2de9107c981cf7c7adb6c68944ed6629342095a77c6077c76deb607963028d91d9085e6364e886"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v3\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a8059\nsubject_hash=7d53c26c45785ad05ee39a2b086e35412bf59df20d8a94d319b0e7f9cef63f44\noutcome=executed\nupdate_id=update-0003\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\nresult.request_id=93f8d8f3-2cb6-4ef7-9f7d-247ff567be7f\nresult.attestation_cid=008a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8aca12204d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\nresult.burned=100\nresult.destination=0x52908400098527886e0f7030069857d2e4169ee7\nresult.expected_received=99.8\n",
+      "fields": {
+        "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+        "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+        "burn": {
+          "attestationCid": "008a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8aca12204d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d",
+          "burned": "100",
+          "destination": "0x52908400098527886e0f7030069857d2e4169ee7",
+          "expectedReceived": "99.8",
+          "requestId": "93f8d8f3-2cb6-4ef7-9f7d-247ff567be7f"
+        },
+        "codeSource": null,
+        "issuedAt": "2026-11-22T14:03:20Z",
+        "logSeq": "2",
+        "network": "devnet",
+        "outcome": "executed",
+        "reasonCode": null,
+        "scheme": "silvana.agent.receipt.v3",
+        "subject": "command",
+        "subjectHash": "7d53c26c45785ad05ee39a2b086e35412bf59df20d8a94d319b0e7f9cef63f44",
+        "subjectId": "01890a5d-ac96-774b-bcce-b302099a8059",
+        "updateId": "update-0003"
+      },
+      "kind": "receipt",
+      "name": "receipt.p384.burn_executed",
+      "sha256Hex": "d8a585d5ca6a28ecdbb5feac18fae447992a13909a203ff8c81a522356e55056",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "30650230500be9ffb9e50a9cf1823032966de4711526334cccd7ab222a4c35f668bc15d2feb7e6fbfa808900614b7d793f438e9b023100d437f2a1b109e82c1b58c3adb53aea5e0694720707820c3e47e2da23d4abecb83d887ae2562baca630242c22b42817ef"
+    },
+    {
+      "canonical": "scheme=silvana.agent.control-head.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nhead=9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11\nissued_at=2026-11-22T14:03:20Z\n",
+      "fields": {
+        "agentKey": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+        "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+        "head": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "issuedAt": "2026-11-22T14:03:20Z",
+        "network": "devnet",
+        "scheme": "silvana.agent.control-head.v1",
+        "seq": "2"
+      },
+      "kind": "head_claim",
+      "name": "head_claim.p384.linked",
+      "sha256Hex": "607e2dc023ea713cf006047dcac14224e35fc4ad6d437528a64c7d174e3b1d7f",
+      "signature": {
+        "ok": true
+      },
+      "signatureHex": "3064023052c491d8ef8817a450f4aeb5edd6af65f3f6f50dcd7741b829a7f870fdbf3eda95f218c233e61ca4256693ad3b155a45023072b57bc6b68c5f88072f62f00a7b7840a9425d2de647af10be1e548ff0520060a0b55393dc67fa9294ba08a088c33b2b"
     }
   ],
   "errorCodes": {
@@ -10891,6 +11095,20 @@
       "name": "bad_signature",
       "network": "devnet",
       "signatureHex": "38661023fdacb8dc6ea31f9f0ea6999c0db24fa06f25d6a7a9b46949c2c8f1527930220a5c4a195aaf91f8ef1ff7dd76ee00807d0ed2d12ca58226911b7cfc05"
+    },
+    {
+      "canonical": "scheme=silvana.agent.control-head.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nhead=9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11\nissued_at=2026-11-22T14:03:20Z\n",
+      "expect": {
+        "head": {
+          "hash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+          "seq": "2"
+        },
+        "ok": true
+      },
+      "expectedParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "name": "the head of the P-384 agent's log",
+      "network": "devnet",
+      "signatureHex": "3064023052c491d8ef8817a450f4aeb5edd6af65f3f6f50dcd7741b829a7f870fdbf3eda95f218c233e61ca4256693ad3b155a45023072b57bc6b68c5f88072f62f00a7b7840a9425d2de647af10be1e548ff0520060a0b55393dc67fa9294ba08a088c33b2b"
     }
   ],
   "ids": [
@@ -11150,6 +11368,15 @@
       "spkiHex": "3059301306072a8648ce3d020106082a8648ce3d030107034200048ab547c60e31c0032115c895ddeed6d8319b5da62e4a92ded1df03a879b190cdc501aafa10c3d2cf4566c6c53667b9626d12e97ed229ce90b8ca29a06427dd58",
       "testOnly": true,
       "type": "p256"
+    },
+    {
+      "name": "agent-p384",
+      "party": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "role": "agent",
+      "scalarHex": "6162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f808182838485868788898a8b8c8d8e8f90",
+      "spkiHex": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+      "testOnly": true,
+      "type": "p384"
     }
   ],
   "kinds": {
@@ -12699,6 +12926,76 @@
         "entryHash": "dac0323b08fbd62a3c80f9cc77681a589469b0c1e67b6bc348d2645adb2475aa",
         "id": "rs4.1",
         "signatureHex": "6561fe6dd3e1f432ed071672a767ced15f98e70f93248fa386c490ddca5dd91c5977d57300b934e73f869026b7da26df8d73ce46ab1d6b337307eff15b70b005"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=1\nprev=0000000000000000000000000000000000000000000000000000000000000000\ncreated_at=2026-11-22T12:00:00Z\nkind=link\neffective_at=2026-11-22T13:00:00Z\nowner_account=42\ninvite=true\nnonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a\nexpires_at=2026-11-29T12:00:00Z\ncommitment=fbc6bc1c6bdd1ec04b08d0fe4e163048\ncontrollers.count=2\ncontrollers.0.controller_id=cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15\ncontrollers.0.type=ed25519\ncontrollers.0.label=Recovery key\ncontrollers.0.capabilities=read\ncontrollers.0.public_key=e7f162a10bec559afea195e4dce84b69568d5d2cb0963eb446c0685e2b17f2f0\ncontrollers.1.controller_id=d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd\ncontrollers.1.type=webauthn\ncontrollers.1.label=Laptop passkey\ncontrollers.1.capabilities=policy,direct\ncontrollers.1.public_key=3059301306072a8648ce3d020106082a8648ce3d03010703420004261efbd3550cf068ef013ed7366ba32f5d6fe557b4b2abce8ade58cba168a55e1788a0b29a56a6abec4084c0c96bd3dcbca6b507f35dbea9e985708479d8bdc9\ncontrollers.1.credential_id=wcLDxMXGx8jJysvMzc7P0NHS09TV1tfY2drb3N3e3-A\ncontrollers.1.rp_id=silvana.link\ncontrollers.1.origins.count=1\ncontrollers.1.origins.0=https://app.silvana.link\ncontrollers.1.require_uv=true\ncontrollers.1.backup_policy=any\n",
+        "decodes": true,
+        "entryHash": "362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d",
+        "id": "p384.1",
+        "signatureHex": "306502310098b3c24884c22a7c16529c24819f1c3a16ddb608d229e4692bcca2d735a426d3a479988325aff7d4f2b2b4a1f54ea102023022c6addf6a66ffbb9a78108d9c950c8f9224f343b9d3ef88d744ed892333dd4a9ea35e5275adfac8e36916d0293a9738"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.2",
+        "signatureHex": "306402307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.high_s.2",
+        "signatureHex": "306502307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023100cd5971ed5c950696c23eb5807c926869d305f91fb43d38210fc00bf089967fcc73251304f1cb4b64588ce7fb33d2f998"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_trailing.2",
+        "signatureHex": "306402307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb00"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_long_length.2",
+        "signatureHex": "30816402307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_padded_r.2",
+        "signatureHex": "30650231007dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_negative_r.2",
+        "signatureHex": "30640230fdd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_zero_r.2",
+        "signatureHex": "3035020100023032a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.der_s_is_n.2",
+        "signatureHex": "306502307dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce023100ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973"
+      },
+      {
+        "canonical": "scheme=silvana.agent.control.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nseq=2\nprev=362e456ac6021b321cda8dca397e0d1bfe8abca0412adb54e4c563e68b616b9d\ncreated_at=2026-11-22T13:00:10Z\nkind=add_controller\neffective_at=2026-11-22T14:00:10Z\nowner_account=42\nnonce=\nexpires_at=\ncommitment=\ncontroller.controller_id=06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976\ncontroller.type=ed25519\ncontroller.label=Backup key\ncontroller.capabilities=read\ncontroller.public_key=020bd427446b723424d80d2cad352ba3df3649d0ef8faae0ca7eb25443941b29\n",
+        "decodes": true,
+        "entryHash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+        "id": "p384.raw_rs.2",
+        "signatureHex": "7dd0b588e16f37340455ae385af9f46cae633847cc5d527a04bb0de52d5e752e77b3fe9e3ddb64bdedb82c5551a6c0ce32a68e12a36af9693dc14a7f836d97962cfa06e04bc2c7deb7a341916aa0ae12e4f4faad56e55c16945f316f98f22fdb"
       }
     ],
     "policyDocuments": [
@@ -15029,6 +15326,296 @@
       "name": "policy_wrong_network",
       "network": "devnet",
       "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.2"
+      ],
+      "expect": {
+        "ok": true,
+        "probes": [
+          {
+            "at": "2026-11-22T13:00:10Z",
+            "capabilities": [
+              {
+                "capabilities": null,
+                "controllerId": "06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976"
+              },
+              {
+                "capabilities": "read",
+                "controllerId": "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15"
+              },
+              {
+                "capabilities": "policy,direct",
+                "controllerId": "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd"
+              }
+            ],
+            "holders": {
+              "direct": 1,
+              "policy": 1,
+              "read": 1
+            },
+            "pendingChanges": 1,
+            "rules": {
+              "source": "default"
+            },
+            "scheduled": null
+          },
+          {
+            "at": "2026-11-22T14:00:10Z",
+            "capabilities": [
+              {
+                "capabilities": "read",
+                "controllerId": "06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976"
+              },
+              {
+                "capabilities": "read",
+                "controllerId": "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15"
+              },
+              {
+                "capabilities": "policy,direct",
+                "controllerId": "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd"
+              }
+            ],
+            "holders": {
+              "direct": 1,
+              "policy": 1,
+              "read": 2
+            },
+            "pendingChanges": 0,
+            "rules": {
+              "source": "default"
+            },
+            "scheduled": null
+          }
+        ],
+        "state": {
+          "controllers": [
+            {
+              "addedSeq": "2",
+              "controllerId": "06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976",
+              "effective": null,
+              "final": "read",
+              "pending": {
+                "effectiveAt": "2026-11-22T14:00:10Z",
+                "seq": "2",
+                "target": "read"
+              }
+            },
+            {
+              "addedSeq": "1",
+              "controllerId": "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15",
+              "effective": "read",
+              "final": "read",
+              "pending": null
+            },
+            {
+              "addedSeq": "1",
+              "controllerId": "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd",
+              "effective": "policy,direct",
+              "final": "policy,direct",
+              "pending": null
+            }
+          ],
+          "forcePhrase": "freeze agent-p384 default policy",
+          "head": {
+            "hash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+            "seq": "2"
+          },
+          "inForce": null,
+          "lastCreatedAt": "2026-11-22T13:00:10Z",
+          "ownerAccount": "42",
+          "scheduled": null
+        }
+      },
+      "name": "a P-384 agent: linked from an invite, then a backup key added",
+      "network": "devnet",
+      "probeTimes": [
+        "2026-11-22T13:00:10Z",
+        "2026-11-22T14:00:10Z"
+      ]
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.high_s.2"
+      ],
+      "expect": {
+        "ok": true,
+        "probes": [],
+        "state": {
+          "controllers": [
+            {
+              "addedSeq": "2",
+              "controllerId": "06fcdf7103c17d7c5ca7c198a7f774852cb5bef8f2519b45b1839dfc42b61976",
+              "effective": null,
+              "final": "read",
+              "pending": {
+                "effectiveAt": "2026-11-22T14:00:10Z",
+                "seq": "2",
+                "target": "read"
+              }
+            },
+            {
+              "addedSeq": "1",
+              "controllerId": "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15",
+              "effective": "read",
+              "final": "read",
+              "pending": null
+            },
+            {
+              "addedSeq": "1",
+              "controllerId": "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd",
+              "effective": "policy,direct",
+              "final": "policy,direct",
+              "pending": null
+            }
+          ],
+          "forcePhrase": "freeze agent-p384 default policy",
+          "head": {
+            "hash": "9ec1fec13b5af64f8f7a13d3819be0d0d7ede5fa1694e4233ab53a448a090b11",
+            "seq": "2"
+          },
+          "inForce": null,
+          "lastCreatedAt": "2026-11-22T13:00:10Z",
+          "ownerAccount": "42",
+          "scheduled": null
+        }
+      },
+      "name": "a P-384 add signed with a high S verifies",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_trailing.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with a trailing 0x00",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_long_length.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with a long-form 0x81 length",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_padded_r.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with a needless leading 00 on r",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_negative_r.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with a negative r",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_zero_r.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with r = 0",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.der_s_is_n.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 DER with s = n",
+      "network": "devnet",
+      "probeTimes": []
+    },
+    {
+      "agentParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "documents": [],
+      "entries": [
+        "p384.1",
+        "p384.raw_rs.2"
+      ],
+      "expect": {
+        "code": 203,
+        "codeName": "invalid_signature_encoding",
+        "ok": false,
+        "seq": "2",
+        "stage": "verify"
+      },
+      "name": "invalid_signature_encoding: P-384 raw 96-byte r||s",
+      "network": "devnet",
+      "probeTimes": []
     }
   ],
   "minimumRule": [
@@ -17176,7 +17763,8 @@
     "An intent's `memos` are the memos its transaction carries; `delivery` is direct or pending, absent when not read.",
     "`decisions`, `packageChecks` and `controllerChallenges` exercise checks that only the agent, the ledger-service and the rpc run.",
     "order-book vendors a verbatim copy at test-vectors/agent-control-vectors.json.",
-    "A burn request id is the UUID v4 of SHA-256 over `usdcxBurnRequestDomain` and the network, agent_party and command_id lines; a v3 receipt must name it."
+    "A burn request id is the UUID v4 of SHA-256 over `usdcxBurnRequestDomain` and the network, agent_party and command_id lines; a v3 receipt must name it.",
+    "A P-384 agent_key is its 120-byte SPKI in hex; it signs with ECDSA P-384/SHA-384 in strict DER, and a high or a low S both verify."
   ],
   "originRpId": [
     {
@@ -17398,6 +17986,12 @@
       "keyHex": "0100000000000000000000000000000000000000000000000000000000000000",
       "namespace": "1220d4e076eb89a749318859e2bca8dd949cbad6e526f93c143198faa17d5422c4aa",
       "party": "weak::1220d4e076eb89a749318859e2bca8dd949cbad6e526f93c143198faa17d5422c4aa"
+    },
+    {
+      "hint": "agent-p384",
+      "keyHex": "3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8",
+      "namespace": "1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "party": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236"
     }
   ],
   "policySubmissions": [
@@ -18956,6 +19550,39 @@
       "expectedParty": "agent-1::1220133628fcf469de1c1726313351f2729e6dd6f47b6c1989b76099d363754a39b6",
       "name": "bad_signature: a v2 signature over a v3 receipt",
       "signatureHex": "6b7a49cdb9688f36b711895da02a6baecb2bc98310cf132ce04aa6202da6943eca1bd3f3a5502bbba4ec7ef75eabf60bc689a83e0fea78f10747ce7c802e8b0e"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v1\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a8057\nsubject_hash=c8b22eda708386d984cc4167f8cf1a7256fb445ccc5d79d418b95c522f344f8c\noutcome=executed\nupdate_id=update-0001\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\n",
+      "expect": {
+        "ok": true,
+        "outcome": "executed",
+        "scheme": "silvana.agent.receipt.v1"
+      },
+      "expectedParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "name": "receipt.p384.executed",
+      "signatureHex": "3066023100b60c54cfa8113cd264d27d56f32e73be6b081afda092d4f93e569befd1f3425a6bdd8dfe6b565a61f755313763c9ff10023100e09b5fde0a8ab58c55905b691bb8b51e9eb4ccf0873277883ecb046ab77171b7375d3922785655e464faf230460168d0"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v2\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a805a\nsubject_hash=4d0dd3edb71eaffc1417245e87c212a91ecd8ad9be2e823757907595d71a8e56\noutcome=executed\nupdate_id=update-0002\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\nresult.quote_id=quote-7f3a\nresult.lp=lp-a::1220da89275c963dd4d13eaf97e0117ab1375f95fea62404eca8bc8c61e81fc79d5f\nresult.sold=1000\nresult.received=151\nresult.fee_cc=1.5\n",
+      "expect": {
+        "ok": true,
+        "outcome": "executed",
+        "scheme": "silvana.agent.receipt.v2"
+      },
+      "expectedParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "name": "receipt.p384.swap_executed",
+      "signatureHex": "3065023100ee47de79ed33072e65352a4232cc7b7e93880646f466edbe645856f6cbf24811f5006c7c5e9dea38936125868d4727ed0230701ec1f3d3430efe0a2de9107c981cf7c7adb6c68944ed6629342095a77c6077c76deb607963028d91d9085e6364e886"
+    },
+    {
+      "canonical": "scheme=silvana.agent.receipt.v3\nnetwork=devnet\nagent_party=agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236\nagent_key=3076301006072a8648ce3d020106052b8104002203620004f5ba3d4d6de53c4b8c11fe2f2276e8081bca965275d24ac1e054f95cf5ace4bee00334ad2f411f2d4475d04562e3de25a8be240f128e4fb1492e9d49949e5179fae9537dca7645023ce7c4a58f59d96d1e95cee5fb057db86bc245438914a4d8\nsubject=command\nsubject_id=01890a5d-ac96-774b-bcce-b302099a8059\nsubject_hash=7d53c26c45785ad05ee39a2b086e35412bf59df20d8a94d319b0e7f9cef63f44\noutcome=executed\nupdate_id=update-0003\nreason_code=\ncode_source=\nlog_seq=2\nissued_at=2026-11-22T14:03:20Z\nresult.request_id=93f8d8f3-2cb6-4ef7-9f7d-247ff567be7f\nresult.attestation_cid=008a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8a8aca12204d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d\nresult.burned=100\nresult.destination=0x52908400098527886e0f7030069857d2e4169ee7\nresult.expected_received=99.8\n",
+      "expect": {
+        "ok": true,
+        "outcome": "executed",
+        "scheme": "silvana.agent.receipt.v3"
+      },
+      "expectedParty": "agent-p384::1220f9edc3101e56eff0bfa70c61b94b3fc88e96ee201815751d2c308b350b210236",
+      "name": "receipt.p384.burn_executed",
+      "signatureHex": "30650230500be9ffb9e50a9cf1823032966de4711526334cccd7ab222a4c35f668bc15d2feb7e6fbfa808900614b7d793f438e9b023100d437f2a1b109e82c1b58c3adb53aea5e0694720707820c3e47e2da23d4abecb83d887ae2562baca630242c22b42817ef"
     }
   ],
   "rpPolicy": [

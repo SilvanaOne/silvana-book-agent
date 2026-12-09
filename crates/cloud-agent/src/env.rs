@@ -4,8 +4,10 @@
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use std::ffi::OsString;
+use std::fmt;
 use std::path::{Path, PathBuf};
 
+use agent_logic::secret::Zeroizing;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::ledger_client::parse_max_retries;
@@ -33,15 +35,18 @@ fn validate_with(get: &dyn Fn(&str) -> Result<Option<String>>) -> Result<()> {
 
 /// One env file without its byte order mark, checked to parse into variables
 /// the environment can hold; an error names the file.
-pub fn read_env_file(path: &Path) -> Result<Vec<u8>> {
+pub fn read_env_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     read_checked(path).map(|(body, _)| body)
 }
 
 /// An env file body without its byte order mark, and the variables it parses into.
-type CheckedFile = (Vec<u8>, Vec<(String, String)>);
+type CheckedFile = (Zeroizing<Vec<u8>>, Vec<(String, Zeroizing<String>)>);
 
 fn read_checked(path: &Path) -> Result<CheckedFile> {
-    let loaded = std::fs::read(path).map_err(anyhow::Error::from).and_then(|bytes| checked_body(&bytes));
+    let loaded = std::fs::read(path)
+        .map(Zeroizing::new)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| checked_body(&bytes));
     loaded.with_context(|| format!("Failed to load env file {}", path.display()))
 }
 
@@ -96,8 +101,15 @@ fn looks_like_a_name(k: &str) -> bool {
 }
 
 /// An env file's variables, read without changing the process environment.
-#[derive(Debug, Default)]
-pub struct FileVars(Vec<(String, String)>);
+#[derive(Default)]
+pub struct FileVars(Vec<(String, Zeroizing<String>)>);
+
+impl fmt::Debug for FileVars {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let keys: Vec<&str> = self.0.iter().map(|(k, _)| k.as_str()).collect();
+        f.debug_struct("FileVars").field("keys", &keys).finish()
+    }
+}
 
 impl FileVars {
     /// The variables of `path`; none when it does not exist.
@@ -114,6 +126,18 @@ impl FileVars {
     pub fn get_with(&self, name: &str, process: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
         match process(name) {
             Some(set) => set.into_string().ok(),
+            None => self.0.iter().find(|(k, _)| k == name).map(|(_, v)| (**v).clone()),
+        }
+    }
+
+    /// Secret variant of [`Self::get_with`] keeping the returned value inside [`Zeroizing`].
+    pub fn get_secret_with(
+        &self,
+        name: &str,
+        process: &dyn Fn(&str) -> Option<OsString>,
+    ) -> Option<Zeroizing<String>> {
+        match process(name) {
+            Some(set) => set.into_string().ok().map(Zeroizing::new),
             None => self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone()),
         }
     }
@@ -121,17 +145,17 @@ impl FileVars {
 
 fn checked_body(bytes: &[u8]) -> Result<CheckedFile> {
     let body = bytes.strip_prefix(&[0xEF_u8, 0xBB, 0xBF]).unwrap_or(bytes);
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut pairs: Vec<(String, Zeroizing<String>)> = Vec::new();
     for item in dotenvy::from_read_iter(body) {
-        let pair = item.map_err(|e| parse_error(e, pairs.len(), pairs.last().map(|(k, _)| k.as_str())))?;
-        pairs.push(pair);
+        let (k, v) = item.map_err(|e| parse_error(e, pairs.len(), pairs.last().map(|(k, _)| k.as_str())))?;
+        pairs.push((k, Zeroizing::new(v)));
     }
     check_env_pairs(&pairs)?;
-    Ok((body.to_vec(), pairs))
+    Ok((Zeroizing::new(body.to_vec()), pairs))
 }
 
 /// `set_var` panics on these, so they are refused before anything is set.
-fn check_env_pairs(pairs: &[(String, String)]) -> Result<()> {
+fn check_env_pairs(pairs: &[(String, Zeroizing<String>)]) -> Result<()> {
     pairs.iter().try_for_each(|(k, v)| check_env_pair(k, v))
 }
 
@@ -203,7 +227,7 @@ mod tests {
     // A NUL byte used to reach set_var, which panics on it
     #[test]
     fn a_nul_byte_in_a_name_or_value_is_refused() {
-        let pair = |k: &str, v: &str| vec![(k.to_string(), v.to_string())];
+        let pair = |k: &str, v: &str| vec![(k.to_string(), Zeroizing::new(v.to_string()))];
         let err = check_env_pairs(&pair("FOO", "a\0b")).unwrap_err().to_string();
         assert_eq!(err, "value of FOO contains a NUL byte");
         assert!(check_env_pairs(&pair("F\0O", "a")).is_err());
@@ -217,9 +241,10 @@ mod tests {
     #[test]
     fn a_leading_byte_order_mark_is_skipped() {
         let (body, pairs) = checked_body(b"\xEF\xBB\xBFFOO=1\nBAR=\"two\"\n# note\n").unwrap();
+        let plain: Vec<(String, String)> = pairs.into_iter().map(|(k, v)| (k, (*v).clone())).collect();
         let expected = vec![("FOO".to_string(), "1".to_string()), ("BAR".to_string(), "two".to_string())];
-        assert_eq!(pairs, expected);
-        assert_eq!(body, b"FOO=1\nBAR=\"two\"\n# note\n");
+        assert_eq!(plain, expected);
+        assert_eq!(body.as_slice(), b"FOO=1\nBAR=\"two\"\n# note\n");
     }
 
     #[test]
@@ -287,7 +312,7 @@ mod tests {
     // The same precedence as a load without overwrite: set variables, then earlier lines
     #[test]
     fn file_vars_yield_to_set_variables_and_the_first_line_wins() {
-        let line = |k: &str, v: &str| (k.to_string(), v.to_string());
+        let line = |k: &str, v: &str| (k.to_string(), Zeroizing::new(v.to_string()));
         let vars = FileVars(vec![line("A", "file-a"), line("B", "first"), line("B", "second"), line("E", "file-e")]);
         let process = |name: &str| match name {
             "A" => Some(OsString::from("env-a")),
@@ -296,8 +321,11 @@ mod tests {
         };
         assert_eq!(vars.get_with("A", &process).as_deref(), Some("env-a"));
         assert_eq!(vars.get_with("B", &process).as_deref(), Some("first"));
+        assert_eq!(vars.get_secret_with("B", &process).as_deref().map(String::as_str), Some("first"));
         assert_eq!(vars.get_with("E", &process).as_deref(), Some(""), "a set empty value still wins");
         assert_eq!(vars.get_with("C", &process), None);
+        let debug_text = format!("{vars:?}");
+        assert!(!debug_text.contains("file-a") && !debug_text.contains("first"), "{debug_text}");
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;

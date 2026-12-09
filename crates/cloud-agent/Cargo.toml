@@ -73,3 +73,4 @@ tokio = { workspace = true, features = ["test-util"] }
 prost = { workspace = true }
 agent-logic = { path = "../agent-logic", features = ["testkit"] }
 agent-controller = { path = "../agent-controller", features = ["testkit"] }
+p384 = { workspace = true }

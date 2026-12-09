@@ -9,10 +9,10 @@ use std::time::Duration;
 use agent_control::binding::CC_INSTRUMENT_ID;
 use agent_control::{
     Capability, CapabilitySet, Command, CommandOp, ControlState, ControllerId, ExpectedChallenge,
-    Hash32, HeadRef, InstrumentRef, MAX_LOG_ENTRIES, Network, PartyId, PendingChange,
-    PendingTarget, PolicyDocument, PolicyDocuments, RpId, Rules, SignedEntry, Text, UtcTime, Uuid7,
-    VerifiedLog, Widening, canton_coin, check_challenge, expected_effective_at, replay,
-    required_delay_secs, verify_command, verify_log, verify_policy_submission, widening,
+    Hash32, HeadRef, InstrumentRef, MAX_AGENT_SIGNATURE_BYTES, MAX_LOG_ENTRIES, Network, PartyId,
+    PendingChange, PendingTarget, PolicyDocument, PolicyDocuments, RpId, Rules, SignedEntry, Text,
+    UtcTime, Uuid7, VerifiedLog, Widening, canton_coin, check_challenge, expected_effective_at,
+    replay, required_delay_secs, verify_command, verify_log, verify_policy_submission, widening,
 };
 use orderbook_proto::orderbook::agent_controller_service_client::AgentControllerServiceClient;
 use orderbook_proto::orderbook::agent_controller_sign_in_service_client::AgentControllerSignInServiceClient;
@@ -884,15 +884,24 @@ impl ControllerClient {
                         row.seq
                     )));
                 }
-                let signature = <[u8; 64]>::try_from(row.signature.as_slice()).map_err(|_| {
-                    ControllerError::Log(format!("the signature of seq {from_seq} is not 64 bytes"))
-                })?;
-                let entry = SignedEntry::new(row.canonical, signature).map_err(|e| {
+                let invalid_length = |len: usize| {
+                    ControllerError::Log(format!(
+                        "the signature of seq {from_seq} has invalid length ({len} bytes)"
+                    ))
+                };
+                if row.signature.len() > MAX_AGENT_SIGNATURE_BYTES {
+                    return Err(invalid_length(row.signature.len()));
+                }
+                let entry = SignedEntry::new(row.canonical, row.signature).map_err(|e| {
                     ControllerError::Log(format!(
                         "seq {from_seq} does not decode ({})",
                         e.code_name()
                     ))
                 })?;
+                let key = entry.entry().agent_key();
+                if !key.signature_len_ok(entry.signature()) {
+                    return Err(invalid_length(entry.signature().len()));
+                }
                 entries.push(entry);
                 if entries.len() > MAX_LOG_ENTRIES {
                     return Err(ControllerError::Log(

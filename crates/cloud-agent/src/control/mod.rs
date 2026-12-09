@@ -24,8 +24,8 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use agent_control::{
-    ForkEvidence, HeadRef, LogComparison, MAX_LOG_ENTRIES, Network, PartyId, SignedEntry,
-    VerifiedLog, compare_logs, verify_ed25519_strict, verify_log, verify_party_key,
+    AgentKey, ForkEvidence, HeadRef, LogComparison, MAX_LOG_ENTRIES, Network, PartyId, SignedEntry,
+    VerifiedLog, compare_logs, verify_log, verify_party_key,
 };
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::{
@@ -280,12 +280,12 @@ fn longest_valid(network: Network, party: &PartyId, mut decoded: Vec<SignedEntry
 pub(crate) fn verify_remote(
     network: Network,
     party: &PartyId,
-    public_key: &[u8; 32],
+    public_key: &AgentKey,
     remote: &RemoteLog,
 ) -> Result<RemoteView> {
     let mut decoded = Vec::new();
     for (bytes, signature) in remote.entries.iter().take(MAX_LOG_ENTRIES) {
-        match SignedEntry::new(bytes.clone(), *signature) {
+        match SignedEntry::new(bytes.clone(), signature.clone()) {
             Ok(entry) => decoded.push(entry),
             Err(_) => break,
         }
@@ -317,7 +317,7 @@ fn signed_for(local: &VerifiedLog, row: &SignedEntry) -> bool {
     entry.network() == local.network()
         && entry.agent_party() == local.agent_party()
         && entry.agent_key() == local.agent_key()
-        && verify_ed25519_strict(local.agent_key(), row.bytes(), row.signature()).is_ok()
+        && local.agent_key().verify(row.bytes(), row.signature()).is_ok()
 }
 
 /// Compares the rpc's rows with the local log: the verified prefix entry by entry, then
@@ -337,7 +337,7 @@ pub(crate) fn standing(local: &VerifiedLog, remote: &RemoteLog, view: &RemoteVie
     let mut good: Vec<bool> = local.entries().iter().map(|entry| entry.seq() <= prefix_len).collect();
     let mut signed_beyond = false;
     for (seq, bytes, signature) in remote.rows().filter(|(seq, ..)| *seq > prefix_len) {
-        let Ok(row) = SignedEntry::new(bytes.to_vec(), *signature) else {
+        let Ok(row) = SignedEntry::new(bytes.to_vec(), signature) else {
             continue;
         };
         if row.seq() != seq {
@@ -403,7 +403,7 @@ pub async fn attach_with(
         .context("refusing to start")?;
     let guard = Arc::clone(signer.guard());
     let public_key = guard.public_key();
-    let marker = if env.marker_covers(&public_key) {
+    let marker = if env.marker_covers(public_key.as_bytes()) {
         env.marker().context("refusing to start")?
     } else {
         None
@@ -621,10 +621,10 @@ impl ControlContext {
         let signer = agent_logic::signer::resolve_with(&config.private_key, env)?;
         ensure!(Arc::ptr_eq(signer.guard(), &guard), "a different control guard is installed for this key");
         ensure!(
-            verify_party_key(&party, &signer.public_key()),
+            verify_party_key(&party, signer.public_key().as_bytes()),
             "PARTY_AGENT={party} does not belong to this agent's key"
         );
-        let marker = if env.marker_covers(&signer.public_key()) { env.marker()? } else { None };
+        let marker = if env.marker_covers(signer.public_key().as_bytes()) { env.marker()? } else { None };
         let platform = RwLock::new(PlatformParties::from_config(&config));
         Ok(Self { config, network, party, store, signer, guard, marker, env_file, platform })
     }
@@ -658,7 +658,7 @@ impl ControlContext {
             .context("the local control store cannot be loaded; move it aside, then restore")?;
         let guard = Arc::clone(signer.guard());
         let mut context = Self::assemble(config, &unmarked, env_file, guard)?;
-        context.marker = if env.marker_covers(&context.signer.public_key()) { env.marker()? } else { None };
+        context.marker = if env.marker_covers(context.signer.public_key().as_bytes()) { env.marker()? } else { None };
         if let Some(marker) = &context.marker {
             ensure!(marker.network == context.network, "{MARKER_ENV} names {} but CANTON_CHAIN is {}", marker.network, context.network);
         }

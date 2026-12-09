@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use zeroize::Zeroize;
 
-use crate::auth::get_public_key_hex;
-use crate::secret::{Secret, Zeroizing};
+use crate::secret::{SealedPartyKey, Secret, Zeroizing};
 
 pub use crate::strategy::config::{
     ArbitrageConfig, CommonParams, GridParams, MarketMakerConfig, MeanReversionConfig, MomentumConfig,
@@ -138,8 +137,8 @@ pub struct BaseConfig {
     pub orderbook_grpc_url: String,
     pub synchronizer_id: String,
     pub party_id: String,
-    /// Ed25519 signing seed, stored sealed; decrypt via `.expose()`.
-    pub private_key: Secret<32>,
+    /// Agent signing key (Ed25519 or NIST P-384), stored sealed in memory.
+    pub private_key: SealedPartyKey,
     pub public_key_hex: String,
     pub settlement_operator: String,
     pub fee_reserve_cc: f64,
@@ -339,7 +338,7 @@ impl BaseConfig {
             orderbook_grpc_url: String::new(),
             synchronizer_id: String::new(),
             party_id: "test-party".to_string(),
-            private_key: Secret::seal(&mut [0u8; 32])?,
+            private_key: SealedPartyKey::seal_ed25519(&mut [0u8; 32])?,
             public_key_hex: String::new(),
             settlement_operator: String::new(),
             fee_reserve_cc: 5.0,
@@ -542,7 +541,7 @@ fn pinned_party(name: &str, value: Option<String>) -> Result<Option<String>> {
 pub struct ConfigOverrides {
     /// Overrides `PARTY_AGENT`.
     pub party: Option<String>,
-    /// Overrides `PARTY_AGENT_PRIVATE_KEY` (base58).
+    /// Overrides `PARTY_AGENT_PRIVATE_KEY` (Base58 Ed25519 or P-384 PKCS#8).
     pub private_key: Option<Zeroizing<String>>,
     /// Overrides `ATOMIC_QUOTE_PRIVATE_KEY` (hex scalar).
     pub quote_private_key: Option<Zeroizing<String>>,
@@ -631,9 +630,9 @@ impl BaseConfig {
         node_name: &str,
         ledger_service_public_key_base58: &str,
     ) -> Result<Self> {
-        let mut private_key_bytes = decode_private_key(private_key_base58)?;
-        let public_key_hex = get_public_key_hex(&private_key_bytes);
-        let private_key = Secret::seal(&mut private_key_bytes)?;
+        let private_key = decode_party_private_key(private_key_base58)?;
+        let public_key = derive_party_public_key(&private_key)?;
+        let public_key_hex = hex::encode(public_key.as_bytes());
         let ledger_service_public_key = decode_public_key(ledger_service_public_key_base58)?;
         Ok(Self {
             orderbook_grpc_url: orderbook_grpc_url.to_string(),
@@ -884,21 +883,17 @@ impl BaseConfig {
             })?),
         };
 
-        let mut private_key_bytes = decode_private_key(&private_key_b58)?;
-        let public_key_hex = get_public_key_hex(&private_key_bytes);
+        let private_key = decode_party_private_key(&private_key_b58)?;
+        let public_key = derive_party_public_key(&private_key)?;
+        let public_key_hex = hex::encode(public_key.as_bytes());
         // A mismatched pair is only rejected once the server sees the token, so
         // check it here where the error can name both sides.
-        let public_key_bytes: [u8; 32] = hex::decode(&public_key_hex)
-            .ok()
-            .and_then(|b| b.try_into().ok())
-            .ok_or_else(|| anyhow!("could not derive the public key for party {party_id}"))?;
-        if party_matches_public_key(&party_id, &public_key_bytes) == Some(false) {
+        if party_matches_public_key(&party_id, public_key.as_bytes()) == Some(false) {
             return Err(anyhow!(
                 "the private key does not belong to party {party_id} \
                  (its public key is {public_key_hex}); check --party and --private-key"
             ));
         }
-        let private_key = Secret::seal(&mut private_key_bytes)?;
         drop(private_key_b58);
 
         let orderbook_grpc_url = std::env::var("ORDERBOOK_GRPC_URL")
@@ -1733,11 +1728,9 @@ where
     }
 }
 
-/// Decode base58 Ed25519 public key to 32 bytes
-/// Canton derives a party's namespace as `1220` + hex of
-/// `SHA256(0x0000000C || public_key)`. Returns `None` when the party id does
-/// not carry a namespace in that form, so nothing can be concluded.
-pub fn party_matches_public_key(party_id: &str, public_key: &[u8; 32]) -> Option<bool> {
+/// Whether the party's namespace is `1220` + hex of SHA-256(0x0000000C || key), the key raw Ed25519
+/// or P-384 SPKI bytes; `None` when the party id carries no namespace in that form.
+pub fn party_matches_public_key(party_id: &str, public_key: &[u8]) -> Option<bool> {
     use sha2::{Digest, Sha256};
     let namespace = party_id.split("::").nth(1)?;
     let expected = namespace.strip_prefix("1220")?;
@@ -1751,7 +1744,7 @@ pub fn party_matches_public_key(party_id: &str, public_key: &[u8; 32]) -> Option
 }
 
 /// The Canton namespace of `public_key`: `1220` + hex of `SHA256(0x0000000C || key)`.
-pub fn key_namespace(public_key: &[u8; 32]) -> String {
+pub fn key_namespace(public_key: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
     hasher.update([0x00, 0x00, 0x00, 0x0C]);
@@ -1761,7 +1754,7 @@ pub fn key_namespace(public_key: &[u8; 32]) -> String {
 
 /// Refuses `party_id` unless its namespace is derived from `public_key`; a party
 /// id without a `1220` namespace is refused too.
-pub fn require_party_matches_key(party_id: &str, public_key: &[u8; 32]) -> Result<()> {
+pub fn require_party_matches_key(party_id: &str, public_key: &[u8]) -> Result<()> {
     match party_matches_public_key(party_id, public_key) {
         Some(true) => Ok(()),
         Some(false) => Err(anyhow!(
@@ -1800,10 +1793,197 @@ pub fn decode_private_key(base58_key: &str) -> Result<[u8; 32]> {
     Ok(*seed)
 }
 
-/// Check that `base58_key` decodes to a usable private key.
-pub fn validate_private_key(base58_key: &str) -> Result<()> {
-    let mut bytes = decode_private_key(base58_key)?;
-    bytes.zeroize();
+/// Parses an agent private key: P-384 PKCS#8 (PEM, Base64 or Base58) or SEC1 PEM, else a Base58
+/// Ed25519 key of at least 32 bytes, whose first 32 bytes are the seed.
+pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
+    use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
+    use p384::pkcs8::DecodePrivateKey;
+
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        bail!("Private key is empty");
+    }
+    if trimmed.contains("-----BEGIN ") {
+        let sk = p384::SecretKey::from_pkcs8_pem(trimmed)
+            .or_else(|_| {
+                let (label, der) = p384::pkcs8::der::pem::decode_vec(trimmed.as_bytes())
+                    .map_err(|_| p384::elliptic_curve::Error)?;
+                let der = Zeroizing::new(der);
+                if label != "EC PRIVATE KEY" || inspect_sec1_ec_private_key(&der) != Some(true) {
+                    return Err(p384::elliptic_curve::Error);
+                }
+                p384::SecretKey::from_sec1_der(&der)
+            })
+            .context("Invalid PEM private key: expected an unencrypted P-384 PKCS#8 or SEC1 key")?;
+        return seal_p384_secret(&sk);
+    }
+    let p384_or_refused = |der: &[u8]| -> Option<Result<SealedPartyKey>> {
+        if let Ok(sk) = p384::SecretKey::from_pkcs8_der(der) {
+            return Some(seal_p384_secret(&sk));
+        }
+        if let Some(is_p384) = inspect_sec1_ec_private_key(der) {
+            if is_p384
+                && let Ok(sk) = p384::SecretKey::from_sec1_der(der)
+            {
+                return Some(seal_p384_secret(&sk));
+            }
+            return Some(Err(anyhow!(
+                "Invalid private key: DER key is not an unencrypted P-384 key"
+            )));
+        }
+        if is_pkcs8_document(der) {
+            return Some(Err(anyhow!(
+                "Invalid private key: DER key is not an unencrypted P-384 key"
+            )));
+        }
+        None
+    };
+    let compact: Zeroizing<String> = Zeroizing::new(
+        trimmed
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect(),
+    );
+    for engine in [&STANDARD, &URL_SAFE_NO_PAD] {
+        if let Ok(der) = engine.decode(compact.as_str()).map(Zeroizing::new)
+            && let Some(decoded) = p384_or_refused(&der)
+        {
+            return decoded;
+        }
+    }
+    let raw = bs58::decode(trimmed).into_vec().map(Zeroizing::new).map_err(|_| {
+        anyhow!("Invalid private key: expected a P-384 PKCS#8 key (PEM, Base64 or Base58) or a Base58 Ed25519 key")
+    })?;
+    p384_or_refused(&raw).unwrap_or_else(|| seal_ed25519_prefix(&raw))
+}
+
+/// Seals the scalar of `key`; the copy taken for sealing is zeroed.
+fn seal_p384_secret(key: &p384::SecretKey) -> Result<SealedPartyKey> {
+    let mut scalar = Zeroizing::new(key.to_bytes());
+    let slice: &mut [u8] = &mut scalar;
+    let bytes: &mut [u8; 48] = slice
+        .try_into()
+        .map_err(|_| anyhow!("unexpected P-384 scalar length"))?;
+    SealedPartyKey::seal_p384(bytes).map_err(Into::into)
+}
+
+/// Whether `der` is a PKCS#8 key of any algorithm, plain or encrypted.
+fn is_pkcs8_document(der: &[u8]) -> bool {
+    use p384::pkcs8::der::asn1::OctetStringRef;
+    use p384::pkcs8::der::{Decode, Reader, SliceReader};
+    use p384::pkcs8::spki::AlgorithmIdentifierRef;
+
+    let encrypted = || -> p384::pkcs8::der::Result<()> {
+        let mut reader = SliceReader::new(der)?;
+        reader.sequence(|r| {
+            AlgorithmIdentifierRef::decode(r)?;
+            OctetStringRef::decode(r).map(|_| ())
+        })?;
+        reader.finish(())
+    };
+    p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok() || encrypted().is_ok()
+}
+
+/// Inspects an RFC 5915 SEC1 `ECPrivateKey` DER document; returns `Some(true)` only for P-384.
+fn inspect_sec1_ec_private_key(der: &[u8]) -> Option<bool> {
+    use p384::pkcs8::der::asn1::{AnyRef, ObjectIdentifier, OctetStringRef};
+    use p384::pkcs8::der::{Decode, Reader, SliceReader, Tag, TagNumber, Tagged};
+
+    let mut reader = SliceReader::new(der).ok()?;
+    let (version, key_len, curve_oid) = reader
+        .sequence(|r| {
+            let v = u8::decode(r)?;
+            let priv_key = OctetStringRef::decode(r)?;
+            let mut oid: Option<ObjectIdentifier> = None;
+            while !r.is_finished() {
+                let any = AnyRef::decode(r)?;
+                match any.tag() {
+                    Tag::ContextSpecific {
+                        constructed: true,
+                        number: TagNumber::N0,
+                    } => {
+                        let mut inner = SliceReader::new(any.value())?;
+                        let parsed = ObjectIdentifier::decode(&mut inner)?;
+                        inner.finish(())?;
+                        oid = Some(parsed);
+                    }
+                    Tag::ContextSpecific {
+                        constructed: true,
+                        number: TagNumber::N1,
+                    } => {}
+                    _ => return Err(Tag::Sequence.value_error()),
+                }
+            }
+            Ok((v, priv_key.as_bytes().len(), oid))
+        })
+        .ok()?;
+    reader.finish(()).ok()?;
+    if version != 1 {
+        return None;
+    }
+    let p384_oid = <p384::NistP384 as p384::pkcs8::AssociatedOid>::OID;
+    Some(key_len == 48 && curve_oid.is_none_or(|o| o == p384_oid))
+}
+
+/// The Ed25519 key whose seed is the first 32 bytes of `raw`. Lengths other than 32 and 64, and a
+/// 64-byte key whose public half is not its seed's, are kept as before with a warning.
+fn seal_ed25519_prefix(raw: &[u8]) -> Result<SealedPartyKey> {
+    let Some(prefix) = raw.first_chunk::<32>() else {
+        bail!(
+            "Invalid private key: expected a P-384 PKCS#8 key (PEM, Base64 or Base58) or a Base58 \
+             Ed25519 key of at least 32 bytes, got {} bytes",
+            raw.len()
+        );
+    };
+    let mut seed = Zeroizing::new(*prefix);
+    match raw.len() {
+        32 => {}
+        64 => {
+            let derived = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key();
+            if raw.last_chunk::<32>() != Some(derived.as_bytes()) {
+                tracing::warn!(
+                    "private key: the public half of the 64-byte Ed25519 key does not match its seed; the seed is used"
+                );
+            }
+        }
+        len => tracing::warn!(
+            "private key: a {len}-byte Base58 Ed25519 key; only its first 32 bytes are used"
+        ),
+    }
+    SealedPartyKey::seal_ed25519(&mut seed).map_err(Into::into)
+}
+
+/// Derive the [`message_signing::PartyPublicKey`] of a sealed agent key.
+pub fn derive_party_public_key(key: &SealedPartyKey) -> Result<message_signing::PartyPublicKey> {
+    use p384::pkcs8::EncodePublicKey;
+    match key {
+        SealedPartyKey::Ed25519(secret) => {
+            let seed = secret.expose()?;
+            let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+            Ok(message_signing::PartyPublicKey::Ed25519(
+                signing_key.verifying_key().to_bytes(),
+            ))
+        }
+        SealedPartyKey::EcP384(secret) => {
+            let scalar = secret.expose()?;
+            let sk = p384::SecretKey::from_slice(scalar.as_slice())
+                .map_err(|e| anyhow!("invalid sealed P-384 private scalar: {e}"))?;
+            let spki = sk
+                .public_key()
+                .to_public_key_der()
+                .map_err(|e| anyhow!("failed to encode P-384 SPKI public key: {e}"))?;
+            let spki_bytes: [u8; message_signing::P384_SPKI_LEN] = spki
+                .as_bytes()
+                .try_into()
+                .map_err(|_| anyhow!("unexpected P-384 SPKI length: {}", spki.as_bytes().len()))?;
+            Ok(message_signing::PartyPublicKey::EcP384(spki_bytes))
+        }
+    }
+}
+
+/// Check that `key` decodes to a usable private key (Ed25519 or P-384).
+pub fn validate_private_key(key: &str) -> Result<()> {
+    let _ = decode_party_private_key(key)?;
     Ok(())
 }
 
@@ -3867,7 +4047,7 @@ enabled = true
             agent,
             ConfigOverrides {
                 party: Some("other::1220ff".to_string()),
-                private_key: Some(Zeroizing::new(k2_b58.clone())),
+                private_key: Some(k2_b58.clone()),
                 quote_private_key: Some(Zeroizing::new(kf2.priv_scalar_hex.clone())),
             },
         )
@@ -3875,7 +4055,7 @@ enabled = true
         assert_eq!(cfg.party_id, "other::1220ff");
         assert_eq!(
             cfg.public_key_hex,
-            get_public_key_hex(&decode_private_key(&k2_b58).unwrap())
+            crate::auth::get_public_key_hex(&decode_private_key(&k2_b58).unwrap())
         );
         assert_eq!(cfg.atomic_quote_key.as_ref().unwrap().pub_spki_hex, kf2.pub_spki_hex);
 
@@ -4309,7 +4489,7 @@ mod control_token_tests {
     #[test]
     fn control_tokens_name_the_control_services_of_canton_chain_and_others_name_none() {
         let mut config = BaseConfig::test_minimal().unwrap();
-        config.private_key = Secret::seal(&mut [0xd3u8; 32]).unwrap();
+        config.private_key = SealedPartyKey::seal_ed25519(&mut [0xd3u8; 32]).unwrap();
         for (chain, aud) in [("devnet", "silvana.agent.control.devnet"), ("mainnet", "silvana.agent.control.mainnet")] {
             config.canton_chain = Some(chain.into());
             let (token, _) = config.control_jwt().unwrap();
@@ -4693,6 +4873,186 @@ mod control_section_tests {
         // Another party passes this check, whatever the rest of the environment holds.
         if let Err(other) = assemble("other::1220bb") {
             assert!(!format!("{other:#}").contains("names this agent's own party"), "{other:#}");
+        }
+    }
+
+    #[test]
+    fn decode_party_private_key_accepts_all_p384_and_ed25519_encodings() {
+        use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
+        use p384::pkcs8::{EncodePrivateKey, LineEnding};
+
+        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let der = sk.to_pkcs8_der().unwrap();
+        let pem = sk.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let expected_pub = derive_party_public_key(
+            &SealedPartyKey::seal_p384(&mut sk.to_bytes().into()).unwrap(),
+        )
+        .unwrap();
+
+        for encoded in [
+            pem.to_string(),
+            STANDARD.encode(der.as_bytes()),
+            URL_SAFE_NO_PAD.encode(der.as_bytes()),
+            bs58::encode(der.as_bytes()).into_string(),
+        ] {
+            let sealed = decode_party_private_key(&encoded).unwrap();
+            assert_eq!(derive_party_public_key(&sealed).unwrap(), expected_pub);
+        }
+
+        let seed = [0x42u8; 32];
+        let ed_b58 = bs58::encode(seed).into_string();
+        let sealed_ed = decode_party_private_key(&ed_b58).unwrap();
+        assert_eq!(sealed_ed.key_spec(), message_signing::PartyKeySpec::Ed25519);
+    }
+
+    /// A P-256 PKCS#8 key (no public key), built from its DER parts.
+    fn p256_pkcs8() -> Vec<u8> {
+        let mut der =
+            hex::decode("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420")
+                .unwrap();
+        der.extend_from_slice(&[0x11; 32]);
+        der
+    }
+
+    /// The shape of an encrypted PKCS#8 key: PBES2 identifier and 40 opaque bytes.
+    fn encrypted_pkcs8() -> Vec<u8> {
+        let mut der = hex::decode("3037300b06092a864886f70d01050d0428").unwrap();
+        der.extend_from_slice(&[0x5a; 40]);
+        der
+    }
+
+    #[test]
+    fn wrong_curve_and_encrypted_pkcs8_keys_are_refused() {
+        use base64::{
+            Engine,
+            engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        };
+        for der in [p256_pkcs8(), encrypted_pkcs8()] {
+            assert!(der.len() >= 32, "long enough to pass for an Ed25519 key");
+            for encoded in [
+                STANDARD.encode(&der),
+                URL_SAFE_NO_PAD.encode(&der),
+                bs58::encode(&der).into_string(),
+            ] {
+                let err = decode_party_private_key(&encoded)
+                    .err()
+                    .unwrap()
+                    .to_string();
+                assert!(
+                    err.contains("not an unencrypted P-384 key"),
+                    "{encoded}: {err}"
+                );
+            }
+        }
+        let pem = |label: &str, der: &[u8]| {
+            format!(
+                "-----BEGIN {label}-----\n{}\n-----END {label}-----\n",
+                STANDARD.encode(der)
+            )
+        };
+        for text in [
+            pem("PRIVATE KEY", &p256_pkcs8()),
+            pem("ENCRYPTED PRIVATE KEY", &encrypted_pkcs8()),
+        ] {
+            let err = format!("{:#}", decode_party_private_key(&text).err().unwrap());
+            assert!(err.contains("Invalid PEM private key"), "{err}");
+        }
+    }
+
+    #[test]
+    fn a_sec1_pem_key_and_a_base58_pkcs8_key_are_p384() {
+        use p384::pkcs8::{EncodePrivateKey, LineEnding};
+        let sk = p384::SecretKey::from_slice(&[0x07; 48]).unwrap();
+        let expected =
+            derive_party_public_key(&SealedPartyKey::seal_p384(&mut [0x07; 48]).unwrap()).unwrap();
+        let sec1 = sk.to_sec1_pem(LineEnding::LF).unwrap();
+        let b58 = bs58::encode(sk.to_pkcs8_der().unwrap().as_bytes()).into_string();
+        for encoded in [sec1.to_string(), b58] {
+            let sealed = decode_party_private_key(&encoded).unwrap();
+            assert_eq!(sealed.key_spec(), message_signing::PartyKeySpec::EcP384);
+            assert_eq!(derive_party_public_key(&sealed).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn odd_ed25519_key_lengths_are_kept_with_a_warning() {
+        let logs = crate::test_logs::LogBuf::default();
+        let _guard = logs.capture(tracing::Level::WARN);
+        let seed = [0x21u8; 32];
+        let public = *ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .as_bytes();
+        let expected = message_signing::PartyPublicKey::Ed25519(public);
+        let decode = |bytes: &[u8]| {
+            let encoded = bs58::encode(bytes).into_string();
+            let key =
+                derive_party_public_key(&decode_party_private_key(&encoded).unwrap()).unwrap();
+            assert_eq!(logs.count(&encoded), 0, "no key text in the logs");
+            key
+        };
+        // The seed alone and the generated seed || public key need no warning.
+        assert_eq!(decode(&seed), expected);
+        assert_eq!(decode(&[seed, public].concat()), expected);
+        assert_eq!(logs.count("private key:"), 0);
+        // 48 bytes: the first 32 are the seed.
+        assert_eq!(decode(&[&seed[..], &[0x99; 16]].concat()), expected);
+        assert_eq!(
+            logs.count("a 48-byte Base58 Ed25519 key; only its first 32 bytes are used"),
+            1
+        );
+        // 64 bytes whose second half is another key.
+        assert_eq!(decode(&[seed, [0x33; 32]].concat()), expected);
+        assert_eq!(logs.count("does not match its seed; the seed is used"), 1);
+        assert_eq!(logs.count(&hex::encode(seed)), 0);
+        let short = decode_party_private_key(&bs58::encode([0x21u8; 31]).into_string())
+            .err()
+            .unwrap();
+        assert!(short.to_string().contains("got 31 bytes"), "{short}");
+    }
+
+    #[test]
+    fn decode_party_private_key_handles_wrapped_base64_and_sec1_der() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use p384::pkcs8::EncodePrivateKey;
+
+        let sk = p384::SecretKey::from_slice(&[0x42u8; 48]).unwrap();
+        let expected = derive_party_public_key(&seal_p384_secret(&sk).unwrap()).unwrap();
+
+        // 76-column line-wrapped Base64 PKCS#8 DER decodes cleanly.
+        let pkcs8_b64 = STANDARD.encode(sk.to_pkcs8_der().unwrap().as_bytes());
+        let wrapped = pkcs8_b64
+            .as_bytes()
+            .chunks(76)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let sealed = decode_party_private_key(&wrapped).unwrap();
+        assert_eq!(derive_party_public_key(&sealed).unwrap(), expected);
+
+        // Raw SEC1 DER (Base64 and Base58) decodes as P-384.
+        let sec1_der = sk.to_sec1_der().unwrap();
+        for encoded in [
+            STANDARD.encode(sec1_der.as_slice()),
+            bs58::encode(sec1_der.as_slice()).into_string(),
+        ] {
+            let sealed = decode_party_private_key(&encoded).unwrap();
+            assert_eq!(derive_party_public_key(&sealed).unwrap(), expected);
+        }
+
+        // Non-P-384 SEC1 ECPrivateKey DER (32-byte scalar + P-256 OID) is rejected, not Ed25519.
+        let mut wrong_sec1 = vec![0x30, 0x2e, 0x02, 0x01, 0x01, 0x04, 0x20];
+        wrong_sec1.extend_from_slice(&[0x11u8; 32]);
+        wrong_sec1.extend_from_slice(&[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a]);
+        for encoded in [
+            STANDARD.encode(&wrong_sec1),
+            bs58::encode(&wrong_sec1).into_string(),
+            format!(
+                "-----BEGIN EC PRIVATE KEY-----\n{}\n-----END EC PRIVATE KEY-----\n",
+                STANDARD.encode(&wrong_sec1)
+            ),
+        ] {
+            let err = decode_party_private_key(&encoded).err().unwrap();
+            assert!(err.to_string().contains("unencrypted P-384"), "{err}");
         }
     }
 }

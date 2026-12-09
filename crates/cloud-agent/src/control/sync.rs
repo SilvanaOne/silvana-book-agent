@@ -6,7 +6,7 @@ use std::io::Write;
 
 use agent_control::{
     ControlState, EntryBody, Hash32, HeadRef, LogComparison, MAX_APPEND_DOCUMENTS, MAX_APPEND_ENTRIES,
-    PendingEntry, SignedEntry, compare_logs, replay, verify_ed25519_strict,
+    PendingEntry, SignedEntry, compare_logs, replay,
 };
 use agent_logic::control_store::{
     ControlLock, ControlMarker, EVIDENCE_DIR, HEAD_FILE, LOG_FILE, PENDING_FILE, PendingRecord,
@@ -364,7 +364,7 @@ fn signed_by_agent(ctx: &ControlContext, row: &SignedEntry) -> bool {
     entry.network() == ctx.network
         && entry.agent_party() == &ctx.party
         && *entry.agent_key() == key
-        && verify_ed25519_strict(&key, row.bytes(), row.signature()).is_ok()
+        && key.verify(row.bytes(), row.signature()).is_ok()
 }
 
 /// What the rpc stores at the seq of `entry`.
@@ -378,7 +378,7 @@ enum Held {
 
 fn held_at(ctx: &ControlContext, remote: &RemoteLog, entry: &SignedEntry) -> Held {
     for (seq, bytes, signature) in remote.rows().filter(|(seq, ..)| *seq == entry.seq()) {
-        let Ok(row) = SignedEntry::new(bytes.to_vec(), *signature) else {
+        let Ok(row) = SignedEntry::new(bytes.to_vec(), signature) else {
             continue;
         };
         if row.seq() != seq {
@@ -494,7 +494,7 @@ async fn settle<W: Write + ?Sized>(
             }
             let signed = remote
                 .rows()
-                .filter_map(|(_, bytes, signature)| SignedEntry::new(bytes.to_vec(), *signature).ok())
+                .filter_map(|(_, bytes, signature)| SignedEntry::new(bytes.to_vec(), signature).ok())
                 .any(|row| signed_by_agent(ctx, &row));
             if signed {
                 let message = "the rpc holds control entries this key signed past a broken seq, and there is no local copy";

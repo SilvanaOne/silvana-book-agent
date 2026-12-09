@@ -285,7 +285,7 @@ impl TestAgent {
         let receipt = Receipt {
             network: self.network,
             agent_party: self.party.clone(),
-            agent_key: self.key.verifying_key().to_bytes(),
+            agent_key: agent_control::AgentKey::Ed25519(self.key.verifying_key().to_bytes()),
             subject: ReceiptSubject::Command(id.clone()),
             subject_hash: agent_control::Hash32(sha2::Sha256::digest(command).into()),
             outcome,

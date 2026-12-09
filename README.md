@@ -1,6 +1,6 @@
 # Silvana Book Agent
 
-Cloud agent for liquidity providers and takers on the Silvana orderbook. Runs without direct Canton ledger access — all ledger operations are proxied through the Silvana gRPC service. Your Ed25519 private key never leaves the agent; transactions are signed locally using a two-phase protocol.
+Cloud agent for liquidity providers and takers on the Silvana orderbook. Runs without direct Canton ledger access — all ledger operations are proxied through the Silvana gRPC service. Your agent private key (Ed25519 or NIST P-384) never leaves the agent; transactions are signed locally using a two-phase protocol.
 
 This repo ships both a CLI (`cloud-agent`) and a set of Rust library crates you can import to build your own agents.
 
@@ -53,7 +53,7 @@ Binary at `target/release/cloud-agent`.
 
 ### Onboard
 
-Self-service onboarding generates an Ed25519 keypair, registers on the waiting list, signs the Canton topology transaction, creates preapprovals, requests a `UserService`, (on devnet) auto-faucets an initial balance of every token the ledger service advertises, and (on MainNet) requests the party's USDCx bridge agreement with Digital Asset, with pre-approval, so that USDC deposited from Ethereum arrives as USDCx without a mint step (`--no-usdcx` leaves it out). On success, it writes a `.env` (Canton party ID, private key, network parties, fee and prepaid-traffic config; on MainNet and TestNet also `ETHEREUM_RPC_URL`, a public Ethereum endpoint with a comment recommending your own, for example Alchemy) and, unless `agent.toml` already exists, the starter `agent.toml` served by the ledger service into the current directory. The command can be re-run; an existing party ID and key in `.env` are reused. A key passed with `--private-key` or entered at the prompt is not written to `.env`: later commands for that identity read it from `--private-key`, from `PARTY_AGENT_PRIVATE_KEY` in the environment, or from a terminal prompt.
+Self-service onboarding generates an agent keypair (following the server's advertised default key spec — Ed25519 unless the server advertises NIST P-384, or overridden explicitly via `--key-spec ed25519` / `--key-spec p384`; see [Agent keys](#agent-keys)), registers on the waiting list, verifies and signs the Canton topology transaction, creates preapprovals, requests a `UserService`, (on devnet) auto-faucets an initial balance of every token the ledger service advertises, and (on MainNet) requests the party's USDCx bridge agreement with Digital Asset, with pre-approval, so that USDC deposited from Ethereum arrives as USDCx without a mint step (`--no-usdcx` leaves it out). On success, it writes a `.env` (Canton party ID, private key, network parties, fee and prepaid-traffic config; on MainNet and TestNet also `ETHEREUM_RPC_URL`, a public Ethereum endpoint with a comment recommending your own, for example Alchemy) and, unless `agent.toml` already exists, the starter `agent.toml` served by the ledger service into the current directory. The command can be re-run; an existing party ID and key in `.env` are reused. While the server prepares the party, `onboard` waits up to 30 minutes (`--timeout <SECS>`); after that it exits with an error that names the waiting-list id, and re-running the same command resumes without using another invite. A key passed with `--private-key` or entered at the prompt is not written to `.env`: later commands for that identity read it from `--private-key`, from `PARTY_AGENT_PRIVATE_KEY` in the environment, or from a terminal prompt.
 
 Check the starter `agent.toml` before running `agent`: a `[liquidity_provider]` section runs the agent as an LP (see [Run the agent](#run-the-agent-grid-trader-or-lp)). To use your own config, write `agent.toml` before onboarding; it is never overwritten.
 
@@ -65,6 +65,27 @@ cloud-agent onboard \
 ```
 
 `--network` picks the rpc: `mainnet` (the default) is `https://orderbook-mainnet.silvana.dev:443`, `devnet` is `https://orderbook-devnet.silvana.dev:443`. `testnet` is refused before anything is written, because it has no rpc yet. Onboarding also refuses an rpc whose agent configuration names another `CANTON_CHAIN` than the chosen network. No email is sent: it comes from the account that owns the invite code, and an older command that still passes `--email` works, with a notice that the flag is ignored.
+
+### Agent keys
+
+The agent key is the signing key of your Canton party. Two key types are supported:
+
+| Type | Flag | Private key (`PARTY_AGENT_PRIVATE_KEY`, `--private-key`) | Public key (`PARTY_AGENT_PUBLIC_KEY`) |
+| ---- | ---- | -------------------------------------------------------- | ------------------------------------- |
+| Ed25519 | `--key-spec ed25519` | Base58 of the 64-byte keypair (as generated) or of the 32-byte seed | Base58 of the 32-byte key |
+| NIST P-384 | `--key-spec p384` | Unencrypted PKCS#8 as Base64 (as generated), PEM or Base58; a SEC1 PEM key is also accepted | Base58 of the 120-byte SubjectPublicKeyInfo |
+
+`generate-private-key` defaults to Ed25519; `onboard` uses the server's advertised default key spec (Ed25519 unless the server advertises P-384) when `--key-spec` is omitted. A key that is encrypted, or for another curve, is refused. The key signs locally:
+
+- JWTs: EdDSA (RFC 8037) for Ed25519 keys, ES384 (RFC 7518) for P-384 keys, with the public key in the header's `jwk`;
+- request signatures: `ed25519-sha256-v1`, or `ecdsa-p384-sha256-v1` (ECDSA P-384 over the request's SHA-256, DER-encoded);
+- Canton transaction hashes: Ed25519, or ECDSA P-384 in DER form.
+
+Back up the private key and keep the copy private: only this key can act as the party, and it cannot be recovered from the server. A key that `onboard` generates is written to the env file, which is then readable by its owner only (mode 0600).
+
+If the rpc refuses a P-384 key that this run generated at registration time, `onboard` comments out the new `PARTY_AGENT_PRIVATE_KEY` and `PARTY_AGENT_PUBLIC_KEY` lines (the key was never registered) and asks you to rerun with `--key-spec ed25519`. If onboarding reaches terminal `REFUSED` status on the server, rerun `onboard` with `--replace-refused-key` (adding `--key-spec ed25519` if you want to fall back to Ed25519): after verifying the server reports `REFUSED`, it backs up the refused key under `# PARTY_AGENT_*_REFUSED_<timestamp>` in `.env` (mode 0600) and generates a fresh key.
+
+To start over with a new Ed25519 key once another key is in the env file, keep a copy of the current env file, then run `onboard` with `--key-spec ed25519 --env-file <new file>` and your other flags. If the server already took the invite, a new invite may be needed.
 
 ### Faucet (devnet top-up)
 
@@ -433,7 +454,7 @@ cargo run -p buy-cc-example -- --amount 10.0 --max-price 0.16 --poll-period 600
 | `agent-logic`     | `BaseConfig`, `SettlementBackend` trait, `BalanceProvider` trait, `run_agent()`, `LiquidityManager`, `OrderbookClient`, `OrderbookRpcClient`, `OrderTracker`, `SettlementExecutor`, state persistence |
 | `cloud-agent`     | `CloudSettlementBackend` (impls `SettlementBackend`), `DAppProviderClient`, `MulticallSettler`, `RfqHandler`, `PaymentQueue`, `AmuletCache`, `fill_loop::run_fill_loop`, onboarding helpers           |
 | `orderbook-proto` | Generated gRPC clients + all protobuf types (`Market`, `Order`, `SettlementProposal`, `TokenBalance`, …) and reflection descriptor pools                                                              |
-| `message-signing` | Canonical Ed25519 signing for `DAppProviderService` RPCs (`sign_canonical`, `verify_canonical`, canonical payload builders per operation type)                                                        |
+| `message-signing` | Canonical request signing for `DAppProviderService` RPCs, `ed25519-sha256-v1` and `ecdsa-p384-sha256-v1` (`sign_canonical`, `verify_canonical`, canonical payload builders per operation type)     |
 | `tx-verifier`     | `verify_and_hash()` — independent Canton transaction verification + 3-layer SHA-256 hashing before signing                                                                                            |
 
 ### Patterns
@@ -455,12 +476,12 @@ cargo run -p buy-cc-example -- --amount 10.0 --max-price 0.16 --poll-period 600
 
 The `onboard` command performs 12 steps automatically:
 
-1. Load an Ed25519 key (from `--private-key`, a prompt, or `.env`) or generate one; only a generated key is written to `.env` as `PARTY_AGENT_PRIVATE_KEY`.
+1. Load the agent key (from `--private-key`, a prompt, or `.env`) or generate one (following the server's advertised default — Ed25519 unless the server advertises P-384 — or `--key-spec ed25519|p384`); only a generated key is written to `.env` as `PARTY_AGENT_PRIVATE_KEY`, and the file is then mode 0600. The party and public key already recorded are checked against the key before anything is written.
 2. Connect to the orderbook RPC (raw gRPC, no auth yet).
 3. Fetch server configuration (`GetAgentConfig`) → write `.env` and seed `agent.toml`; `PARTY_FEE` and `PARTY_PREPAID_TRAFFIC` are written only where none is set, and never replaced.
 4. Register on the waiting list (`RegisterAgent`, signed).
-5. Poll for `SIGNATURE_REQUIRED` status.
-6. Fetch and sign the Canton topology multihash.
+5. Poll for `SIGNATURE_REQUIRED` status. Steps 5 to 8 share one time limit (`--timeout`); a status the agent does not know ends the run with the server's message, and an unavailable rpc is retried within the limit.
+6. Fetch and sign the Canton topology multihash, once the key type the server records matches the agent key.
 7. Submit the signature (`SubmitOnboardingSignature`).
 8. Poll until `TOPOLOGY_CREATED`; write `PARTY_AGENT` to `.env`.
 9. Create Splice `TransferPreapproval` for CC (pending featured-app acceptance).
@@ -476,10 +497,13 @@ Flags:
 | `--agent-name <NAME>`    | Display name (required)                          |
 | `--invite-code <CODE>`   | Waiting list invite code (required)              |
 | `--party <ID>`           | Skip the waiting list; prompts for the private key when none is configured |
-| `--private-key <B58>`    | Base58 Ed25519 private key for `--party` (optional in a terminal — prompted, input hidden) |
+| `--private-key <KEY>`    | Private key for `--party`, in a format of [Agent keys](#agent-keys) (optional in a terminal — prompted, input hidden) |
+| `--key-spec <SPEC>`      | Key type of a newly generated key: `ed25519` or `p384` (defaults to the server's advertised preference for `onboard`, and `ed25519` for `generate-private-key`) |
+| `--replace-refused-key`  | Back up a `PARTY_AGENT_PRIVATE_KEY` in `.env` whose server onboarding status is `REFUSED` and generate a fresh key |
 | `--env-file <PATH>`      | Path to .env file (default: `.env`; global flag, works on every command) |
 | `--config-dir <DIR>`     | Agent folder; onboard writes `.env` and `agent.toml` there (create the folder first; global flag, works on every command) |
 | `--poll-interval <SECS>` | Polling interval during onboarding, 1–3600 (default: 10) |
+| `--timeout <SECS>`       | How long onboarding waits for the server, 60–86400 (default: 1800); re-running the same command resumes |
 | `--no-usdcx`             | Leave out the USDCx bridge agreement (step 12); `usdcx onboard` requests it later |
 | `--no-usdcx-pre-approval` | Request the USDCx bridge agreement without pre-approval: each deposit then waits for `usdcx mint` |
 
@@ -514,21 +538,21 @@ Give each agent its own folder, and back up, copy or move the **whole folder**: 
 The agent identity can also be passed on the command line, **before** the subcommand:
 
 ```bash
-cloud-agent info balance --party <ID> --private-key <B58>
-cloud-agent --party <ID> --private-key <B58> info balance   # equivalent
+cloud-agent info balance --party <ID> --private-key <KEY>
+cloud-agent --party <ID> --private-key <KEY> info balance   # equivalent
 cloud-agent --party <ID> agent            # prompts for the key in a terminal
 cloud-agent --quote-private-key <HEX> agent
 ```
 
-`--party` overrides `PARTY_AGENT`, `--private-key` overrides `PARTY_AGENT_PRIVATE_KEY`, and `--quote-private-key` overrides `ATOMIC_QUOTE_PRIVATE_KEY`. Precedence is flag, then environment (`.env`/shell), then — for the private key only — a hidden terminal prompt when a party is known but no key is configured. The flags may appear before or after the subcommand. Without a terminal, or when no key is entered within 5 minutes, the command exits with an error, so non-interactive runs need the variable or the flag. `info network`, `info party`, `atomic keygen` and `sign` with an explicit `--private-key` need no agent key at all. The quote key is never prompted for. Keys supplied this way are not written to `.env`.
+`--party` overrides `PARTY_AGENT`, `--private-key` overrides `PARTY_AGENT_PRIVATE_KEY`, and `--quote-private-key` overrides `ATOMIC_QUOTE_PRIVATE_KEY`. Precedence is flag, then environment (`.env`/shell), then — for the private key only — a hidden terminal prompt when a party is known but no key is configured. The flags may appear before or after the subcommand. Without a terminal, or when no key is entered within 5 minutes, the command exits with an error, so non-interactive runs need the variable or the flag. `info network`, `info party`, `atomic keygen` and `sign` with an explicit `--private-key` need no agent key at all. The quote key is never prompted for. Keys supplied this way are not written to `.env`. `<KEY>` takes the formats of [Agent keys](#agent-keys); the prompt reads one line, so give a P-384 key there as Base64 rather than PEM.
 
 #### `.env` — Environment Variables
 
 | Variable                         | Description                                                            | Written by `onboard` |
 | -------------------------------- | ---------------------------------------------------------------------- | :------------------: |
 | `PARTY_AGENT`                    | Your Canton party ID                                                   |         yes          |
-| `PARTY_AGENT_PRIVATE_KEY`        | Base58 Ed25519 private key (32-byte seed); alternatively `--private-key` or a terminal prompt | generated keys only |
-| `PARTY_AGENT_PUBLIC_KEY`         | Base58 Ed25519 public key (derived from the private key)               |         yes          |
+| `PARTY_AGENT_PRIVATE_KEY`        | Agent private key, Ed25519 or P-384 (see [Agent keys](#agent-keys)); alternatively `--private-key` or a terminal prompt | generated keys only |
+| `PARTY_AGENT_PUBLIC_KEY`         | Base58 public key (32-byte Ed25519 key or 120-byte P-384 SubjectPublicKeyInfo), derived from the private key |         yes          |
 | `ORDERBOOK_GRPC_URL`             | Orderbook gRPC endpoint                                                |         yes          |
 | `CANTON_CHAIN`                   | `devnet` \| `testnet` \| `mainnet`                                     |         yes          |
 | `SYNCHRONIZER_ID`                | Canton synchronizer ID                                                 |         yes          |
@@ -754,8 +778,8 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | --------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | `agent`                                                                                       | Long-running agent (grid + settlement; RFQ as an LP)    |
 | `onboard`                                                                                     | Self-service onboarding                                 |
-| `generate-private-key`                                                                        | Generate a new Ed25519 keypair (no config needed)       |
-| `<command> --party <ID> --private-key <B58>`                                                  | Identity from flags instead of `.env` (either position) |
+| `generate-private-key [--key-spec p384]`                                                      | Generate a new agent keypair, Ed25519 by default (no config needed) |
+| `<command> --party <ID> --private-key <KEY>`                                                  | Identity from flags instead of `.env` (either position) |
 | `--quote-private-key <HEX> <command>`                                                         | Quote key from a flag instead of `.env`                 |
 | `info balance`                                                                                | Show token balances                                     |
 | `info party`                                                                                  | Show party ID, public key, node name                    |
@@ -844,7 +868,7 @@ All ledger-mutating operations use a two-phase signing protocol:
 1. Agent calls `PrepareTransaction` with an operation type and parameters.
 2. Server returns the full `prepared_transaction` bytes and a hash.
 3. Agent uses `tx-verifier` to independently verify the transaction matches the requested operation (correct template, parties, amounts).
-4. Agent signs the hash locally with its Ed25519 private key.
+4. Agent signs the hash locally with its private key (Ed25519, or ECDSA P-384 in DER form).
 5. Agent calls `ExecuteTransaction` with the signature.
 6. Server submits the signed transaction to the Canton ledger.
 
@@ -864,12 +888,12 @@ The agent opens this stream when `[liquidity_provider]` is configured in `agent.
 
 #### Authentication
 
-- **JWT** — Self-describing Ed25519 JWT (RFC 8037) with automatic refresh. Used for Orderbook, Pricing, and Settlement RPCs.
-- **Message signing** — Per-request Ed25519 signature on the canonical request payload, used for `DAppProviderService` two-phase transactions. Server responses are also signed and the agent verifies them using `LEDGER_SERVICE_PUBLIC_KEY`.
+- **JWT** — Self-describing JWT with automatic refresh: EdDSA (RFC 8037) for Ed25519 keys, ES384 (RFC 7518) for P-384 keys. Used for Orderbook, Pricing, and Settlement RPCs.
+- **Message signing** — Per-request signature on the canonical request payload (`ed25519-sha256-v1` or `ecdsa-p384-sha256-v1`), used for `DAppProviderService` two-phase transactions. Server responses are also signed and the agent verifies them using `LEDGER_SERVICE_PUBLIC_KEY`.
 
 ### Security Model
 
 - **Two-phase signing** — The server prepares a transaction and returns the bytes and a hash. The agent independently recomputes the hash, verifies the transaction with `tx-verifier`, and only then signs.
 - **Transaction verification** — Before signing, `tx-verifier` checks that the prepared transaction matches the requested operation (correct template, parties, amounts). This prevents the server from tricking the agent into signing unexpected transactions.
-- **Ed25519 JWT authentication** — Self-describing JWTs embed the Ed25519 public key (RFC 8037); the server verifies the public key fingerprint matches the party ID.
-- **Private key isolation** — The Ed25519 private key is only used locally for signing transaction hashes and JWTs. It is never transmitted to the server.
+- **JWT authentication** — Self-describing JWTs embed the agent's public key (EdDSA per RFC 8037, ES384 per RFC 7518); the server verifies the public key fingerprint matches the party ID.
+- **Private key isolation** — The agent private key is only used locally for signing transaction hashes and JWTs. It is never transmitted to the server.
