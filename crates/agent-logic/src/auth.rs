@@ -1,7 +1,7 @@
 //! JWT authentication for orderbook agent
 //!
-//! Generates self-describing Ed25519-signed JWT tokens for authenticating with the orderbook service.
-//! The public key is embedded in the JWT header's `jwk` field per RFC 8037.
+//! Self-describing EdDSA (RFC 8037) or ES384 (RFC 7518) tokens for the orderbook and ledger
+//! services, signed by the party key, whose public key is in the header's `jwk` field.
 
 use anyhow::{Result, anyhow};
 use base64::{
@@ -10,14 +10,42 @@ use base64::{
 };
 use ed25519_dalek::{SigningKey, Verifier, VerifyingKey};
 
-use crate::secret::Secret;
+use crate::secret::{IntoSealedPartyKey, Secret};
 use crate::signer::JwtRequest;
 
-/// Generate a self-describing JWT token signed with Ed25519 private key
+/// Generate a self-describing JWT token signed with either an Ed25519 or NIST P-384 party key.
+pub fn generate_jwt_for_key(
+    party_id: &str,
+    role: &str,
+    key: &impl IntoSealedPartyKey,
+    ttl_secs: u64,
+    node_name: Option<&str>,
+) -> Result<String> {
+    generate_jwt_with_branch_for_key(party_id, role, key, ttl_secs, node_name, None)
+}
+
+/// [`generate_jwt_for_key`] plus the RFQ V2 swap-venue BRANCH claim.
+pub fn generate_jwt_with_branch_for_key(
+    party_id: &str,
+    role: &str,
+    key: &impl IntoSealedPartyKey,
+    ttl_secs: u64,
+    node_name: Option<&str>,
+    venue_branch: Option<&str>,
+) -> Result<String> {
+    crate::signer::resolve(key)?.sign_jwt(&JwtRequest {
+        sub: party_id,
+        role,
+        ttl_secs,
+        node_name,
+        venue_branch,
+    })
+}
+
+/// Generate a self-describing JWT token signed with an Ed25519 private key.
 ///
 /// The JWT includes the public key in the header's `jwk` field per RFC 8037.
-/// This allows the server to verify the token without needing the public key
-/// to be sent separately.
+/// Prefer [`generate_jwt_for_key`] for callers that may hold either Ed25519 or P-384 keys.
 ///
 /// # Arguments
 /// * `party_id` - The Canton party ID (will be in `sub` claim)
@@ -50,13 +78,7 @@ pub fn generate_jwt_with_branch(
     // Signed through the signer seam, for callers that hold raw key bytes.
     let mut seed = *private_key_bytes;
     let key = Secret::seal(&mut seed)?;
-    crate::signer::resolve(&key)?.sign_jwt(&JwtRequest {
-        sub: party_id,
-        role,
-        ttl_secs,
-        node_name,
-        venue_branch,
-    })
+    generate_jwt_with_branch_for_key(party_id, role, &key, ttl_secs, node_name, venue_branch)
 }
 
 /// Is `s` a valid swap-venue slug (`^[a-z0-9][a-z0-9-]{1,19}$`)?
@@ -163,6 +185,19 @@ pub fn verify_order_signature_with_public_key(
     public_key.verify(signed_data, &signature).is_ok()
 }
 
+/// Verify an order signature under either an Ed25519 or NIST P-384 agent key.
+pub fn verify_order_signature_with_agent_key(
+    public_key: &agent_control::AgentKey,
+    signed_data: &[u8],
+    signature_b64: &str,
+) -> bool {
+    let sig_bytes = match STANDARD.decode(signature_b64) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    public_key.verify(signed_data, &sig_bytes).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +243,37 @@ mod tests {
         for bad in ["", "a.b", "a.b.c.d"] {
             assert!(extract_user_id_from_jwt(bad).unwrap_err().to_string().contains("expected 3 parts"));
         }
+    }
+
+    #[test]
+    fn test_generate_jwt_for_p384_key() {
+        let mut scalar = [0u8; 48];
+        for (i, b) in scalar.iter_mut().enumerate() {
+            *b = 0x51u8.wrapping_add(i as u8);
+        }
+        let sealed = crate::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
+        let jwt = generate_jwt_with_branch_for_key(
+            "p384::1220deadbeef",
+            "trader",
+            &sealed,
+            300,
+            Some("node-1"),
+            Some("agent"),
+        )
+        .unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES384");
+        assert_eq!(header["jwk"]["kty"], "EC");
+        assert_eq!(header["jwk"]["crv"], "P-384");
+        let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig.len(), 96);
+        let claims = claims_of(&jwt);
+        assert_eq!(claims["sub"], "p384::1220deadbeef");
+        assert_eq!(claims["node_name"], "node-1");
+        assert_eq!(claims["venue_branch"], "agent");
     }
 
     /// VA13: the client-side slug rule must match the server's, so a bad

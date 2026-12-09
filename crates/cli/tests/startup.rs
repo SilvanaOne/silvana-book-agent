@@ -46,6 +46,25 @@ fn assert_clean_failure(out: &Output, needle: &str) {
     assert!(err.contains(needle), "expected {needle:?} in: {err}");
 }
 
+/// The value `name=` sets in printed or env-file text.
+fn env_line(text: &str, name: &str) -> String {
+    let prefix = format!("{name}=");
+    text.lines()
+        .find_map(|l| l.strip_prefix(prefix.as_str()))
+        .unwrap()
+        .to_string()
+}
+
+/// The length of the public key of a printed keypair, checked against the printed public key.
+fn public_key_len(keys: &str) -> usize {
+    let sealed =
+        agent_logic::config::decode_party_private_key(&env_line(keys, "PARTY_AGENT_PRIVATE_KEY"))
+            .unwrap();
+    let public = agent_logic::config::derive_party_public_key(&sealed).unwrap();
+    assert_eq!(public.to_base58(), env_line(keys, "PARTY_AGENT_PUBLIC_KEY"));
+    public.as_bytes().len()
+}
+
 #[test]
 fn generate_private_key_needs_no_config() {
     let (out, _) = cloud_agent(&["generate-private-key"]);
@@ -53,6 +72,101 @@ fn generate_private_key_needs_no_config() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("PARTY_AGENT_PRIVATE_KEY="), "{stdout}");
     assert!(stdout.contains("PARTY_AGENT_PUBLIC_KEY="), "{stdout}");
+    assert_eq!(public_key_len(&stdout), 32, "Ed25519 by default");
+
+    for (spec, len) in [("ed25519", 32), ("p384", 120)] {
+        let (out, _) = cloud_agent(&["generate-private-key", "--key-spec", spec]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert_eq!(
+            public_key_len(&String::from_utf8(out.stdout).unwrap()),
+            len,
+            "{spec}"
+        );
+    }
+}
+
+// ML-DSA is not a --key-spec value: the usage error comes before any key or env file work
+#[test]
+fn an_ml_dsa_key_spec_is_a_usage_error_that_writes_nothing() {
+    let dir = scratch_dir("ml-dsa");
+    let (out, _) = run_in(
+        &dir,
+        &[],
+        &["generate-private-key", "--key-spec", "ml-dsa-65"],
+    );
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(out.stdout.is_empty(), "no key is printed");
+    assert!(
+        stderr(&out).contains("invalid value 'ml-dsa-65'"),
+        "{}",
+        stderr(&out)
+    );
+    let onboard = [
+        "onboard",
+        "--network",
+        "devnet",
+        "--agent-name",
+        "a",
+        "--invite-code",
+        "i",
+        "--key-spec",
+        "ml-dsa-65",
+    ];
+    let (fresh, _) = run_in(&dir, &[], &onboard);
+    let created = dir.join(".env").exists();
+    std::fs::write(dir.join(".env"), "A=1\n").unwrap();
+    let (existing, _) = run_in(&dir, &[], &onboard);
+    let kept = std::fs::read_to_string(dir.join(".env")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    for out in [&fresh, &existing] {
+        assert_eq!(out.status.code(), Some(2), "{}", stderr(out));
+        assert!(
+            stderr(out).contains("invalid value 'ml-dsa-65'"),
+            "{}",
+            stderr(out)
+        );
+    }
+    assert!(!created, "no env file is created");
+    assert_eq!(kept, "A=1\n", "the env file is unchanged");
+}
+
+#[test]
+fn info_party_prints_the_same_public_key_with_and_without_the_private_key() {
+    for (spec, hex_len) in [("ed25519", 64), ("p384", 240)] {
+        let (keys, _) = cloud_agent(&["generate-private-key", "--key-spec", spec]);
+        let keys = String::from_utf8(keys.stdout).unwrap();
+        let (private_key, public_key) = (
+            env_line(&keys, "PARTY_AGENT_PRIVATE_KEY"),
+            env_line(&keys, "PARTY_AGENT_PUBLIC_KEY"),
+        );
+        let line = |out: Output| -> String {
+            assert!(out.status.success(), "{spec}: {}", stderr(&out));
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            stdout
+                .lines()
+                .find(|l| l.starts_with("Public key: "))
+                .unwrap_or_default()
+                .to_string()
+        };
+        let party = ("PARTY_AGENT", "agent::1220aa");
+        let (with_key, _) = run_in(
+            &std::env::temp_dir(),
+            &[party],
+            &["--private-key", &private_key, "info", "party"],
+        );
+        let (from_env, _) = run_in(
+            &std::env::temp_dir(),
+            &[party, ("PARTY_AGENT_PUBLIC_KEY", &public_key)],
+            &["info", "party"],
+        );
+        let (with_key, from_env) = (line(with_key), line(from_env));
+        assert_eq!(with_key, from_env, "{spec}");
+        let hex = with_key.strip_prefix("Public key: ").unwrap();
+        assert!(
+            hex.len() == hex_len && hex.bytes().all(|b| b.is_ascii_hexdigit()),
+            "{spec}: {hex}"
+        );
+    }
 }
 
 #[test]
@@ -292,17 +406,15 @@ fn onboarding_into_a_config_folder_refuses_testnet_before_writing() {
 fn agent_env(name: &str, extra: &str) -> PathBuf {
     let (keys, _) = cloud_agent(&["generate-private-key"]);
     let keys = String::from_utf8(keys.stdout).unwrap();
-    let value = |name: &str| {
-        let prefix = format!("{name}=");
-        keys.lines().find_map(|l| l.strip_prefix(prefix.as_str())).unwrap().to_string()
-    };
+    let (ledger_keys, _) = cloud_agent(&["generate-private-key", "--key-spec", "ed25519"]);
+    let ledger_keys = String::from_utf8(ledger_keys.stdout).unwrap();
     let body = format!(
         "ORDERBOOK_GRPC_URL={}\nDSO=dso::1220aa\nPARTY_SETTLEMENT_OPERATOR=op::1220dd\n\
          PARTY_ORDERBOOK_FEE=fee::1220ee\nPARTY_AGENT=lp::1220bb\nPARTY_AGENT_PRIVATE_KEY={}\n\
          LEDGER_SERVICE_PUBLIC_KEY={}\nSYNCHRONIZER_ID=sync::1220cc\nNODE_NAME=test-node\n{extra}\n",
         refused_url(),
-        value("PARTY_AGENT_PRIVATE_KEY"),
-        value("PARTY_AGENT_PUBLIC_KEY"),
+        env_line(&keys, "PARTY_AGENT_PRIVATE_KEY"),
+        env_line(&ledger_keys, "PARTY_AGENT_PUBLIC_KEY"),
     );
     env_file(name, &body)
 }

@@ -16,7 +16,6 @@ use crate::link::{LinkPurpose, RpPolicy, verify_link_descriptor};
 use crate::log::MAX_LOG_ENTRIES;
 use crate::policy::verify_policy_submission;
 use crate::proof::ProofEnvelope;
-use crate::sig::ed25519::verify_ed25519_strict;
 use crate::signable::AgentSignable;
 use crate::state::{
     ControlState, ControllerChange, MinimumRuleOutcome, PolicyDocuments, add_secs, apply_entry,
@@ -104,13 +103,16 @@ impl PendingEntry {
     }
 
     /// Accepts only a signature that verifies strictly under the entry's agent key.
-    pub fn finish(&self, signature: [u8; 64]) -> Result<SignedEntry, BuildError> {
-        verify_ed25519_strict(self.entry.agent_key(), self.signable.bytes(), &signature)
+    pub fn finish(&self, signature: impl AsRef<[u8]>) -> Result<SignedEntry, BuildError> {
+        let signature = signature.as_ref();
+        self.entry
+            .agent_key()
+            .verify(self.signable.bytes(), signature)
             .map_err(BuildError::Signature)?;
         Ok(SignedEntry::from_parts(
             self.entry.clone(),
             self.signable.bytes().to_vec(),
-            signature,
+            signature.to_vec(),
         ))
     }
 }
@@ -625,6 +627,89 @@ mod tests {
                 bytes.len() + 241 - 3 * lines
             );
         }
+
+        // P-384 agent_key is 240 hex chars instead of 64 (+176 bytes), which sets the
+        // tightest ceiling on invite descriptors so entry 1 always fits in MAX_ENTRY_BYTES.
+        let p384_party = testkit::p384_agent_party();
+        let p384_key = crate::party::AgentKey::EcP384(testkit::p384_spki(&testkit::p384_key()));
+        let p384_empty = ControlState::empty(Network::Devnet, p384_party.clone(), p384_key);
+        let invite_bytes = invite.encode().unwrap();
+        let p384_invite_pending = EntryBuilder::new(&p384_empty)
+            .link(
+                &invite_bytes,
+                &invite.commitment().unwrap(),
+                &rp,
+                true,
+                at(0),
+            )
+            .unwrap();
+        assert_eq!(
+            p384_invite_pending.signable().bytes().len(),
+            invite_bytes.len() + 449 + p384_party.as_str().len()
+        );
+        let p384_bound = crate::link::LinkDescriptor::new(
+            Network::Devnet,
+            crate::link::LinkPurpose::Link,
+            crate::canon::values::OwnerAccount::new(42).unwrap(),
+            Some(p384_party.clone()),
+            crate::canon::values::Nonce16([0x45; 16]),
+            at(7 * DAY),
+            vec![testkit::ed25519_controller_from(0x81, CapabilitySet::ALL)],
+        )
+        .unwrap();
+        let p384_bound_bytes = p384_bound.encode().unwrap();
+        let p384_bound_pending = EntryBuilder::new(&p384_empty)
+            .link(
+                &p384_bound_bytes,
+                &p384_bound.commitment().unwrap(),
+                &rp,
+                false,
+                at(0),
+            )
+            .unwrap();
+        assert_eq!(
+            p384_bound_pending.signable().bytes().len(),
+            p384_bound_bytes.len() + 450
+        );
+        let p384_linked = p384_invite_pending.state_after();
+        for (controller, lines) in [
+            (testkit::ed25519_controller_from(0x81, read_only()), 5),
+            (testkit::passkey_controller_from(0x51, read_only()), 11),
+        ] {
+            let add = crate::link::LinkDescriptor::new(
+                Network::Devnet,
+                crate::link::LinkPurpose::AddController,
+                crate::canon::values::OwnerAccount::new(42).unwrap(),
+                Some(p384_party.clone()),
+                crate::canon::values::Nonce16([0x34; 16]),
+                at(7 * DAY),
+                vec![controller],
+            )
+            .unwrap();
+            let add_bytes = add.encode().unwrap();
+            let pending = EntryBuilder::new(p384_linked)
+                .add_controller_from_code(&add_bytes, &add.commitment().unwrap(), &rp, at(DAY))
+                .unwrap();
+            assert_eq!(
+                pending.signable().bytes().len(),
+                add_bytes.len() + 417 - 3 * lines
+            );
+        }
+        // The invite link overhead without its agent_key value: 273 - 64 and 449 - 240.
+        let key_free_overhead = 209;
+        assert_eq!(key_free_overhead + empty.agent_key().to_hex().len(), 273);
+        assert_eq!(key_free_overhead + p384_key.to_hex().len(), 449);
+        let max_party_len = crate::party::MAX_PARTY_HINT_LEN + 2 + 4 + 64;
+        assert_eq!(max_party_len, 255);
+        assert_eq!(
+            crate::MAX_INVITE_DESCRIPTOR_BYTES
+                + key_free_overhead
+                + crate::party::AgentKey::max_hex_len()
+                + max_party_len,
+            crate::MAX_ENTRY_BYTES
+        );
+        assert!(crate::MAX_LINK_BYTES + 450 <= crate::MAX_ENTRY_BYTES);
+        assert!(crate::MAX_LINK_BYTES + 417 - 3 * 5 <= crate::MAX_ENTRY_BYTES);
     }
 
     #[test]

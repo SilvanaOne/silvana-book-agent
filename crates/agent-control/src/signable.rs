@@ -64,6 +64,13 @@ pub fn sign_agent(key: &SigningKey, signable: &AgentSignable) -> [u8; 64] {
     key.sign(&signable.bytes).to_bytes()
 }
 
+/// ECDSA P-384/SHA-384 over the full bytes, ASN.1 DER-encoded.
+pub fn sign_agent_p384(key: &::p384::ecdsa::SigningKey, signable: &AgentSignable) -> Vec<u8> {
+    use ::p384::ecdsa::signature::Signer as _;
+    let signature: ::p384::ecdsa::Signature = key.sign(&signable.bytes);
+    signature.to_der().as_bytes().to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1012,7 +1012,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_whose_key_cannot_be_opened_is_an_error() {
         let mut config = BaseConfig::test_minimal().unwrap();
-        config.private_key = Secret::corrupt_for_tests();
+        config.private_key = crate::secret::SealedPartyKey::corrupt_for_tests();
         let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
         let err = OrderbookClient::with_channel(channel, &config).err().unwrap();
         assert_eq!(err.to_string(), "sealed secret is corrupt");

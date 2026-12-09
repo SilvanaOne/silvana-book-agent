@@ -955,7 +955,7 @@ impl DirectedLedger for Ledger {
 #[derive(Default)]
 struct Receipts {
     listed: Mutex<Vec<PendingCommand>>,
-    posted: Mutex<Vec<(Vec<u8>, [u8; 64])>>,
+    posted: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     /// How far, in seconds, the rpc clock runs ahead of this one.
     ahead: Arc<AtomicI64>,
     syncs: AtomicU32,
@@ -987,7 +987,7 @@ impl CommandRpc for Receipts {
         Ok(agent_logic::sync::lock(&self.listed).clone())
     }
 
-    async fn post_receipt(&self, receipt: Vec<u8>, signature: [u8; 64]) -> Result<(), RpcError> {
+    async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<(), RpcError> {
         agent_logic::sync::lock(&self.posted).push((receipt, signature));
         Ok(())
     }

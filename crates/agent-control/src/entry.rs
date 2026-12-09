@@ -2,8 +2,7 @@
 
 use crate::canon::time::UtcTime;
 use crate::canon::values::{
-    Commitment, Hash32, Network, Nonce16, OwnerAccount, format_bool, parse_bool, parse_hex_array,
-    parse_u64, sha256,
+    Commitment, Hash32, Network, Nonce16, OwnerAccount, format_bool, parse_bool, parse_u64, sha256,
 };
 use crate::canon::{Reader, Writer, check_ascending, decode_exact};
 use crate::controller::{
@@ -11,7 +10,7 @@ use crate::controller::{
 };
 use crate::error::{CanonError, CanonErrorKind, ValueError, ValueKind};
 use crate::link::MAX_LINK_CONTROLLERS;
-use crate::party::PartyId;
+use crate::party::{AgentKey, PartyId};
 use crate::proof::ControllerProof;
 use crate::{MAX_ENTRY_BYTES, SCHEME_CONTROL};
 
@@ -131,7 +130,7 @@ impl EntryBody {
 pub struct LogEntry {
     pub(crate) network: Network,
     pub(crate) agent_party: PartyId,
-    pub(crate) agent_key: [u8; 32],
+    pub(crate) agent_key: AgentKey,
     pub(crate) seq: u64,
     pub(crate) prev: Hash32,
     pub(crate) created_at: UtcTime,
@@ -148,7 +147,7 @@ impl LogEntry {
         &self.agent_party
     }
 
-    pub fn agent_key(&self) -> &[u8; 32] {
+    pub fn agent_key(&self) -> &AgentKey {
         &self.agent_key
     }
 
@@ -180,7 +179,7 @@ impl LogEntry {
         let mut w = Writer::new(SCHEME_CONTROL, MAX_ENTRY_BYTES);
         w.line("network", self.network.as_str());
         w.line("agent_party", self.agent_party.as_str());
-        w.line("agent_key", &hex::encode(self.agent_key));
+        w.line("agent_key", &self.agent_key.to_hex());
         w.line("seq", &self.seq.to_string());
         w.line("prev", &self.prev.to_string());
         w.line("created_at", &self.created_at.to_string());
@@ -238,9 +237,7 @@ impl LogEntry {
     fn read(r: &mut Reader<'_>) -> Result<Self, CanonError> {
         let network = r.value("network", Network::parse)?;
         let agent_party = r.value("agent_party", PartyId::parse)?;
-        let agent_key = r.value("agent_key", |s| {
-            parse_hex_array::<32>(s).ok_or(ValueError(ValueKind::Hex32))
-        })?;
+        let agent_key = r.value("agent_key", AgentKey::parse_hex)?;
         let seq = r.value("seq", parse_u64)?;
         let prev = r.value("prev", Hash32::parse)?;
         let created_at = r.value("created_at", UtcTime::parse)?;
@@ -366,23 +363,23 @@ fn read_link(r: &mut Reader<'_>, network: Network) -> Result<LinkBody, CanonErro
     })
 }
 
-/// Entry bytes with the agent's 64-byte signature beside them, decoded once.
+/// Entry bytes with the agent's signature beside them, decoded once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignedEntry {
     entry: LogEntry,
     bytes: Vec<u8>,
-    signature: [u8; 64],
+    signature: Vec<u8>,
     hash: Hash32,
 }
 
 impl SignedEntry {
     /// Decodes the bytes strictly; the signature is checked by log verification.
-    pub fn new(bytes: Vec<u8>, signature: [u8; 64]) -> Result<Self, CanonError> {
+    pub fn new(bytes: Vec<u8>, signature: impl AsRef<[u8]>) -> Result<Self, CanonError> {
         let entry = LogEntry::decode(&bytes)?;
-        Ok(Self::from_parts(entry, bytes, signature))
+        Ok(Self::from_parts(entry, bytes, signature.as_ref().to_vec()))
     }
 
-    pub(crate) fn from_parts(entry: LogEntry, bytes: Vec<u8>, signature: [u8; 64]) -> Self {
+    pub(crate) fn from_parts(entry: LogEntry, bytes: Vec<u8>, signature: Vec<u8>) -> Self {
         let hash = Hash32(sha256(&bytes));
         Self {
             entry,
@@ -400,7 +397,7 @@ impl SignedEntry {
         &self.bytes
     }
 
-    pub fn signature(&self) -> &[u8; 64] {
+    pub fn signature(&self) -> &[u8] {
         &self.signature
     }
 
@@ -440,7 +437,7 @@ mod tests {
         LogEntry {
             network: Network::Devnet,
             agent_party: testkit::agent_party(),
-            agent_key: testkit::agent_key().verifying_key().to_bytes(),
+            agent_key: AgentKey::Ed25519(testkit::agent_key().verifying_key().to_bytes()),
             seq,
             prev: Hash32([0; 32]),
             created_at: testkit::t("2026-11-22T12:00:00Z"),
@@ -692,6 +689,10 @@ mod tests {
         let entry = link_entry();
         let bytes = entry.encode().unwrap();
         let signed = SignedEntry::new(bytes.clone(), [9; 64]).unwrap();
+        assert_eq!(
+            SignedEntry::new(bytes.clone(), vec![9; 64]),
+            Ok(signed.clone())
+        );
         assert_eq!(signed.seq(), 1);
         assert_eq!(signed.kind(), EntryKind::Link);
         assert_eq!(signed.hash().0, sha256(&bytes));
@@ -702,6 +703,6 @@ mod tests {
         assert_eq!(signed.signature(), &[9; 64]);
         let mut tampered = bytes;
         tampered.push(b'x');
-        assert!(SignedEntry::new(tampered, [9; 64]).is_err());
+        assert!(SignedEntry::new(tampered, vec![9; 64]).is_err());
     }
 }

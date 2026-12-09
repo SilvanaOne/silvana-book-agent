@@ -272,15 +272,7 @@ impl NoteLog {
 
 /// Fresh Bearer JWT for a stream open.
 fn bearer(config: &BaseConfig) -> Result<tonic::metadata::MetadataValue<tonic::metadata::Ascii>> {
-    let key = config.private_key.expose()?;
-    let jwt = agent_logic::auth::generate_jwt(
-        &config.party_id,
-        &config.role,
-        &key,
-        config.token_ttl_secs,
-        Some(&config.node_name),
-    )
-    .map_err(|e| anyhow!("{e}"))?;
+    let jwt = config.jwt().map_err(|e| anyhow!("{e}"))?;
     format!("Bearer {jwt}").parse().map_err(|e| anyhow!("{e}"))
 }
 

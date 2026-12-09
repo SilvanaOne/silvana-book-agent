@@ -16,9 +16,9 @@ use cloud_agent::{
     AtomicCommands, AtomicVenueCommands,
     populate_instruments, run_cloud_agent, run_fill, run_info, run_preapproval,
     run_subscription, run_transfer, run_sign, run_user_service, run_faucet,
-    run_lock, run_atomic, run_generate_private_key, run_onboard, read_env_value,
+    run_lock, run_atomic, run_generate_private_key, run_onboard, read_env_value, read_env_secret,
     run_atomic_keygen, run_info_network_anonymous, run_info_party_from_env,
-    run_sign_standalone, OnboardTarget, UsdcxOnboarding, EMAIL_IGNORED,
+    run_sign_standalone, OnboardPolling, OnboardTarget, PartyKeySpec, UsdcxOnboarding, EMAIL_IGNORED,
     fill_loop,
     config,
     usdcx::{UsdcxCommands, UsdcxOptions},
@@ -42,9 +42,9 @@ struct Cli {
     #[arg(long, global = true, value_name = "PARTY_ID")]
     party: Option<String>,
 
-    /// Base58 Ed25519 private key (overrides PARTY_AGENT_PRIVATE_KEY; onboard keeps a key already in .env).
-    /// Omit to be prompted when a party is set but no key is configured.
-    #[arg(long, global = true, value_name = "BASE58")]
+    /// Party private key, Base58 Ed25519 or P-384 PKCS#8 (Base64, PEM or Base58); overrides PARTY_AGENT_PRIVATE_KEY.
+    /// Onboard keeps a key already in .env. Omit to be prompted when a party is set but no key is configured.
+    #[arg(long, global = true, value_name = "KEY")]
     private_key: Option<String>,
 
     /// Hex secp256k1 quote-signing key (overrides ATOMIC_QUOTE_PRIVATE_KEY; not used by onboard)
@@ -230,8 +230,12 @@ enum Commands {
         #[command(subcommand)]
         command: ControllerCommands,
     },
-    /// Generate a new Ed25519 private key (no config needed)
-    GeneratePrivateKey,
+    /// Generate a new agent private key (no config needed; defaults to Ed25519)
+    GeneratePrivateKey {
+        /// Signing key algorithm: ed25519 (default) or p384
+        #[arg(long, value_enum, default_value_t = CliKeySpec::Ed25519)]
+        key_spec: CliKeySpec,
+    },
     /// Self-service onboarding: generate keys, register, sign topology, complete ledger setup
     ///
     /// Usage: ./cloud-agent onboard --network mainnet --agent-name your-agent-name --invite-code your-invite-code
@@ -255,12 +259,21 @@ enum Commands {
         /// (prompts for the private key if none is configured)
         #[arg(long)]
         party: Option<String>,
-        /// Base58-encoded Ed25519 private key — optional, used with --party
+        /// Private key (Base58 Ed25519, or Base64/PEM PKCS#8 P-384) — optional, used with --party
         #[arg(long)]
         private_key: Option<String>,
+        /// Signing key algorithm for a newly generated key: ed25519 or p384 (defaults to server capability, ed25519 unless advertised)
+        #[arg(long, value_enum)]
+        key_spec: Option<CliKeySpec>,
+        /// Back up the current key and generate a fresh one only if the server confirms status REFUSED
+        #[arg(long)]
+        replace_refused_key: bool,
         /// Seconds between status polls, 1-3600 — optional (default: 10)
         #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..=3600))]
         poll_interval: u64,
+        /// Seconds to wait for the server to finish onboarding, 60-86400 (default: 1800); a rerun resumes
+        #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(60..=86400))]
+        timeout: u64,
         /// Leave out the USDCx bridge agreement, which is requested on MainNet and TestNet
         /// (`usdcx onboard` requests it later)
         #[arg(long)]
@@ -275,6 +288,26 @@ enum Commands {
 /// The USDCx bridge step of `onboard` that its flags ask for.
 fn usdcx_onboarding(no_usdcx: bool, no_usdcx_pre_approval: bool) -> UsdcxOnboarding {
     UsdcxOnboarding { request: !no_usdcx, pre_approval: !no_usdcx_pre_approval }
+}
+
+/// Key algorithm selectable for `generate-private-key` and `onboard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CliKeySpec {
+    /// Ed25519 (EdDSA)
+    #[value(name = "ed25519")]
+    Ed25519,
+    /// NIST P-384 (secp384r1, ECDSA)
+    #[value(name = "p384", alias = "ec-p384")]
+    P384,
+}
+
+impl From<CliKeySpec> for PartyKeySpec {
+    fn from(spec: CliKeySpec) -> Self {
+        match spec {
+            CliKeySpec::P384 => Self::EcP384,
+            CliKeySpec::Ed25519 => Self::Ed25519,
+        }
+    }
 }
 
 
@@ -483,12 +516,15 @@ struct OnboardArgs {
     target: OnboardTarget,
     party: Option<String>,
     key: Option<Zeroizing<String>>,
+    key_spec: Option<PartyKeySpec>,
+    replace_refused_key: bool,
     invite_code: String,
     agent_name: String,
     email: Option<String>,
     env_file: PathBuf,
     agent_toml: PathBuf,
     poll_interval: u64,
+    timeout: u64,
     usdcx: UsdcxOnboarding,
 }
 
@@ -508,8 +544,40 @@ impl Job {
     async fn run(self) -> Result<()> {
         match self {
             Job::Onboard(args) => {
-                let OnboardArgs { target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval, usdcx } = *args;
-                run_onboard(target, party, key, invite_code, agent_name, email, env_file, agent_toml, poll_interval, usdcx).await
+                let OnboardArgs {
+                    target,
+                    party,
+                    key,
+                    key_spec,
+                    replace_refused_key,
+                    invite_code,
+                    agent_name,
+                    email,
+                    env_file,
+                    agent_toml,
+                    poll_interval,
+                    timeout,
+                    usdcx,
+                } = *args;
+                let polling = OnboardPolling {
+                    interval: Duration::from_secs(poll_interval),
+                    limit: Duration::from_secs(timeout),
+                };
+                run_onboard(
+                    target,
+                    party,
+                    key,
+                    key_spec,
+                    replace_refused_key,
+                    invite_code,
+                    agent_name,
+                    email,
+                    env_file,
+                    agent_toml,
+                    polling,
+                    usdcx,
+                )
+                .await
             }
             Job::NetworkInfo { grpc_url } => network_info_within(&grpc_url, NETWORK_INFO_BUDGET).await,
             Job::Controller(command, options) => cloud_agent::control::run_controller(*command, options).await,
@@ -523,6 +591,7 @@ impl Job {
 fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     let nonblank = |s: String| (!s.trim().is_empty()).then_some(s);
     let top_party = cli.party.take().and_then(nonblank);
+    let top_key_was_blank = cli.private_key.as_ref().is_some_and(|s| s.trim().is_empty());
     let top_key = cli.private_key.take().and_then(nonblank).map(Zeroizing::new);
     let top_quote = cli
         .quote_private_key
@@ -541,8 +610,8 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     }
 
     // Handle commands that don't need config first
-    if let Commands::GeneratePrivateKey = &cli.command {
-        return run_generate_private_key().map(|()| None);
+    if let Commands::GeneratePrivateKey { key_spec } = &cli.command {
+        return run_generate_private_key((*key_spec).into()).map(|()| None);
     }
     if let Commands::Controller { command } = cli.command {
         // Controller mode never loads an agent key or the agent's config.
@@ -572,10 +641,13 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         rpc,
         party,
         private_key,
+        key_spec,
+        replace_refused_key,
         invite_code,
         agent_name,
         email,
         poll_interval,
+        timeout,
         no_usdcx,
         no_usdcx_pre_approval,
     } = cli.command
@@ -588,28 +660,43 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         let env_file = cli.env_file.unwrap_or_else(|| PathBuf::from(".env"));
         let agent_toml = onboard_agent_toml(&cli.config, &env_file, cli.config_dir.is_some());
         let party = party.or(top_party);
+        if private_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
+            bail!("Private key is empty");
+        }
         let mut key = private_key.and_then(nonblank).map(Zeroizing::new).or(top_key);
+        if key.is_none() && top_key_was_blank {
+            bail!("Private key is empty");
+        }
         let env_set = |name: &str| read_env_value(&env_file, name).is_some_and(|v| !v.is_empty());
         // An identity is known once a party or public key is recorded; the key then
         // comes from the flags, the process environment, or a prompt.
         let identity_known =
             party.is_some() || env_set("PARTY_AGENT") || env_set("PARTY_AGENT_PUBLIC_KEY");
-        if identity_known && key.is_none() && !env_set("PARTY_AGENT_PRIVATE_KEY") {
+        if identity_known
+            && !replace_refused_key
+            && key.is_none()
+            && !read_env_secret(&env_file, "PARTY_AGENT_PRIVATE_KEY")
+                .is_some_and(|v| !v.is_empty())
+        {
             key = match std::env::var("PARTY_AGENT_PRIVATE_KEY").ok().and_then(nonblank) {
                 Some(k) => Some(Zeroizing::new(k)),
                 None => Some(prompt_private_key()?),
             };
         }
+        scrub_private_key_env();
         return Ok(Some(Job::Onboard(Box::new(OnboardArgs {
             target,
             party,
             key,
+            key_spec: key_spec.map(Into::into),
+            replace_refused_key,
             invite_code,
             agent_name,
             email: email.and_then(nonblank),
             env_file,
             agent_toml,
             poll_interval,
+            timeout,
             usdcx: usdcx_onboarding(no_usdcx, no_usdcx_pre_approval),
         }))));
     }
@@ -644,15 +731,22 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         None
     };
     // `sign` with its own key needs no agent identity at all.
-    if let Commands::Sign { command } = cli.command {
-        let local = match &command {
+    if let Commands::Sign { mut command } = cli.command {
+        let local_raw = match &mut command {
             SignCommands::Multihash { private_key, .. }
             | SignCommands::Message { private_key, .. }
-            | SignCommands::Binary { private_key, .. } => {
-                private_key.clone().and_then(nonblank).map(Zeroizing::new)
-            }
+            | SignCommands::Binary { private_key, .. } => private_key.take().map(Zeroizing::new),
         };
-        let key = local.or(top_key);
+        let local = match local_raw {
+            Some(k) if k.trim().is_empty() => bail!("Private key is empty"),
+            other => other,
+        };
+        let key = match (local, top_key) {
+            (Some(k), _) => Some(k),
+            (None, Some(k)) => Some(k),
+            (None, None) if top_key_was_blank => bail!("Private key is empty"),
+            (None, None) => None,
+        };
         let signed = match key {
             Some(k) => run_sign_standalone(command, &k),
             None => {
@@ -864,7 +958,7 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::Lock { .. }
         | Commands::Usdcx { .. }
         | Commands::Controller { .. }
-        | Commands::GeneratePrivateKey
+        | Commands::GeneratePrivateKey { .. }
         | Commands::Onboard { .. } => RegistryNeed::BestEffort,
         // `control show --offline` must make no connection
         Commands::Control { .. } => RegistryNeed::Skip,
@@ -1024,7 +1118,7 @@ async fn dispatch(
             let options = cloud_agent::control::ControlOptions { control_dir, env_file, dry_run };
             cloud_agent::control::run_control(base_config, options, command).await
         }
-        Commands::GeneratePrivateKey | Commands::Onboard { .. } | Commands::Controller { .. } => {
+        Commands::GeneratePrivateKey { .. } | Commands::Onboard { .. } | Commands::Controller { .. } => {
             bail!("internal: command dispatched before config load")
         }
     }
@@ -1070,7 +1164,7 @@ fn resolve_key_overrides(
     })
 }
 
-/// Read the base58 private key without echo from the controlling terminal.
+/// Read the party private key without echo from the controlling terminal.
 fn prompt_private_key() -> Result<Zeroizing<String>> {
     if !terminal_available() {
         anyhow::bail!(
@@ -1081,7 +1175,13 @@ fn prompt_private_key() -> Result<Zeroizing<String>> {
     let restore = terminal_restorer();
     read_key_within(
         KEY_PROMPT_TIMEOUT,
-        || read_key_with_retry(|| rpassword::prompt_password("Private key (base58, input hidden): ")),
+        || {
+            read_key_with_retry(|| {
+                rpassword::prompt_password(
+                    "Private key (Ed25519 Base58 or P-384 Base64 PKCS#8, input hidden): ",
+                )
+            })
+        },
         restore,
     )
 }
@@ -1678,12 +1778,15 @@ mod tests {
             invite_code: String::new(),
             party: None,
             private_key: None,
+            key_spec: None,
+            replace_refused_key: false,
             poll_interval: 10,
+            timeout: 1800,
             no_usdcx: false,
             no_usdcx_pre_approval: false,
         };
         let controller = Commands::Controller { command: ControllerCommands::Keygen { dir: PathBuf::from("k") } };
-        for command in [Commands::GeneratePrivateKey, onboard, controller] {
+        for command in [Commands::GeneratePrivateKey { key_spec: CliKeySpec::Ed25519 }, onboard, controller] {
             let config = BaseConfig::test_minimal().unwrap();
             let err = dispatch(config, command, Flags::default(), None, None, None).await.unwrap_err();
             assert!(format!("{err:#}").contains("dispatched before config load"), "{err:#}");
@@ -1844,6 +1947,77 @@ mod tests {
     }
 
     #[test]
+    fn onboard_timeout_is_bounded() {
+        let args = |n: &'static str| {
+            [
+                "onboard",
+                "--agent-name",
+                "a",
+                "--invite-code",
+                "i",
+                "--timeout",
+                n,
+            ]
+        };
+        assert!(refused(&args("59")));
+        assert!(refused(&args("86401")));
+        assert!(parse(&args("-1")).is_err());
+        for (n, secs) in [("60", 60), ("86400", 86400)] {
+            let cli = parse(&args(n)).unwrap();
+            assert!(
+                matches!(cli.command, Commands::Onboard { timeout, .. } if timeout == secs),
+                "{n}"
+            );
+        }
+        let default = parse(&["onboard", "--agent-name", "a", "--invite-code", "i"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Commands::Onboard { timeout: 1800, .. }
+        ));
+    }
+
+    #[test]
+    fn key_specs_default_to_ed25519_and_ml_dsa_is_not_a_value() {
+        let generate = parse(&["generate-private-key"]).unwrap();
+        assert!(matches!(
+            generate.command,
+            Commands::GeneratePrivateKey {
+                key_spec: CliKeySpec::Ed25519
+            }
+        ));
+        let p384 = parse(&["generate-private-key", "--key-spec", "p384"]).unwrap();
+        assert!(matches!(
+            p384.command,
+            Commands::GeneratePrivateKey {
+                key_spec: CliKeySpec::P384
+            }
+        ));
+        let onboard = parse(&["onboard", "--agent-name", "a", "--invite-code", "i"]).unwrap();
+        assert!(matches!(
+            onboard.command,
+            Commands::Onboard { key_spec: None, .. }
+        ));
+        let invalid = |args: &[&str]| matches!(parse(args), Err(e) if e.kind() == clap::error::ErrorKind::InvalidValue);
+        let value = "ml-dsa-65";
+        assert!(
+            invalid(&["generate-private-key", "--key-spec", value]),
+            "{value}"
+        );
+        assert!(
+            invalid(&[
+                "onboard",
+                "--agent-name",
+                "a",
+                "--invite-code",
+                "i",
+                "--key-spec",
+                value
+            ]),
+            "{value}"
+        );
+    }
+
+    #[test]
     fn onboard_requests_the_usdcx_agreement_with_pre_approval_unless_told_otherwise() {
         let step = |extra: &[&str]| -> Result<UsdcxOnboarding> {
             let mut all = vec!["onboard", "--agent-name", "a", "--invite-code", "i"];
@@ -1987,5 +2161,92 @@ mod tests {
         assert!(!onboard.contains("--email") && !onboard.contains("--rpc"), "{onboard}");
         assert!(onboard.contains("--network") && onboard.contains("testnet has no rpc yet"), "{onboard}");
         assert!(cloud_agent::EMAIL_IGNORED.contains("the email comes from the account that owns the invite code"));
+    }
+
+    #[test]
+    fn sign_rejects_blank_private_key_flag_instead_of_falling_back() {
+        let cases: &[&[&str]] = &[
+            &["sign", "message", "--private-key", "", "--input", "hello"],
+            &["sign", "message", "--private-key", "   ", "--input", "hello"],
+            &["sign", "multihash", "--private-key", "", "--input", "AA=="],
+            &["sign", "binary", "--private-key", "", "--input", "0xdeadbeef"],
+            &["--private-key", "", "sign", "message", "--input", "hello"],
+        ];
+        for args in cases {
+            let cli = parse(args).unwrap();
+            let err = prepare(cli).err().unwrap();
+            assert_eq!(err.to_string(), "Private key is empty", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn onboard_rejects_blank_private_key_and_skips_prompt_for_replace_refused_key() {
+        let blank_cases: &[&[&str]] = &[
+            &[
+                "onboard",
+                "--agent-name",
+                "test-agent",
+                "--invite-code",
+                "INVITE-1",
+                "--network",
+                "devnet",
+                "--private-key",
+                "",
+            ],
+            &[
+                "onboard",
+                "--agent-name",
+                "test-agent",
+                "--invite-code",
+                "INVITE-1",
+                "--network",
+                "devnet",
+                "--private-key",
+                "   ",
+            ],
+            &[
+                "--private-key",
+                "",
+                "onboard",
+                "--agent-name",
+                "test-agent",
+                "--invite-code",
+                "INVITE-1",
+                "--network",
+                "devnet",
+            ],
+        ];
+        for args in blank_cases {
+            let cli = parse(args).unwrap();
+            let err = prepare(cli).err().unwrap();
+            assert_eq!(err.to_string(), "Private key is empty", "{args:?}");
+        }
+
+        // An .env with only PARTY_AGENT_PUBLIC_KEY and --replace-refused-key must not prompt.
+        let dir = std::env::temp_dir().join(format!(
+            "cloud-agent-onboard-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join(".env");
+        std::fs::write(&env_path, "PARTY_AGENT_PUBLIC_KEY=11111111111111111111111111111111\n")
+            .unwrap();
+        let env_str = env_path.to_str().unwrap();
+        let cli = parse(&[
+            "--env-file",
+            env_str,
+            "onboard",
+            "--agent-name",
+            "test-agent",
+            "--invite-code",
+            "INVITE-1",
+            "--network",
+            "devnet",
+            "--replace-refused-key",
+        ])
+        .unwrap();
+        let job = prepare(cli).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(job, Some(Job::Onboard(ref a)) if a.replace_refused_key && a.key.is_none()));
     }
 }

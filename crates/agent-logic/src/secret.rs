@@ -139,6 +139,71 @@ impl<const N: usize> fmt::Debug for Exposed<N> {
     }
 }
 
+/// Sealed private key material for a Canton external party (Ed25519 or NIST P-384).
+#[derive(Clone, Debug)]
+pub enum SealedPartyKey {
+    /// 32-byte Ed25519 signing seed.
+    Ed25519(Secret<32>),
+    /// 48-byte NIST P-384 (secp384r1) private scalar.
+    EcP384(Secret<48>),
+}
+
+impl SealedPartyKey {
+    /// Seal a 32-byte Ed25519 seed; zeroes `seed` before returning.
+    pub fn seal_ed25519(seed: &mut [u8; 32]) -> Result<Self, SecretError> {
+        Secret::seal(seed).map(Self::Ed25519)
+    }
+
+    /// Seal a 48-byte NIST P-384 private scalar; zeroes `scalar` before returning.
+    pub fn seal_p384(scalar: &mut [u8; 48]) -> Result<Self, SecretError> {
+        Secret::seal(scalar).map(Self::EcP384)
+    }
+
+    /// Key algorithm specification for this sealed key.
+    pub fn key_spec(&self) -> message_signing::PartyKeySpec {
+        match self {
+            Self::Ed25519(_) => message_signing::PartyKeySpec::Ed25519,
+            Self::EcP384(_) => message_signing::PartyKeySpec::EcP384,
+        }
+    }
+
+    /// A sealed key that never opens, for tests of failure paths.
+    #[doc(hidden)]
+    pub fn corrupt_for_tests() -> Self {
+        Self::Ed25519(Secret::corrupt_for_tests())
+    }
+}
+
+impl From<Secret<32>> for SealedPartyKey {
+    fn from(secret: Secret<32>) -> Self {
+        Self::Ed25519(secret)
+    }
+}
+
+/// Conversion into a [`SealedPartyKey`] so callers holding either a legacy
+/// `Secret<32>` or a `SealedPartyKey` work seamlessly with signer APIs.
+pub trait IntoSealedPartyKey {
+    fn to_sealed_party_key(&self) -> SealedPartyKey;
+}
+
+impl IntoSealedPartyKey for SealedPartyKey {
+    fn to_sealed_party_key(&self) -> SealedPartyKey {
+        self.clone()
+    }
+}
+
+impl IntoSealedPartyKey for Secret<32> {
+    fn to_sealed_party_key(&self) -> SealedPartyKey {
+        SealedPartyKey::Ed25519(self.clone())
+    }
+}
+
+impl<T: IntoSealedPartyKey + ?Sized> IntoSealedPartyKey for &T {
+    fn to_sealed_party_key(&self) -> SealedPartyKey {
+        (*self).to_sealed_party_key()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

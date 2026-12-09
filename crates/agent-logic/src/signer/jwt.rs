@@ -1,9 +1,11 @@
-//! Self-describing JWTs: Ed25519, with the public key as the header `jwk` (RFC 8037).
+//! Self-describing JWTs: EdDSA (RFC 8037) for Ed25519 keys or ES384 (RFC 7518) for P-384,
+//! with the public key in the header `jwk` (RFC 7515).
 
-use agent_control::{CONTROL_TOKEN_AUDIENCE_PREFIX, HeadRef, Network};
+use agent_control::{AgentKey, CONTROL_TOKEN_AUDIENCE_PREFIX, HeadRef, Network};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use message_signing::PartyPublicKey;
 
 /// The claims of one token.
 #[derive(Clone, Copy, Debug)]
@@ -35,7 +37,7 @@ pub fn control_ttl_secs(token_ttl_secs: u64) -> u64 {
 /// The unsigned `header.claims` of a token for `public_key`, issued at `now`.
 #[cfg(test)]
 pub(crate) fn signing_input(
-    public_key: &[u8; 32],
+    public_key: &AgentKey,
     req: &JwtRequest<'_>,
     now: u64,
 ) -> Result<String> {
@@ -50,7 +52,7 @@ pub fn control_audience(network: Network) -> String {
 /// [`signing_input`] carrying `ctl_seq` (integer) and `ctl_head` (hex) when `head` is set.
 #[cfg(test)]
 pub(crate) fn signing_input_with_head(
-    public_key: &[u8; 32],
+    public_key: &AgentKey,
     req: &JwtRequest<'_>,
     now: u64,
     head: Option<&HeadRef>,
@@ -60,7 +62,7 @@ pub(crate) fn signing_input_with_head(
 
 /// [`signing_input_with_head`] also carrying `aud` when `audience` is set.
 pub(crate) fn signing_input_for(
-    public_key: &[u8; 32],
+    public_key: &AgentKey,
     req: &JwtRequest<'_>,
     now: u64,
     head: Option<&HeadRef>,
@@ -99,15 +101,32 @@ pub(crate) fn signing_input_for(
             );
         }
     }
-    let header = serde_json::json!({
-        "typ": "JWT",
-        "alg": "EdDSA",
-        "jwk": {
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": URL_SAFE_NO_PAD.encode(public_key)
+    let header = match public_key {
+        AgentKey::Ed25519(raw) => serde_json::json!({
+            "typ": "JWT",
+            "alg": "EdDSA",
+            "jwk": {
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": URL_SAFE_NO_PAD.encode(raw)
+            }
+        }),
+        AgentKey::EcP384(spki) => {
+            let (x, y) = PartyPublicKey::EcP384(*spki)
+                .p384_xy()
+                .ok_or_else(|| anyhow!("invalid P-384 SPKI key for JWT header"))?;
+            serde_json::json!({
+                "typ": "JWT",
+                "alg": "ES384",
+                "jwk": {
+                    "kty": "EC",
+                    "crv": "P-384",
+                    "x": URL_SAFE_NO_PAD.encode(x),
+                    "y": URL_SAFE_NO_PAD.encode(y)
+                }
+            })
         }
-    });
+    };
     let header_json = serde_json::to_string(&header).context("Failed to serialize header")?;
     let claims_json = serde_json::to_string(&claims).context("Failed to serialize claims")?;
     Ok(format!(
@@ -115,6 +134,32 @@ pub(crate) fn signing_input_for(
         URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
         URL_SAFE_NO_PAD.encode(claims_json.as_bytes())
     ))
+}
+
+/// Verify that a decoded JWT header matches `public_key` (`EdDSA` for Ed25519, `ES384` for P-384).
+pub(crate) fn check_jwt_header(header: &serde_json::Value, public_key: &AgentKey) -> Result<()> {
+    let typ_ok = header.get("typ").and_then(|v| v.as_str()) == Some("JWT");
+    let key_ok = match public_key {
+        AgentKey::Ed25519(raw) => {
+            let x = URL_SAFE_NO_PAD.encode(raw);
+            header.get("alg").and_then(|v| v.as_str()) == Some("EdDSA")
+                && header.pointer("/jwk/x").and_then(|v| v.as_str()) == Some(x.as_str())
+        }
+        AgentKey::EcP384(spki) => {
+            let Some((x_bytes, y_bytes)) = PartyPublicKey::EcP384(*spki).p384_xy() else {
+                bail!("signing refused: invalid P-384 key");
+            };
+            let x = URL_SAFE_NO_PAD.encode(x_bytes);
+            let y = URL_SAFE_NO_PAD.encode(y_bytes);
+            header.get("alg").and_then(|v| v.as_str()) == Some("ES384")
+                && header.pointer("/jwk/kty").and_then(|v| v.as_str()) == Some("EC")
+                && header.pointer("/jwk/crv").and_then(|v| v.as_str()) == Some("P-384")
+                && header.pointer("/jwk/x").and_then(|v| v.as_str()) == Some(x.as_str())
+                && header.pointer("/jwk/y").and_then(|v| v.as_str()) == Some(y.as_str())
+        }
+    };
+    ensure!(typ_ok && key_ok, "signing refused: not a JWT for this key");
+    Ok(())
 }
 
 fn decode_segment(segment: &[u8]) -> Result<serde_json::Value> {
@@ -128,7 +173,7 @@ fn decode_segment(segment: &[u8]) -> Result<serde_json::Value> {
 /// control services of `network` and valid at most [`CONTROL_TOKEN_MAX_TTL_SECS`].
 pub(crate) fn check_head_token(
     input: &[u8],
-    public_key: &[u8; 32],
+    public_key: &AgentKey,
     sub: &str,
     head: &HeadRef,
     network: Network,
@@ -138,13 +183,7 @@ pub(crate) fn check_head_token(
         bail!("signing refused: not a JWT");
     };
     let header = decode_segment(header)?;
-    let x = URL_SAFE_NO_PAD.encode(public_key);
-    ensure!(
-        header.get("alg").and_then(|v| v.as_str()) == Some("EdDSA")
-            && header.get("typ").and_then(|v| v.as_str()) == Some("JWT")
-            && header.pointer("/jwk/x").and_then(|v| v.as_str()) == Some(x.as_str()),
-        "signing refused: not a JWT for this key"
-    );
+    check_jwt_header(&header, public_key)?;
     let claims = decode_segment(claims)?;
     ensure!(
         claims.get("sub").and_then(|v| v.as_str()) == Some(sub),

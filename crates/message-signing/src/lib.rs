@@ -1,17 +1,17 @@
-//! Message-level Ed25519 signing for gRPC request/response integrity
+//! Message-level signing for gRPC request/response integrity
 //!
 //! Provides canonical payload construction, signing, and verification for the
-//! PrepareTransaction/ExecuteTransaction RPC messages.
+//! PrepareTransaction/ExecuteTransaction and onboarding RPC messages.
 //!
 //! ## Canonical Format
 //!
 //! Each message is serialized as `key=value\n` lines in a fixed order per message type.
 //! Optional fields are omitted when absent. Binary fields are base64-encoded.
-//! The SHA-256 hash of this canonical payload is signed with Ed25519.
 //!
-//! ## Signing Scheme
+//! ## Signing Schemes
 //!
-//! `ed25519-sha256-v1`: Sign(Ed25519, SHA-256(canonical_payload))
+//! - `ed25519-sha256-v1`: Sign(Ed25519, SHA-256(canonical_payload))
+//! - `ecdsa-p384-sha256-v1`: Sign(ECDSA-P384/SHA-384, ASN.1 DER, SHA-256(canonical_payload))
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
@@ -19,17 +19,251 @@ use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use p384::pkcs8::{DecodePublicKey, EncodePublicKey};
 use sha2::{Digest, Sha256};
 
 pub const SIGNING_SCHEME: &str = "ed25519-sha256-v1";
+pub const SIGNING_SCHEME_ECDSA_P384: &str = "ecdsa-p384-sha256-v1";
+
+/// SPKI DER header for an uncompressed P-384 (secp384r1) point, ending with the 0x04 point tag.
+pub const P384_SPKI_PREFIX: [u8; 24] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00, 0x04,
+];
+/// Exact length of a canonical DER X.509 SPKI for an uncompressed P-384 public key: 24 + 48 + 48.
+pub const P384_SPKI_LEN: usize = 120;
+/// Shortest and longest DER-encoded ECDSA P-384 signature accepted.
+pub const MIN_P384_DER_SIGNATURE: usize = 8;
+pub const MAX_P384_DER_SIGNATURE: usize = 104;
+
+/// Longest base58 text of a supported public key: a P-384 SPKI is always 164 characters and an
+/// Ed25519 key at most 44. Longer text is refused before decoding.
+pub const MAX_PUBLIC_KEY_BASE58_LEN: usize = 164;
+/// Longest base64url text of a supported public key (a P-384 SPKI is 160 characters).
+pub const MAX_PUBLIC_KEY_BASE64URL_LEN: usize = 160;
+/// Longest hex text of a supported public key (a P-384 SPKI is 240 characters).
+pub const MAX_PUBLIC_KEY_HEX_LEN: usize = 240;
+
+/// Canton `HashPurpose.PublicKeyFingerprint` (12 as 4-byte big-endian).
+const CANTON_FINGERPRINT_PURPOSE: [u8; 4] = [0x00, 0x00, 0x00, 0x0c];
+const MULTIHASH_SHA256_PREFIX: &str = "1220";
+
+/// Supported external party signing key specifications.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PartyKeySpec {
+    Ed25519,
+    EcP384,
+}
+
+impl PartyKeySpec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ed25519 => "ed25519",
+            Self::EcP384 => "p384",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ed25519" | "ec-curve25519" => Ok(Self::Ed25519),
+            "p384" | "p-384" | "384" | "ec-p384" | "ecdsa-p384" | "secp384r1" => Ok(Self::EcP384),
+            other => Err(anyhow!(
+                "Unsupported key spec '{other}'; expected ed25519 or p384"
+            )),
+        }
+    }
+
+    pub fn signing_scheme(self) -> &'static str {
+        match self {
+            Self::Ed25519 => SIGNING_SCHEME,
+            Self::EcP384 => SIGNING_SCHEME_ECDSA_P384,
+        }
+    }
+}
+
+/// Validated external party public key (Ed25519 or P-384).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PartyPublicKey {
+    /// Raw 32-byte Ed25519 public key.
+    Ed25519([u8; 32]),
+    /// Canonical 120-byte DER X.509 SPKI for NIST P-384 (named curve secp384r1, uncompressed point).
+    EcP384([u8; P384_SPKI_LEN]),
+}
+
+impl PartyPublicKey {
+    pub fn key_spec(&self) -> PartyKeySpec {
+        match self {
+            Self::Ed25519(_) => PartyKeySpec::Ed25519,
+            Self::EcP384(_) => PartyKeySpec::EcP384,
+        }
+    }
+
+    /// Canonical wire bytes: 32 raw bytes for Ed25519, 120-byte DER SPKI for P-384.
+    /// These are also the exact bytes Canton hashes after `0x0000000C` to form the party fingerprint.
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Ed25519(b) => b.as_slice(),
+            Self::EcP384(b) => b.as_slice(),
+        }
+    }
+
+    pub fn ed25519_bytes(&self) -> Option<&[u8; 32]> {
+        match self {
+            Self::Ed25519(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn p384_spki_bytes(&self) -> Option<&[u8; P384_SPKI_LEN]> {
+        match self {
+            Self::EcP384(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Parse and cryptographically validate a raw 32-byte Ed25519 key or a 120-byte P-384 DER SPKI.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        match bytes.len() {
+            32 => {
+                let arr: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("Invalid Ed25519 public key length"))?;
+                let _ = VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| anyhow!("Invalid Ed25519 public key: {e}"))?;
+                Ok(Self::Ed25519(arr))
+            }
+            P384_SPKI_LEN => {
+                let arr: [u8; P384_SPKI_LEN] = bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("Invalid P-384 SPKI length"))?;
+                if !arr.starts_with(&P384_SPKI_PREFIX) {
+                    return Err(anyhow!(
+                        "Invalid P-384 SPKI header (must use named curve secp384r1 and uncompressed point)"
+                    ));
+                }
+                let _ = p384::PublicKey::from_public_key_der(&arr)
+                    .map_err(|e| anyhow!("Invalid P-384 public key: {e}"))?;
+                Ok(Self::EcP384(arr))
+            }
+            len => Err(anyhow!(
+                "Invalid public key length: expected 32 bytes (Ed25519) or {P384_SPKI_LEN} bytes (P-384 SPKI), got {len}"
+            )),
+        }
+    }
+
+    /// Build a validated 120-byte P-384 SPKI from 48-byte big-endian affine coordinates `(x, y)`.
+    pub fn from_p384_xy(x: &[u8; 48], y: &[u8; 48]) -> Result<Self> {
+        let mut spki = [0u8; P384_SPKI_LEN];
+        let (head, coords) = spki.split_at_mut(P384_SPKI_PREFIX.len());
+        for (dst, src) in head.iter_mut().zip(P384_SPKI_PREFIX) {
+            *dst = src;
+        }
+        let (x_dst, y_dst) = coords.split_at_mut(48);
+        for (dst, src) in x_dst.iter_mut().zip(x.iter().copied()) {
+            *dst = src;
+        }
+        for (dst, src) in y_dst.iter_mut().zip(y.iter().copied()) {
+            *dst = src;
+        }
+        Self::from_bytes(&spki)
+    }
+
+    /// Extract the 48-byte big-endian `(x, y)` coordinates from a P-384 SPKI key.
+    pub fn p384_xy(&self) -> Option<([u8; 48], [u8; 48])> {
+        let Self::EcP384(spki) = self else {
+            return None;
+        };
+        let x: [u8; 48] = spki.get(24..72)?.try_into().ok()?;
+        let y: [u8; 48] = spki.get(72..120)?.try_into().ok()?;
+        Some((x, y))
+    }
+
+    /// Decode unpadded base64url key text, taken as is (no trimming).
+    pub fn from_base64url(s: &str) -> Result<Self> {
+        if s.len() > MAX_PUBLIC_KEY_BASE64URL_LEN {
+            return Err(anyhow!(
+                "Invalid public key base64url: longer than {MAX_PUBLIC_KEY_BASE64URL_LEN} characters"
+            ));
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(s)
+            .map_err(|e| anyhow!("Invalid public key base64url: {e}"))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn to_base64url(&self) -> String {
+        URL_SAFE_NO_PAD.encode(self.as_bytes())
+    }
+
+    /// Decode base58 key text, taken as is (no trimming).
+    pub fn from_base58(s: &str) -> Result<Self> {
+        if s.len() > MAX_PUBLIC_KEY_BASE58_LEN {
+            return Err(anyhow!(
+                "Invalid public key base58: longer than {MAX_PUBLIC_KEY_BASE58_LEN} characters"
+            ));
+        }
+        let bytes = bs58::decode(s)
+            .into_vec()
+            .map_err(|e| anyhow!("Invalid public key base58: {e}"))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn to_base58(&self) -> String {
+        bs58::encode(self.as_bytes()).into_string()
+    }
+
+    /// Decode lowercase hex key text, taken as is (no trimming).
+    pub fn from_hex(s: &str) -> Result<Self> {
+        if s.len() > MAX_PUBLIC_KEY_HEX_LEN {
+            return Err(anyhow!(
+                "Invalid public key hex: longer than {MAX_PUBLIC_KEY_HEX_LEN} characters"
+            ));
+        }
+        if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(anyhow!(
+                "Invalid public key hex: expected lowercase hex digits"
+            ));
+        }
+        let bytes = hex::decode(s).map_err(|e| anyhow!("Invalid public key hex: {e}"))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn to_hex(&self) -> String {
+        hex::encode(self.as_bytes())
+    }
+
+    /// Canton party namespace / key fingerprint: `1220` + hex SHA-256(`0000000C` || key bytes),
+    /// over the raw 32 bytes for Ed25519 and the full 120-byte DER SPKI for P-384.
+    pub fn canton_fingerprint(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(CANTON_FINGERPRINT_PURPOSE);
+        hasher.update(self.as_bytes());
+        format!("{MULTIHASH_SHA256_PREFIX}{}", hex::encode(hasher.finalize()))
+    }
+
+    /// True if `party_id`'s namespace (`<hint>::<namespace>`) equals this key's Canton fingerprint.
+    pub fn matches_party_id(&self, party_id: &str) -> Result<bool> {
+        let Some((_, namespace)) = party_id.split_once("::") else {
+            return Err(anyhow!(
+                "Invalid party ID format: expected 'identifier::namespace', got '{party_id}'"
+            ));
+        };
+        if namespace.contains("::") {
+            return Err(anyhow!(
+                "Invalid party ID format: expected 'identifier::namespace', got '{party_id}'"
+            ));
+        }
+        Ok(namespace == self.canton_fingerprint())
+    }
+}
 
 /// Result of signing a canonical payload
 pub struct MessageSignatureData {
-    /// Base64-encoded Ed25519 signature (64 bytes → 88 chars)
+    /// Base64-encoded signature (64B Ed25519 or ASN.1 DER P-384)
     pub signature_b64: String,
-    /// Base64url-encoded Ed25519 public key (32 bytes → 43 chars)
+    /// Base64url-encoded public key (32B Ed25519 or 120B P-384 DER SPKI)
     pub public_key_b64url: String,
-    /// Signing scheme identifier
+    /// Signing scheme identifier (`ed25519-sha256-v1` or `ecdsa-p384-sha256-v1`)
     pub signing_scheme: String,
 }
 
@@ -51,49 +285,134 @@ pub fn sign_canonical(private_key: &[u8; 32], canonical: &[u8]) -> MessageSignat
     }
 }
 
-/// Verify a message signature against a canonical payload
+/// Sign a canonical payload with ECDSA P-384: SHA-256 hash, then ECDSA-P384/SHA-384 (ASN.1 DER).
+/// Same as AWS KMS `Sign(MessageType=RAW, SigningAlgorithm=ECDSA_SHA_384)` over the 32-byte digest.
+pub fn sign_canonical_p384(
+    signing_key: &p384::ecdsa::SigningKey,
+    canonical: &[u8],
+) -> Result<MessageSignatureData> {
+    let hash = Sha256::digest(canonical);
+    let signature: p384::ecdsa::DerSignature = signing_key.sign(&hash);
+    let spki = signing_key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|e| anyhow!("Failed to encode P-384 SPKI: {e}"))?;
+    let pub_key = PartyPublicKey::from_bytes(spki.as_bytes())?;
+
+    Ok(MessageSignatureData {
+        signature_b64: BASE64.encode(signature.as_bytes()),
+        public_key_b64url: pub_key.to_base64url(),
+        signing_scheme: SIGNING_SCHEME_ECDSA_P384.to_string(),
+    })
+}
+
+/// Verify a message signature against a canonical payload (Ed25519 convenience wrapper)
 pub fn verify_canonical(
     public_key_bytes: &[u8; 32],
     canonical: &[u8],
     signature_b64: &str,
     signing_scheme: &str,
 ) -> Result<()> {
-    if signing_scheme != SIGNING_SCHEME {
-        return Err(anyhow!(
-            "Unsupported signing scheme '{}', expected '{}'",
-            signing_scheme,
-            SIGNING_SCHEME
-        ));
+    let key = PartyPublicKey::Ed25519(*public_key_bytes);
+    verify_canonical_key(&key, canonical, signature_b64, signing_scheme)
+}
+
+/// Verify a message signature against a canonical payload for any supported [`PartyPublicKey`].
+pub fn verify_canonical_key(
+    public_key: &PartyPublicKey,
+    canonical: &[u8],
+    signature_b64: &str,
+    signing_scheme: &str,
+) -> Result<()> {
+    match (public_key, signing_scheme) {
+        (PartyPublicKey::Ed25519(pk_bytes), SIGNING_SCHEME) => {
+            let hash = Sha256::digest(canonical);
+            let verifying_key = VerifyingKey::from_bytes(pk_bytes)
+                .map_err(|e| anyhow!("Invalid public key: {e}"))?;
+            let sig_bytes = BASE64
+                .decode(signature_b64)
+                .map_err(|e| anyhow!("Invalid signature base64: {e}"))?;
+            if sig_bytes.len() != 64 {
+                return Err(anyhow!(
+                    "Invalid signature length: expected 64 bytes, got {}",
+                    sig_bytes.len()
+                ));
+            }
+            let sig_array: [u8; 64] = sig_bytes
+                .try_into()
+                .map_err(|_| anyhow!("Failed to convert signature to array"))?;
+            let signature = Signature::from_bytes(&sig_array);
+            verifying_key
+                .verify(&hash, &signature)
+                .map_err(|_| anyhow!("Message signature verification failed"))
+        }
+        (PartyPublicKey::EcP384(spki), SIGNING_SCHEME_ECDSA_P384) => {
+            let hash = Sha256::digest(canonical);
+            verify_p384_der_over_bytes(spki, &hash, signature_b64)
+                .map_err(|e| anyhow!("Message signature verification failed: {e}"))
+        }
+        (key, scheme) => Err(anyhow!(
+            "Unsupported signing scheme '{scheme}' for key spec '{}' (expected '{}')",
+            key.key_spec().as_str(),
+            key.key_spec().signing_scheme()
+        )),
     }
+}
 
-    let hash = Sha256::digest(canonical);
+/// Verify a Canton hash signature (prepared transaction hash or onboarding multihash) over `hash_bytes`:
+/// 64-byte PureEdDSA for Ed25519, ASN.1 DER `SHA384withECDSA` for P-384.
+pub fn verify_canton_hash_signature(
+    public_key: &PartyPublicKey,
+    hash_bytes: &[u8],
+    signature_b64: &str,
+) -> Result<()> {
+    match public_key {
+        PartyPublicKey::Ed25519(pk_bytes) => {
+            let verifying_key = VerifyingKey::from_bytes(pk_bytes)
+                .map_err(|e| anyhow!("Invalid Ed25519 public key: {e}"))?;
+            let sig_bytes = BASE64
+                .decode(signature_b64)
+                .map_err(|e| anyhow!("Invalid signature base64: {e}"))?;
+            let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|v: Vec<u8>| {
+                anyhow!(
+                    "Invalid Ed25519 signature length: expected 64 bytes, got {}",
+                    v.len()
+                )
+            })?;
+            let signature = Signature::from_bytes(&sig_array);
+            verifying_key
+                .verify(hash_bytes, &signature)
+                .map_err(|_| anyhow!("Ed25519 hash signature verification failed"))
+        }
+        PartyPublicKey::EcP384(spki) => verify_p384_der_over_bytes(spki, hash_bytes, signature_b64),
+    }
+}
 
-    let verifying_key = VerifyingKey::from_bytes(public_key_bytes)
-        .map_err(|e| anyhow!("Invalid public key: {}", e))?;
-
+fn verify_p384_der_over_bytes(
+    spki: &[u8; P384_SPKI_LEN],
+    message: &[u8],
+    signature_b64: &str,
+) -> Result<()> {
+    let public = p384::PublicKey::from_public_key_der(spki)
+        .map_err(|e| anyhow!("Invalid P-384 public key: {e}"))?;
+    let verifying_key = p384::ecdsa::VerifyingKey::from(public);
     let sig_bytes = BASE64
         .decode(signature_b64)
-        .map_err(|e| anyhow!("Invalid signature base64: {}", e))?;
-
-    if sig_bytes.len() != 64 {
+        .map_err(|e| anyhow!("Invalid P-384 signature base64: {e}"))?;
+    if !(MIN_P384_DER_SIGNATURE..=MAX_P384_DER_SIGNATURE).contains(&sig_bytes.len()) {
         return Err(anyhow!(
-            "Invalid signature length: expected 64 bytes, got {}",
+            "Invalid P-384 DER signature length: got {} bytes",
             sig_bytes.len()
         ));
     }
-
-    let sig_array: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| anyhow!("Failed to convert signature to array"))?;
-
-    let signature = Signature::from_bytes(&sig_array);
-
+    let signature = p384::ecdsa::Signature::from_der(&sig_bytes)
+        .map_err(|e| anyhow!("Invalid P-384 DER signature: {e}"))?;
     verifying_key
-        .verify(&hash, &signature)
-        .map_err(|_| anyhow!("Message signature verification failed"))
+        .verify(message, &signature)
+        .map_err(|_| anyhow!("ECDSA P-384 signature verification failed"))
 }
 
-/// Parse a base64url-encoded public key to bytes
+/// Parse a base64url-encoded Ed25519 public key to 32 bytes (legacy Ed25519 callers)
 pub fn parse_public_key(public_key_b64url: &str) -> Result<[u8; 32]> {
     let bytes = URL_SAFE_NO_PAD
         .decode(public_key_b64url)
@@ -105,6 +424,11 @@ pub fn parse_public_key(public_key_b64url: &str) -> Result<[u8; 32]> {
             b.len()
         )
     })
+}
+
+/// Parse a base64url-encoded public key (32-byte Ed25519 or 120-byte P-384 DER SPKI).
+pub fn parse_party_public_key(public_key_b64url: &str) -> Result<PartyPublicKey> {
+    PartyPublicKey::from_base64url(public_key_b64url)
 }
 
 // ============================================================================
@@ -858,11 +1182,11 @@ pub fn verify_persisted_fee_authorization(row: &PersistedFeeAuthorization) -> Re
         other => return Err(anyhow!("Unknown msg_type '{}'", other)),
     };
 
-    let public_key_bytes = parse_public_key(&row.public_key_b64url)
+    let public_key = parse_party_public_key(&row.public_key_b64url)
         .map_err(|e| anyhow!("Invalid public_key: {}", e))?;
 
-    verify_canonical(
-        &public_key_bytes,
+    verify_canonical_key(
+        &public_key,
         &canonical,
         &row.signature_b64,
         &row.signing_scheme,
@@ -1258,6 +1582,97 @@ mod tests {
         }));
         verify_persisted_fee_authorization(&tampered)
             .expect_err("Tampered external_id must fail verification");
+    }
+
+    #[test]
+    fn verify_persisted_p384_fee_authorizations_roundtrip() {
+        use p384::pkcs8::EncodePublicKey;
+
+        let sk = p384::SecretKey::random(&mut OsRng);
+        let signing_key = p384::ecdsa::SigningKey::from(&sk);
+        let spki = sk
+            .public_key()
+            .to_public_key_der()
+            .expect("P-384 SPKI encode");
+        let public_key_b64url = URL_SAFE_NO_PAD.encode(spki.as_bytes());
+
+        // 1. TxFeesAuthorization
+        let party_id = "party::p384";
+        let nonce = "01958d53-0000-7000-8000-000000000001";
+        let fees_json = r#"[{"type":"traffic","desc":"6105 bytes","amount":"0.34"}]"#;
+        let canonical = canonical_tx_fees_authorization(party_id, nonce, fees_json);
+        let sig = sign_canonical_p384(&signing_key, &canonical).expect("P-384 sign");
+        assert_eq!(sig.signing_scheme, SIGNING_SCHEME_ECDSA_P384);
+        assert_eq!(sig.public_key_b64url, public_key_b64url);
+
+        let tx_row = PersistedFeeAuthorization {
+            nonce: nonce.to_string(),
+            msg_type: "TxFeesAuthorization".to_string(),
+            context_json: None,
+            party_id: party_id.to_string(),
+            fees_json: fees_json.to_string(),
+            signature_b64: sig.signature_b64.clone(),
+            public_key_b64url: sig.public_key_b64url.clone(),
+            signing_scheme: sig.signing_scheme.clone(),
+        };
+        verify_persisted_fee_authorization(&tx_row).expect("P-384 TxFeesAuthorization should verify");
+
+        // Wrong signing_scheme must fail.
+        let mut wrong_scheme = tx_row.clone();
+        wrong_scheme.signing_scheme = SIGNING_SCHEME.to_string();
+        verify_persisted_fee_authorization(&wrong_scheme)
+            .expect_err("Ed25519 scheme with P-384 key must fail");
+
+        // Tampered fees_json must fail.
+        let mut tampered = tx_row;
+        tampered.fees_json = r#"[{"type":"traffic","desc":"6105 bytes","amount":"9999"}]"#.to_string();
+        verify_persisted_fee_authorization(&tampered)
+            .expect_err("Tampered P-384 fees_json must fail");
+
+        // 2. PayFeeAuthorization
+        let pay_nonce = "01958d53-0000-7000-8000-000000000002";
+        let pay_canonical =
+            canonical_pay_fee_authorization(party_id, pay_nonce, "prop-99", "dvp", fees_json);
+        let pay_sig = sign_canonical_p384(&signing_key, &pay_canonical).expect("P-384 sign");
+        let pay_row = PersistedFeeAuthorization {
+            nonce: pay_nonce.to_string(),
+            msg_type: "PayFeeAuthorization".to_string(),
+            context_json: Some(serde_json::json!({
+                "proposal_id": "prop-99",
+                "fee_type": "dvp",
+            })),
+            party_id: party_id.to_string(),
+            fees_json: fees_json.to_string(),
+            signature_b64: pay_sig.signature_b64,
+            public_key_b64url: pay_sig.public_key_b64url,
+            signing_scheme: pay_sig.signing_scheme,
+        };
+        verify_persisted_fee_authorization(&pay_row).expect("P-384 PayFeeAuthorization should verify");
+
+        // 3. OffChainAuthorization
+        let off_nonce = "01958d53-0000-7000-8000-000000000003";
+        let off_canonical = canonical_off_chain_authorization(
+            party_id,
+            off_nonce,
+            "subscription",
+            "sub-p384",
+            fees_json,
+        );
+        let off_sig = sign_canonical_p384(&signing_key, &off_canonical).expect("P-384 sign");
+        let off_row = PersistedFeeAuthorization {
+            nonce: off_nonce.to_string(),
+            msg_type: "OffChainAuthorization".to_string(),
+            context_json: Some(serde_json::json!({
+                "source_kind": "subscription",
+                "external_id": "sub-p384",
+            })),
+            party_id: party_id.to_string(),
+            fees_json: fees_json.to_string(),
+            signature_b64: off_sig.signature_b64,
+            public_key_b64url: off_sig.public_key_b64url,
+            signing_scheme: off_sig.signing_scheme,
+        };
+        verify_persisted_fee_authorization(&off_row).expect("P-384 OffChainAuthorization should verify");
     }
 
     #[test]
@@ -1672,5 +2087,221 @@ mod tests {
         let result = verify_canonical(&public_key, canonical, &sig.signature_b64, "rsa-sha256-v1");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Unsupported signing scheme"));
+    }
+
+    #[test]
+    fn test_p384_sign_verify_and_fingerprint() {
+        let mut scalar = [0u8; 48];
+        scalar[47] = 7;
+        let sk = p384::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+        let canonical = b"msg_type=RegisterAgent\npublic_key=test\n";
+
+        let sig_data = sign_canonical_p384(&sk, canonical).unwrap();
+        assert_eq!(sig_data.signing_scheme, SIGNING_SCHEME_ECDSA_P384);
+
+        let pub_key = parse_party_public_key(&sig_data.public_key_b64url).unwrap();
+        assert_eq!(pub_key.key_spec(), PartyKeySpec::EcP384);
+        assert_eq!(pub_key.as_bytes().len(), P384_SPKI_LEN);
+        assert!(pub_key.as_bytes().starts_with(&P384_SPKI_PREFIX));
+
+        // Round-trip x/y coordinates and encodings
+        let (x, y) = pub_key.p384_xy().unwrap();
+        assert_eq!(PartyPublicKey::from_p384_xy(&x, &y).unwrap(), pub_key);
+        assert_eq!(PartyPublicKey::from_base58(&pub_key.to_base58()).unwrap(), pub_key);
+        assert_eq!(PartyPublicKey::from_hex(&pub_key.to_hex()).unwrap(), pub_key);
+
+        // Canton fingerprint hashes full 120-byte DER SPKI with purpose 0x0000000C
+        let fp = pub_key.canton_fingerprint();
+        assert!(fp.starts_with("1220"));
+        assert_eq!(fp.len(), 68);
+        let party_id = format!("p384agent::{fp}");
+        assert!(pub_key.matches_party_id(&party_id).unwrap());
+
+        // Verify canonical message signature
+        verify_canonical_key(
+            &pub_key,
+            canonical,
+            &sig_data.signature_b64,
+            &sig_data.signing_scheme,
+        )
+        .unwrap();
+
+        // Wrong payload or wrong scheme must fail
+        assert!(verify_canonical_key(&pub_key, b"tampered", &sig_data.signature_b64, SIGNING_SCHEME_ECDSA_P384).is_err());
+        assert!(verify_canonical_key(&pub_key, canonical, &sig_data.signature_b64, SIGNING_SCHEME).is_err());
+        for scheme in ["ecdsa-p384-sha384-v1", "ml-dsa-65-sha256-v1"] {
+            let err = verify_canonical_key(&pub_key, canonical, &sig_data.signature_b64, scheme)
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("Unsupported signing scheme"),
+                "{scheme}: {err}"
+            );
+        }
+
+        // Verify raw Canton multihash signature (SHA384withECDSA DER over 34-byte multihash)
+        let multihash = [0x12u8; 34];
+        let der: p384::ecdsa::DerSignature = sk.sign(&multihash);
+        verify_canton_hash_signature(&pub_key, &multihash, &BASE64.encode(der.as_bytes())).unwrap();
+    }
+
+    // Fixed vector: the P-384 generator point (private scalar 1).
+    const P384_VECTOR_SPKI_HEX: &str = "3076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
+    const P384_VECTOR_SPKI_BASE58: &str = "7ibpTYx1z9ot4nrMLaM9CPRobmDP8MmFqfnTeHzwJgc9iwu2yDofCK5bVyVPyvC5pgY5Msk1mfoVdenHSZNKrpgcWyjiFHMVuLcUjNQwLnFNayo3bVXKp6m1oHYknvPg5UDvwc32LKioxD16ShHauYy5nPQDcFz5gmAn";
+    const P384_VECTOR_SPKI_BASE64URL: &str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f";
+    const P384_VECTOR_FINGERPRINT: &str =
+        "1220aeca7e02c7f4334e27651162ad72c6f1817608c556d4ea9442d455673d798d8a";
+
+    #[test]
+    fn p384_fingerprint_vector_matches_every_encoding() {
+        let from_hex = PartyPublicKey::from_hex(P384_VECTOR_SPKI_HEX).unwrap();
+        let from_base58 = PartyPublicKey::from_base58(P384_VECTOR_SPKI_BASE58).unwrap();
+        let from_base64url = PartyPublicKey::from_base64url(P384_VECTOR_SPKI_BASE64URL).unwrap();
+        for key in [&from_hex, &from_base58, &from_base64url] {
+            assert_eq!(key.key_spec(), PartyKeySpec::EcP384);
+            assert_eq!(key.canton_fingerprint(), P384_VECTOR_FINGERPRINT);
+        }
+        assert_eq!(from_hex.to_base58(), P384_VECTOR_SPKI_BASE58);
+        assert_eq!(from_hex.to_base64url(), P384_VECTOR_SPKI_BASE64URL);
+        assert_eq!(from_base58.to_hex(), P384_VECTOR_SPKI_HEX);
+        assert!(
+            from_hex
+                .matches_party_id(&format!("agent::{P384_VECTOR_FINGERPRINT}"))
+                .unwrap()
+        );
+
+        let mut one = [0u8; 48];
+        one[47] = 1;
+        let generator = p384::ecdsa::SigningKey::from_slice(&one).unwrap();
+        let spki = generator.verifying_key().to_public_key_der().unwrap();
+        assert_eq!(hex::encode(spki.as_bytes()), P384_VECTOR_SPKI_HEX);
+    }
+
+    #[test]
+    fn public_key_decoders_refuse_overlong_text() {
+        let long = "z".repeat(1 << 20);
+        let long_hex = "a".repeat(1 << 20);
+        let started = std::time::Instant::now();
+        let base58 = PartyPublicKey::from_base58(&long).unwrap_err().to_string();
+        let base64url = PartyPublicKey::from_base64url(&long)
+            .unwrap_err()
+            .to_string();
+        let hex_err = PartyPublicKey::from_hex(&long_hex).unwrap_err().to_string();
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert!(base58.contains("longer than 164"), "{base58}");
+        assert!(base64url.contains("longer than 160"), "{base64url}");
+        assert!(hex_err.contains("longer than 240"), "{hex_err}");
+
+        let base58 = "z".repeat(MAX_PUBLIC_KEY_BASE58_LEN + 1);
+        assert!(
+            PartyPublicKey::from_base58(&base58)
+                .unwrap_err()
+                .to_string()
+                .contains("longer than")
+        );
+        let base64url = "z".repeat(MAX_PUBLIC_KEY_BASE64URL_LEN + 1);
+        assert!(
+            PartyPublicKey::from_base64url(&base64url)
+                .unwrap_err()
+                .to_string()
+                .contains("longer than")
+        );
+        let hex_text = "a".repeat(MAX_PUBLIC_KEY_HEX_LEN + 2);
+        assert!(
+            PartyPublicKey::from_hex(&hex_text)
+                .unwrap_err()
+                .to_string()
+                .contains("longer than")
+        );
+    }
+
+    #[test]
+    fn public_key_text_lengths_fit_the_bounds() {
+        for _ in 0..16 {
+            let spki = p384::SecretKey::random(&mut OsRng)
+                .public_key()
+                .to_public_key_der()
+                .unwrap();
+            let key = PartyPublicKey::from_bytes(spki.as_bytes()).unwrap();
+            assert_eq!(key.to_base58().len(), MAX_PUBLIC_KEY_BASE58_LEN);
+            assert_eq!(key.to_base64url().len(), MAX_PUBLIC_KEY_BASE64URL_LEN);
+            assert_eq!(key.to_hex().len(), MAX_PUBLIC_KEY_HEX_LEN);
+            assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
+        }
+        for i in 0u32..256 {
+            let seed: [u8; 32] = Sha256::digest(i.to_be_bytes()).into();
+            let key =
+                PartyPublicKey::Ed25519(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+            assert!(key.to_base58().len() <= 44, "{}", key.to_base58());
+            assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
+        }
+        assert_eq!(PartyPublicKey::Ed25519([0xff; 32]).to_base58().len(), 44);
+        assert_eq!(
+            PartyPublicKey::EcP384([0xff; P384_SPKI_LEN])
+                .to_base58()
+                .len(),
+            164
+        );
+    }
+
+    #[test]
+    fn public_key_decoders_take_one_spelling() {
+        let ed = PartyPublicKey::Ed25519(
+            SigningKey::from_bytes(&[7u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        let p384_key = PartyPublicKey::from_hex(P384_VECTOR_SPKI_HEX).unwrap();
+        for key in [&ed, &p384_key] {
+            assert_eq!(&PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
+            assert_eq!(
+                &PartyPublicKey::from_base64url(&key.to_base64url()).unwrap(),
+                key
+            );
+            assert_eq!(&PartyPublicKey::from_hex(&key.to_hex()).unwrap(), key);
+            for pad in [" ", "\n", "\t"] {
+                assert!(PartyPublicKey::from_base58(&format!("{pad}{}", key.to_base58())).is_err());
+                assert!(PartyPublicKey::from_base58(&format!("{}{pad}", key.to_base58())).is_err());
+                assert!(
+                    PartyPublicKey::from_base64url(&format!("{pad}{}", key.to_base64url()))
+                        .is_err()
+                );
+                assert!(
+                    PartyPublicKey::from_base64url(&format!("{}{pad}", key.to_base64url()))
+                        .is_err()
+                );
+                assert!(PartyPublicKey::from_hex(&format!("{pad}{}", key.to_hex())).is_err());
+                assert!(PartyPublicKey::from_hex(&format!("{}{pad}", key.to_hex())).is_err());
+            }
+            let upper = key.to_hex().to_ascii_uppercase();
+            let err = PartyPublicKey::from_hex(&upper).unwrap_err().to_string();
+            assert!(err.contains("lowercase"), "{err}");
+
+            let fingerprint = key.canton_fingerprint();
+            assert!(
+                key.matches_party_id(&format!("agent::{fingerprint}"))
+                    .unwrap()
+            );
+            let upper_party = format!("agent::{}", fingerprint.to_ascii_uppercase());
+            assert!(!key.matches_party_id(&upper_party).unwrap());
+            assert!(
+                !key.matches_party_id(&format!("agent::{fingerprint} "))
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn key_specs_and_scheme_names() {
+        assert_eq!(PartyKeySpec::Ed25519.signing_scheme(), "ed25519-sha256-v1");
+        assert_eq!(
+            PartyKeySpec::EcP384.signing_scheme(),
+            "ecdsa-p384-sha256-v1"
+        );
+        for spec in [PartyKeySpec::Ed25519, PartyKeySpec::EcP384] {
+            assert_eq!(PartyKeySpec::parse(spec.as_str()).unwrap(), spec);
+        }
+        for unknown in ["ml-dsa-65", "mldsa65", "ml_dsa_65", "rsa", ""] {
+            assert!(PartyKeySpec::parse(unknown).is_err(), "{unknown}");
+        }
     }
 }

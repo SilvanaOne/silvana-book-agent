@@ -410,7 +410,7 @@ fn a_control_lifecycle() {
     let receipt = Receipt {
         network: Network::Devnet,
         agent_party: agent.party.clone(),
-        agent_key: agent.key.verifying_key().to_bytes(),
+        agent_key: agent_control::AgentKey::Ed25519(agent.key.verifying_key().to_bytes()),
         subject: ReceiptSubject::Command(command.command_id.clone()),
         subject_hash: *verified.hash(),
         outcome: ReceiptOutcome::Executed,
@@ -434,10 +434,10 @@ fn a_control_lifecycle() {
     );
 
     // The ledger-service path: a fresh replay of the stored rows gives the same state and verdict.
-    let rows: Vec<(Vec<u8>, [u8; 64])> = agent
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = agent
         .entries
         .iter()
-        .map(|e| (e.bytes().to_vec(), *e.signature()))
+        .map(|e| (e.bytes().to_vec(), e.signature().to_vec()))
         .collect();
     let stored = verify_log(
         Network::Devnet,
@@ -631,12 +631,12 @@ fn a_control_lifecycle() {
     let rebuilt = ForkEvidence::new(
         SignedEntry::new(
             evidence.local().bytes().to_vec(),
-            *evidence.local().signature(),
+            evidence.local().signature(),
         )
         .unwrap(),
         SignedEntry::new(
             evidence.remote().bytes().to_vec(),
-            *evidence.remote().signature(),
+            evidence.remote().signature(),
         )
         .unwrap(),
     );

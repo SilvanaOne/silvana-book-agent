@@ -237,7 +237,7 @@ impl From<&LogEntry> for LogEntryJson {
             scheme: SCHEME_CONTROL,
             network: e.network().to_string(),
             agent_party: e.agent_party().to_string(),
-            agent_key: hex::encode(e.agent_key()),
+            agent_key: e.agent_key().to_hex(),
             seq: e.seq().to_string(),
             prev: e.prev().to_string(),
             created_at: e.created_at().to_string(),
@@ -771,7 +771,7 @@ impl From<&Receipt> for ReceiptJson {
             scheme: SCHEME_RECEIPT,
             network: r.network.to_string(),
             agent_party: r.agent_party.to_string(),
-            agent_key: hex::encode(r.agent_key),
+            agent_key: r.agent_key.to_hex(),
             subject: r.subject.kind_str().to_owned(),
             subject_id: r.subject.id_string(),
             subject_hash: r.subject_hash.to_string(),
@@ -838,7 +838,7 @@ impl From<&HeadClaim> for HeadClaimJson {
             scheme: SCHEME_HEAD,
             network: h.network.to_string(),
             agent_party: h.agent_party.to_string(),
-            agent_key: hex::encode(h.agent_key),
+            agent_key: h.agent_key.to_hex(),
             seq: seq.to_string(),
             head: hex::encode(head),
             issued_at: h.issued_at.to_string(),
@@ -1010,7 +1010,9 @@ mod tests {
         let receipt = Receipt {
             network: crate::canon::values::Network::Devnet,
             agent_party: agent.clone(),
-            agent_key: testkit::agent_key().verifying_key().to_bytes(),
+            agent_key: crate::party::AgentKey::Ed25519(
+                testkit::agent_key().verifying_key().to_bytes(),
+            ),
             subject: ReceiptSubject::Command(
                 crate::canon::values::Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap(),
             ),

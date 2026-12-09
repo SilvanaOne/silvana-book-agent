@@ -171,7 +171,8 @@ pub use ledger::{
     TransferCcParams, RequestPreapprovalParams,
     RequestRecurringPrepaidParams, RequestRecurringPayasyougoParams,
     RequestUserServiceParams,
-    // Onboarding
+    // Onboarding & key specs
+    PartyKeySpec,
     OnboardingStatus,
     GetAgentConfigRequest, GetAgentConfigResponse,
     RegisterAgentRequest, RegisterAgentResponse,

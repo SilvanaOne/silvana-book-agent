@@ -4,6 +4,7 @@
 mod authorize;
 mod guard;
 mod jwt;
+pub mod remote;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -13,24 +14,25 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use message_signing::MessageSignatureData;
+use ed25519_dalek::{Signer, SigningKey};
+use message_signing::{MessageSignatureData, PartyKeySpec, PartyPublicKey};
 use sha2::{Digest, Sha256};
 
 use agent_control::{
-    AgentSignable, AnyReceipt, HeadClaim, HeadRef, PartyId, PendingEntry, Receipt, SignedEntry,
-    verify_party_key,
+    AgentKey, AgentSignable, AnyReceipt, HeadClaim, HeadRef, PartyId, PendingEntry, Receipt,
+    SignedEntry, verify_party_key,
 };
 
 use crate::config::AtomicQuoteKey;
 use crate::control_store::{
     CHAIN_ENV, ChainNetwork, ControlEnv, ControlLock, ControlStore, MARKER_ENV,
 };
-use crate::secret::Secret;
+use crate::secret::{IntoSealedPartyKey, SealedPartyKey};
 
 pub use authorize::{Authorization, Refusal, Spend};
 pub use guard::{ControlGuard, LinkedView, ONBOARDING_MULTIHASH_LEN, Reload};
 pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_ttl_secs};
+pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
 
 /// What one signature is for.
 #[derive(Clone, Copy, Debug)]
@@ -64,7 +66,7 @@ pub enum SigningIntent<'a> {
 }
 
 impl SigningIntent<'_> {
-    /// The bytes signed; requests and fee consents sign their SHA-256 (`ed25519-sha256-v1`).
+    /// The bytes signed; requests and fee consents sign their SHA-256 (`*-sha256-v1` schemes).
     fn message(&self) -> Cow<'_, [u8]> {
         match self {
             Self::Request(canonical) | Self::FeeConsent { canonical, .. } => {
@@ -289,8 +291,8 @@ pub struct SignedOrder {
 
 /// What opening the key produced.
 struct Opened {
-    verifying_key: VerifyingKey,
-    signature: Option<Signature>,
+    public_key: AgentKey,
+    signature: Option<Vec<u8>>,
 }
 
 /// A control head the local store holds, as its pending entry or in its log.
@@ -328,71 +330,326 @@ impl Rules<'_> {
 
 /// Opens the sealed key: the only place the secret is exposed. With an intent, its
 /// rules run first and exactly that intent's bytes are signed.
-fn use_key(key: &Secret<32>, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) -> Result<Opened> {
+fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) -> Result<Opened> {
     if let Some((rules, intent)) = sign {
         rules.check(intent)?;
     }
-    let seed = key.expose()?;
-    let signing_key = SigningKey::from_bytes(&seed);
-    let signature = sign.map(|(_, intent)| signing_key.sign(&intent.message()));
-    Ok(Opened {
-        verifying_key: signing_key.verifying_key(),
-        signature,
-    })
+    match key {
+        SealedPartyKey::Ed25519(secret) => {
+            let seed = secret.expose()?;
+            let signing_key = SigningKey::from_bytes(&seed);
+            let signature = sign.map(|(_, intent)| signing_key.sign(&intent.message()).to_bytes().to_vec());
+            Ok(Opened {
+                public_key: AgentKey::Ed25519(signing_key.verifying_key().to_bytes()),
+                signature,
+            })
+        }
+        SealedPartyKey::EcP384(secret) => {
+            use p384::ecdsa::signature::Signer as P384Signer;
+            use p384::pkcs8::EncodePublicKey;
+
+            let scalar = secret.expose()?;
+            let signing_key = p384::ecdsa::SigningKey::from_slice(scalar.as_slice())
+                .map_err(|e| anyhow!("invalid sealed P-384 signing key: {e}"))?;
+            let spki = signing_key
+                .verifying_key()
+                .to_public_key_der()
+                .map_err(|e| anyhow!("failed to encode P-384 SPKI public key: {e}"))?;
+            let spki_bytes: [u8; message_signing::P384_SPKI_LEN] = spki
+                .as_bytes()
+                .try_into()
+                .map_err(|_| anyhow!("unexpected P-384 SPKI length: {}", spki.as_bytes().len()))?;
+            let signature = sign.map(|(_, intent)| {
+                let sig: p384::ecdsa::Signature = signing_key.sign(&intent.message());
+                match intent {
+                    // ES384 JWTs carry the fixed 96-byte R || S form (RFC 7518).
+                    SigningIntent::Jwt(_) => sig.to_bytes().to_vec(),
+                    // Canton topology/interactive execution, MessageSignature, agent-control, orders, CLI use ASN.1 DER.
+                    _ => sig.to_der().as_bytes().to_vec(),
+                }
+            });
+            Ok(Opened {
+                public_key: AgentKey::EcP384(spki_bytes),
+                signature,
+            })
+        }
+    }
+}
+
+const MAX_CONCURRENT_REMOTE_SIGNS: usize = 8;
+
+struct ReleaseSlotOnDrop(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for ReleaseSlotOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct ValidatedRemoteP384 {
+    spki: [u8; message_signing::P384_SPKI_LEN],
+    verifying_key: p384::ecdsa::VerifyingKey,
+    timeout: std::time::Duration,
+    signer: Arc<dyn RemoteP384Signer>,
+    handle: tokio::runtime::Handle,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    _shutdown_tx: std::sync::mpsc::SyncSender<()>,
+}
+
+impl ValidatedRemoteP384 {
+    fn new(signer: Arc<dyn RemoteP384Signer>) -> Result<Self> {
+        use p384::pkcs8::DecodePublicKey as _;
+
+        let raw_spki = signer.spki_der();
+        let parsed = PartyPublicKey::from_bytes(&raw_spki)
+            .map_err(|e| anyhow!("invalid remote P-384 SPKI public key: {e}"))?;
+        let PartyPublicKey::EcP384(spki) = parsed else {
+            bail!("remote P-384 signer returned a non-P-384 key");
+        };
+        let pub_key = p384::PublicKey::from_public_key_der(&spki)
+            .map_err(|e| anyhow!("invalid remote P-384 SPKI DER: {e}"))?;
+        let timeout = remote::clamp_remote_sign_timeout(signer.sign_timeout());
+        let (startup_tx, startup_rx) =
+            std::sync::mpsc::sync_channel::<std::result::Result<tokio::runtime::Handle, String>>(1);
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        std::thread::Builder::new()
+            .name("remote-p384-signer".to_string())
+            .spawn(move || {
+                match tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .max_blocking_threads(8)
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => {
+                        let _ = startup_tx.send(Ok(rt.handle().clone()));
+                        let _ = shutdown_rx.recv();
+                        drop(rt);
+                    }
+                    Err(e) => {
+                        let _ = startup_tx.send(Err(e.to_string()));
+                    }
+                }
+            })
+            .map_err(|e| anyhow!("failed to spawn remote signer thread: {e}"))?;
+        let handle = startup_rx
+            .recv()
+            .map_err(|_| anyhow!("remote signer thread exited before runtime startup"))?
+            .map_err(|e| anyhow!("failed to build remote signer runtime: {e}"))?;
+        Ok(Self {
+            spki,
+            verifying_key: p384::ecdsa::VerifyingKey::from(pub_key),
+            timeout,
+            signer,
+            handle,
+            in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            _shutdown_tx: shutdown_tx,
+        })
+    }
+
+    fn sign_der_bounded(&self, message: &[u8]) -> Result<Vec<u8>> {
+        let mut cur = self.in_flight.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= MAX_CONCURRENT_REMOTE_SIGNS {
+                return Err(anyhow!("remote P-384 signer queue is full"));
+            }
+            match self.in_flight.compare_exchange_weak(
+                cur,
+                cur.saturating_add(1),
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
+        let slot_guard = ReleaseSlotOnDrop(Arc::clone(&self.in_flight));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancelled));
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let signer = Arc::clone(&self.signer);
+        let msg = message.to_vec();
+        let timeout = self.timeout;
+        let std_deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| anyhow!("remote P-384 signing timeout overflow"))?;
+        self.handle.spawn(async move {
+            let _slot = slot_guard;
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            if std::time::Instant::now() >= std_deadline {
+                let _ = reply_tx.send(Err(anyhow!(
+                    "remote P-384 signing timed out after {:?}",
+                    timeout
+                )));
+                return;
+            }
+            let deadline = tokio::time::Instant::from_std(std_deadline);
+            let res = match tokio::time::timeout_at(deadline, signer.sign_der(&msg)).await {
+                Ok(inner) => inner,
+                Err(_) => Err(anyhow!(
+                    "remote P-384 signing timed out after {:?}",
+                    timeout
+                )),
+            };
+            let _ = reply_tx.send(res);
+        });
+        let wait_bound = self
+            .timeout
+            .saturating_add(std::time::Duration::from_millis(50));
+        match reply_rx.recv_timeout(wait_bound) {
+            Ok(res) => res,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
+                "remote P-384 signer became unresponsive after {:?}",
+                self.timeout
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("remote P-384 signer task failed"))
+            }
+        }
+    }
+}
+
+/// Signing backend behind an [`AgentSigner`].
+#[derive(Clone)]
+enum SignerBackend {
+    Local(SealedPartyKey),
+    RemoteP384(Arc<ValidatedRemoteP384>),
+}
+
+impl SignerBackend {
+    fn key_spec(&self) -> PartyKeySpec {
+        match self {
+            Self::Local(key) => key.key_spec(),
+            Self::RemoteP384(_) => PartyKeySpec::EcP384,
+        }
+    }
+}
+
+/// Runs `sign`'s guard rules (when present) and signs through `backend`.
+fn use_backend(
+    backend: &SignerBackend,
+    sign: Option<(Rules<'_>, &SigningIntent<'_>)>,
+) -> Result<Opened> {
+    match backend {
+        SignerBackend::Local(key) => use_key(key, sign),
+        SignerBackend::RemoteP384(remote) => {
+            use p384::ecdsa::signature::Verifier as _;
+
+            if let Some((rules, intent)) = sign {
+                rules.check(intent)?;
+            }
+            let signature = match sign {
+                None => None,
+                Some((_, intent)) => {
+                    let msg = intent.message();
+                    let der = remote.sign_der_bounded(&msg)?;
+                    let parsed = p384::ecdsa::Signature::from_der(&der)
+                        .map_err(|e| anyhow!("invalid ASN.1 DER P-384 signature: {e}"))?;
+                    remote.verifying_key.verify(&msg, &parsed).map_err(|e| {
+                        anyhow!("remote P-384 signature failed verification against SPKI: {e}")
+                    })?;
+                    let encoded = match intent {
+                        SigningIntent::Jwt(_) => remote::der_p384_to_p1363(&der)?.to_vec(),
+                        _ => der,
+                    };
+                    Some(encoded)
+                }
+            };
+            Ok(Opened {
+                public_key: AgentKey::EcP384(remote.spki),
+                signature,
+            })
+        }
+    }
 }
 
 /// Signs for one agent key under its control guard.
 #[derive(Clone)]
 pub struct AgentSigner {
-    key: Secret<32>,
-    verifying_key: VerifyingKey,
+    backend: SignerBackend,
+    public_key: AgentKey,
     guard: Arc<ControlGuard>,
 }
 
 impl fmt::Debug for AgentSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AgentSigner")
-            .field("public_key", &hex::encode(self.verifying_key.as_bytes()))
+            .field("public_key", &self.public_key.to_hex())
             .finish_non_exhaustive()
     }
 }
 
 impl AgentSigner {
-    /// The signer for a base58 private key (32-byte seed or 64-byte keypair).
-    pub fn from_base58(private_key_b58: &str) -> Result<Self> {
-        let mut seed = crate::config::decode_private_key(private_key_b58)?;
-        let key = Secret::seal(&mut seed)?;
+    /// The signer for an encoded party private key: Base64/PEM PKCS#8 P-384 or Base58 Ed25519.
+    pub fn from_private_key(private_key: &str) -> Result<Self> {
+        let key = crate::config::decode_party_private_key(private_key)?;
         resolve(&key)
+    }
+
+    /// Same as [`Self::from_private_key`], which also takes P-384 keys.
+    #[deprecated(note = "use AgentSigner::from_private_key")]
+    pub fn from_base58(private_key: &str) -> Result<Self> {
+        Self::from_private_key(private_key)
+    }
+
+    /// Build a signer backed by a remote P-384 KMS/HSM implementation, under the
+    /// guard installed or discovered for its public key.
+    pub fn from_remote_p384(remote: Arc<dyn RemoteP384Signer>) -> Result<Self> {
+        resolve_remote_p384_with(remote, &ControlEnv::from_process())
     }
 
     /// The all-zero key of clients that send no authorization; never registered.
     pub fn anonymous() -> Result<Self> {
-        let key = Secret::seal(&mut [0u8; 32])?;
-        let verifying_key = use_key(&key, None)?.verifying_key;
+        let key = SealedPartyKey::seal_ed25519(&mut [0u8; 32])?;
+        let public_key = use_key(&key, None)?.public_key;
         Ok(Self {
-            key,
-            verifying_key,
-            guard: Arc::new(ControlGuard::unlinked(verifying_key.to_bytes())),
+            backend: SignerBackend::Local(key),
+            public_key,
+            guard: Arc::new(ControlGuard::unlinked(public_key)),
         })
     }
 
     /// A signer whose key never opens, for tests of the failure paths.
     #[doc(hidden)]
     pub fn corrupt_for_tests() -> Self {
-        let verifying_key = VerifyingKey::default();
+        let public_key = AgentKey::Ed25519(ed25519_dalek::VerifyingKey::default().to_bytes());
         Self {
-            key: Secret::corrupt_for_tests(),
-            verifying_key,
-            guard: Arc::new(ControlGuard::unlinked(verifying_key.to_bytes())),
+            backend: SignerBackend::Local(SealedPartyKey::corrupt_for_tests()),
+            public_key,
+            guard: Arc::new(ControlGuard::unlinked(public_key)),
         }
     }
 
-    pub fn public_key(&self) -> [u8; 32] {
-        self.verifying_key.to_bytes()
+    pub fn public_key(&self) -> AgentKey {
+        self.public_key
     }
 
-    pub fn verifying_key(&self) -> &VerifyingKey {
-        &self.verifying_key
+    pub fn party_public_key(&self) -> PartyPublicKey {
+        match self.public_key {
+            AgentKey::Ed25519(raw) => PartyPublicKey::Ed25519(raw),
+            AgentKey::EcP384(spki) => PartyPublicKey::EcP384(spki),
+        }
+    }
+
+    pub fn key_spec(&self) -> PartyKeySpec {
+        self.backend.key_spec()
+    }
+
+    pub fn signing_scheme(&self) -> &'static str {
+        match self.public_key {
+            AgentKey::Ed25519(_) => message_signing::SIGNING_SCHEME,
+            AgentKey::EcP384(_) => message_signing::SIGNING_SCHEME_ECDSA_P384,
+        }
     }
 
     pub fn guard(&self) -> &Arc<ControlGuard> {
@@ -460,7 +717,7 @@ impl AgentSigner {
         )?;
         Ok(format!(
             "{input}.{}",
-            URL_SAFE_NO_PAD.encode(signature.to_bytes())
+            URL_SAFE_NO_PAD.encode(&signature)
         ))
     }
 
@@ -472,7 +729,7 @@ impl AgentSigner {
         head: &HeadRef,
     ) -> Result<HeldHead> {
         ensure!(
-            verify_party_key(store.party(), &self.public_key()),
+            verify_party_key(store.party(), self.public_key.as_bytes()),
             "signing refused: the control store is for another key"
         );
         if let Some(view) = self.guard.view() {
@@ -526,7 +783,7 @@ impl AgentSigner {
                 Ok(signature) => {
                     let token = format!(
                         "{input}.{}",
-                        URL_SAFE_NO_PAD.encode(signature.to_bytes())
+                        URL_SAFE_NO_PAD.encode(&signature)
                     );
                     return Ok((token, head));
                 }
@@ -566,41 +823,41 @@ impl AgentSigner {
         }
         let signature = self.sign(&SigningIntent::ControlEntry(pending.signable()))?;
         pending
-            .finish(signature.to_bytes())
+            .finish(signature)
             .map_err(|e| anyhow!("signing failed: {}", e.code_name()))
     }
 
     /// Signs a receipt over its canonical bytes; only a linked agent signs receipts.
-    pub fn sign_receipt(&self, receipt: &Receipt) -> Result<[u8; 64]> {
+    pub fn sign_receipt(&self, receipt: &Receipt) -> Result<Vec<u8>> {
         let signable = receipt
             .signable()
             .map_err(|e| anyhow!("signing refused: the receipt does not encode ({})", e.code_name()))?;
-        Ok(self.sign(&SigningIntent::Receipt(&signable))?.to_bytes())
+        self.sign(&SigningIntent::Receipt(&signable))
     }
 
     /// [`Self::sign_receipt`] for either version; v2 encodes only for an executed command.
-    pub fn sign_any_receipt(&self, receipt: &AnyReceipt) -> Result<[u8; 64]> {
+    pub fn sign_any_receipt(&self, receipt: &AnyReceipt) -> Result<Vec<u8>> {
         let signable = receipt
             .signable()
             .map_err(|e| anyhow!("signing refused: the receipt does not encode ({})", e.code_name()))?;
-        Ok(self.sign(&SigningIntent::Receipt(&signable))?.to_bytes())
+        self.sign(&SigningIntent::Receipt(&signable))
     }
 
     /// Signs a claim of the accepted head over its canonical bytes.
-    pub fn sign_head_claim(&self, claim: &HeadClaim) -> Result<[u8; 64]> {
+    pub fn sign_head_claim(&self, claim: &HeadClaim) -> Result<Vec<u8>> {
         let signable = claim
             .signable()
             .map_err(|e| anyhow!("signing refused: the head claim does not encode ({})", e.code_name()))?;
-        Ok(self.sign(&SigningIntent::HeadClaim(&signable))?.to_bytes())
+        self.sign(&SigningIntent::HeadClaim(&signable))
     }
 
-    /// The `ed25519-sha256-v1` signature of a request canonical.
+    /// The `ed25519-sha256-v1` or `ecdsa-p384-sha256-v1` signature of a request canonical.
     pub fn sign_request(&self, canonical: &[u8]) -> Result<MessageSignatureData> {
         let signature = self.sign(&SigningIntent::Request(canonical))?;
         Ok(self.message_signature(&signature))
     }
 
-    /// The `ed25519-sha256-v1` signature of a fee authorization.
+    /// The `ed25519-sha256-v1` or `ecdsa-p384-sha256-v1` signature of a fee authorization.
     pub fn sign_fee_consent(
         &self,
         authorization: &Authorization,
@@ -620,7 +877,7 @@ impl AgentSigner {
             hash,
             authorization,
         })?;
-        Ok(STANDARD.encode(signature.to_bytes()))
+        Ok(STANDARD.encode(&signature))
     }
 
     /// Signs an order's canonical JSON (sorted keys, placed by the agent).
@@ -645,7 +902,7 @@ impl AgentSigner {
             serde_json::to_vec(&fields).context("failed to serialize order for signing")?;
         let signature = self.sign(&SigningIntent::Order(&signed_data))?;
         Ok(SignedOrder {
-            signature: STANDARD.encode(signature.to_bytes()),
+            signature: STANDARD.encode(&signature),
             signed_data,
         })
     }
@@ -653,7 +910,7 @@ impl AgentSigner {
     /// The base64 signature of the onboarding multihash.
     pub fn sign_onboarding_multihash(&self, multihash: &[u8]) -> Result<String> {
         let signature = self.sign(&SigningIntent::OnboardingMultihash(multihash))?;
-        Ok(STANDARD.encode(signature.to_bytes()))
+        Ok(STANDARD.encode(&signature))
     }
 
     /// The base64 signature of bytes given to the `sign` command; refused for a key with a
@@ -664,33 +921,33 @@ impl AgentSigner {
 
     /// [`Self::sign_raw_cli`] with the control directory of `env`.
     pub fn sign_raw_cli_with(&self, bytes: &[u8], env: &ControlEnv) -> Result<String> {
-        refuse_with_control_store(&self.public_key(), env)?;
+        refuse_with_control_store(self.public_key.as_bytes(), env)?;
         let signature = self.sign(&SigningIntent::RawCli(bytes))?;
-        Ok(STANDARD.encode(signature.to_bytes()))
+        Ok(STANDARD.encode(&signature))
     }
 
-    fn sign(&self, intent: &SigningIntent<'_>) -> Result<Signature> {
+    fn sign(&self, intent: &SigningIntent<'_>) -> Result<Vec<u8>> {
         self.sign_under(Rules::Guard(&self.guard), intent)
     }
 
-    fn sign_under(&self, rules: Rules<'_>, intent: &SigningIntent<'_>) -> Result<Signature> {
+    fn sign_under(&self, rules: Rules<'_>, intent: &SigningIntent<'_>) -> Result<Vec<u8>> {
         ensure!(
-            self.guard.public_key() == self.public_key(),
+            self.guard.public_key() == self.public_key,
             "signing refused: the guard is for another key"
         );
-        let opened = use_key(&self.key, Some((rules, intent)))?;
+        let opened = use_backend(&self.backend, Some((rules, intent)))?;
         ensure!(
-            opened.verifying_key == self.verifying_key,
+            opened.public_key == self.public_key,
             "signing refused: the key changed"
         );
         opened.signature.ok_or_else(|| anyhow!("signing failed"))
     }
 
-    fn message_signature(&self, signature: &Signature) -> MessageSignatureData {
+    fn message_signature(&self, signature: &[u8]) -> MessageSignatureData {
         MessageSignatureData {
-            signature_b64: STANDARD.encode(signature.to_bytes()),
-            public_key_b64url: URL_SAFE_NO_PAD.encode(self.verifying_key.as_bytes()),
-            signing_scheme: message_signing::SIGNING_SCHEME.to_string(),
+            signature_b64: STANDARD.encode(signature),
+            public_key_b64url: URL_SAFE_NO_PAD.encode(self.public_key.as_bytes()),
+            signing_scheme: self.signing_scheme().to_string(),
         }
     }
 }
@@ -781,7 +1038,7 @@ impl QuoteSigner {
 const MAX_GUARDS: usize = 4096;
 
 /// One guard per public key, shared by every signer for that key.
-static GUARDS: Mutex<BTreeMap<[u8; 32], Arc<ControlGuard>>> = Mutex::new(BTreeMap::new());
+static GUARDS: Mutex<BTreeMap<AgentKey, Arc<ControlGuard>>> = Mutex::new(BTreeMap::new());
 
 /// Installs `guard` for its key; a different guard for the same key is refused.
 pub fn install(guard: Arc<ControlGuard>) -> Result<()> {
@@ -801,8 +1058,9 @@ pub fn install(guard: Arc<ControlGuard>) -> Result<()> {
 }
 
 /// The guard installed for `public_key`, if any.
-pub fn installed(public_key: &[u8; 32]) -> Option<Arc<ControlGuard>> {
-    crate::sync::lock(&GUARDS).get(public_key).map(Arc::clone)
+pub fn installed(public_key: impl AsRef<[u8]>) -> Option<Arc<ControlGuard>> {
+    let key = AgentKey::from_bytes(public_key.as_ref()).ok()?;
+    crate::sync::lock(&GUARDS).get(&key).map(Arc::clone)
 }
 
 /// Installs `guard` unless one is already installed for its key, which is returned instead.
@@ -823,7 +1081,7 @@ fn install_or_existing(guard: Arc<ControlGuard>) -> Result<Arc<ControlGuard>> {
 /// version's location first: the `PARTY_AGENT` one when it is this key's.
 fn find_store(
     network: agent_control::Network,
-    public_key: &[u8; 32],
+    public_key: &[u8],
     env: &ControlEnv,
 ) -> Result<Option<ControlStore>> {
     let party = env
@@ -842,7 +1100,7 @@ fn find_store(
 
 /// Refuses when the agent folder of `env`, or an earlier version's location, holds a
 /// store of `public_key` on any network: that agent is linked or linking.
-fn refuse_with_control_store(public_key: &[u8; 32], env: &ControlEnv) -> Result<()> {
+fn refuse_with_control_store(public_key: &[u8], env: &ControlEnv) -> Result<()> {
     let refuse = |dir: &std::path::Path| {
         anyhow!(
             "signing refused: this key has a control store in {}; the sign command is \
@@ -871,8 +1129,9 @@ fn refuse_with_control_store(public_key: &[u8; 32], env: &ControlEnv) -> Result<
 
 /// The guard for a key no guard is installed for: linked when its store holds a log.
 /// With the linked marker set, a missing, unloadable or older store is refused.
-pub fn discover(public_key: [u8; 32], env: &ControlEnv) -> Result<ControlGuard> {
-    let marker = if env.marker_covers(&public_key) {
+pub fn discover(public_key: impl Into<AgentKey>, env: &ControlEnv) -> Result<ControlGuard> {
+    let public_key = public_key.into();
+    let marker = if env.marker_covers(public_key.as_bytes()) {
         env.marker()?
     } else {
         None
@@ -884,7 +1143,7 @@ pub fn discover(public_key: [u8; 32], env: &ControlEnv) -> Result<ControlGuard> 
         if env.base().is_err() {
             return Ok(ControlGuard::unlinked(public_key));
         }
-        return match find_store(network, &public_key, env)? {
+        return match find_store(network, public_key.as_bytes(), env)? {
             Some(store) if store.snapshot()?.is_some() => ControlGuard::load(store, public_key, None),
             _ => Ok(ControlGuard::unlinked(public_key)),
         };
@@ -904,7 +1163,7 @@ pub fn discover(public_key: [u8; 32], env: &ControlEnv) -> Result<ControlGuard> 
         marker.network
     );
     let base = env.base().context("refusing to sign: no control directory")?;
-    let store = find_store(network, &public_key, env)?.ok_or_else(|| {
+    let store = find_store(network, public_key.as_bytes(), env)?.ok_or_else(|| {
         anyhow!(
             "refusing to sign: this agent is linked ({MARKER_ENV}={marker}) but its control \
              store under {} is missing: run `cloud-agent control restore`",
@@ -915,27 +1174,49 @@ pub fn discover(public_key: [u8; 32], env: &ControlEnv) -> Result<ControlGuard> 
 }
 
 /// The signer for `key`, under the guard installed for it, else the one [`discover`] finds.
-pub fn resolve(key: &Secret<32>) -> Result<AgentSigner> {
+pub fn resolve(key: impl IntoSealedPartyKey) -> Result<AgentSigner> {
     resolve_with(key, &ControlEnv::from_process())
 }
 
 /// [`resolve`] with explicit control settings instead of the process environment.
-pub fn resolve_with(key: &Secret<32>, env: &ControlEnv) -> Result<AgentSigner> {
-    let verifying_key = use_key(key, None)?.verifying_key;
-    let public_key = verifying_key.to_bytes();
-    let guard = match installed(&public_key) {
+pub fn resolve_with(key: impl IntoSealedPartyKey, env: &ControlEnv) -> Result<AgentSigner> {
+    let key = key.to_sealed_party_key();
+    let public_key = use_key(&key, None)?.public_key;
+    let guard = match installed(public_key) {
         Some(guard) => guard,
         None => install_or_existing(Arc::new(discover(public_key, env)?))?,
     };
     Ok(AgentSigner {
-        key: key.clone(),
-        verifying_key,
+        backend: SignerBackend::Local(key),
+        public_key,
+        guard,
+    })
+}
+
+/// [`resolve_with`] for a remote P-384 KMS/HSM signer.
+pub fn resolve_remote_p384_with(
+    remote: Arc<dyn RemoteP384Signer>,
+    env: &ControlEnv,
+) -> Result<AgentSigner> {
+    let validated = Arc::new(ValidatedRemoteP384::new(remote)?);
+    let public_key = AgentKey::EcP384(validated.spki);
+    let backend = SignerBackend::RemoteP384(validated);
+    let guard = match installed(public_key) {
+        Some(guard) => guard,
+        None => install_or_existing(Arc::new(discover(public_key, env)?))?,
+    };
+    Ok(AgentSigner {
+        backend,
+        public_key,
         guard,
     })
 }
 
 /// The quote signer for `quote_key`, under the guard of the agent key.
-pub fn resolve_quote(quote_key: &AtomicQuoteKey, agent_key: &Secret<32>) -> Result<QuoteSigner> {
+pub fn resolve_quote(
+    quote_key: &AtomicQuoteKey,
+    agent_key: impl IntoSealedPartyKey,
+) -> Result<QuoteSigner> {
     Ok(QuoteSigner::new(
         quote_key.clone(),
         Arc::clone(resolve(agent_key)?.guard()),
@@ -945,6 +1226,7 @@ pub fn resolve_quote(quote_key: &AtomicQuoteKey, agent_key: &Secret<32>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::secret::Secret;
 
     const SEED: [u8; 32] = [
         0x0f, 0xe6, 0x65, 0xf7, 0xed, 0xb1, 0x93, 0xdb, 0x35, 0xcc, 0x37, 0xd7, 0xd7, 0x03, 0xe1,
@@ -1201,8 +1483,8 @@ mod tests {
             signed.signature,
             crate::auth::sign_order_data(&SEED, &old_data)
         );
-        assert!(crate::auth::verify_order_signature_with_public_key(
-            signer.verifying_key(),
+        assert!(crate::auth::verify_order_signature_with_agent_key(
+            &signer.public_key(),
             &signed.signed_data,
             &signed.signature
         ));
@@ -1235,7 +1517,7 @@ mod tests {
         );
         assert_eq!(
             signer.public_key(),
-            SigningKey::from_bytes(&SEED).verifying_key().to_bytes()
+            AgentKey::Ed25519(SigningKey::from_bytes(&SEED).verifying_key().to_bytes())
         );
     }
 
@@ -1465,7 +1747,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a request"), "{err}");
-        let from_b58 = AgentSigner::from_base58(&bs58::encode(SEED).into_string()).unwrap();
+        let from_b58 = AgentSigner::from_private_key(&bs58::encode(SEED).into_string()).unwrap();
         assert_eq!(from_b58.public_key(), signer_for(SEED).public_key());
     }
 
@@ -1541,8 +1823,8 @@ mod tests {
 
     fn signer_with(seed: [u8; 32], guard: ControlGuard) -> AgentSigner {
         AgentSigner {
-            key: Secret::seal(&mut { seed }).unwrap(),
-            verifying_key: SigningKey::from_bytes(&seed).verifying_key(),
+            backend: SignerBackend::Local(SealedPartyKey::seal_ed25519(&mut { seed }).unwrap()),
+            public_key: AgentKey::Ed25519(SigningKey::from_bytes(&seed).verifying_key().to_bytes()),
             guard: Arc::new(guard),
         }
     }
@@ -1601,7 +1883,7 @@ mod tests {
         let receipt = Receipt {
             network: Network::Devnet,
             agent_party: chain.state.agent_party().clone(),
-            agent_key: public(seed),
+            agent_key: AgentKey::Ed25519(public(seed)),
             subject: ReceiptSubject::Policy(Hash32([7; 32])),
             subject_hash: Hash32([7; 32]),
             outcome: ReceiptOutcome::Refused,
@@ -1615,16 +1897,16 @@ mod tests {
         verify_ed25519_strict(&public(seed), &receipt.encode().unwrap(), &signature).unwrap();
         let ahead = Receipt { log_seq: 2, ..receipt.clone() };
         assert!(signer.sign_receipt(&ahead).unwrap_err().to_string().contains("beyond the accepted head"));
-        let foreign = Receipt { agent_key: public([0x6b; 32]), ..receipt.clone() };
+        let foreign = Receipt { agent_key: AgentKey::Ed25519(public([0x6b; 32])), ..receipt.clone() };
         assert!(signer.sign_receipt(&foreign).is_err());
         // An unlinked agent claims only an empty log and signs no receipt.
         let unlinked = signer_for([0x6c; 32]);
         let mut empty = HeadClaim::for_state(&chain.state, at);
-        empty.agent_key = public([0x6c; 32]);
+        empty.agent_key = AgentKey::Ed25519(public([0x6c; 32]));
         assert!(unlinked.sign_head_claim(&empty).is_err());
         empty.head = None;
         assert!(unlinked.sign_head_claim(&empty).is_ok());
-        let theirs = Receipt { agent_key: public([0x6c; 32]), ..receipt };
+        let theirs = Receipt { agent_key: AgentKey::Ed25519(public([0x6c; 32])), ..receipt };
         assert!(unlinked.sign_receipt(&theirs).unwrap_err().to_string().contains("only a linked agent"));
     }
 
@@ -1640,7 +1922,7 @@ mod tests {
         let receipt = Receipt {
             network: Network::Devnet,
             agent_party: chain.state.agent_party().clone(),
-            agent_key: public(seed),
+            agent_key: AgentKey::Ed25519(public(seed)),
             subject: ReceiptSubject::Command(Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap()),
             subject_hash: Hash32([7; 32]),
             outcome: ReceiptOutcome::Executed,
@@ -1673,7 +1955,7 @@ mod tests {
         let not_executed = AnyReceipt::V2(SwapReceipt { receipt: refused, result: result.clone() });
         assert!(signer.sign_any_receipt(&not_executed).unwrap_err().to_string().contains("does not encode"));
         // Another agent's v2 receipt is refused by the guard.
-        let foreign = SwapReceipt { receipt: Receipt { agent_key: public([0x6e; 32]), ..receipt }, result };
+        let foreign = SwapReceipt { receipt: Receipt { agent_key: AgentKey::Ed25519(public([0x6e; 32])), ..receipt }, result };
         let err = signer.sign_any_receipt(&AnyReceipt::V2(foreign)).unwrap_err();
         assert!(err.to_string().contains("another agent"), "{err}");
     }
@@ -1692,7 +1974,7 @@ mod tests {
         let receipt = Receipt {
             network: Network::Devnet,
             agent_party: party.clone(),
-            agent_key: public(seed),
+            agent_key: AgentKey::Ed25519(public(seed)),
             subject: ReceiptSubject::Command(id.clone()),
             subject_hash: Hash32([7; 32]),
             outcome: ReceiptOutcome::Executed,
@@ -1737,7 +2019,7 @@ mod tests {
         // Another agent's v3 receipt is refused by the guard.
         let foreign = BurnReceipt {
             receipt: Receipt {
-                agent_key: public([0x70; 32]),
+                agent_key: AgentKey::Ed25519(public([0x70; 32])),
                 ..receipt
             },
             result,
@@ -1771,8 +2053,8 @@ mod tests {
         assert_eq!(ctl_head.len(), 64);
         assert!(ctl_head.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(ctl_head, expected.hash.to_string());
-        assert!(crate::auth::verify_order_signature_with_public_key(
-            linked.verifying_key(),
+        assert!(crate::auth::verify_order_signature_with_agent_key(
+            &linked.public_key(),
             token.rsplit_once('.').unwrap().0.as_bytes(),
             &STANDARD.encode(URL_SAFE_NO_PAD.decode(token.rsplit('.').next().unwrap()).unwrap()),
         ));
@@ -1825,8 +2107,8 @@ mod tests {
         assert_eq!(c["ctl_head"].as_str(), Some(head.hash.to_string().as_str()));
         assert_eq!(c["exp"].as_u64().unwrap() - c["iat"].as_u64().unwrap(), CONTROL_TOKEN_MAX_TTL_SECS);
         assert_eq!(c["aud"].as_str(), Some("silvana.agent.control.devnet"), "the store's network");
-        assert!(crate::auth::verify_order_signature_with_public_key(
-            unlinked.verifying_key(),
+        assert!(crate::auth::verify_order_signature_with_agent_key(
+            &unlinked.public_key(),
             token.rsplit_once('.').unwrap().0.as_bytes(),
             &STANDARD.encode(URL_SAFE_NO_PAD.decode(token.rsplit('.').next().unwrap()).unwrap()),
         ));
@@ -2055,5 +2337,365 @@ mod tests {
         let ahead = chain.add_pending(0x75).unwrap();
         let err = linked.sign_control_entry(&ahead).unwrap_err();
         assert!(err.to_string().contains("does not follow the head"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn p384_signer_signs_jwt_requests_tx_multihash_and_orders() {
+        use p384::ecdsa::signature::Verifier as P384Verifier;
+
+        let (priv_b64, pub_b58) = crate::sign::generate_p384_keypair().unwrap();
+        let signer = AgentSigner::from_private_key(&priv_b64).unwrap();
+        assert_eq!(signer.key_spec(), PartyKeySpec::EcP384);
+        assert_eq!(signer.signing_scheme(), message_signing::SIGNING_SCHEME_ECDSA_P384);
+        assert_eq!(bs58::encode(signer.public_key().as_bytes()).into_string(), pub_b58);
+        let party = format!("p384-agent::{}", crate::config::key_namespace(signer.public_key().as_bytes()));
+        assert_eq!(crate::config::party_matches_public_key(&party, signer.public_key().as_bytes()), Some(true));
+
+        // 1. ES384 embedded-JWK JWT with 96-byte R||S signature.
+        let jwt = signer
+            .sign_jwt(&JwtRequest {
+                sub: &party,
+                role: "agent",
+                ttl_secs: 60,
+                node_name: Some("node-1"),
+                venue_branch: None,
+            })
+            .unwrap();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], "ES384");
+        assert_eq!(header["jwk"]["kty"], "EC");
+        assert_eq!(header["jwk"]["crv"], "P-384");
+        let sig_raw = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(
+            sig_raw.len(),
+            96,
+            "RFC 7518 ES384 signature is 96-byte R||S"
+        );
+        let p384_sig = p384::ecdsa::Signature::from_slice(&sig_raw).unwrap();
+        use p384::pkcs8::DecodePublicKey;
+        let vk = p384::ecdsa::VerifyingKey::from_public_key_der(signer.public_key().as_bytes())
+            .unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        vk.verify(signing_input.as_bytes(), &p384_sig).unwrap();
+
+        // 2. Request signature (ecdsa-p384-sha256-v1) verifies via message-signing.
+        let canonical = message_signing::canonical_register_agent(&pub_b58, Some("AGT-TEST"));
+        let msg_sig = signer.sign_request(&canonical).unwrap();
+        assert_eq!(msg_sig.signing_scheme, message_signing::SIGNING_SCHEME_ECDSA_P384);
+        message_signing::verify_canonical_key(
+            &signer.party_public_key(),
+            &canonical,
+            &msg_sig.signature_b64,
+            &msg_sig.signing_scheme,
+        )
+        .unwrap();
+
+        // 3. Transaction hash + onboarding multihash DER signatures verify via message-signing.
+        let auth = unrestricted(&signer).await;
+        let tx_hash = [0x42u8; 32];
+        let tx_sig = signer
+            .sign_transaction(&auth, &TxHash::self_computed(tx_hash).unwrap())
+            .unwrap();
+        message_signing::verify_canton_hash_signature(
+            &signer.party_public_key(),
+            &tx_hash,
+            &tx_sig,
+        )
+        .unwrap();
+        let mh = [0x12u8; ONBOARDING_MULTIHASH_LEN];
+        let mh_sig = signer.sign_onboarding_multihash(&mh).unwrap();
+        message_signing::verify_canton_hash_signature(
+            &signer.party_public_key(),
+            &mh,
+            &mh_sig,
+        )
+        .unwrap();
+
+        // 4. Order signature verifies via AgentKey.
+        let signed_order = signer
+            .sign_order(&OrderToSign {
+                market_id: "CC-USDC",
+                order_type: "bid",
+                price: "1.0",
+                quantity: "2.0",
+                nonce: 42,
+            })
+            .unwrap();
+        assert!(crate::auth::verify_order_signature_with_agent_key(
+            &signer.public_key(),
+            &signed_order.signed_data,
+            &signed_order.signature,
+        ));
+    }
+
+    #[tokio::test]
+    async fn remote_p384_signer_seam_verifies_jwt_request_canton_and_order_signatures() {
+        use p384::ecdsa::signature::Signer as _;
+        use p384::pkcs8::{DecodePublicKey as _, EncodePublicKey};
+
+        struct MockKmsP384 {
+            sk: p384::ecdsa::SigningKey,
+            spki: [u8; message_signing::P384_SPKI_LEN],
+            delay: std::time::Duration,
+            timeout: std::time::Duration,
+        }
+
+        #[async_trait::async_trait]
+        impl RemoteP384Signer for MockKmsP384 {
+            fn spki_der(&self) -> [u8; message_signing::P384_SPKI_LEN] {
+                self.spki
+            }
+            fn sign_timeout(&self) -> std::time::Duration {
+                self.timeout
+            }
+            async fn sign_der(&self, message: &[u8]) -> Result<Vec<u8>> {
+                if !self.delay.is_zero() {
+                    tokio::time::sleep(self.delay).await;
+                }
+                let sig: p384::ecdsa::Signature = self.sk.sign(message);
+                Ok(sig.to_der().as_bytes().to_vec())
+            }
+        }
+
+        let sk = p384::ecdsa::SigningKey::from_slice(&[0x66u8; 48]).unwrap();
+        let spki: [u8; message_signing::P384_SPKI_LEN] = sk
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let kms = Arc::new(MockKmsP384 {
+            sk: sk.clone(),
+            spki,
+            delay: std::time::Duration::ZERO,
+            timeout: remote::DEFAULT_REMOTE_SIGN_TIMEOUT,
+        });
+        let signer = resolve_remote_p384_with(kms, &ControlEnv::default()).unwrap();
+        assert_eq!(signer.key_spec(), PartyKeySpec::EcP384);
+        assert_eq!(signer.public_key(), AgentKey::EcP384(spki));
+
+        // 1. ES384 JWT (DER -> fixed 96-byte R || S) verifies.
+        let party_id = format!("kms::{}", signer.party_public_key().canton_fingerprint());
+        let token = signer
+            .sign_jwt(&JwtRequest {
+                sub: &party_id,
+                role: "trader",
+                node_name: None,
+                ttl_secs: 300,
+                venue_branch: None,
+            })
+            .unwrap();
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let sig_bytes = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
+        assert_eq!(sig_bytes.len(), 96);
+        let parsed = p384::ecdsa::Signature::from_slice(&sig_bytes).unwrap();
+        let msg = format!("{}.{}", parts[0], parts[1]);
+        use p384::ecdsa::signature::Verifier as _;
+        p384::ecdsa::VerifyingKey::from(
+            p384::PublicKey::from_public_key_der(&spki).unwrap(),
+        )
+        .verify(msg.as_bytes(), &parsed)
+        .unwrap();
+
+        // 2. Request MessageSignature verifies.
+        let canonical = message_signing::canonical_register_agent(
+            &signer.party_public_key().to_base58(),
+            Some("AGT-KMSTEST"),
+        );
+        let msg_sig = signer.sign_request(&canonical).unwrap();
+        message_signing::verify_canonical_key(
+            &signer.party_public_key(),
+            &canonical,
+            &msg_sig.signature_b64,
+            &msg_sig.signing_scheme,
+        )
+        .unwrap();
+
+        // 3. Transaction hash + onboarding multihash DER signatures verify.
+        let auth = unrestricted(&signer).await;
+        let tx_hash = [0x77u8; 32];
+        let tx_sig = signer
+            .sign_transaction(&auth, &TxHash::self_computed(tx_hash).unwrap())
+            .unwrap();
+        message_signing::verify_canton_hash_signature(&signer.party_public_key(), &tx_hash, &tx_sig)
+            .unwrap();
+        let mh = [0x12u8; ONBOARDING_MULTIHASH_LEN];
+        let mh_sig = signer.sign_onboarding_multihash(&mh).unwrap();
+        message_signing::verify_canton_hash_signature(&signer.party_public_key(), &mh, &mh_sig)
+            .unwrap();
+
+        // 4. Order signature verifies.
+        let signed_order = signer
+            .sign_order(&OrderToSign {
+                market_id: "CC-USDC",
+                order_type: "offer",
+                price: "1.5",
+                quantity: "3.0",
+                nonce: 9,
+            })
+            .unwrap();
+        assert!(crate::auth::verify_order_signature_with_agent_key(
+            &signer.public_key(),
+            &signed_order.signed_data,
+            &signed_order.signature,
+        ));
+
+        // 5. A misconfigured remote KMS key signing with a different scalar than spki_der is rejected.
+        let wrong_sk = p384::ecdsa::SigningKey::from_slice(&[0x77u8; 48]).unwrap();
+        let mismatched = Arc::new(MockKmsP384 {
+            sk: wrong_sk,
+            spki,
+            delay: std::time::Duration::ZERO,
+            timeout: remote::DEFAULT_REMOTE_SIGN_TIMEOUT,
+        });
+        let bad_signer = resolve_remote_p384_with(mismatched, &ControlEnv::default()).unwrap();
+        let err = bad_signer.sign_onboarding_multihash(&mh).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed verification against SPKI"),
+            "{err}"
+        );
+
+        // 6. A hanging remote KMS signer is cut off at its bounded timeout.
+        let slow = Arc::new(MockKmsP384 {
+            sk,
+            spki,
+            delay: std::time::Duration::from_secs(5),
+            timeout: std::time::Duration::from_millis(60),
+        });
+        let slow_signer = resolve_remote_p384_with(slow, &ControlEnv::default()).unwrap();
+        let started = std::time::Instant::now();
+        let timeout_err = slow_signer
+            .sign_request(&canonical)
+            .err()
+            .expect("hanging remote signer must time out");
+        assert!(timeout_err.to_string().contains("timed out"), "{timeout_err}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn remote_p384_signer_builds_signs_and_drops_inside_tokio_runtime() {
+        use p384::pkcs8::EncodePublicKey;
+
+        struct RuntimeMockKms {
+            sk: p384::ecdsa::SigningKey,
+            spki: [u8; message_signing::P384_SPKI_LEN],
+        }
+
+        #[async_trait::async_trait]
+        impl RemoteP384Signer for RuntimeMockKms {
+            fn spki_der(&self) -> [u8; message_signing::P384_SPKI_LEN] {
+                self.spki
+            }
+            async fn sign_der(&self, message: &[u8]) -> Result<Vec<u8>> {
+                use p384::ecdsa::signature::Signer as _;
+                let sig: p384::ecdsa::Signature = self.sk.sign(message);
+                Ok(sig.to_der().as_bytes().to_vec())
+            }
+        }
+
+        let sk = p384::ecdsa::SigningKey::from_slice(&[0x56u8; 48]).unwrap();
+        let spki: [u8; message_signing::P384_SPKI_LEN] = sk
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let kms = Arc::new(RuntimeMockKms { sk, spki });
+        let signer = resolve_remote_p384_with(kms, &ControlEnv::default()).unwrap();
+        let mh = [0x33u8; ONBOARDING_MULTIHASH_LEN];
+        let sig = signer.sign_onboarding_multihash(&mh).unwrap();
+        message_signing::verify_canton_hash_signature(&signer.party_public_key(), &mh, &sig)
+            .unwrap();
+        drop(signer);
+    }
+
+    #[test]
+    fn remote_p384_signer_rejects_ninth_concurrent_call_immediately() {
+        use p384::ecdsa::signature::Signer as _;
+        use p384::pkcs8::EncodePublicKey;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct GatedKms {
+            spki: [u8; message_signing::P384_SPKI_LEN],
+            precomputed_sig: Vec<u8>,
+            entered: Arc<AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+        }
+
+        #[async_trait::async_trait]
+        impl RemoteP384Signer for GatedKms {
+            fn spki_der(&self) -> [u8; message_signing::P384_SPKI_LEN] {
+                self.spki
+            }
+            fn sign_timeout(&self) -> std::time::Duration {
+                std::time::Duration::from_secs(5)
+            }
+            async fn sign_der(&self, _message: &[u8]) -> Result<Vec<u8>> {
+                self.entered.fetch_add(1, Ordering::AcqRel);
+                let mut rx = self.release.clone();
+                while !*rx.borrow_and_update() {
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                Ok(self.precomputed_sig.clone())
+            }
+        }
+
+        let sk = p384::ecdsa::SigningKey::from_slice(&[0x57u8; 48]).unwrap();
+        let spki: [u8; message_signing::P384_SPKI_LEN] = sk
+            .verifying_key()
+            .to_public_key_der()
+            .unwrap()
+            .as_bytes()
+            .try_into()
+            .unwrap();
+        let mh = [0x44u8; ONBOARDING_MULTIHASH_LEN];
+        let precomputed_sig: p384::ecdsa::Signature = sk.sign(&mh);
+        let entered = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let kms = Arc::new(GatedKms {
+            spki,
+            precomputed_sig: precomputed_sig.to_der().as_bytes().to_vec(),
+            entered: Arc::clone(&entered),
+            release: release_rx,
+        });
+        let signer = resolve_remote_p384_with(kms, &ControlEnv::default()).unwrap();
+
+        let mut threads = Vec::new();
+        for _ in 0..MAX_CONCURRENT_REMOTE_SIGNS {
+            let s = signer.clone();
+            threads.push(
+                std::thread::Builder::new()
+                    .spawn(move || s.sign_onboarding_multihash(&mh))
+                    .unwrap(),
+            );
+        }
+
+        let wait_start = std::time::Instant::now();
+        while entered.load(Ordering::Acquire) < MAX_CONCURRENT_REMOTE_SIGNS {
+            assert!(
+                wait_start.elapsed() < std::time::Duration::from_secs(5),
+                "timed out waiting for 8 concurrent remote signs"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let started = std::time::Instant::now();
+        let err = signer.sign_onboarding_multihash(&mh).unwrap_err();
+        assert!(err.to_string().contains("queue is full"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+
+        let _ = release_tx.send(true);
+        for t in threads {
+            t.join().unwrap().unwrap();
+        }
     }
 }

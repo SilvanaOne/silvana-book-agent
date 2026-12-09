@@ -2,6 +2,7 @@
 
 use ::p256::ecdsa::signature::Signer as _;
 use ::p256::ecdsa::{Signature, SigningKey as P256SigningKey};
+use ::p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
 use sha2::{Digest, Sha256};
 
 use crate::builder::{EntryBuilder, PendingEntry};
@@ -20,6 +21,7 @@ use crate::party::{PartyId, namespace_for_key};
 use crate::policy::{DEFAULT_LINKED_RULES, PolicyDocument, Rules};
 use crate::proof::{ControllerProof, ProofEnvelope};
 use crate::sig::p256::P256_SPKI_PREFIX;
+use crate::sig::p384::P384_SPKI_PREFIX;
 use crate::sig::webauthn::{FLAG_BE, FLAG_BS, FLAG_UP, FLAG_UV, WebAuthnAssertion};
 use crate::signable::sign_agent;
 use crate::state::{ControlState, PolicyDocuments, replay};
@@ -72,6 +74,40 @@ pub(crate) fn high_s(signature: &Signature) -> Signature {
     }
     let (r, s) = signature.split_scalars();
     Signature::from_scalars(r, -s).unwrap()
+}
+
+pub(crate) fn p384_key_from(start: u8) -> P384SigningKey {
+    let mut scalar = [0u8; 48];
+    for (i, b) in scalar.iter_mut().enumerate() {
+        *b = start.wrapping_add(i as u8);
+    }
+    P384SigningKey::from_slice(&scalar).unwrap()
+}
+
+pub(crate) fn p384_key() -> P384SigningKey {
+    p384_key_from(0x61)
+}
+
+pub(crate) fn p384_spki(key: &P384SigningKey) -> [u8; 120] {
+    let point = key.verifying_key().to_encoded_point(false);
+    let mut out = Vec::with_capacity(120);
+    out.extend_from_slice(&P384_SPKI_PREFIX[..23]);
+    out.extend_from_slice(point.as_bytes());
+    out.try_into().unwrap()
+}
+
+pub(crate) fn p384_agent_party() -> PartyId {
+    let spki = p384_spki(&p384_key());
+    PartyId::parse(&format!("agent-p384::{}", namespace_for_key(&spki))).unwrap()
+}
+
+/// The same P-384 signature with s replaced by n - s when s is low.
+pub(crate) fn high_s_p384(signature: &P384Signature) -> P384Signature {
+    if signature.normalize_s().is_some() {
+        return *signature;
+    }
+    let (r, s) = signature.split_scalars();
+    P384Signature::from_scalars(r, -s).unwrap()
 }
 
 pub(crate) fn auth_data(rp_id: &str, flags: u8, counter: u32) -> Vec<u8> {

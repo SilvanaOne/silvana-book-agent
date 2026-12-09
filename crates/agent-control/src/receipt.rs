@@ -3,14 +3,11 @@
 //! `silvana.agent.receipt.v3` for an executed burn, which adds the burn's result.
 
 use crate::canon::time::UtcTime;
-use crate::canon::values::{
-    Amount, EthAddress, Hash32, Network, Token, Uuid7, parse_hex_array, parse_u64,
-};
+use crate::canon::values::{Amount, EthAddress, Hash32, Network, Token, Uuid7, parse_u64};
 use crate::canon::{Reader, Writer, decode_exact};
 use crate::command::burn_request_id;
 use crate::error::{CanonError, CanonErrorKind, SignedDocError, ValueError, ValueKind};
-use crate::party::{PartyId, verify_party_key};
-use crate::sig::ed25519::verify_ed25519_strict;
+use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::{SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3};
 
@@ -107,7 +104,7 @@ impl CodeSource {
 pub struct Receipt {
     pub network: Network,
     pub agent_party: PartyId,
-    pub agent_key: [u8; 32],
+    pub agent_key: AgentKey,
     pub subject: ReceiptSubject,
     /// SHA-256 of the command bytes or of the policy document.
     pub subject_hash: Hash32,
@@ -141,16 +138,19 @@ fn outcome_fits_subject(subject: &ReceiptSubject, outcome: ReceiptOutcome, resul
 fn check_signed(
     receipt: &Receipt,
     bytes: &[u8],
-    signature: &[u8; 64],
+    signature: &[u8],
     expected_party: &PartyId,
 ) -> Result<(), SignedDocError> {
     if receipt.agent_party != *expected_party {
         return Err(SignedDocError::WrongParty);
     }
-    if !verify_party_key(&receipt.agent_party, &receipt.agent_key) {
+    if !verify_party_key(&receipt.agent_party, receipt.agent_key.as_bytes()) {
         return Err(SignedDocError::KeyPartyMismatch);
     }
-    verify_ed25519_strict(&receipt.agent_key, bytes, signature).map_err(SignedDocError::Signature)
+    receipt
+        .agent_key
+        .verify(bytes, signature)
+        .map_err(SignedDocError::Signature)
 }
 
 impl Receipt {
@@ -164,7 +164,7 @@ impl Receipt {
     fn write_fields(&self, w: &mut Writer, result: bool) {
         w.line("network", self.network.as_str());
         w.line("agent_party", self.agent_party.as_str());
-        w.line("agent_key", &hex::encode(self.agent_key));
+        w.line("agent_key", &self.agent_key.to_hex());
         w.line("subject", self.subject.kind_str());
         w.line("subject_id", &self.subject.id_string());
         w.line("subject_hash", &self.subject_hash.to_string());
@@ -210,7 +210,7 @@ impl Receipt {
     /// Decodes and checks the party, the key binding and the agent's signature.
     pub fn verify(
         bytes: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
         expected_party: &PartyId,
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
@@ -221,9 +221,7 @@ impl Receipt {
     fn read_fields(r: &mut Reader<'_>, result: bool) -> Result<Self, CanonError> {
         let network = r.value("network", Network::parse)?;
         let agent_party = r.value("agent_party", PartyId::parse)?;
-        let agent_key = r.value("agent_key", |s| {
-            parse_hex_array::<32>(s).ok_or(ValueError(ValueKind::Hex32))
-        })?;
+        let agent_key = r.value("agent_key", AgentKey::parse_hex)?;
         let subject = match r.value("subject", parse_subject_kind)? {
             "command" => ReceiptSubject::Command(r.value("subject_id", Uuid7::parse)?),
             _ => ReceiptSubject::Policy(r.value("subject_id", Hash32::parse)?),
@@ -335,7 +333,7 @@ impl SwapReceipt {
     /// Decodes and checks the party, the key binding and the agent's signature.
     pub fn verify(
         bytes: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
         expected_party: &PartyId,
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
@@ -437,7 +435,7 @@ impl BurnReceipt {
     /// Decodes and checks the party, the key binding and the agent's signature.
     pub fn verify(
         bytes: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
         expected_party: &PartyId,
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
@@ -485,7 +483,7 @@ impl AnyReceipt {
     /// Decodes either version and checks the party, the key binding and the signature.
     pub fn verify(
         bytes: &[u8],
-        signature: &[u8; 64],
+        signature: &[u8],
         expected_party: &PartyId,
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
@@ -550,7 +548,7 @@ mod tests {
         Receipt {
             network: Network::Devnet,
             agent_party: testkit::agent_party(),
-            agent_key: testkit::agent_key().verifying_key().to_bytes(),
+            agent_key: AgentKey::Ed25519(testkit::agent_key().verifying_key().to_bytes()),
             subject: ReceiptSubject::Command(
                 Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap(),
             ),
@@ -611,7 +609,7 @@ mod tests {
     #[test]
     fn a_receipt_for_another_key_is_refused() {
         let mut receipt = executed();
-        receipt.agent_key = testkit::ed_key(0x21).verifying_key().to_bytes();
+        receipt.agent_key = AgentKey::Ed25519(testkit::ed_key(0x21).verifying_key().to_bytes());
         let signable = receipt.signable().unwrap();
         let signature = sign_agent(&testkit::ed_key(0x21), &signable);
         let refusal =
@@ -773,7 +771,8 @@ mod tests {
         assert_eq!(v1_any.swap_result(), None);
         assert_eq!(v1_any.scheme(), "silvana.agent.receipt.v1");
         let mut other_key = receipt.clone();
-        other_key.receipt.agent_key = testkit::ed_key(0x21).verifying_key().to_bytes();
+        other_key.receipt.agent_key =
+            AgentKey::Ed25519(testkit::ed_key(0x21).verifying_key().to_bytes());
         let signable = other_key.signable().unwrap();
         let signature = sign_agent(&testkit::ed_key(0x21), &signable);
         assert_eq!(
@@ -959,7 +958,8 @@ mod tests {
         assert_eq!(refusal(&bytes, &v2_signature, &party), "bad_signature");
         assert_eq!(refusal(v1.as_bytes(), &signature, &party), "bad_signature");
         let mut other_key = receipt.clone();
-        other_key.receipt.agent_key = testkit::ed_key(0x21).verifying_key().to_bytes();
+        other_key.receipt.agent_key =
+            AgentKey::Ed25519(testkit::ed_key(0x21).verifying_key().to_bytes());
         let signable = other_key.signable().unwrap();
         let signature = sign_agent(&testkit::ed_key(0x21), &signable);
         assert_eq!(

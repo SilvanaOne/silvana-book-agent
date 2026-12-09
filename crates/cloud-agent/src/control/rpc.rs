@@ -200,9 +200,9 @@ pub fn refusal_code(message: &str) -> Option<u16> {
 #[derive(Clone, Debug, Default)]
 pub struct RemoteLog {
     /// Rows from seq 1 up to the first seq the rpc skipped, in order.
-    pub entries: Vec<(Vec<u8>, [u8; 64])>,
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
     /// Rows after the first skipped seq, with their seqs, ascending.
-    pub beyond_gap: Vec<(u64, Vec<u8>, [u8; 64])>,
+    pub beyond_gap: Vec<(u64, Vec<u8>, Vec<u8>)>,
     /// The first seq the rpc skipped.
     pub gap_at: Option<u64>,
     /// The highest seq the rpc reports storing: its last row or its stored head.
@@ -218,13 +218,16 @@ pub struct RemoteLog {
 
 impl RemoteLog {
     /// Every row with its seq, ascending.
-    pub fn rows(&self) -> impl Iterator<Item = (u64, &[u8], &[u8; 64])> {
+    pub fn rows(&self) -> impl Iterator<Item = (u64, &[u8], &[u8])> {
         let contiguous = self
             .entries
             .iter()
             .zip(1u64..)
-            .map(|((bytes, signature), seq)| (seq, bytes.as_slice(), signature));
-        let rest = self.beyond_gap.iter().map(|(seq, bytes, signature)| (*seq, bytes.as_slice(), signature));
+            .map(|((bytes, signature), seq)| (seq, bytes.as_slice(), signature.as_slice()));
+        let rest = self
+            .beyond_gap
+            .iter()
+            .map(|(seq, bytes, signature)| (*seq, bytes.as_slice(), signature.as_slice()));
         contiguous.chain(rest)
     }
 
@@ -450,11 +453,14 @@ impl ControlRpc {
                 if entry.seq < from_seq || entry.seq == 0 {
                     return Err(refused(format!("the rpc sent entry {} out of order (from seq {from_seq})", entry.seq)));
                 }
-                let signature: [u8; 64] = entry
-                    .signature
-                    .as_slice()
-                    .try_into()
-                    .map_err(|_| refused(format!("entry {} has no 64-byte signature", entry.seq)))?;
+                if !served_signature_len_ok(&entry.canonical, &entry.signature) {
+                    return Err(refused(format!(
+                        "entry {} signature length {} out of bounds",
+                        entry.seq,
+                        entry.signature.len()
+                    )));
+                }
+                let signature = entry.signature;
                 if log.gap_at.is_none() && entry.seq == next_contiguous {
                     log.entries.push((entry.canonical, signature));
                     next_contiguous = next_contiguous.saturating_add(1);
@@ -623,20 +629,20 @@ impl ControlRpc {
         &self,
         policy_hash: &Hash32,
         receipt: Vec<u8>,
-        signature: [u8; 64],
+        signature: Vec<u8>,
     ) -> Result<AckPolicyResponse, RpcError> {
         let request = self.request(AckPolicyRequest {
             policy_hash: policy_hash.to_string(),
             receipt,
-            signature: signature.to_vec(),
+            signature,
         })?;
         let mut client = self.client();
         self.call(client.ack_policy(request)).await
     }
 
     /// Delivers the agent's signed receipt for a command.
-    pub async fn post_receipt(&self, receipt: Vec<u8>, signature: [u8; 64]) -> Result<PostReceiptResponse, RpcError> {
-        let request = self.request(PostReceiptRequest { receipt, signature: signature.to_vec() })?;
+    pub async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<PostReceiptResponse, RpcError> {
+        let request = self.request(PostReceiptRequest { receipt, signature })?;
         let mut client = self.client();
         self.call(client.post_receipt(request)).await
     }
@@ -647,6 +653,18 @@ impl ControlRpc {
         let request = self.request(ListNodePackagesRequest { include_removed })?;
         let mut client = self.client();
         self.call(client.list_node_packages(request)).await
+    }
+}
+
+/// Whether a served entry's signature has a length its agent key allows; an entry that does not
+/// decode keeps the general bounds and is left to log verification.
+pub(crate) fn served_signature_len_ok(canonical: &[u8], signature: &[u8]) -> bool {
+    if !(8..=agent_control::MAX_AGENT_SIGNATURE_BYTES).contains(&signature.len()) {
+        return false;
+    }
+    match agent_control::LogEntry::decode(canonical) {
+        Ok(entry) => entry.agent_key().signature_len_ok(signature),
+        Err(_) => true,
     }
 }
 
@@ -672,6 +690,25 @@ pub fn head_of(head: Option<&ControlHead>) -> Result<Option<HeadRef>, RpcError> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_served_signature_outside_every_key_type_is_refused() {
+        for (len, ok) in [
+            (0, false),
+            (7, false),
+            (8, true),
+            (64, true),
+            (104, true),
+            (105, false),
+            (8192, false),
+        ] {
+            assert_eq!(
+                served_signature_len_ok(b"not an entry", &vec![1u8; len]),
+                ok,
+                "{len}"
+            );
+        }
+    }
 
     #[test]
     fn refusal_codes_are_read_from_the_opaque_message() {
@@ -715,11 +752,11 @@ mod tests {
 
     #[test]
     fn rows_tip_and_emptiness_cover_rows_past_a_gap() {
-        let row = |n: u8| (vec![n], [n; 64]);
+        let row = |n: u8| (vec![n], vec![n; 64]);
         let mut log = RemoteLog { entries: vec![row(1), row(2)], ..Default::default() };
         assert_eq!(log.tip(), 2);
         log.gap_at = Some(3);
-        log.beyond_gap.push((5, vec![5], [5; 64]));
+        log.beyond_gap.push((5, vec![5], vec![5; 64]));
         assert_eq!(log.rows().map(|(seq, ..)| seq).collect::<Vec<_>>(), vec![1, 2, 5]);
         assert_eq!(log.tip(), 5);
         log.stored_tip = 7;

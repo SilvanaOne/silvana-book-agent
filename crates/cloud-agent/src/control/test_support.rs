@@ -15,7 +15,6 @@ use agent_control::{
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::{ControlEnv, ControlMarker, ControlStore, MARKER_ENV};
 use agent_logic::control_store::testing::{TestChain, party_for};
-use agent_logic::secret::Secret;
 use orderbook_proto::orderbook::{
     AckPolicyRequest, AckPolicyResponse, AppendControlEntriesRequest, AppendControlEntriesResponse,
     ControlHead, ControlLinkPurpose, ControlLinkStatus, ControlLogEntry, ControlPolicyStatus,
@@ -104,26 +103,55 @@ fn caller_of(metadata: &tonic::metadata::MetadataMap) -> Result<Caller, Status> 
         serde_json::from_slice(&raw).map_err(|_| unauthenticated())
     };
     let (header, claims) = (json(header)?, json(claims)?);
-    let key: [u8; 32] = header
-        .pointer("/jwk/x")
-        .and_then(|x| x.as_str())
-        .and_then(|x| URL_SAFE_NO_PAD.decode(x).ok())
-        .and_then(|x| x.try_into().ok())
-        .ok_or_else(unauthenticated)?;
-    let signature: [u8; 64] = URL_SAFE_NO_PAD
-        .decode(signature)
-        .ok()
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(unauthenticated)?;
-    let key = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| unauthenticated())?;
-    key.verify_strict(input.as_bytes(), &ed25519_dalek::Signature::from_bytes(&signature))
-        .map_err(|_| unauthenticated())?;
+    let alg = header.get("alg").and_then(|v| v.as_str()).ok_or_else(unauthenticated)?;
+    let sig_bytes = URL_SAFE_NO_PAD.decode(signature).map_err(|_| unauthenticated())?;
+    let pub_key_bytes: Vec<u8> = match alg {
+        "EdDSA" => {
+            let key: [u8; 32] = header
+                .pointer("/jwk/x")
+                .and_then(|x| x.as_str())
+                .and_then(|x| URL_SAFE_NO_PAD.decode(x).ok())
+                .and_then(|x| x.try_into().ok())
+                .ok_or_else(unauthenticated)?;
+            let sig: [u8; 64] = sig_bytes.try_into().map_err(|_| unauthenticated())?;
+            let vk = ed25519_dalek::VerifyingKey::from_bytes(&key).map_err(|_| unauthenticated())?;
+            vk.verify_strict(input.as_bytes(), &ed25519_dalek::Signature::from_bytes(&sig))
+                .map_err(|_| unauthenticated())?;
+            vk.as_bytes().to_vec()
+        }
+        "ES384" => {
+            use p384::ecdsa::signature::Verifier;
+            use p384::pkcs8::DecodePublicKey;
+            let x: [u8; 48] = header
+                .pointer("/jwk/x")
+                .and_then(|v| v.as_str())
+                .and_then(|v| URL_SAFE_NO_PAD.decode(v).ok())
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(unauthenticated)?;
+            let y: [u8; 48] = header
+                .pointer("/jwk/y")
+                .and_then(|v| v.as_str())
+                .and_then(|v| URL_SAFE_NO_PAD.decode(v).ok())
+                .and_then(|v| v.try_into().ok())
+                .ok_or_else(unauthenticated)?;
+            let party_key = message_signing::PartyPublicKey::from_p384_xy(&x, &y)
+                .map_err(|_| unauthenticated())?;
+            let pk = p384::PublicKey::from_public_key_der(party_key.as_bytes())
+                .map_err(|_| unauthenticated())?;
+            let vk = p384::ecdsa::VerifyingKey::from(pk);
+            let sig = p384::ecdsa::Signature::from_slice(&sig_bytes)
+                .map_err(|_| unauthenticated())?;
+            vk.verify(input.as_bytes(), &sig).map_err(|_| unauthenticated())?;
+            party_key.as_bytes().to_vec()
+        }
+        _ => return Err(unauthenticated()),
+    };
     let party = claims
         .get("sub")
         .and_then(|s| s.as_str())
         .and_then(|s| PartyId::parse(s).ok())
         .ok_or_else(unauthenticated)?;
-    if !agent_control::verify_party_key(&party, key.as_bytes()) {
+    if !agent_control::verify_party_key(&party, &pub_key_bytes) {
         return Err(unauthenticated());
     }
     let (iat, exp) = (claims.get("iat").and_then(|v| v.as_u64()), claims.get("exp").and_then(|v| v.as_u64()));
@@ -316,8 +344,10 @@ fn head_proto(head: Option<HeadRef>) -> ControlHead {
 }
 
 fn decode_row(row: &ControlLogEntry) -> Option<SignedEntry> {
-    let signature: [u8; 64] = row.signature.as_slice().try_into().ok()?;
-    SignedEntry::new(row.canonical.clone(), signature).ok()
+    if !(8..=8192).contains(&row.signature.len()) {
+        return None;
+    }
+    SignedEntry::new(row.canonical.clone(), row.signature.clone()).ok()
 }
 
 /// The longest stored prefix that decodes, counts up from 1 and verifies (plan_append's).
@@ -593,12 +623,14 @@ fn ack_policy(state: &mut FakeState, caller: Caller, request: AckPolicyRequest) 
     if request.receipt.is_empty() && request.signature.is_empty() {
         return Ok(AckPolicyResponse { status: ControlPolicyStatus::Pending as i32 });
     }
-    let signature: [u8; 64] = request.signature.as_slice().try_into().map_err(|_| refused(4084))?;
+    if !(8..=8192).contains(&request.signature.len()) {
+        return Err(refused(4084));
+    }
     let decoded = Receipt::decode(&request.receipt).map_err(|_| refused(4084))?;
     if decoded.network != Network::Devnet || decoded.subject != ReceiptSubject::Policy(hash) || decoded.subject_hash != hash {
         return Err(refused(4084));
     }
-    Receipt::verify(&request.receipt, &signature, &caller.party).map_err(|_| refused(4085))?;
+    Receipt::verify(&request.receipt, &request.signature, &caller.party).map_err(|_| refused(4085))?;
     state.acks.push((request.policy_hash, request.receipt));
     Ok(AckPolicyResponse { status: ControlPolicyStatus::Refused as i32 })
 }
@@ -608,8 +640,10 @@ fn ack_policy(state: &mut FakeState, caller: Caller, request: AckPolicyRequest) 
 fn post_receipt(state: &mut FakeState, caller: Caller, request: PostReceiptRequest) -> Result<PostReceiptResponse, Status> {
     use agent_control::{AnyReceipt, Command, CommandOp, ReceiptSubject};
     note_claim(state, "PostReceipt", caller.claim);
-    let signature: [u8; 64] = request.signature.as_slice().try_into().map_err(|_| refused(4084))?;
-    let verified = AnyReceipt::verify(&request.receipt, &signature, &caller.party).map_err(|_| refused(4085))?;
+    if !(8..=8192).contains(&request.signature.len()) {
+        return Err(refused(4084));
+    }
+    let verified = AnyReceipt::verify(&request.receipt, &request.signature, &caller.party).map_err(|_| refused(4085))?;
     let receipt = verified.receipt();
     let ReceiptSubject::Command(id) = &receipt.subject else { return Err(refused(4084)) };
     let id = id.as_str().to_string();
@@ -830,7 +864,7 @@ impl TestAgent {
     pub(crate) fn new(seed: [u8; 32], rpc: &FakeRpc, tag: &str) -> Self {
         let party = party_for(seed, "agent-1").unwrap();
         let mut config = BaseConfig::test_minimal().unwrap();
-        config.private_key = Secret::seal(&mut { seed }).unwrap();
+        config.private_key = agent_logic::secret::SealedPartyKey::seal_ed25519(&mut { seed }).unwrap();
         config.party_id = party.to_string();
         config.canton_chain = Some("devnet".into());
         config.orderbook_grpc_url = rpc.url.clone();
@@ -1751,6 +1785,25 @@ mod tests {
         assert_eq!(rpc.seqs(), vec![1]);
         let marker = ControlMarker::parse(&agent.marker().unwrap()).unwrap();
         assert_eq!(marker, ControlMarker { network: Network::Devnet, head });
+        // An Ed25519 agent's entry is served with exactly 64 signature bytes.
+        let (canonical, signature) = {
+            let state = rpc.state();
+            (
+                state.entries[0].canonical.clone(),
+                state.entries[0].signature.clone(),
+            )
+        };
+        assert!(super::super::rpc::served_signature_len_ok(
+            &canonical, &signature
+        ));
+        assert!(!super::super::rpc::served_signature_len_ok(
+            &canonical,
+            &signature[..63]
+        ));
+        assert!(!super::super::rpc::served_signature_len_ok(
+            &canonical,
+            &[signature.clone(), vec![0]].concat()
+        ));
         for seed in [0x31u8, 0x32] {
             let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes();
             let id = agent_control::controller_id_for(agent_control::ControllerType::Ed25519, &key);
@@ -2338,7 +2391,10 @@ mod tests {
         );
         let shown = out.find(&check).unwrap_or_else(|| panic!("{out}"));
         assert!(out.find("Type 'link' to continue").is_some_and(|prompt| prompt > shown), "{out}");
-        assert!(out.contains("a re-run of `onboard` does not link"), "{out}");
+        assert!(
+            out.contains("Re-running `cloud-agent onboard` in a terminal resumes an unfinished invite link"),
+            "{out}"
+        );
     }
 
     /// The fake's rows equal the local log, byte for byte.
@@ -2806,5 +2862,94 @@ mod tests {
         let input = format!("{}.{}", URL_SAFE_NO_PAD.encode(header.to_string()), URL_SAFE_NO_PAD.encode(claims.to_string()));
         let signature = key.sign(input.as_bytes());
         Ok(format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes())))
+    }
+
+    #[test]
+    fn caller_of_verifies_p384_es384_control_jwt() {
+        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let mut scalar: [u8; 48] = sk.to_bytes().into();
+        let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
+        let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
+        let party = PartyId::parse(&format!(
+            "p384-agent::{}",
+            agent_control::namespace_for_key(pub_key.as_bytes())
+        ))
+        .unwrap();
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.private_key = sealed;
+        config.party_id = party.to_string();
+        config.canton_chain = Some("devnet".into());
+        let token = config.control_jwt().unwrap().0;
+        let mut metadata = tonic::metadata::MetadataMap::new();
+        metadata.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let caller = caller_of(&metadata).expect("P-384 control JWT should authenticate");
+        assert_eq!(caller.party, party);
+        assert_eq!(caller.claim, None);
+    }
+
+    #[tokio::test]
+    async fn p384_agent_links_and_appends_control_log() {
+        let rpc = FakeRpc::start().await;
+        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let mut scalar: [u8; 48] = sk.to_bytes().into();
+        let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
+        let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
+        let party = PartyId::parse(&format!(
+            "p384-agent::{}",
+            agent_control::namespace_for_key(pub_key.as_bytes())
+        ))
+        .unwrap();
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.private_key = sealed;
+        config.party_id = party.to_string();
+        config.canton_chain = Some("devnet".into());
+        config.orderbook_grpc_url = rpc.url.clone();
+        let base = temp_dir("p384-link");
+        let env_file = base.join(".env");
+        std::fs::write(&env_file, format!("PARTY_AGENT={party}\n")).unwrap();
+        let env = ControlEnv {
+            control_dir: Some(base.as_os_str().to_owned()),
+            home: None,
+            chain: Some("devnet".into()),
+            marker: crate::read_env_value(&env_file, MARKER_ENV),
+            party: Some(party.to_string()),
+            agent_dir: Some(base.clone()),
+        };
+        let (code, _) = offer(&rpc, LinkPurpose::Link, Some(&party), &[0x11]);
+        let prompter = Scripted::new(["link"]);
+        let mut out = Vec::new();
+        super::super::run_control_with(
+            config,
+            &env,
+            Some(env_file),
+            link_cmd(&code),
+            &prompter,
+            &mut out,
+        )
+        .await
+        .expect("P-384 agent should link and append entry 1");
+        let state = rpc.state();
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entries[0].seq, 1);
+        let signed = SignedEntry::new(
+            state.entries[0].canonical.clone(),
+            state.entries[0].signature.clone(),
+        )
+        .unwrap();
+        let verified = agent_control::verify_log(Network::Devnet, &party, &[signed]).unwrap();
+        assert_eq!(verified.agent_key().as_bytes(), pub_key.as_bytes());
+        // A P-384 agent's DER signature passes; a longer one, or none, does not.
+        let (canonical, signature) = (&state.entries[0].canonical, &state.entries[0].signature);
+        assert!(super::super::rpc::served_signature_len_ok(
+            canonical, signature
+        ));
+        assert!(super::super::rpc::served_signature_len_ok(
+            canonical, &[7u8; 64]
+        ));
+        assert!(!super::super::rpc::served_signature_len_ok(
+            canonical,
+            &[7u8; 105]
+        ));
+        assert!(!super::super::rpc::served_signature_len_ok(canonical, &[]));
     }
 }

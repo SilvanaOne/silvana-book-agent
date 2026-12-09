@@ -34,11 +34,15 @@ pub fn check_receipt(
     let Some(receipt) = receipt else {
         return ReceiptCheck::None;
     };
-    let Ok(signature) = <[u8; 64]>::try_from(receipt.signature.as_slice()) else {
-        return ReceiptCheck::Unverified("its signature is not 64 bytes".into());
-    };
     let log = agent.log();
-    let decoded = match AnyReceipt::verify(&receipt.canonical, &signature, log.agent_party()) {
+    if !log.agent_key().signature_len_ok(&receipt.signature) {
+        return ReceiptCheck::Unverified("its signature length is invalid".into());
+    }
+    let decoded = match AnyReceipt::verify(
+        &receipt.canonical,
+        receipt.signature.as_slice(),
+        log.agent_party(),
+    ) {
         Ok(decoded) => decoded,
         Err(e) => {
             return ReceiptCheck::Unverified(format!("it does not verify ({})", e.code_name()));

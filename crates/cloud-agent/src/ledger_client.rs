@@ -9,6 +9,8 @@
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use agent_logic::clock;
+use agent_logic::secret::IntoSealedPartyKey;
+#[cfg(test)]
 use agent_logic::secret::Secret;
 use agent_control::HeadRef;
 use agent_logic::signer::{AgentSigner, Authorization, FeeConsent, JwtRequest, Spend, TxHash};
@@ -310,7 +312,7 @@ impl AuthInterceptor {
     fn for_party(
         party_id: &str,
         role: &str,
-        private_key: &Secret<32>,
+        private_key: impl IntoSealedPartyKey,
         ttl_secs: u64,
         node_name: Option<&str>,
     ) -> Result<Self> {
@@ -545,7 +547,7 @@ impl DAppProviderClient {
         grpc_url: &str,
         party_id: &str,
         role: &str,
-        private_key: &Secret<32>,
+        private_key: impl IntoSealedPartyKey,
         ttl_secs: u64,
         node_name: Option<&str>,
         ledger_service_public_key: &[u8; 32],
@@ -609,7 +611,7 @@ impl DAppProviderClient {
         channel: Channel,
         party_id: &str,
         role: &str,
-        private_key: &Secret<32>,
+        private_key: impl IntoSealedPartyKey,
         ttl_secs: u64,
         node_name: Option<&str>,
         ledger_service_public_key: &[u8; 32],
@@ -1695,6 +1697,21 @@ impl DAppProviderClient {
         Ok(transport::with_deadline(self.bounds.call, "ListFaucetInstruments", call).await?.instruments)
     }
 
+    /// Typed-status variant of [`Self::list_faucet_instruments`] so onboarding can retry transient gRPC statuses.
+    pub async fn try_list_faucet_instruments(
+        &mut self,
+    ) -> std::result::Result<Vec<FaucetInstrument>, tonic::Status> {
+        let call = self.client.list_faucet_instruments(ListFaucetInstrumentsRequest {});
+        match tokio::time::timeout(self.bounds.call, call).await {
+            Ok(Ok(resp)) => Ok(resp.into_inner().instruments),
+            Ok(Err(status)) => Err(status),
+            Err(_) => Err(tonic::Status::deadline_exceeded(format!(
+                "ListFaucetInstruments client deadline {:?} exceeded",
+                self.bounds.call
+            ))),
+        }
+    }
+
     // ========================================================================
     // Off-chain processing-fee payment (DVP and allocation processing fees).
     //
@@ -2538,7 +2555,7 @@ impl AtomicProviderClient {
         grpc_url: &str,
         party_id: &str,
         role: &str,
-        private_key: &Secret<32>,
+        private_key: impl IntoSealedPartyKey,
         ttl_secs: u64,
         node_name: Option<&str>,
         ledger_service_public_key: &[u8; 32],
@@ -2568,7 +2585,7 @@ impl AtomicProviderClient {
         channel: Channel,
         party_id: &str,
         role: &str,
-        private_key: &Secret<32>,
+        private_key: impl IntoSealedPartyKey,
         ttl_secs: u64,
         node_name: Option<&str>,
         ledger_service_public_key: &[u8; 32],
@@ -2596,7 +2613,7 @@ impl AtomicProviderClient {
 
     /// A client of `party_id` on `channel` with short bounds, for a fake ledger-service.
     #[cfg(test)]
-    pub(crate) fn for_tests(channel: Channel, party_id: &str, private_key: &Secret<32>, ledger_service_public_key: &[u8; 32]) -> Result<Self> {
+    pub(crate) fn for_tests(channel: Channel, party_id: &str, private_key: impl IntoSealedPartyKey, ledger_service_public_key: &[u8; 32]) -> Result<Self> {
         let bounds = CallBounds::for_request_secs(Some(5));
         Self::with_channel(channel, party_id, "agent", private_key, 3600, None, ledger_service_public_key, bounds)
     }

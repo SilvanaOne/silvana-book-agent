@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use orderbook_proto::orderbook::{Order, OrderType, SettlementProposal};
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::auth::verify_order_signature_with_public_key;
+use crate::auth::verify_order_signature_with_agent_key;
 use crate::signer::{AgentSigner, OrderToSign};
 use crate::state::{AdoptedTerms, SavedSettlementOrder, SavedTrackedOrder, StrategyStarts};
 
@@ -153,7 +153,7 @@ pub struct MarketActivity {
 /// Order tracker with immutable start_time and Ed25519 key
 pub struct OrderTracker {
     start_time_ms: u64,
-    private_key: crate::secret::Secret<32>,
+    private_key: crate::secret::SealedPartyKey,
     /// The signer for `private_key`, resolved on first use.
     signer: std::sync::OnceLock<AgentSigner>,
     orders: HashMap<u64, TrackedOrder>,
@@ -176,10 +176,10 @@ pub struct OrderTracker {
 
 impl OrderTracker {
     /// Create a new order tracker with immutable start time
-    pub fn new(start_time_ms: u64, private_key: crate::secret::Secret<32>) -> Self {
+    pub fn new(start_time_ms: u64, private_key: impl Into<crate::secret::SealedPartyKey>) -> Self {
         Self {
             start_time_ms,
-            private_key,
+            private_key: private_key.into(),
             signer: std::sync::OnceLock::new(),
             orders: HashMap::new(),
             settlement_orders: HashMap::new(),
@@ -442,7 +442,7 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !verify_order_signature_with_public_key(signer.verifying_key(), &tracked.signed_data, &tracked.signature) {
+        if !verify_order_signature_with_agent_key(&signer.public_key(), &tracked.signed_data, &tracked.signature) {
             return VerifyResult::Rejected {
                 reason: format!("Order {} has invalid signature", order_id),
             };
@@ -487,7 +487,7 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !verify_order_signature_with_public_key(signer.verifying_key(), &order.signed_data, &signature) {
+        if !verify_order_signature_with_agent_key(&signer.public_key(), &order.signed_data, &signature) {
             return VerifyResult::Rejected {
                 reason: format!("Order {} signature verification failed (not signed by our key)", order_id),
             };

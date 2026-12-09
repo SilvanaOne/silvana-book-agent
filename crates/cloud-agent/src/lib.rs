@@ -2,7 +2,7 @@
 //!
 //! All ledger operations are proxied through the orderbook gRPC service's
 //! DAppProviderService (CIP-0103). The agent signs transaction hashes locally
-//! with its Ed25519 private key — the key never leaves the agent.
+//! with its Canton party private key (P-384 or Ed25519) — the key never leaves the agent.
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
@@ -16,14 +16,17 @@ use agent_logic::config::BaseConfig;
 use agent_logic::runner::{AgentOptions, BalanceProvider, run_agent};
 use agent_logic::shutdown::Shutdown;
 use agent_logic::supervise;
+pub use message_signing::PartyKeySpec;
 use orderbook_proto::ledger::{
     AcceptCip56Params, ExecuteMultiCallParams, FaucetInstrument, FaucetRequest, PreapprovalInfo,
     GetAgentConfigRequest, GetAgentConfigResponse, GetOnboardingStatusRequest, LockHoldingsParams,
     McBatchPay, McPaymentTarget, MessageSignature, MultiCallOp,
-    OnboardingStatus as ProtoOnboardingStatus, PrepareTransactionRequest, PrepayTrafficParams,
-    ProcessLockUnlockRequestsParams, RegisterAgentRequest, RequestPreapprovalParams,
-    RequestRecurringPayasyougoParams, RequestRecurringPrepaidParams, RequestUserServiceParams,
-    ResizeLockParams, SplitCcParams, SubmitOnboardingSignatureRequest, TerminateLockParams,
+    GetOnboardingStatusResponse, OnboardingStatus as ProtoOnboardingStatus, PartyKeySpec as ProtoPartyKeySpec,
+    PrepareTransactionRequest, PrepayTrafficParams,
+    ProcessLockUnlockRequestsParams, RegisterAgentRequest, RegisterAgentResponse,
+    RequestPreapprovalParams, RequestRecurringPayasyougoParams, RequestRecurringPrepaidParams,
+    RequestUserServiceParams, ResizeLockParams, SplitCcParams, SubmitOnboardingSignatureRequest,
+    SubmitOnboardingSignatureResponse, TerminateLockParams,
     TokenBalance, TransactionOperation, TransferCcParams, TransferCip56Params,
     VotingAllocation as ProtoVotingAllocation, VotingRequest as ProtoVotingRequest,
     d_app_provider_service_client::DAppProviderServiceClient, prepare_transaction_request::Params,
@@ -226,30 +229,30 @@ pub enum TransferCommands {
 
 #[derive(Subcommand)]
 pub enum SignCommands {
-    /// Sign a 34-byte multihash (Canton format) using Ed25519 key
+    /// Sign a 34-byte multihash (Canton format) using the agent party key (P-384 or Ed25519)
     Multihash {
         /// Base64-encoded 34-byte multihash
         #[arg(long)]
         input: String,
-        /// Private key (base58). Defaults to the configured agent key
+        /// Private key (PKCS#8 P-384 or base58 Ed25519). Defaults to the configured agent key
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign a text message using Ed25519 key
+    /// Sign a text message using the agent party key (P-384 or Ed25519)
     Message {
         /// Text message to sign (signed as UTF-8 bytes)
         #[arg(long)]
         input: String,
-        /// Private key (base58). Defaults to the configured agent key
+        /// Private key (PKCS#8 P-384 or base58 Ed25519). Defaults to the configured agent key
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign binary data using Ed25519 key
+    /// Sign binary data using the agent party key (P-384 or Ed25519)
     Binary {
         /// Hex-encoded binary data (with or without 0x prefix)
         #[arg(long)]
         input: String,
-        /// Private key (base58). Defaults to the configured agent key
+        /// Private key (PKCS#8 P-384 or base58 Ed25519). Defaults to the configured agent key
         #[arg(long)]
         private_key: Option<String>,
     },
@@ -3291,11 +3294,18 @@ pub fn parse_batch_pay_csv(path: &std::path::Path) -> Result<Vec<(String, String
 // Sign commands
 // ============================================================================
 
-pub fn run_generate_private_key() -> Result<()> {
-    let (private_key, public_key) = agent_logic::sign::generate_keypair()?;
-    println!("PARTY_AGENT_PRIVATE_KEY={}", private_key);
+pub fn run_generate_private_key(key_spec: PartyKeySpec) -> Result<()> {
+    let (private_key, public_key) = agent_logic::sign::generate_keypair_for_spec(key_spec)?;
+    println!("PARTY_AGENT_PRIVATE_KEY={}", private_key.as_str());
     println!("PARTY_AGENT_PUBLIC_KEY={}", public_key);
     Ok(())
+}
+
+fn to_proto_key_spec(spec: PartyKeySpec) -> ProtoPartyKeySpec {
+    match spec {
+        PartyKeySpec::Ed25519 => ProtoPartyKeySpec::Ed25519,
+        PartyKeySpec::EcP384 => ProtoPartyKeySpec::EcP384,
+    }
 }
 
 // ============================================================================
@@ -3498,7 +3508,7 @@ fn env_line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 /// Read a key=value from .env file, returning None if not found or file doesn't exist.
 /// Keys match as in `upsert_env_value` (trimmed, optionally exported); quotes are stripped.
 pub fn read_env_value(env_file: &std::path::Path, key: &str) -> Option<String> {
-    let content = std::fs::read_to_string(env_file).ok()?;
+    let content = agent_logic::secret::Zeroizing::new(std::fs::read_to_string(env_file).ok()?);
     for line in content.lines() {
         let Some(val) = env_line_value(line, key) else {
             continue;
@@ -3514,32 +3524,105 @@ pub fn read_env_value(env_file: &std::path::Path, key: &str) -> Option<String> {
     None
 }
 
+/// [`read_env_value`] keeping both the file buffer and the returned secret inside [`Zeroizing`].
+pub fn read_env_secret(
+    env_file: &std::path::Path,
+    key: &str,
+) -> Option<agent_logic::secret::Zeroizing<String>> {
+    let content = agent_logic::secret::Zeroizing::new(std::fs::read_to_string(env_file).ok()?);
+    for line in content.lines() {
+        let Some(val) = env_line_value(line, key) else {
+            continue;
+        };
+        let val = val.trim();
+        let val = val
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(val);
+        return Some(agent_logic::secret::Zeroizing::new(val.to_string()));
+    }
+    None
+}
+
 /// Write or update a key=value in the .env file, atomically and durably; the first line
 /// setting `key` (also indented or exported) is replaced and later ones are dropped.
 pub fn upsert_env_value(env_file: &std::path::Path, key: &str, value: &str) -> Result<()> {
+    let content = upserted_env(env_file, key, value)?;
+    agent_logic::control_store::write_atomic(env_file, content.as_bytes(), 0o600)
+        .context("Failed to write .env file")
+}
+
+/// [`upsert_env_value`] for a secret: the env file ends up with mode 0600.
+fn upsert_env_secret(env_file: &std::path::Path, key: &str, value: &str) -> Result<()> {
+    let content = upserted_env(env_file, key, value)?;
+    agent_logic::control_store::write_atomic_private(env_file, content.as_bytes())
+        .context("Failed to write .env file")
+}
+
+/// The env file's text with `key` set to `value`, kept inside [`Zeroizing`] throughout.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn upserted_env(
+    env_file: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<agent_logic::secret::Zeroizing<String>> {
     let content = match std::fs::read_to_string(env_file) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(content) => agent_logic::secret::Zeroizing::new(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            agent_logic::secret::Zeroizing::new(String::new())
+        }
         Err(e) => return Err(e).context("Failed to read .env file"),
     };
-    let sets_key = |line: &str| env_line_value(line, key).is_some();
-    let new_line = format!("{key}={value}");
-    let mut lines: Vec<String> = Vec::new();
+    let cap = content
+        .len()
+        .saturating_add(key.len())
+        .saturating_add(value.len())
+        .saturating_add(4);
+    let mut out = agent_logic::secret::Zeroizing::new(String::with_capacity(cap));
     let mut found = false;
     for line in content.lines() {
-        if sets_key(line) {
+        if env_line_value(line, key).is_some() {
             if !found {
-                lines.push(new_line.clone());
+                out.push_str(key);
+                out.push('=');
+                out.push_str(value);
+                out.push('\n');
                 found = true;
             }
             continue;
         }
-        lines.push(line.to_string());
+        out.push_str(line);
+        out.push('\n');
     }
     if !found {
-        lines.push(new_line);
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
     }
-    agent_logic::control_store::write_atomic(env_file, (lines.join("\n") + "\n").as_bytes(), 0o600)
+    Ok(out)
+}
+
+/// Comments out the lines that set any of `keys`, keeping them in the file, which ends up 0600.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn comment_out_env_keys(env_file: &std::path::Path, keys: &[&str]) -> Result<()> {
+    let content = agent_logic::secret::Zeroizing::new(
+        std::fs::read_to_string(env_file).context("Failed to read .env file")?,
+    );
+    let cap = content
+        .len()
+        .saturating_add(content.lines().count().saturating_mul(2))
+        .saturating_add(2);
+    let mut out = agent_logic::secret::Zeroizing::new(String::with_capacity(cap));
+    for line in content.lines() {
+        if keys.iter().any(|key| env_line_value(line, key).is_some()) {
+            out.push_str("# ");
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    agent_logic::control_store::write_atomic_private(env_file, out.as_bytes())
         .context("Failed to write .env file")
 }
 
@@ -3563,8 +3646,10 @@ pub enum EnvDefault {
 pub fn add_env_default(env_file: &std::path::Path, key: &str, value: &str, comment: &[&str]) -> Result<EnvDefault> {
     use std::io::Write as _;
     let content = match std::fs::read_to_string(env_file) {
-        Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Ok(content) => agent_logic::secret::Zeroizing::new(content),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            agent_logic::secret::Zeroizing::new(String::new())
+        }
         Err(e) => return Err(e).context("Failed to read .env file"),
     };
     if let Some(found) = content.lines().find_map(|line| env_line_value(line, key)) {
@@ -3717,7 +3802,7 @@ pub fn sign_onboarding_request(
 }
 
 /// Writes PARTY_AGENT, but only for a party whose namespace belongs to `public_key`.
-fn write_party_agent(env_file: &std::path::Path, party_id: &str, public_key: &[u8; 32]) -> Result<()> {
+fn write_party_agent(env_file: &std::path::Path, party_id: &str, public_key: &[u8]) -> Result<()> {
     agent_logic::config::require_party_matches_key(party_id, public_key)
         .context("refusing to record PARTY_AGENT")?;
     upsert_env_value(env_file, "PARTY_AGENT", party_id)
@@ -3727,7 +3812,7 @@ fn write_party_agent(env_file: &std::path::Path, party_id: &str, public_key: &[u
 fn record_server_party(
     env_file: &std::path::Path,
     party_id: Option<String>,
-    public_key: &[u8; 32],
+    public_key: &[u8],
     missing: &str,
 ) -> Result<String> {
     let party_id = party_id
@@ -3844,17 +3929,695 @@ impl Default for UsdcxOnboarding {
     }
 }
 
+/// How `onboard` waits for the server: the time between status reads and the overall limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnboardPolling {
+    pub interval: std::time::Duration,
+    pub limit: std::time::Duration,
+}
+
+impl Default for OnboardPolling {
+    /// A read every 10 s, for up to 30 min.
+    fn default() -> Self {
+        Self {
+            interval: std::time::Duration::from_secs(10),
+            limit: std::time::Duration::from_secs(1800),
+        }
+    }
+}
+
+/// What `onboard` does after reading an onboarding status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PollStep {
+    /// Read the status again after the poll interval.
+    Wait,
+    /// The server waits for the agent's multihash signature.
+    Sign,
+    /// The party's topology exists.
+    Done,
+    /// Stop with this reason.
+    Fail(String),
+}
+
+/// The name of a known onboarding status; `None` for UNSPECIFIED and values this agent does not know.
+fn onboarding_status_name(status: i32) -> Option<&'static str> {
+    match ProtoOnboardingStatus::try_from(status).ok()? {
+        ProtoOnboardingStatus::Requested => Some("REQUESTED"),
+        ProtoOnboardingStatus::SignatureRequired => Some("SIGNATURE_REQUIRED"),
+        ProtoOnboardingStatus::TopologyCreated => Some("TOPOLOGY_CREATED"),
+        ProtoOnboardingStatus::Onboarded => Some("ONBOARDED"),
+        ProtoOnboardingStatus::Refused => Some("REFUSED"),
+        ProtoOnboardingStatus::Unspecified => None,
+    }
+}
+
+/// Default key spec for a freshly generated key from `GetAgentConfigResponse`:
+/// chooses P-384 only when the server advertises `EC_P384`, otherwise Ed25519.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn preferred_key_spec_from_config(config_resp: &GetAgentConfigResponse) -> PartyKeySpec {
+    if config_resp
+        .supported_party_key_specs
+        .contains(&(ProtoPartyKeySpec::EcP384 as i32))
+    {
+        PartyKeySpec::EcP384
+    } else {
+        PartyKeySpec::Ed25519
+    }
+}
+
+/// Rename existing `PARTY_AGENT_PRIVATE_KEY` and `PARTY_AGENT_PUBLIC_KEY` in `env_file`
+/// to timestamped `_REFUSED_<ts>` backup comments (mode 0600).
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn backup_refused_env_keys(env_file: &std::path::Path, timestamp_secs: i64) -> Result<()> {
+    use std::fmt::Write as _;
+
+    let content = agent_logic::secret::Zeroizing::new(
+        std::fs::read_to_string(env_file).context("Failed to read .env file")?,
+    );
+    let mut out = agent_logic::secret::Zeroizing::new(String::with_capacity(
+        content.len().saturating_add(128),
+    ));
+    for line in content.lines() {
+        if let Some(val) = env_line_value(line, "PARTY_AGENT_PRIVATE_KEY") {
+            let _ = writeln!(
+                &mut *out,
+                "# PARTY_AGENT_PRIVATE_KEY_REFUSED_{timestamp_secs}={val}"
+            );
+        } else if let Some(val) = env_line_value(line, "PARTY_AGENT_PUBLIC_KEY") {
+            let _ = writeln!(
+                &mut *out,
+                "# PARTY_AGENT_PUBLIC_KEY_REFUSED_{timestamp_secs}={val}"
+            );
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    agent_logic::control_store::write_atomic_private(env_file, out.as_bytes())
+        .context("Failed to write .env file")
+}
+
+/// Server text shown to the user: at most 300 characters, quoted with escapes.
+fn quoted_server_text(text: &str) -> String {
+    format!("{:?}", text.chars().take(300).collect::<String>())
+}
+
+/// The next onboarding step for a status read `elapsed` into a wait limited to `limit`.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn onboarding_poll_step(
+    status: i32,
+    error_message: Option<&str>,
+    elapsed: std::time::Duration,
+    limit: std::time::Duration,
+) -> PollStep {
+    let note = error_message
+        .filter(|m| !m.trim().is_empty())
+        .map(|m| format!("; the server says {}", quoted_server_text(m)))
+        .unwrap_or_default();
+    if status == ProtoOnboardingStatus::Refused as i32 {
+        return PollStep::Fail(format!(
+            "onboarding was refused by the server{note}; re-run with --replace-refused-key \
+             (add --key-spec ed25519 to use Ed25519) to back up a refused key in .env and \
+             generate a fresh one, or run with a new key and --env-file <new file> if the \
+             key is not stored in .env (e.g. --private-key, prompt, or environment)"
+        ));
+    }
+    let pending = matches!(
+        ProtoOnboardingStatus::try_from(status),
+        Ok(ProtoOnboardingStatus::Requested | ProtoOnboardingStatus::SignatureRequired)
+    );
+    match (onboarding_status_name(status), pending) {
+        (Some(name), true) if elapsed >= limit => {
+            let secs = limit.as_secs();
+            let waited = match (secs.checked_div(60), secs.checked_rem(60)) {
+                (Some(minutes), Some(0)) => format!("{minutes} min"),
+                _ => format!("{secs} s"),
+            };
+            PollStep::Fail(format!(
+                "onboarding is still {name} after {waited}{note}; re-running the same command resumes without \
+                 using another invite"
+            ))
+        }
+        (Some(_), true) if status == ProtoOnboardingStatus::SignatureRequired as i32 => {
+            PollStep::Sign
+        }
+        (Some(_), true) => PollStep::Wait,
+        (Some(_), false) => PollStep::Done,
+        (None, _) => PollStep::Fail(format!(
+            "the server reports onboarding status {status}, which this agent cannot continue from{note}"
+        )),
+    }
+}
+
+/// Which wait of `onboard` a poll loop is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OnboardPhase {
+    /// Registered: SIGNATURE_REQUIRED ends the wait, so the agent can sign.
+    Registered,
+    /// Signature submitted: only a created topology ends the wait.
+    Signed,
+}
+
+impl OnboardPhase {
+    fn waiting_for(self) -> &'static str {
+        match self {
+            Self::Registered => "waiting for the backend to create the multihash",
+            Self::Signed => "signature submitted, waiting for topology creation",
+        }
+    }
+}
+
+/// The waiting-list entry a wait reports on, and the env file in use.
+struct OnboardingEntry<'a> {
+    waiting_list_id: u64,
+    env_file: &'a std::path::Path,
+}
+
+impl OnboardingEntry<'_> {
+    /// The error that ends a wait; an unknown status adds how to start over.
+    fn stopped(&self, status: i32, reason: &str) -> anyhow::Error {
+        let has_inline_guidance = matches!(
+            ProtoOnboardingStatus::try_from(status),
+            Ok(
+                ProtoOnboardingStatus::Requested
+                    | ProtoOnboardingStatus::SignatureRequired
+                    | ProtoOnboardingStatus::Refused
+            )
+        );
+        let head = format!("waiting-list id {}: {reason}", self.waiting_list_id);
+        if has_inline_guidance {
+            anyhow!(head)
+        } else {
+            anyhow!(
+                "{head}\n{}",
+                start_over_hint(self.env_file, PartyKeySpec::Ed25519)
+            )
+        }
+    }
+}
+
+/// How to start over with a new `spec` key while keeping the current env file.
+fn start_over_hint(env_file: &std::path::Path, spec: PartyKeySpec) -> String {
+    let (name, flag) = match spec {
+        PartyKeySpec::Ed25519 => ("Ed25519", "ed25519"),
+        PartyKeySpec::EcP384 => ("P-384", "p384"),
+    };
+    format!(
+        "To start over with a new {name} key: keep a copy of {}, then run `cloud-agent onboard --key-spec {flag} \
+         --env-file <new file>` with your other onboard flags; if the server already took the invite, a new invite \
+         may be needed.",
+        env_file.display()
+    )
+}
+
+/// One GetOnboardingStatus read: an outer error is local and ends the run, an inner one is the server's.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+trait StatusSource: Send {
+    async fn read(
+        &mut self,
+    ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>>;
+}
+
+/// [`StatusSource`] of the rpc, each request signed with the agent key.
+struct RpcStatus<'a> {
+    client: &'a mut DAppProviderServiceClient<tonic::transport::Channel>,
+    signer: &'a agent_logic::signer::AgentSigner,
+    public_key_b58: &'a str,
+}
+
+#[async_trait]
+impl StatusSource for RpcStatus<'_> {
+    async fn read(
+        &mut self,
+    ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+        let canonical = message_signing::canonical_get_onboarding_status(self.public_key_b58);
+        let sig = sign_onboarding_request(self.signer, &canonical)?;
+        let request = GetOnboardingStatusRequest {
+            public_key: self.public_key_b58.to_string(),
+            request_signature: Some(sig),
+        };
+        Ok(self
+            .client
+            .get_onboarding_status(request)
+            .await
+            .map(tonic::Response::into_inner))
+    }
+}
+
+/// One status read, bounded by the request timeout, which counts as DEADLINE_EXCEEDED.
+async fn read_status<S: StatusSource>(
+    source: &mut S,
+) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+    match tokio::time::timeout(agent_logic::transport::RPC_TIMEOUT, source.read()).await {
+        Ok(read) => read,
+        Err(_) => Ok(Err(tonic::Status::deadline_exceeded(
+            "no onboarding status within the request timeout",
+        ))),
+    }
+}
+
+/// A failed read worth repeating: unavailable, rate-limited, or timed out (`TimeoutExpired`).
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn transient_status(status: &tonic::Status) -> bool {
+    match status.code() {
+        tonic::Code::Unavailable
+        | tonic::Code::DeadlineExceeded
+        | tonic::Code::ResourceExhausted => true,
+        tonic::Code::Cancelled => {
+            let mut source = std::error::Error::source(status);
+            while let Some(err) = source {
+                if err.is::<tonic::TimeoutExpired>() {
+                    return true;
+                }
+                source = err.source();
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The sleep before the next read: the poll interval (at least 1 s, or 5 s after rate-limiting), cut to the time left.
+fn poll_sleep(
+    polling: OnboardPolling,
+    elapsed: std::time::Duration,
+    rate_limited: bool,
+) -> std::time::Duration {
+    let floor = if rate_limited {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    polling
+        .interval
+        .max(floor)
+        .min(polling.limit.saturating_sub(elapsed))
+}
+
+/// How a wait ended: the status that ended it and the last response read, if any.
+struct WaitEnd {
+    status: i32,
+    last: Option<GetOnboardingStatusResponse>,
+}
+
+/// Reads the status until `phase` ends, an unknown status or another error stops it, or the limit passes.
+async fn wait_onboarding<S: StatusSource>(
+    source: &mut S,
+    phase: OnboardPhase,
+    mut status: i32,
+    started: tokio::time::Instant,
+    polling: OnboardPolling,
+    entry: &OnboardingEntry<'_>,
+) -> Result<WaitEnd> {
+    let mut last: Option<GetOnboardingStatusResponse> = None;
+    let mut rate_limited = false;
+    loop {
+        let elapsed = started.elapsed();
+        let error_message = last.as_ref().and_then(|r| r.error_message.as_deref());
+        match onboarding_poll_step(status, error_message, elapsed, polling.limit) {
+            PollStep::Done => return Ok(WaitEnd { status, last }),
+            PollStep::Sign if phase == OnboardPhase::Registered => {
+                return Ok(WaitEnd { status, last });
+            }
+            PollStep::Fail(reason) => return Err(entry.stopped(status, &reason)),
+            PollStep::Sign | PollStep::Wait => {}
+        }
+        println!(
+            "Status: {} — {} (polling every {}s)...",
+            onboarding_status_name(status).unwrap_or("UNKNOWN"),
+            phase.waiting_for(),
+            polling.interval.as_secs()
+        );
+        tokio::time::sleep(poll_sleep(polling, elapsed, rate_limited)).await;
+        match read_status(source).await? {
+            Ok(resp) => {
+                rate_limited = false;
+                status = resp.status;
+                last = Some(resp);
+            }
+            Err(e) if transient_status(&e) => {
+                rate_limited = e.code() == tonic::Code::ResourceExhausted;
+                println!(
+                    "Status read failed ({:?}); retrying within the time limit",
+                    e.code()
+                );
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("GetOnboardingStatus RPC failed")),
+        }
+    }
+}
+
+/// One status read; a transient failure is retried after the poll interval until the limit passes.
+async fn read_status_retrying<S: StatusSource>(
+    source: &mut S,
+    started: tokio::time::Instant,
+    polling: OnboardPolling,
+) -> Result<GetOnboardingStatusResponse> {
+    loop {
+        match read_status(source).await? {
+            Ok(resp) => return Ok(resp),
+            Err(e) if transient_status(&e) && started.elapsed() < polling.limit => {
+                let rate_limited = e.code() == tonic::Code::ResourceExhausted;
+                println!(
+                    "Status read failed ({:?}); retrying within the time limit",
+                    e.code()
+                );
+                tokio::time::sleep(poll_sleep(polling, started.elapsed(), rate_limited)).await;
+            }
+            Err(e) => return Err(anyhow::Error::new(e).context("GetOnboardingStatus RPC failed")),
+        }
+    }
+}
+
+/// Maximum decoded message size for onboarding RPC clients.
+const ONBOARDING_MAX_DECODING_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum retry budget for transient post-onboarding RPCs.
+const LEDGER_ONBOARDING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// P-384 always requires verified topology transactions; Ed25519 tolerates older servers omitting `key_spec`.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn should_refuse_empty_topology(signer_spec: PartyKeySpec, reported_key_spec: i32) -> bool {
+    signer_spec == PartyKeySpec::EcP384
+        || reported_key_spec != ProtoPartyKeySpec::Unspecified as i32
+}
+
+/// One typed-status RPC call eligible for bounded transient retries.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+trait TransientRpcOp<T>: Send {
+    async fn call(&mut self) -> std::result::Result<T, tonic::Status>;
+}
+
+/// Next backoff sleep for a transient gRPC failure, or `None` when not retryable or out of budget.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn next_transient_retry_delay(
+    status: &tonic::Status,
+    delay: std::time::Duration,
+    elapsed: std::time::Duration,
+    budget: std::time::Duration,
+) -> Option<std::time::Duration> {
+    if !transient_status(status) || elapsed >= budget {
+        return None;
+    }
+    let floor = if status.code() == tonic::Code::ResourceExhausted {
+        std::time::Duration::from_secs(5)
+    } else {
+        std::time::Duration::from_secs(1)
+    };
+    Some(delay.max(floor).min(budget.saturating_sub(elapsed)))
+}
+
+/// Retries `op` on transient gRPC statuses with 1s->2s->4s->5s backoff up to `budget`.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+async fn retry_transient_rpc<T, O: TransientRpcOp<T>>(
+    budget: std::time::Duration,
+    what: &str,
+    op: &mut O,
+) -> Result<T> {
+    let started = tokio::time::Instant::now();
+    let mut delay = std::time::Duration::from_secs(1);
+    loop {
+        match op.call().await {
+            Ok(val) => return Ok(val),
+            Err(status) => {
+                let Some(sleep_for) =
+                    next_transient_retry_delay(&status, delay, started.elapsed(), budget)
+                else {
+                    return Err(anyhow!(
+                        "{what} RPC failed ({}): {}",
+                        status.code(),
+                        status.message()
+                    ));
+                };
+                if !sleep_for.is_zero() {
+                    tokio::time::sleep(sleep_for).await;
+                }
+                delay = delay
+                    .saturating_mul(2)
+                    .min(std::time::Duration::from_secs(5));
+            }
+        }
+    }
+}
+
+/// Refuses to sign for an entry the server records under another key spec; UNSPECIFIED passes.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn check_registered_key_spec(reported: i32, signer: PartyKeySpec) -> Result<()> {
+    if reported == ProtoPartyKeySpec::Unspecified as i32
+        || reported == to_proto_key_spec(signer) as i32
+    {
+        return Ok(());
+    }
+    let recorded = ProtoPartyKeySpec::try_from(reported).map_or_else(
+        |_| reported.to_string(),
+        |spec| spec.as_str_name().to_string(),
+    );
+    anyhow::bail!(
+        "the server records this agent's key as {recorded}, but the key here is {}; nothing was signed",
+        signer.as_str()
+    )
+}
+
+/// Whether RegisterAgent refused a P-384 key this run generated: a refusal status, never a
+/// transport error, so nothing was registered.
+fn refuses_new_key(spec: PartyKeySpec, code: tonic::Code) -> bool {
+    spec == PartyKeySpec::EcP384
+        && matches!(
+            code,
+            tonic::Code::Unauthenticated
+                | tonic::Code::InvalidArgument
+                | tonic::Code::Unimplemented
+        )
+}
+
+/// Comments out a refused new key's lines, so a rerun with `--key-spec ed25519` starts afresh.
+fn set_aside_refused_key(env_file: &std::path::Path, status: &tonic::Status) -> anyhow::Error {
+    let refused = format!(
+        "RegisterAgent refused the new P-384 key ({:?}: {}): this server does not accept P-384 agent keys yet",
+        status.code(),
+        quoted_server_text(status.message())
+    );
+    match comment_out_env_keys(env_file, &["PARTY_AGENT_PRIVATE_KEY", "PARTY_AGENT_PUBLIC_KEY"]) {
+        Ok(()) => anyhow!(
+            "{refused}; rerun with --key-spec ed25519. The key was never registered: its PARTY_AGENT_PRIVATE_KEY \
+             and PARTY_AGENT_PUBLIC_KEY lines in {} are now commented out.\n{}",
+            env_file.display(),
+            start_over_hint(env_file, PartyKeySpec::Ed25519)
+        ),
+        Err(e) => e.context(format!(
+            "{refused}, and its lines in {} could not be commented out; remove its PARTY_AGENT_PRIVATE_KEY and \
+             PARTY_AGENT_PUBLIC_KEY lines, then rerun with --key-spec ed25519",
+            env_file.display()
+        )),
+    }
+}
+
+/// Validates local preconditions for `--replace-refused-key` before querying the server.
+fn check_replace_refused_preconditions(
+    party: Option<&str>,
+    env_has_party: bool,
+    has_private_key_flag: bool,
+    env_has_public_without_key: bool,
+    env_file: &std::path::Path,
+) -> Result<()> {
+    anyhow::ensure!(
+        party.is_none() && !env_has_party,
+        "--replace-refused-key cannot replace a key that already has PARTY_AGENT recorded"
+    );
+    anyhow::ensure!(
+        !has_private_key_flag,
+        "--replace-refused-key only replaces PARTY_AGENT_PRIVATE_KEY stored in {}",
+        env_file.display()
+    );
+    anyhow::ensure!(
+        !env_has_public_without_key,
+        "--replace-refused-key requires PARTY_AGENT_PRIVATE_KEY in {}; use --env-file <new file> when the key is held externally",
+        env_file.display()
+    );
+    Ok(())
+}
+
+/// Confirms the server reports `REFUSED` before backing up and replacing an existing key.
+fn check_replace_refused_server_status(status: i32) -> Result<()> {
+    anyhow::ensure!(
+        status == ProtoOnboardingStatus::Refused as i32,
+        "--replace-refused-key only replaces a key whose server status is REFUSED (current status: {})",
+        onboarding_status_name(status).unwrap_or("UNKNOWN")
+    );
+    Ok(())
+}
+
+/// RegisterAgent call paired with a status probe for indeterminate-retry recovery.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+trait RegisterAgentOp: Send {
+    async fn register(&mut self) -> std::result::Result<RegisterAgentResponse, tonic::Status>;
+    async fn status(
+        &mut self,
+    ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>>;
+}
+
+/// SubmitOnboardingSignature call paired with a status probe for indeterminate-retry recovery.
+#[allow(clippy::double_must_use)]
+#[async_trait]
+trait SubmitSignatureOp: Send {
+    async fn submit(
+        &mut self,
+    ) -> std::result::Result<SubmitOnboardingSignatureResponse, tonic::Status>;
+    async fn status(
+        &mut self,
+    ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>>;
+}
+
+/// Maximum window to keep polling onboarding status after a timed-out RegisterAgent
+/// returns PermissionDenied while the earlier insert may still commit on the server.
+const REGISTER_RECOVERY_POLL_LIMIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Retries RegisterAgent on transient failures and recovers after indeterminate-attempt commits.
+async fn register_agent_retrying<O: RegisterAgentOp>(
+    op: &mut O,
+    signer_spec: PartyKeySpec,
+    generated_key: bool,
+    env_file: &std::path::Path,
+    started: tokio::time::Instant,
+    polling: OnboardPolling,
+) -> Result<RegisterAgentResponse> {
+    let mut had_indeterminate_attempt = false;
+    loop {
+        match op.register().await {
+            Ok(resp) => return Ok(resp),
+            Err(status)
+                if !had_indeterminate_attempt
+                    && generated_key
+                    && refuses_new_key(signer_spec, status.code()) =>
+            {
+                return Err(set_aside_refused_key(env_file, &status));
+            }
+            Err(status)
+                if had_indeterminate_attempt && status.code() == tonic::Code::PermissionDenied =>
+            {
+                let remaining_overall = polling.limit.saturating_sub(started.elapsed());
+                let recovery_budget = REGISTER_RECOVERY_POLL_LIMIT.min(remaining_overall);
+                let recovery_deadline = tokio::time::Instant::now()
+                    .checked_add(recovery_budget)
+                    .unwrap_or_else(tokio::time::Instant::now);
+                let mut delay = std::time::Duration::from_secs(1);
+                loop {
+                    match op.status().await {
+                        Ok(Ok(status_resp)) => {
+                            return Ok(RegisterAgentResponse {
+                                success: true,
+                                message: "Recovered registration from onboarding status".to_string(),
+                                waiting_list_id: status_resp.waiting_list_id,
+                                status: status_resp.status,
+                            });
+                        }
+                        Ok(Err(s))
+                            if s.code() == tonic::Code::NotFound || transient_status(&s) => {}
+                        Err(_) => {}
+                        Ok(Err(_)) => break,
+                    }
+                    let remaining =
+                        recovery_deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let sleep_for = delay.min(remaining);
+                    tokio::time::sleep(sleep_for).await;
+                    delay = delay
+                        .saturating_mul(2)
+                        .min(std::time::Duration::from_secs(5));
+                }
+                return Err(anyhow::Error::new(status).context(
+                    "RegisterAgent RPC failed (if an earlier timed-out attempt still completes, \
+                     re-running `cloud-agent onboard` will resume)",
+                ));
+            }
+            Err(status) if transient_status(&status) && started.elapsed() < polling.limit => {
+                let rate_limited = status.code() == tonic::Code::ResourceExhausted;
+                if !rate_limited {
+                    had_indeterminate_attempt = true;
+                }
+                println!(
+                    "RegisterAgent failed ({:?}); retrying within the time limit",
+                    status.code()
+                );
+                tokio::time::sleep(poll_sleep(polling, started.elapsed(), rate_limited)).await;
+            }
+            Err(status) => {
+                return Err(anyhow::Error::new(status).context("RegisterAgent RPC failed"));
+            }
+        }
+    }
+}
+
+/// Retries SubmitOnboardingSignature on transient failures and recovers post-commit transitions.
+async fn submit_signature_retrying<O: SubmitSignatureOp>(
+    op: &mut O,
+    started: tokio::time::Instant,
+    polling: OnboardPolling,
+) -> Result<SubmitOnboardingSignatureResponse> {
+    let mut had_indeterminate_attempt = false;
+    loop {
+        match op.submit().await {
+            Ok(resp) => return Ok(resp),
+            Err(status)
+                if had_indeterminate_attempt
+                    && status.code() == tonic::Code::FailedPrecondition =>
+            {
+                if let Ok(Ok(status_resp)) = op.status().await
+                    && matches!(
+                        ProtoOnboardingStatus::try_from(status_resp.status),
+                        Ok(ProtoOnboardingStatus::TopologyCreated
+                            | ProtoOnboardingStatus::Onboarded
+                            | ProtoOnboardingStatus::Refused)
+                    )
+                {
+                    return Ok(SubmitOnboardingSignatureResponse {
+                        success: true,
+                        message: "Recovered signature submission from onboarding status".to_string(),
+                        status: status_resp.status,
+                    });
+                }
+                return Err(
+                    anyhow::Error::new(status).context("SubmitOnboardingSignature RPC failed"),
+                );
+            }
+            Err(status) if transient_status(&status) && started.elapsed() < polling.limit => {
+                let rate_limited = status.code() == tonic::Code::ResourceExhausted;
+                if !rate_limited {
+                    had_indeterminate_attempt = true;
+                }
+                println!(
+                    "SubmitOnboardingSignature failed ({:?}); retrying within the time limit",
+                    status.code()
+                );
+                tokio::time::sleep(poll_sleep(polling, started.elapsed(), rate_limited)).await;
+            }
+            Err(status) => {
+                return Err(
+                    anyhow::Error::new(status).context("SubmitOnboardingSignature RPC failed"),
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_onboard(
     target: OnboardTarget,
     party: Option<String>,
     private_key: Option<agent_logic::secret::Zeroizing<String>>,
+    key_spec: Option<PartyKeySpec>,
+    replace_refused_key: bool,
     invite_code: String,
     agent_name: String,
     email: Option<String>,
     env_file: PathBuf,
     agent_toml: PathBuf,
-    poll_interval: u64,
+    polling: OnboardPolling,
     usdcx: UsdcxOnboarding,
 ) -> Result<()> {
     println!("=== Cloud Agent Self-Service Onboarding ===\n");
@@ -3874,28 +4637,119 @@ pub async fn run_onboard(
     // RegisterAgent gets only AGT-<invite>; a commitment links once the agent is onboarded.
     let (register_code, link_commitment) = split_onboarding_invite(&invite_code)?;
 
-    // Step 1: Handle keys
-    let (_, effective_key) = prepare_onboard_key(&env_file, private_key.as_ref(), &rpc)?;
-    let signer = agent_logic::signer::AgentSigner::from_base58(&effective_key)?;
+    let env_has_key = read_env_secret(&env_file, "PARTY_AGENT_PRIVATE_KEY")
+        .is_some_and(|v| !v.is_empty());
+    let env_has_party = read_env_value(&env_file, "PARTY_AGENT").is_some_and(|v| !v.is_empty());
+    let env_has_public = read_env_value(&env_file, "PARTY_AGENT_PUBLIC_KEY")
+        .is_some_and(|v| !v.is_empty());
+
+    // Reusable connection and config fetched early for --replace-refused-key or key-spec selection.
+    let mut early_client: Option<DAppProviderServiceClient<tonic::transport::Channel>> = None;
+    let mut early_config: Option<GetAgentConfigResponse> = None;
+
+    // --replace-refused-key rotates an existing key only when the server confirms status REFUSED.
+    if replace_refused_key {
+        check_replace_refused_preconditions(
+            party.as_deref(),
+            env_has_party,
+            private_key.is_some(),
+            env_has_public && !env_has_key,
+            &env_file,
+        )?;
+        if env_has_key {
+            let existing_pk = read_env_secret(&env_file, "PARTY_AGENT_PRIVATE_KEY")
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| anyhow!("no PARTY_AGENT_PRIVATE_KEY in {}", env_file.display()))?;
+            let existing_signer = agent_logic::signer::AgentSigner::from_private_key(&existing_pk)?;
+            let existing_pub_b58 =
+                bs58::encode(existing_signer.public_key().as_bytes()).into_string();
+            println!("\nChecking server status before replacing key...");
+            let channel = create_raw_channel(&rpc).await?;
+            let mut client = DAppProviderServiceClient::new(channel)
+                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
+            let mut source = RpcStatus {
+                client: &mut client,
+                signer: &existing_signer,
+                public_key_b58: &existing_pub_b58,
+            };
+            let status_resp = match read_status(&mut source).await? {
+                Ok(resp) => resp,
+                Err(status) => {
+                    return Err(anyhow::Error::new(status).context(
+                        "--replace-refused-key requires the server to confirm status REFUSED",
+                    ));
+                }
+            };
+            check_replace_refused_server_status(status_resp.status)?;
+            let ts = agent_logic::clock::now_secs_i64();
+            backup_refused_env_keys(&env_file, ts)?;
+            println!(
+                "Backed up refused key in {} under # PARTY_AGENT_*_REFUSED_{} (mode 0600).",
+                env_file.display(),
+                ts
+            );
+            early_client = Some(client);
+        }
+    }
+
+    // When generating a fresh key without --key-spec, query GetAgentConfig first so the
+    // server's advertised supported_party_key_specs selects the default key type.
+    let needs_fresh_key = private_key.is_none()
+        && party.is_none()
+        && !env_has_party
+        && (replace_refused_key || (!env_has_key && !env_has_public));
+    let effective_key_spec = if needs_fresh_key && key_spec.is_none() {
+        println!("\nConnecting to {}...", rpc);
+        let mut client = match early_client.take() {
+            Some(c) => c,
+            None => {
+                let channel = create_raw_channel(&rpc).await?;
+                DAppProviderServiceClient::new(channel)
+                    .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)
+            }
+        };
+        println!("Connected.\n\nFetching server configuration...");
+        let config_resp = fetch_agent_config(&mut client, &target).await?;
+        let chosen = preferred_key_spec_from_config(&config_resp);
+        early_client = Some(client);
+        early_config = Some(config_resp);
+        Some(chosen)
+    } else {
+        key_spec
+    };
+
+    // Step 1: Handle keys; every identity check runs before anything is written
+    let OnboardKey {
+        private_key: effective_key,
+        public_key_b58,
+        generated: generated_key,
+    } = prepare_onboard_key(
+        &env_file,
+        party.as_deref(),
+        private_key.as_ref(),
+        &rpc,
+        effective_key_spec,
+    )?;
+    let signer = agent_logic::signer::AgentSigner::from_private_key(&effective_key)?;
     let agent_public_key = signer.public_key();
 
     // If --party provided, write it and skip waiting list entirely
     if let Some(ref party_id) = party {
-        write_party_agent(&env_file, party_id, &agent_public_key)?;
+        write_party_agent(&env_file, party_id, agent_public_key.as_bytes())?;
         println!("PARTY_AGENT={} (from --party flag)", party_id);
     }
 
     // Check if already fully onboarded (either from --party or from .env)
     if let Some(party_id) = read_env_value(&env_file, "PARTY_AGENT") {
         if !party_id.is_empty() {
-            agent_logic::config::require_party_matches_key(&party_id, &agent_public_key)
+            agent_logic::config::require_party_matches_key(&party_id, agent_public_key.as_bytes())
                 .with_context(|| format!("PARTY_AGENT in {}", env_file.display()))?;
             // Still need server config — fetch it if not already in .env
             if read_env_value(&env_file, "SYNCHRONIZER_ID").is_none() {
                 println!("\nFetching server configuration...");
                 let channel = create_raw_channel(&rpc).await?;
                 let mut client = DAppProviderServiceClient::new(channel)
-                    .max_decoding_message_size(16 * 1024 * 1024);
+                    .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
                 let config_resp = fetch_agent_config(&mut client, &target).await?;
                 let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
                 println!("Server config written to {}", env_file.display());
@@ -3903,30 +4757,47 @@ pub async fn run_onboard(
                 maybe_write_agent_toml(&agent_toml, &config_resp, Some(&agent_name));
             }
             println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
-            if link_commitment.is_some() {
-                println!(
-                    "The invite's link part applies only when this run registers the agent; to link, ask \
-                     the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
-                );
-            }
             complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
+            match complete_pending_after_registration(&env_file, &rpc, &effective_key, true).await {
+                Ok(resumed_link) => {
+                    if !resumed_link && link_commitment.is_some() {
+                        println!(
+                            "The invite's link part applies only when this run registers the agent; to link, ask \
+                             the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
+                        );
+                    }
+                }
+                Err(e) => {
+                    println!(
+                        "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
+                         and run `cloud-agent control link --code LNK-<code>`."
+                    );
+                }
+            }
             return finish_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx).await;
         }
     }
 
-    // The public key for the waiting list flow
-    let public_key_b58 = bs58::encode(agent_public_key).into_string();
+    // Step 2: Connect to RPC (raw channel, no JWT auth needed), reusing early connection if any
+    let mut client = match early_client.take() {
+        Some(c) => c,
+        None => {
+            println!("\nConnecting to {}...", rpc);
+            let channel = create_raw_channel(&rpc).await?;
+            println!("Connected.");
+            DAppProviderServiceClient::new(channel)
+                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)
+        }
+    };
 
-    // Step 2: Connect to RPC (raw channel, no JWT auth needed)
-    println!("\nConnecting to {}...", rpc);
-    let channel = create_raw_channel(&rpc).await?;
-    let mut client =
-        DAppProviderServiceClient::new(channel).max_decoding_message_size(16 * 1024 * 1024);
-    println!("Connected.");
-
-    // Step 3: Fetch server config
-    println!("\nFetching server configuration...");
-    let config_resp = fetch_agent_config(&mut client, &target).await?;
+    // Step 3: Fetch server config (reusing early fetch if already fetched)
+    let config_resp = match early_config.take() {
+        Some(cfg) => cfg,
+        None => {
+            println!("\nFetching server configuration...");
+            fetch_agent_config(&mut client, &target).await?
+        }
+    };
 
     let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
     println!("Server config written to {}", env_file.display());
@@ -3945,69 +4816,103 @@ pub async fn run_onboard(
         recorded_at: agent_logic::clock::now_secs_i64(),
     };
 
-    let register_resp = client
-        .register_agent(RegisterAgentRequest {
-            public_key: public_key_b58.clone(),
-            invite_code: Some(register_code.clone()),
-            // Kept by the server only for an invite code no account owns.
-            email,
-            agent_name: Some(agent_name.clone()),
-            request_signature: Some(sig),
-        })
-        .await
-        .context("RegisterAgent RPC failed")?
-        .into_inner();
+    // Steps 4-7 share one time limit for transient RPC retries and status polling.
+    let started = tokio::time::Instant::now();
+    let register_req = RegisterAgentRequest {
+        public_key: public_key_b58.clone(),
+        invite_code: Some(register_code.clone()),
+        // Kept by the server only for an invite code no account owns.
+        email: email.clone(),
+        agent_name: Some(agent_name.clone()),
+        request_signature: Some(sig.clone()),
+        key_spec: to_proto_key_spec(signer.key_spec()) as i32,
+    };
+    struct RpcRegisterOp<'a> {
+        client: &'a mut DAppProviderServiceClient<tonic::transport::Channel>,
+        signer: &'a agent_logic::signer::AgentSigner,
+        public_key_b58: &'a str,
+        request: RegisterAgentRequest,
+    }
+    #[async_trait]
+    impl RegisterAgentOp for RpcRegisterOp<'_> {
+        async fn register(&mut self) -> std::result::Result<RegisterAgentResponse, tonic::Status> {
+            self.client
+                .register_agent(self.request.clone())
+                .await
+                .map(tonic::Response::into_inner)
+        }
+        async fn status(
+            &mut self,
+        ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+            let mut source = RpcStatus {
+                client: self.client,
+                signer: self.signer,
+                public_key_b58: self.public_key_b58,
+            };
+            read_status(&mut source).await
+        }
+    }
+    let mut reg_op = RpcRegisterOp {
+        client: &mut client,
+        signer: &signer,
+        public_key_b58: &public_key_b58,
+        request: register_req,
+    };
+    let register_resp = register_agent_retrying(
+        &mut reg_op,
+        signer.key_spec(),
+        generated_key,
+        &env_file,
+        started,
+        polling,
+    )
+    .await?;
 
     println!(
         "Registration: {} (id={})",
         register_resp.message, register_resp.waiting_list_id
     );
+    let entry = OnboardingEntry {
+        waiting_list_id: register_resp.waiting_list_id,
+        env_file: &env_file,
+    };
 
     // Step 5: Poll for SIGNATURE_REQUIRED status
-    let mut current_status = register_resp.status;
-    loop {
-        if current_status == ProtoOnboardingStatus::SignatureRequired as i32
-            || current_status == ProtoOnboardingStatus::TopologyCreated as i32
-            || current_status == ProtoOnboardingStatus::Onboarded as i32
-        {
-            break;
-        }
-
-        println!(
-            "Status: REQUESTED — waiting for backend to create multihash (polling every {}s)...",
-            poll_interval
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(poll_interval)).await;
-
-        let canonical = message_signing::canonical_get_onboarding_status(&public_key_b58);
-        let sig = sign_onboarding_request(&signer, &canonical)?;
-
-        let status_resp = client
-            .get_onboarding_status(GetOnboardingStatusRequest {
-                public_key: public_key_b58.clone(),
-                request_signature: Some(sig),
-            })
-            .await
-            .context("GetOnboardingStatus RPC failed")?
-            .into_inner();
-
-        current_status = status_resp.status;
-    }
+    let waited = wait_onboarding(
+        &mut RpcStatus {
+            client: &mut client,
+            signer: &signer,
+            public_key_b58: &public_key_b58,
+        },
+        OnboardPhase::Registered,
+        register_resp.status,
+        started,
+        polling,
+        &entry,
+    )
+    .await?;
+    let mut current_status = waited.status;
 
     // Step 6: Sign multihash if needed
     if current_status == ProtoOnboardingStatus::SignatureRequired as i32 {
-        // Fetch the multihash
-        let canonical = message_signing::canonical_get_onboarding_status(&public_key_b58);
-        let sig = sign_onboarding_request(&signer, &canonical)?;
-
-        let status_resp = client
-            .get_onboarding_status(GetOnboardingStatusRequest {
-                public_key: public_key_b58.clone(),
-                request_signature: Some(sig),
-            })
-            .await
-            .context("GetOnboardingStatus RPC failed")?
-            .into_inner();
+        // The multihash comes from the read that ended the wait, else from a new read
+        let has_multihash =
+            |r: &GetOnboardingStatusResponse| r.multihash.as_deref().is_some_and(|m| !m.is_empty());
+        let status_resp = match waited
+            .last
+            .filter(|r| r.status == current_status && has_multihash(r))
+        {
+            Some(resp) => resp,
+            None => {
+                let mut source = RpcStatus {
+                    client: &mut client,
+                    signer: &signer,
+                    public_key_b58: &public_key_b58,
+                };
+                read_status_retrying(&mut source, started, polling).await?
+            }
+        };
+        check_registered_key_spec(status_resp.key_spec, signer.key_spec())?;
 
         let multihash = status_resp
             .multihash
@@ -4018,6 +4923,36 @@ pub async fn run_onboard(
 
         println!("\nSigning multihash...");
         let multihash_bytes = agent_logic::sign::decode_multihash(&multihash)?;
+        if !status_resp.topology_transactions.is_empty() {
+            agent_logic::topology_verify::verify_onboarding_topology(
+                &status_resp.topology_transactions,
+                &multihash_bytes,
+                &signer.party_public_key(),
+                status_resp.party_id.as_deref().filter(|s| !s.is_empty()),
+            )
+            .map_err(|e| {
+                anyhow!(
+                    "waiting-list id {}: {e:#}\n{}",
+                    entry.waiting_list_id,
+                    start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
+                )
+            })?;
+            println!(
+                "Verified {} topology transaction(s) match multihash and agent key.",
+                status_resp.topology_transactions.len()
+            );
+        } else if should_refuse_empty_topology(signer.key_spec(), status_resp.key_spec) {
+            anyhow::bail!(
+                "waiting-list id {}: refusing to sign: server omitted topology_transactions required for {} onboarding\n{}",
+                entry.waiting_list_id,
+                signer.key_spec().as_str(),
+                start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
+            );
+        } else {
+            println!(
+                "Warning: server omitted topology_transactions (older server); proceeding without local topology verification."
+            );
+        }
         let multihash_signature = signer.sign_onboarding_multihash(&multihash_bytes)?;
 
         let canonical = message_signing::canonical_submit_onboarding_signature(
@@ -4026,90 +4961,108 @@ pub async fn run_onboard(
         );
         let sig = sign_onboarding_request(&signer, &canonical)?;
 
-        let submit_resp = client
-            .submit_onboarding_signature(SubmitOnboardingSignatureRequest {
-                public_key: public_key_b58.clone(),
-                multihash_signature,
-                request_signature: Some(sig),
-            })
-            .await
-            .context("SubmitOnboardingSignature RPC failed")?
-            .into_inner();
+        let submit_req = SubmitOnboardingSignatureRequest {
+            public_key: public_key_b58.clone(),
+            multihash_signature: multihash_signature.clone(),
+            request_signature: Some(sig.clone()),
+        };
+        struct RpcSubmitSigOp<'a> {
+            client: &'a mut DAppProviderServiceClient<tonic::transport::Channel>,
+            signer: &'a agent_logic::signer::AgentSigner,
+            public_key_b58: &'a str,
+            request: SubmitOnboardingSignatureRequest,
+        }
+        #[async_trait]
+        impl SubmitSignatureOp for RpcSubmitSigOp<'_> {
+            async fn submit(
+                &mut self,
+            ) -> std::result::Result<SubmitOnboardingSignatureResponse, tonic::Status> {
+                self.client
+                    .submit_onboarding_signature(self.request.clone())
+                    .await
+                    .map(tonic::Response::into_inner)
+            }
+            async fn status(
+                &mut self,
+            ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+                let mut source = RpcStatus {
+                    client: self.client,
+                    signer: self.signer,
+                    public_key_b58: self.public_key_b58,
+                };
+                read_status(&mut source).await
+            }
+        }
+        let mut submit_op = RpcSubmitSigOp {
+            client: &mut client,
+            signer: &signer,
+            public_key_b58: &public_key_b58,
+            request: submit_req,
+        };
+        let submit_resp = submit_signature_retrying(&mut submit_op, started, polling).await?;
 
         println!("Signature submitted: {}", submit_resp.message);
         current_status = submit_resp.status;
     }
 
     // Step 7: Poll for TOPOLOGY_CREATED status
-    loop {
-        if current_status == ProtoOnboardingStatus::TopologyCreated as i32
-            || current_status == ProtoOnboardingStatus::Onboarded as i32
-        {
-            break;
-        }
+    let waited = wait_onboarding(
+        &mut RpcStatus {
+            client: &mut client,
+            signer: &signer,
+            public_key_b58: &public_key_b58,
+        },
+        OnboardPhase::Signed,
+        current_status,
+        started,
+        polling,
+        &entry,
+    )
+    .await?;
 
-        println!(
-            "Status: SIGNATURE_SUBMITTED — waiting for topology creation (polling every {}s)...",
-            poll_interval
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(poll_interval)).await;
-
-        let canonical = message_signing::canonical_get_onboarding_status(&public_key_b58);
-        let sig = sign_onboarding_request(&signer, &canonical)?;
-
-        let status_resp = client
-            .get_onboarding_status(GetOnboardingStatusRequest {
-                public_key: public_key_b58.clone(),
-                request_signature: Some(sig),
-            })
-            .await
-            .context("GetOnboardingStatus RPC failed")?
-            .into_inner();
-
-        current_status = status_resp.status;
-
-        if current_status == ProtoOnboardingStatus::TopologyCreated as i32
-            || current_status == ProtoOnboardingStatus::Onboarded as i32
-        {
-            // Step 8: Write party_id to .env
-            let party_id = record_server_party(
-                &env_file,
-                status_resp.party_id,
-                &agent_public_key,
-                "Status is TOPOLOGY_CREATED but no party_id was provided",
-            )?;
-            println!("\nTopology created! PARTY_AGENT={}", party_id);
-            break;
-        }
+    // Step 8: Write party_id to .env, from the read that saw the topology
+    if let Some(resp) = waited.last.filter(|r| r.status == waited.status) {
+        let party_id = record_server_party(
+            &env_file,
+            resp.party_id,
+            agent_public_key.as_bytes(),
+            "Status is TOPOLOGY_CREATED but no party_id was provided",
+        )?;
+        println!("\nTopology created! PARTY_AGENT={}", party_id);
     }
 
     // If we got here from a status that already had topology, fetch party_id
     if read_env_value(&env_file, "PARTY_AGENT").is_none() {
-        let canonical = message_signing::canonical_get_onboarding_status(&public_key_b58);
-        let sig = sign_onboarding_request(&signer, &canonical)?;
-
-        let status_resp = client
-            .get_onboarding_status(GetOnboardingStatusRequest {
-                public_key: public_key_b58.clone(),
-                request_signature: Some(sig),
-            })
-            .await
-            .context("GetOnboardingStatus RPC failed")?
-            .into_inner();
+        let mut source = RpcStatus {
+            client: &mut client,
+            signer: &signer,
+            public_key_b58: &public_key_b58,
+        };
+        let status_resp = read_status_retrying(&mut source, started, polling).await?;
 
         let party_id = record_server_party(
             &env_file,
             status_resp.party_id,
-            &agent_public_key,
+            agent_public_key.as_bytes(),
             "Onboarding completed but no party_id was provided",
         )?;
         println!("\nPARTY_AGENT={}", party_id);
     }
 
+    // Persist registration evidence and any pending invite link before ledger onboarding
+    // so a failure or rerun after PARTY_AGENT is written never loses them.
+    persist_registration_artifacts(
+        &env_file,
+        &rpc,
+        &effective_key,
+        &evidence,
+        link_commitment.is_some().then_some(invite_code.trim()),
+    )?;
+
     // Steps 9-11: Complete ledger onboarding; step 12, the USDCx bridge agreement, comes last
     let party_id = read_env_value(&env_file, "PARTY_AGENT");
     complete_ledger_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key)).await?;
-    after_registration(&env_file, &rpc, &effective_key, &evidence, link_commitment).await?;
+    let _ = complete_pending_after_registration(&env_file, &rpc, &effective_key, false).await?;
     finish_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key), usdcx).await
 }
 
@@ -4159,26 +5112,25 @@ fn onboarding_control_config(
     Ok(config)
 }
 
-/// After a verified onboarding: keeps the RegisterAgent evidence and, for an invite
-/// with a commitment, links the invite's controllers (typed confirmation required).
-async fn after_registration(
+/// Writes RegisterAgent evidence and any pending invite link as soon as PARTY_AGENT is recorded.
+fn persist_registration_artifacts(
     env_file: &std::path::Path,
     rpc: &str,
     key: &agent_logic::secret::Zeroizing<String>,
     evidence: &agent_logic::control_store::RegisterEvidence,
-    commitment: Option<agent_control::Commitment>,
+    pending_invite: Option<&str>,
 ) -> Result<()> {
-    use agent_logic::control_store::{ChainNetwork, ControlEnv};
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, PendingInviteLink};
     let config = match onboarding_control_config(env_file, rpc, key, &|name| std::env::var_os(name)) {
         Ok(config) => config,
-        Err(e) if commitment.is_none() => {
+        Err(e) if pending_invite.is_none() => {
             tracing::warn!("agent control: no registration evidence kept: {e:#}");
             return Ok(());
         }
-        Err(e) => return Err(e.context("the agent is onboarded, but the invite's link cannot run")),
+        Err(e) => return Err(e.context("the agent is registered, but the invite's link cannot run")),
     };
     let ChainNetwork::Mapped(network) = control::network_of(&config) else {
-        if commitment.is_some() {
+        if pending_invite.is_some() {
             println!(
                 "\nCANTON_CHAIN is not devnet or mainnet, so the invite's link to its owner was skipped."
             );
@@ -4190,20 +5142,87 @@ async fn after_registration(
     let env = onboarding_control_env(env_file, &config, ControlEnv::from_process())?;
     let store = keep_evidence(&env, network, &party, evidence)?;
     println!("Registration evidence kept in {}", store.dir().display());
-    let Some(commitment) = commitment else {
-        return Ok(());
+    if let Some(invite_with_commitment) = pending_invite {
+        store.write_pending_invite_link(&PendingInviteLink {
+            invite_with_commitment: invite_with_commitment.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// True when a pending invite-link error is final (explicit decline or closed/expired code)
+/// and should clear `pending_invite_link.json` so later reruns do not re-attempt it.
+fn is_terminal_invite_link_error(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    text.contains("not confirmed: the text typed was not 'link'")
+        || text.contains("the rpc reports this code as already used")
+        || text.contains("the rpc reports this code as cancelled by the owner")
+        || text.contains("the rpc reports this code as expired")
+        || text.contains("the code has expired")
+}
+
+/// Runs any pending invite-link commitment stored during registration; returns true if handled.
+async fn complete_pending_after_registration(
+    env_file: &std::path::Path,
+    rpc: &str,
+    key: &agent_logic::secret::Zeroizing<String>,
+    is_rerun: bool,
+) -> Result<bool> {
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
+    let config = match onboarding_control_config(env_file, rpc, key, &|name| std::env::var_os(name)) {
+        Ok(config) => config,
+        Err(_) if is_rerun => return Ok(false),
+        Err(e) => {
+            tracing::warn!("agent control: skipping pending invite link check: {e:#}");
+            return Ok(false);
+        }
     };
-    let invite = evidence.invite_code.clone();
+    let ChainNetwork::Mapped(network) = control::network_of(&config) else {
+        return Ok(false);
+    };
+    let Ok(party) = agent_control::PartyId::parse(&config.party_id) else {
+        return Ok(false);
+    };
+    let env = onboarding_control_env(env_file, &config, ControlEnv::from_process())?;
+    let store = ControlStore::locate(&env, network, &party)?;
+    let Some(pending) = store.read_pending_invite_link()? else {
+        return Ok(false);
+    };
+    if store.snapshot()?.is_some() {
+        store.clear_pending_invite_link()?;
+        return Ok(true);
+    }
+    let (invite, commitment) = split_onboarding_invite(&pending.invite_with_commitment)?;
+    let Some(commitment) = commitment else {
+        store.clear_pending_invite_link()?;
+        return Ok(false);
+    };
     let link = async {
         let ctx = control::ControlContext::open(config, &env, Some(env_file.to_path_buf())).await?;
-        let control_rpc = control::ControlRpc::connect(&ctx.config).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        let mut out = std::io::stdout();
-        control::link::run_invite_link(&ctx, &control_rpc, &control::prompt::Terminal, &mut out, &invite, commitment)
+        let control_rpc = control::ControlRpc::connect(&ctx.config)
             .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut out = std::io::stdout();
+        control::link::run_invite_link(
+            &ctx,
+            &control_rpc,
+            &control::prompt::Terminal,
+            &mut out,
+            &invite,
+            commitment,
+        )
+        .await
     };
-    link.await
-        .map(|_| ())
-        .map_err(|e| e.context("the agent is onboarded, but linking it to its owner failed; see `cloud-agent control show`"))
+    if let Err(e) = link.await {
+        if is_terminal_invite_link_error(&e) {
+            let _ = store.clear_pending_invite_link();
+        }
+        return Err(e.context(
+            "the agent is onboarded, but linking it to its owner failed; see `cloud-agent control show`",
+        ));
+    }
+    store.clear_pending_invite_link()?;
+    Ok(true)
 }
 
 /// The control settings of onboarding: the agent folder is the env file's directory.
@@ -4308,35 +5327,84 @@ mod onboarding_invite_tests {
     }
 }
 
-/// Onboarding Step 1: resolve the agent key from the supplied value, the env
-/// file, or a fresh keypair. Returns the public key and the key to sign with.
+/// The agent key `onboard` signs with.
+struct OnboardKey {
+    /// The encoded private key.
+    private_key: agent_logic::secret::Zeroizing<String>,
+    /// The Base58 public key.
+    public_key_b58: String,
+    /// This run generated the key and wrote it to the env file.
+    generated: bool,
+}
+
+/// Onboarding Step 1: the agent key from the supplied value, the env file, or a new keypair
+/// (Ed25519 unless `key_spec` says otherwise). Every identity check runs before any write.
 fn prepare_onboard_key(
     env_file: &std::path::Path,
+    party: Option<&str>,
     supplied: Option<&agent_logic::secret::Zeroizing<String>>,
     rpc: &str,
-) -> Result<(String, agent_logic::secret::Zeroizing<String>)> {
+    key_spec: Option<PartyKeySpec>,
+) -> Result<OnboardKey> {
     use agent_logic::secret::Zeroizing;
+    use agent_logic::signer::AgentSigner;
     let env_value = |name: &str| read_env_value(env_file, name).filter(|v| !v.is_empty());
-    let public_key_of = |b58: &str| -> Result<String> {
-        let signer = agent_logic::signer::AgentSigner::from_base58(b58)?;
-        Ok(bs58::encode(signer.public_key()).into_string())
+    let recorded_party = env_value("PARTY_AGENT");
+    let recorded_public = env_value("PARTY_AGENT_PUBLIC_KEY");
+    let hint = || start_over_hint(env_file, key_spec.unwrap_or(PartyKeySpec::Ed25519));
+    let inspect = |encoded: &str| -> Result<(AgentSigner, String)> {
+        let signer = AgentSigner::from_private_key(encoded)?;
+        let pub_b58 = bs58::encode(signer.public_key().as_bytes()).into_string();
+        Ok((signer, pub_b58))
     };
-
-    if let Some(pk_b58) = supplied {
-        // Key supplied via flag, environment or prompt: derive the public key, keep the key out of .env
-        let pub_b58 = public_key_of(pk_b58)?;
-        if env_value("PARTY_AGENT_PUBLIC_KEY").is_some_and(|existing| existing != pub_b58) {
-            anyhow::bail!(
-                "the supplied private key does not match PARTY_AGENT_PUBLIC_KEY in {}",
-                env_file.display()
+    // A key must match the recorded public key and the party in use (--party, else PARTY_AGENT).
+    let check_identity = |public: &[u8], what: &str| -> Result<()> {
+        if let Some(recorded) = &recorded_public {
+            let same = message_signing::PartyPublicKey::from_base58(recorded.trim())
+                .is_ok_and(|k| k.as_bytes() == public);
+            anyhow::ensure!(
+                same,
+                "{what} does not match PARTY_AGENT_PUBLIC_KEY in {}.\n{}",
+                env_file.display(),
+                hint()
             );
         }
-        match env_value("PARTY_AGENT_PRIVATE_KEY") {
-            Some(existing) if existing.trim() != pk_b58.trim() => anyhow::bail!(
-                "{} already holds a different PARTY_AGENT_PRIVATE_KEY — remove it or omit --private-key",
-                env_file.display()
-            ),
-            Some(_) => {}
+        match (party, &recorded_party) {
+            (Some(party), _) => agent_logic::config::require_party_matches_key(party, public)
+                .context("refusing to record PARTY_AGENT"),
+            (None, Some(recorded)) => {
+                agent_logic::config::require_party_matches_key(recorded, public)
+                    .with_context(|| format!("PARTY_AGENT in {}", env_file.display()))
+            }
+            (None, None) => Ok(()),
+        }
+    };
+
+    if let Some(pk_encoded) = supplied {
+        // Key supplied via flag, environment or prompt: derive the public key, keep the key out of .env
+        let (signer, pub_b58) = inspect(pk_encoded)?;
+        let detected_spec = signer.key_spec();
+        if let Some(requested) = key_spec {
+            anyhow::ensure!(
+                requested == detected_spec,
+                "--key-spec {} conflicts with the supplied {} private key; omit --key-spec to use it.\n{}",
+                requested.as_str(),
+                detected_spec.as_str(),
+                hint()
+            );
+        }
+        check_identity(signer.public_key().as_bytes(), "the supplied private key")?;
+        match env_value("PARTY_AGENT_PRIVATE_KEY").map(Zeroizing::new) {
+            Some(existing) => {
+                let same = AgentSigner::from_private_key(&existing)
+                    .is_ok_and(|s| s.public_key() == signer.public_key());
+                anyhow::ensure!(
+                    same,
+                    "{} already holds a different PARTY_AGENT_PRIVATE_KEY — remove it or omit --private-key.\n{}",
+                    env_file.display(),
+                    hint()
+                );
+            }
             None => println!(
                 "Private key not written to {} — pass --private-key or enter it when prompted.",
                 env_file.display()
@@ -4344,33 +5412,70 @@ fn prepare_onboard_key(
         }
         upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
         upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
-        println!("Public key: {}", pub_b58);
-        Ok((pub_b58, pk_b58.clone()))
+        println!("Public key ({}): {}", detected_spec.as_str(), pub_b58);
+        Ok(OnboardKey {
+            private_key: pk_encoded.clone(),
+            public_key_b58: pub_b58,
+            generated: false,
+        })
     } else if let Some(pk) = env_value("PARTY_AGENT_PRIVATE_KEY") {
         // Existing private key in .env
         println!("Found existing private key in {}", env_file.display());
         let pk = Zeroizing::new(pk);
-        let pub_b58 = public_key_of(&pk)?;
+        let (signer, pub_b58) = inspect(&pk)
+            .with_context(|| format!("PARTY_AGENT_PRIVATE_KEY in {}", env_file.display()))?;
+        let detected_spec = signer.key_spec();
+        if let Some(requested) = key_spec.filter(|requested| *requested != detected_spec) {
+            let removable = if party.is_none() && recorded_party.is_none() {
+                " No PARTY_AGENT is recorded there: if that key was never registered, its PARTY_AGENT_PRIVATE_KEY \
+                 and PARTY_AGENT_PUBLIC_KEY lines may be removed."
+            } else {
+                ""
+            };
+            anyhow::bail!(
+                "--key-spec {} conflicts with the existing {} private key in {}.{removable}\n{}",
+                requested.as_str(),
+                detected_spec.as_str(),
+                env_file.display(),
+                hint()
+            );
+        }
+        check_identity(signer.public_key().as_bytes(), "PARTY_AGENT_PRIVATE_KEY")?;
         upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
-        println!("Public key: {}", pub_b58);
-        Ok((pub_b58, pk))
-    } else if env_value("PARTY_AGENT").is_some() || env_value("PARTY_AGENT_PUBLIC_KEY").is_some() {
+        println!("Public key ({}): {}", detected_spec.as_str(), pub_b58);
+        Ok(OnboardKey {
+            private_key: pk,
+            public_key_b58: pub_b58,
+            generated: false,
+        })
+    } else if let Some(party) = party {
+        anyhow::bail!(
+            "--party {party} needs that party's private key — pass --private-key or run in a terminal to be prompted"
+        );
+    } else if recorded_party.is_some() || recorded_public.is_some() {
         anyhow::bail!(
             "{} already records an identity but no PARTY_AGENT_PRIVATE_KEY — \
              pass --private-key or run in a terminal to be prompted",
             env_file.display()
         );
     } else {
-        // No key provided and none in .env — generate new keypair
-        println!("Generating new Ed25519 keypair...");
-        let (priv_b58, pub_b58) = agent_logic::sign::generate_keypair()?;
-        let priv_b58 = Zeroizing::new(priv_b58);
-        upsert_env_value(env_file, "PARTY_AGENT_PRIVATE_KEY", &priv_b58)?;
+        // No key provided and none in .env — generate new keypair (default: Ed25519)
+        let spec = key_spec.unwrap_or(PartyKeySpec::Ed25519);
+        println!("Generating new {} keypair...", spec.as_str());
+        let (priv_str, pub_b58) = agent_logic::sign::generate_keypair_for_spec(spec)?;
+        upsert_env_secret(env_file, "PARTY_AGENT_PRIVATE_KEY", &priv_str)?;
         upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
         upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
-        println!("Private key written to {}", env_file.display());
-        println!("Public key: {}", pub_b58);
-        Ok((pub_b58, priv_b58))
+        println!(
+            "Private key written to {} (mode 0600); keep a backup copy of it.",
+            env_file.display()
+        );
+        println!("Public key ({}): {}", spec.as_str(), pub_b58);
+        Ok(OnboardKey {
+            private_key: priv_str,
+            public_key_b58: pub_b58,
+            generated: true,
+        })
     }
 }
 
@@ -4384,7 +5489,7 @@ fn prepare_onboard_key(
 pub struct OnboardConfig {
     pub party_id: String,
     pub role: String,
-    pub private_key: agent_logic::secret::Secret<32>,
+    pub private_key: agent_logic::secret::SealedPartyKey,
     pub node_name: String,
     pub ledger_service_public_key: [u8; 32],
     pub token_ttl_secs: u64,
@@ -4422,8 +5527,7 @@ impl OnboardConfig {
                 })?,
             ),
         };
-        let mut private_key_bytes = agent_logic::config::decode_private_key(&private_key_base58)?;
-        let private_key = agent_logic::secret::Secret::seal(&mut private_key_bytes)?;
+        let private_key = agent_logic::config::decode_party_private_key(&private_key_base58)?;
         let node_name = get("NODE_NAME")
             .ok_or_else(|| anyhow::anyhow!("NODE_NAME env var is required"))?;
         let ledger_service_public_key_base58 = get("LEDGER_SERVICE_PUBLIC_KEY")
@@ -4454,8 +5558,18 @@ fn onboard_env(
     key_override: Option<&agent_logic::secret::Zeroizing<String>>,
 ) -> Result<(OnboardConfig, env::FileVars)> {
     let file_vars = env::FileVars::load_if_exists(env_file)?;
-    let cfg = OnboardConfig::from_lookup(&|name| file_vars.get_with(name, process), party_override, key_override)
-        .context("Failed to load onboarding config from .env")?;
+    let file_key = if key_override.is_none() {
+        file_vars.get_secret_with("PARTY_AGENT_PRIVATE_KEY", process)
+    } else {
+        None
+    };
+    let effective_key = key_override.or(file_key.as_ref());
+    let cfg = OnboardConfig::from_lookup(
+        &|name| file_vars.get_with(name, process),
+        party_override,
+        effective_key,
+    )
+    .context("Failed to load onboarding config from .env")?;
     Ok((cfg, file_vars))
 }
 
@@ -4472,7 +5586,7 @@ pub async fn complete_ledger_onboarding(
     let process = |name: &str| std::env::var_os(name);
     let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
     let agent_public_key = agent_logic::signer::resolve(&cfg.private_key)?.public_key();
-    agent_logic::config::require_party_matches_key(&cfg.party_id, &agent_public_key)
+    agent_logic::config::require_party_matches_key(&cfg.party_id, agent_public_key.as_bytes())
         .context("refusing to complete onboarding")?;
 
     println!(
@@ -4500,13 +5614,24 @@ pub async fn complete_ledger_onboarding(
     const TMPL_USER_SERVICE_REQUEST: &str =
         "#utility-settlement-app-v1:Utility.Settlement.App.V1.Service.User:UserServiceRequest";
 
-    // Fetch the faucet-supported instrument list once. Drives both the Splice
-    // CC preapproval (Amulet entry's operator = PREAPPROVAL_FEATURED_APP) and
-    // the per-registry CIP-56 preapprovals below.
-    let faucet_instruments = client
-        .list_faucet_instruments()
-        .await
-        .context("Failed to fetch faucet instruments from payments-rpc")?;
+    // Fetch the faucet-supported instrument list once (drives Splice CC and CIP-56 preapprovals),
+    // retrying transient gRPC statuses for up to 30 s right after onboarding.
+    struct ListFaucetOp<'a>(&'a mut DAppProviderClient);
+    #[async_trait]
+    impl TransientRpcOp<Vec<orderbook_proto::ledger::FaucetInstrument>> for ListFaucetOp<'_> {
+        async fn call(
+            &mut self,
+        ) -> std::result::Result<Vec<orderbook_proto::ledger::FaucetInstrument>, tonic::Status> {
+            self.0.try_list_faucet_instruments().await
+        }
+    }
+    let faucet_instruments = retry_transient_rpc(
+        LEDGER_ONBOARDING_RETRY_BUDGET,
+        "ListFaucetInstruments",
+        &mut ListFaucetOp(&mut client),
+    )
+    .await
+    .context("Failed to fetch faucet instruments from payments-rpc")?;
 
     // The Amulet entry carries both the CC admin (DSO) and the featured-app
     // operator; the DSO party also keeps CC out of the CIP-56 loop below.
@@ -5258,6 +6383,14 @@ pub async fn run_info_network_anonymous(
     Ok(())
 }
 
+/// The hex of a Base58 `PARTY_AGENT_PUBLIC_KEY`: raw Ed25519 or P-384 SPKI bytes.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn public_key_hex_from_base58(b58: &str) -> Result<String> {
+    message_signing::PartyPublicKey::from_base58(b58.trim())
+        .map(|pk| hex::encode(pk.as_bytes()))
+        .context("PARTY_AGENT_PUBLIC_KEY")
+}
+
 /// `info party` without a private key: the identity is read from the
 /// environment, and the public key derived only when a key is configured.
 pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) -> Result<()> {
@@ -5274,13 +6407,14 @@ pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) 
         .filter(|k| !k.trim().is_empty());
     let public_key_hex = match configured_key {
         Some(k) => {
-            let bytes = agent_logic::config::decode_private_key(&k)?;
-            Some(agent_logic::auth::get_public_key_hex(&bytes))
+            let sealed = agent_logic::config::decode_party_private_key(&k)?;
+            let pub_key = agent_logic::config::derive_party_public_key(&sealed)?;
+            Some(hex::encode(pub_key.as_bytes()))
         }
         None => std::env::var("PARTY_AGENT_PUBLIC_KEY")
             .ok()
             .filter(|k| !k.trim().is_empty())
-            .map(|b58| agent_logic::config::decode_public_key(&b58).map(hex::encode))
+            .map(|b58| public_key_hex_from_base58(&b58))
             .transpose()?,
     };
     match public_key_hex {
@@ -5295,7 +6429,7 @@ pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) 
 
 /// `sign` with an explicit key: signing needs no party and no agent config.
 pub fn run_sign_standalone(command: SignCommands, private_key: &str) -> Result<()> {
-    let signer = agent_logic::sign::resolve_signer(None, Some(private_key))?;
+    let signer = agent_logic::sign::resolve_signer::<agent_logic::secret::SealedPartyKey>(None, Some(private_key))?;
     match command {
         SignCommands::Multihash { input, .. } => {
             println!("{}", agent_logic::sign::sign_multihash(&signer, &input)?)
@@ -7526,9 +8660,17 @@ mod onboard_key_tests {
     }
 
     fn keypair() -> (Zeroizing<String>, String) {
-        let (priv_b58, pub_b58) = agent_logic::sign::generate_keypair().unwrap();
-        (Zeroizing::new(priv_b58), pub_b58)
+        agent_logic::sign::generate_keypair().unwrap()
     }
+
+    fn p384_keypair() -> (Zeroizing<String>, String) {
+        agent_logic::sign::generate_p384_keypair().unwrap()
+    }
+
+    const POLL: OnboardPolling = OnboardPolling {
+        interval: std::time::Duration::from_secs(1),
+        limit: std::time::Duration::from_secs(60),
+    };
 
     // Onboarding used to copy the env file into the environment while the runtime ran
     #[test]
@@ -7867,9 +9009,21 @@ mod onboard_key_tests {
     #[test]
     fn test_recorded_identity_without_key_is_refused() {
         let env = scratch_env(Some("PARTY_AGENT=p::1220ee\n"));
-        let err = prepare_onboard_key(&env, None, "http://rpc").unwrap_err();
+        let err = prepare_onboard_key(&env, None, None, "http://rpc", None)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("already records an identity"));
         assert!(!std::fs::read_to_string(&env).unwrap().contains("PARTY_AGENT_PRIVATE_KEY"));
+        // A --party with no key is refused before anything is written.
+        let fresh = scratch_env(None);
+        let err = prepare_onboard_key(&fresh, Some("p::1220ee"), None, "http://rpc", None)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string().contains("needs that party's private key"),
+            "{err:#}"
+        );
+        assert!(!fresh.exists());
     }
 
     #[test]
@@ -7877,8 +9031,33 @@ mod onboard_key_tests {
         let (_, pub1) = keypair();
         let (k2, _) = keypair();
         let env = scratch_env(Some(&format!("PARTY_AGENT_PUBLIC_KEY={pub1}\n")));
-        let err = prepare_onboard_key(&env, Some(&k2), "http://rpc").unwrap_err();
+        let before = std::fs::read(&env).unwrap();
+        let err = prepare_onboard_key(&env, None, Some(&k2), "http://rpc", None)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("does not match"));
+        assert_eq!(std::fs::read(&env).unwrap(), before);
+    }
+
+    // The recorded key and the supplied one are compared as keys, whatever the spelling
+    #[test]
+    fn a_supplied_p384_key_against_a_recorded_ed25519_public_key_is_refused() {
+        let (_, ed_pub) = keypair();
+        let (p384_key, p384_pub) = p384_keypair();
+        let env = scratch_env(Some(&format!("PARTY_AGENT_PUBLIC_KEY={ed_pub}\n")));
+        let before = std::fs::read(&env).unwrap();
+        let err = prepare_onboard_key(&env, None, Some(&p384_key), "http://rpc", None)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("does not match PARTY_AGENT_PUBLIC_KEY"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(&env).unwrap(), before, ".env is unchanged");
+        let quoted = scratch_env(Some(&format!("PARTY_AGENT_PUBLIC_KEY=\" {p384_pub} \"\n")));
+        let key = prepare_onboard_key(&quoted, None, Some(&p384_key), "http://rpc", None).unwrap();
+        assert_eq!(key.public_key_b58, p384_pub);
     }
 
     #[test]
@@ -7886,17 +9065,24 @@ mod onboard_key_tests {
         let (k1, _) = keypair();
         let (k2, _) = keypair();
         let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", &*k1)));
-        let err = prepare_onboard_key(&env, Some(&k2), "http://rpc").unwrap_err();
+        let err = prepare_onboard_key(&env, None, Some(&k2), "http://rpc", None)
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("different PARTY_AGENT_PRIVATE_KEY"));
+        // The same key in another spelling (the 32-byte seed) is the same key.
+        let seed = bs58::decode(&*k1).into_vec().unwrap();
+        let k1_seed = Zeroizing::new(bs58::encode(seed.get(..32).unwrap()).into_string());
+        assert!(prepare_onboard_key(&env, None, Some(&k1_seed), "http://rpc", None).is_ok());
     }
 
     #[test]
     fn test_supplied_key_is_not_written() {
         let (k1, pub1) = keypair();
         let env = scratch_env(None);
-        let (pub_b58, key) = prepare_onboard_key(&env, Some(&k1), "http://rpc").unwrap();
-        assert_eq!(pub_b58, pub1);
-        assert_eq!(&*key, &*k1);
+        let key = prepare_onboard_key(&env, None, Some(&k1), "http://rpc", None).unwrap();
+        assert_eq!(key.public_key_b58, pub1);
+        assert_eq!(&*key.private_key, &*k1);
+        assert!(!key.generated);
         let content = std::fs::read_to_string(&env).unwrap();
         assert!(!content.contains("PARTY_AGENT_PRIVATE_KEY"));
         assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={pub1}")));
@@ -7906,18 +9092,241 @@ mod onboard_key_tests {
     fn test_env_key_is_reused() {
         let (k1, pub1) = keypair();
         let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", &*k1)));
-        let (pub_b58, key) = prepare_onboard_key(&env, None, "http://rpc").unwrap();
-        assert_eq!(pub_b58, pub1);
-        assert_eq!(&*key, &*k1);
+        let key = prepare_onboard_key(&env, None, None, "http://rpc", None).unwrap();
+        assert_eq!(key.public_key_b58, pub1);
+        assert_eq!(&*key.private_key, &*k1);
+        assert!(!key.generated);
         let content = std::fs::read_to_string(&env).unwrap();
         assert_eq!(content.matches("PARTY_AGENT_PRIVATE_KEY=").count(), 1);
         assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={pub1}")));
     }
 
+    #[test]
+    fn an_env_key_with_another_recorded_public_key_is_refused_before_any_write() {
+        let (k1, _) = keypair();
+        let (_, pub2) = keypair();
+        let env = scratch_env(Some(&format!(
+            "PARTY_AGENT_PRIVATE_KEY={}\nPARTY_AGENT_PUBLIC_KEY={pub2}\n",
+            *k1
+        )));
+        let before = std::fs::read(&env).unwrap();
+        let err = prepare_onboard_key(&env, None, None, "http://rpc", None)
+            .err()
+            .unwrap();
+        assert!(
+            err.to_string()
+                .contains("PARTY_AGENT_PRIVATE_KEY does not match PARTY_AGENT_PUBLIC_KEY"),
+            "{err:#}"
+        );
+        assert_eq!(std::fs::read(&env).unwrap(), before);
+    }
+
+    // The way back to an Ed25519 key names a fresh env file
+    #[test]
+    fn a_p384_key_in_the_env_file_with_an_ed25519_request_says_how_to_start_over() {
+        let (k1, _) = p384_keypair();
+        let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", *k1)));
+        let before = std::fs::read(&env).unwrap();
+        let err = prepare_onboard_key(&env, None, None, "http://rpc", Some(PartyKeySpec::Ed25519))
+            .err()
+            .unwrap();
+        let text = err.to_string();
+        assert!(
+            text.contains("--key-spec ed25519 conflicts with the existing p384 private key"),
+            "{text}"
+        );
+        assert!(
+            text.contains("may be removed"),
+            "no PARTY_AGENT is recorded: {text}"
+        );
+        assert!(
+            text.contains("keep a copy of")
+                && text.contains("--key-spec ed25519 --env-file <new file>"),
+            "{text}"
+        );
+        assert!(text.contains("a new invite may be needed"), "{text}");
+        assert_eq!(std::fs::read(&env).unwrap(), before, ".env is unchanged");
+        let party = party_of(
+            &bs58::encode(
+                agent_logic::signer::AgentSigner::from_private_key(&k1)
+                    .unwrap()
+                    .public_key(),
+            )
+            .into_string(),
+        );
+        let onboarded = scratch_env(Some(&format!(
+            "PARTY_AGENT={party}\nPARTY_AGENT_PRIVATE_KEY={}\n",
+            *k1
+        )));
+        let err = prepare_onboard_key(
+            &onboarded,
+            None,
+            None,
+            "http://rpc",
+            Some(PartyKeySpec::Ed25519),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            !err.to_string().contains("may be removed") && err.to_string().contains("--env-file"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn a_generated_key_defaults_to_ed25519_and_leaves_the_env_file_private() {
+        for (spec, public_len) in [
+            (None, 32),
+            (Some(PartyKeySpec::Ed25519), 32),
+            (Some(PartyKeySpec::EcP384), 120),
+        ] {
+            let env = scratch_env(Some("A=1\n"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let key = prepare_onboard_key(&env, None, None, "http://rpc", spec).unwrap();
+            assert!(key.generated);
+            let signer =
+                agent_logic::signer::AgentSigner::from_private_key(&key.private_key).unwrap();
+            assert_eq!(signer.key_spec(), spec.unwrap_or(PartyKeySpec::Ed25519));
+            assert_eq!(signer.public_key().as_bytes().len(), public_len);
+            assert_eq!(read_env_value(&env, "A").as_deref(), Some("1"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(
+                    std::fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+                    0o600
+                );
+            }
+        }
+    }
+
+    // A refused new P-384 key is set aside so a rerun can generate an Ed25519 key
+    #[test]
+    fn a_refused_new_p384_key_is_commented_out() {
+        for code in [
+            tonic::Code::Unauthenticated,
+            tonic::Code::InvalidArgument,
+            tonic::Code::Unimplemented,
+        ] {
+            assert!(refuses_new_key(PartyKeySpec::EcP384, code), "{code:?}");
+            assert!(!refuses_new_key(PartyKeySpec::Ed25519, code), "{code:?}");
+        }
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::PermissionDenied,
+            tonic::Code::Internal,
+            tonic::Code::Unknown,
+        ] {
+            assert!(!refuses_new_key(PartyKeySpec::EcP384, code), "{code:?}");
+        }
+        let env = scratch_env(Some("ORDERBOOK_GRPC_URL=http://rpc\n"));
+        let key = prepare_onboard_key(&env, None, None, "http://rpc", Some(PartyKeySpec::EcP384))
+            .unwrap();
+        let err = set_aside_refused_key(
+            &env,
+            &tonic::Status::unauthenticated("Invalid signature public key"),
+        )
+        .to_string();
+        assert!(
+            err.contains("does not accept P-384 agent keys yet; rerun with --key-spec ed25519"),
+            "{err}"
+        );
+        assert!(err.contains("--env-file <new file>"), "{err}");
+        let content = std::fs::read_to_string(&env).unwrap();
+        assert!(content.contains(&format!("# PARTY_AGENT_PRIVATE_KEY={}", *key.private_key)));
+        assert!(content.contains(&format!("# PARTY_AGENT_PUBLIC_KEY={}", key.public_key_b58)));
+        assert_eq!(read_env_value(&env, "PARTY_AGENT_PRIVATE_KEY"), None);
+        assert_eq!(
+            read_env_value(&env, "ORDERBOOK_GRPC_URL").as_deref(),
+            Some("http://rpc")
+        );
+        let rerun =
+            prepare_onboard_key(&env, None, None, "http://rpc", Some(PartyKeySpec::Ed25519))
+                .unwrap();
+        assert!(rerun.generated);
+        assert_eq!(
+            agent_logic::signer::AgentSigner::from_private_key(&rerun.private_key)
+                .unwrap()
+                .key_spec(),
+            PartyKeySpec::Ed25519
+        );
+    }
+
+    #[test]
+    fn the_registered_key_spec_is_checked_before_signing() {
+        let (ed, p384) = (
+            ProtoPartyKeySpec::Ed25519 as i32,
+            ProtoPartyKeySpec::EcP384 as i32,
+        );
+        assert!(
+            check_registered_key_spec(ProtoPartyKeySpec::Unspecified as i32, PartyKeySpec::Ed25519)
+                .is_ok()
+        );
+        assert!(
+            check_registered_key_spec(ProtoPartyKeySpec::Unspecified as i32, PartyKeySpec::EcP384)
+                .is_ok()
+        );
+        assert!(check_registered_key_spec(ed, PartyKeySpec::Ed25519).is_ok());
+        assert!(check_registered_key_spec(p384, PartyKeySpec::EcP384).is_ok());
+        let err = check_registered_key_spec(p384, PartyKeySpec::Ed25519)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("PARTY_KEY_SPEC_EC_P384") && err.contains("nothing was signed"),
+            "{err}"
+        );
+        assert!(check_registered_key_spec(ed, PartyKeySpec::EcP384).is_err());
+        assert!(
+            check_registered_key_spec(3, PartyKeySpec::Ed25519)
+                .unwrap_err()
+                .to_string()
+                .contains(" 3,")
+        );
+    }
+
+    // PARTY_AGENT_PUBLIC_KEY is Base58, for both key types
+    #[test]
+    fn info_party_reads_a_base58_public_key_of_either_type() {
+        let mut short = 0;
+        for i in 0..=255u8 {
+            let seed: [u8; 32] =
+                core::array::from_fn(|j| i.wrapping_mul(31).wrapping_add(u8::try_from(j).unwrap()));
+            let signer = agent_logic::signer::AgentSigner::from_private_key(
+                &bs58::encode(seed).into_string(),
+            )
+            .unwrap();
+            let b58 = bs58::encode(signer.public_key().as_bytes()).into_string();
+            short += usize::from(b58.len() == 43);
+            let expected = hex::encode(signer.public_key().as_bytes());
+            assert_eq!(public_key_hex_from_base58(&b58).unwrap(), expected, "{b58}");
+            assert_eq!(
+                public_key_hex_from_base58(&format!(" {b58}\n")).unwrap(),
+                expected
+            );
+        }
+        assert!(short > 0, "some keys have 43-character Base58");
+        let spki_b58 = "7ibpTYx1z9ot4nrMLaM9CPRobmDP8MmFqfnTeHzwJgc9iwu2yDofCK5bVyVPyvC5pgY5Msk1mfoVdenHSZNKrpgcWyjiFHMVuLcUjNQwLnFNayo3bVXKp6m1oHYknvPg5UDvwc32LKioxD16ShHauYy5nPQDcFz5gmAn";
+        let spki_hex = "3076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
+        assert_eq!(public_key_hex_from_base58(spki_b58).unwrap(), spki_hex);
+        assert_eq!(spki_hex.len(), 240);
+        let err = public_key_hex_from_base58("not-base58!").unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("PARTY_AGENT_PUBLIC_KEY"),
+            "{err:#}"
+        );
+    }
+
     /// A party id in the namespace of the key `pub_b58`.
     fn party_of(pub_b58: &str) -> String {
-        let key = agent_logic::config::decode_public_key(pub_b58).unwrap();
-        format!("agent::{}", agent_logic::config::key_namespace(&key))
+        let key = message_signing::PartyPublicKey::from_base58(pub_b58).unwrap();
+        format!(
+            "agent::{}",
+            agent_logic::config::key_namespace(key.as_bytes())
+        )
     }
 
     // The party the server reports is recorded only when it belongs to the key
@@ -7949,19 +9358,19 @@ mod onboard_key_tests {
         let (_, pub2) = keypair();
         let rpc = OnboardTarget::resolve(None, Some("http://127.0.0.1:1".to_string())).unwrap();
         let env = scratch_env(None);
-        let err = run_onboard(rpc.clone(), Some(party_of(&pub2)), Some(k1.clone()), "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
+        let err = run_onboard(rpc.clone(), Some(party_of(&pub2)), Some(k1.clone()), None, false, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), POLL, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("refusing to record PARTY_AGENT"), "{err:#}");
-        assert_eq!(read_env_value(&env, "PARTY_AGENT"), None);
+        assert!(!env.exists(), "nothing is written before the identity checks");
 
         let content = format!("PARTY_AGENT={}\nPARTY_AGENT_PRIVATE_KEY={}\n", party_of(&pub2), *k1);
         let env = scratch_env(Some(&content));
-        let err = run_onboard(rpc, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
+        let err = run_onboard(rpc, None, None, None, false, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), POLL, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(format!("{err:#}").contains("does not belong to this key"), "{err:#}");
-        assert_eq!(read_env_value(&env, "PARTY_AGENT"), Some(party_of(&pub2)), "left as it was");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), content, "left as it was");
     }
 
     // The agent config goes to the path given, which may lie outside the env file's folder
@@ -8123,7 +9532,7 @@ mod onboard_key_tests {
         let env = scratch_env(Some(&content));
         let before = std::fs::read(&env).unwrap();
         let mainnet = OnboardTarget { rpc: "http://127.0.0.1:1".into(), network: Some("mainnet".into()) };
-        let err = run_onboard(mainnet, None, None, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), 1, UsdcxOnboarding::default())
+        let err = run_onboard(mainnet, None, None, None, false, "AGT-x".into(), "n".into(), None, env.clone(), env.with_extension("toml"), POLL, UsdcxOnboarding::default())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("records CANTON_CHAIN=devnet, not mainnet; give --network devnet"), "{err:#}");
@@ -8133,7 +9542,7 @@ mod onboard_key_tests {
     #[test]
     fn onboarding_requests_are_signed_through_the_seam() {
         let (k1, pub1) = keypair();
-        let signer = agent_logic::signer::AgentSigner::from_base58(&k1).unwrap();
+        let signer = agent_logic::signer::AgentSigner::from_private_key(&k1).unwrap();
         assert_eq!(bs58::encode(signer.public_key()).into_string(), pub1);
         let canonical = message_signing::canonical_get_onboarding_status(&pub1);
         let sig = sign_onboarding_request(&signer, &canonical).unwrap();
@@ -8158,11 +9567,388 @@ mod onboard_key_tests {
     #[test]
     fn test_fresh_env_generates_and_writes_key() {
         let env = scratch_env(None);
-        let (pub_b58, key) = prepare_onboard_key(&env, None, "http://rpc").unwrap();
+        let key = prepare_onboard_key(&env, None, None, "http://rpc", None).unwrap();
         let content = std::fs::read_to_string(&env).unwrap();
-        assert!(content.contains(&format!("PARTY_AGENT_PRIVATE_KEY={}", &*key)));
-        assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={pub_b58}")));
+        assert!(content.contains(&format!("PARTY_AGENT_PRIVATE_KEY={}", *key.private_key)));
+        assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={}", key.public_key_b58)));
         assert!(content.contains("ORDERBOOK_GRPC_URL=http://rpc"));
+        // The default new onboarding key is Ed25519.
+        let signer = agent_logic::signer::AgentSigner::from_private_key(&key.private_key).unwrap();
+        assert_eq!(signer.key_spec(), PartyKeySpec::Ed25519);
+        assert_eq!(signer.public_key().as_bytes().len(), 32);
+        // P-384 is one flag away.
+        let env_p384 = scratch_env(None);
+        let key_p384 = prepare_onboard_key(
+            &env_p384,
+            None,
+            None,
+            "http://rpc",
+            Some(PartyKeySpec::EcP384),
+        )
+        .unwrap();
+        let signer =
+            agent_logic::signer::AgentSigner::from_private_key(&key_p384.private_key).unwrap();
+        assert_eq!(signer.key_spec(), PartyKeySpec::EcP384);
+        assert_eq!(signer.public_key().as_bytes().len(), message_signing::P384_SPKI_LEN);
+        // Conflicting --key-spec on an existing env key is refused.
+        assert!(
+            prepare_onboard_key(&env, None, None, "http://rpc", Some(PartyKeySpec::EcP384))
+                .is_err()
+        );
+    }
+
+    /// Status reads from a script; the last entry repeats.
+    struct Scripted {
+        reads: Vec<std::result::Result<i32, tonic::Code>>,
+        count: usize,
+    }
+
+    impl Scripted {
+        fn new(reads: Vec<std::result::Result<i32, tonic::Code>>) -> Self {
+            Self { reads, count: 0 }
+        }
+    }
+
+    #[async_trait]
+    impl StatusSource for Scripted {
+        async fn read(
+            &mut self,
+        ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+            let next = self
+                .reads
+                .get(self.count)
+                .or(self.reads.last())
+                .cloned()
+                .unwrap();
+            self.count += 1;
+            Ok(next
+                .map(|status| GetOnboardingStatusResponse {
+                    status,
+                    party_id: Some("agent::1220ab".into()),
+                    error_message: (status == 9).then(|| "refused\u{1b}[2J".to_string()),
+                    ..Default::default()
+                })
+                .map_err(|code| tonic::Status::new(code, "scripted")))
+        }
+    }
+
+    const REQUESTED: i32 = ProtoOnboardingStatus::Requested as i32;
+    const SIGNATURE_REQUIRED: i32 = ProtoOnboardingStatus::SignatureRequired as i32;
+    const TOPOLOGY_CREATED: i32 = ProtoOnboardingStatus::TopologyCreated as i32;
+    const ONBOARDED: i32 = ProtoOnboardingStatus::Onboarded as i32;
+
+    #[test]
+    fn each_status_maps_to_one_poll_step() {
+        use std::time::Duration;
+        let (zero, limit) = (Duration::ZERO, Duration::from_secs(1800));
+        assert_eq!(
+            onboarding_poll_step(REQUESTED, None, zero, limit),
+            PollStep::Wait
+        );
+        assert_eq!(
+            onboarding_poll_step(SIGNATURE_REQUIRED, None, Duration::from_secs(1799), limit),
+            PollStep::Sign
+        );
+        for done in [TOPOLOGY_CREATED, ONBOARDED] {
+            assert_eq!(
+                onboarding_poll_step(done, None, Duration::from_secs(99_999), limit),
+                PollStep::Done
+            );
+        }
+        let PollStep::Fail(late) = onboarding_poll_step(REQUESTED, None, limit, limit) else {
+            panic!("a fail")
+        };
+        assert!(late.contains("still REQUESTED after 30 min"), "{late}");
+        assert!(
+            late.contains("re-running the same command resumes without using another invite"),
+            "{late}"
+        );
+        let PollStep::Fail(late) = onboarding_poll_step(
+            SIGNATURE_REQUIRED,
+            Some("busy"),
+            Duration::from_secs(91),
+            Duration::from_secs(90),
+        ) else {
+            panic!("a fail")
+        };
+        assert!(
+            late.contains("still SIGNATURE_REQUIRED after 90 s; the server says \"busy\""),
+            "{late}"
+        );
+        let PollStep::Fail(refused) = onboarding_poll_step(
+            ProtoOnboardingStatus::Refused as i32,
+            Some("registration declined"),
+            zero,
+            limit,
+        ) else {
+            panic!("refused is terminal")
+        };
+        assert!(
+            refused.contains("refused by the server")
+                && refused.contains("\"registration declined\"")
+                && refused.contains("--replace-refused-key"),
+            "{refused}"
+        );
+        for unknown in [0, 6, 9, -1, i32::MAX] {
+            let PollStep::Fail(reason) =
+                onboarding_poll_step(unknown, Some("no\nway"), zero, limit)
+            else {
+                panic!("{unknown} is terminal")
+            };
+            assert!(
+                reason.contains(&format!("status {unknown}")) && reason.contains("\"no\\nway\""),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn preferred_key_spec_follows_server_capabilities_and_defaults_to_ed25519() {
+        let older_server = GetAgentConfigResponse::default();
+        assert_eq!(preferred_key_spec_from_config(&older_server), PartyKeySpec::Ed25519);
+
+        let ed_only = GetAgentConfigResponse {
+            supported_party_key_specs: vec![ProtoPartyKeySpec::Ed25519 as i32],
+            ..Default::default()
+        };
+        assert_eq!(preferred_key_spec_from_config(&ed_only), PartyKeySpec::Ed25519);
+
+        let p384_ready = GetAgentConfigResponse {
+            supported_party_key_specs: vec![
+                ProtoPartyKeySpec::Ed25519 as i32,
+                ProtoPartyKeySpec::EcP384 as i32,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(preferred_key_spec_from_config(&p384_ready), PartyKeySpec::EcP384);
+    }
+
+    #[test]
+    fn backup_refused_env_keys_preserves_values_under_timestamped_comments() {
+        let env = scratch_env(Some(
+            "ORDERBOOK_GRPC_URL=https://rpc.example\n\
+             PARTY_AGENT_PRIVATE_KEY=secret-val\n\
+             PARTY_AGENT_PUBLIC_KEY=pub-val\n",
+        ));
+        backup_refused_env_keys(&env, 1_796_600_000).unwrap();
+        assert_eq!(read_env_value(&env, "PARTY_AGENT_PRIVATE_KEY"), None);
+        assert_eq!(read_env_value(&env, "PARTY_AGENT_PUBLIC_KEY"), None);
+        assert_eq!(
+            read_env_value(&env, "ORDERBOOK_GRPC_URL").as_deref(),
+            Some("https://rpc.example")
+        );
+        let text = std::fs::read_to_string(&env).unwrap();
+        assert!(text.contains("# PARTY_AGENT_PRIVATE_KEY_REFUSED_1796600000=secret-val"), "{text}");
+        assert!(text.contains("# PARTY_AGENT_PUBLIC_KEY_REFUSED_1796600000=pub-val"), "{text}");
+    }
+
+    #[test]
+    fn only_unavailable_rate_limited_and_timeouts_are_retried() {
+        assert!(transient_status(&tonic::Status::unavailable("x")));
+        assert!(transient_status(&tonic::Status::deadline_exceeded("x")));
+        assert!(transient_status(&tonic::Status::resource_exhausted("x")));
+        assert!(transient_status(&tonic::Status::from_error(Box::new(
+            tonic::TimeoutExpired(())
+        ))));
+        assert!(!transient_status(&tonic::Status::cancelled("x")));
+        for code in [
+            tonic::Code::PermissionDenied,
+            tonic::Code::NotFound,
+            tonic::Code::Internal,
+            tonic::Code::Unauthenticated,
+        ] {
+            assert!(
+                !transient_status(&tonic::Status::new(code, "x")),
+                "{code:?}"
+            );
+        }
+    }
+
+    fn entry(env_file: &std::path::Path) -> OnboardingEntry<'_> {
+        OnboardingEntry {
+            waiting_list_id: 7,
+            env_file,
+        }
+    }
+
+    const TEN_S_FOR_A_MINUTE: OnboardPolling = OnboardPolling {
+        interval: std::time::Duration::from_secs(10),
+        limit: std::time::Duration::from_secs(60),
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_that_never_changes_stops_at_the_time_limit() {
+        let env = scratch_env(None);
+        let started = tokio::time::Instant::now();
+        let mut source = Scripted::new(vec![Ok(REQUESTED)]);
+        let err = wait_onboarding(
+            &mut source,
+            OnboardPhase::Registered,
+            REQUESTED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.starts_with("waiting-list id 7: onboarding is still REQUESTED after 1 min"),
+            "{err}"
+        );
+        assert!(
+            err.contains("re-running the same command resumes without using another invite"),
+            "{err}"
+        );
+        assert_eq!(source.count, 6, "one read per interval");
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(60));
+        // Timeouts until the limit end the same way, with the reads still bounded.
+        let started = tokio::time::Instant::now();
+        let mut source = Scripted::new(vec![Err(tonic::Code::DeadlineExceeded)]);
+        let err = wait_onboarding(
+            &mut source,
+            OnboardPhase::Signed,
+            SIGNATURE_REQUIRED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(
+            err.contains("still SIGNATURE_REQUIRED after 1 min"),
+            "{err}"
+        );
+        assert_eq!(source.count, 6);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_status_stops_at_once_with_the_way_to_start_over() {
+        let env = scratch_env(None);
+        let started = tokio::time::Instant::now();
+        let mut source = Scripted::new(vec![Ok(REQUESTED), Ok(9)]);
+        let err = wait_onboarding(
+            &mut source,
+            OnboardPhase::Registered,
+            REQUESTED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert_eq!(source.count, 2);
+        assert_eq!(started.elapsed(), std::time::Duration::from_secs(20));
+        assert!(
+            err.starts_with("waiting-list id 7: the server reports onboarding status 9"),
+            "{err}"
+        );
+        assert!(
+            err.contains("the server says \"refused\\u{1b}[2J\""),
+            "escaped: {err}"
+        );
+        assert!(
+            err.contains("--key-spec ed25519 --env-file <new file>"),
+            "{err}"
+        );
+        // UNSPECIFIED from the registration itself stops before any read.
+        let mut source = Scripted::new(vec![Ok(REQUESTED)]);
+        let err = wait_onboarding(
+            &mut source,
+            OnboardPhase::Registered,
+            0,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(err.to_string().contains("onboarding status 0"), "{err}");
+        assert_eq!(source.count, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unavailable_server_is_retried_and_other_errors_end_the_wait() {
+        let env = scratch_env(None);
+        let started = tokio::time::Instant::now();
+        let mut source = Scripted::new(vec![Err(tonic::Code::Unavailable), Ok(ONBOARDED)]);
+        let end = wait_onboarding(
+            &mut source,
+            OnboardPhase::Signed,
+            SIGNATURE_REQUIRED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .unwrap();
+        assert_eq!((end.status, source.count), (ONBOARDED, 2));
+        assert_eq!(
+            end.last.and_then(|r| r.party_id).as_deref(),
+            Some("agent::1220ab")
+        );
+        let mut source = Scripted::new(vec![Err(tonic::Code::PermissionDenied), Ok(ONBOARDED)]);
+        let err = wait_onboarding(
+            &mut source,
+            OnboardPhase::Signed,
+            SIGNATURE_REQUIRED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err:#}").starts_with("GetOnboardingStatus RPC failed"),
+            "{err:#}"
+        );
+        assert_eq!(source.count, 1);
+        let mut source = Scripted::new(vec![Err(tonic::Code::Unavailable), Ok(SIGNATURE_REQUIRED)]);
+        let read = read_status_retrying(&mut source, started, TEN_S_FOR_A_MINUTE)
+            .await
+            .unwrap();
+        assert_eq!((read.status, source.count), (SIGNATURE_REQUIRED, 2));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_signature_wait_ends_only_with_a_topology() {
+        let env = scratch_env(None);
+        let started = tokio::time::Instant::now();
+        let mut source = Scripted::new(vec![Ok(TOPOLOGY_CREATED)]);
+        let end = wait_onboarding(
+            &mut source,
+            OnboardPhase::Registered,
+            SIGNATURE_REQUIRED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (end.status, source.count),
+            (SIGNATURE_REQUIRED, 0),
+            "signing needs no wait"
+        );
+        let mut source = Scripted::new(vec![Ok(SIGNATURE_REQUIRED), Ok(TOPOLOGY_CREATED)]);
+        let end = wait_onboarding(
+            &mut source,
+            OnboardPhase::Signed,
+            SIGNATURE_REQUIRED,
+            started,
+            TEN_S_FOR_A_MINUTE,
+            &entry(&env),
+        )
+        .await
+        .unwrap();
+        assert_eq!((end.status, source.count), (TOPOLOGY_CREATED, 2));
     }
 }
 
@@ -8424,5 +10210,514 @@ mod fee_discount_tests {
         for full_price in ["", "100", "-1", "abc", "1e1", "99.5%"] {
             assert_eq!(parse_fee_discount_pct(full_price), None, "{full_price:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod onboarding_resilience_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn empty_topology_always_refused_for_p384_and_for_explicit_ed25519() {
+        let unspec = ProtoPartyKeySpec::Unspecified as i32;
+        let ed = ProtoPartyKeySpec::Ed25519 as i32;
+        let p384 = ProtoPartyKeySpec::EcP384 as i32;
+
+        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, unspec));
+        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, p384));
+        assert!(!should_refuse_empty_topology(PartyKeySpec::Ed25519, unspec));
+        assert!(should_refuse_empty_topology(PartyKeySpec::Ed25519, ed));
+    }
+
+    #[test]
+    fn poll_sleep_applies_five_second_floor_when_rate_limited() {
+        let polling = OnboardPolling {
+            interval: std::time::Duration::from_secs(1),
+            limit: std::time::Duration::from_secs(60),
+        };
+        assert_eq!(
+            poll_sleep(polling, std::time::Duration::ZERO, false),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            poll_sleep(polling, std::time::Duration::ZERO, true),
+            std::time::Duration::from_secs(5)
+        );
+        assert_eq!(
+            poll_sleep(polling, std::time::Duration::from_secs(58), true),
+            std::time::Duration::from_secs(2)
+        );
+    }
+
+    #[test]
+    fn upserted_env_replaces_first_drops_duplicates_and_keeps_comments() {
+        let path = std::env::temp_dir().join(format!(
+            "silvana-upserted-env-test-{}.env",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            "# keep comment\nPARTY_AGENT_PRIVATE_KEY=old1\nOTHER=1\nexport PARTY_AGENT_PRIVATE_KEY=old2\n",
+        )
+        .unwrap();
+        let out: agent_logic::secret::Zeroizing<String> =
+            upserted_env(&path, "PARTY_AGENT_PRIVATE_KEY", "new_secret").unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            out.as_str(),
+            "# keep comment\nPARTY_AGENT_PRIVATE_KEY=new_secret\nOTHER=1\n"
+        );
+    }
+
+    #[test]
+    fn refused_poll_step_names_both_replace_and_env_file_recovery() {
+        let step = onboarding_poll_step(
+            ProtoOnboardingStatus::Refused as i32,
+            Some("rejected"),
+            std::time::Duration::ZERO,
+            std::time::Duration::from_secs(60),
+        );
+        let PollStep::Fail(msg) = step else {
+            panic!("expected PollStep::Fail");
+        };
+        assert!(msg.contains("--replace-refused-key"), "{msg}");
+        assert!(msg.contains("--env-file <new file>"), "{msg}");
+        assert!(msg.contains("prompt, or environment"), "{msg}");
+    }
+
+    struct FakeRpcOp(VecDeque<std::result::Result<u32, tonic::Status>>);
+
+    #[async_trait]
+    impl TransientRpcOp<u32> for FakeRpcOp {
+        async fn call(&mut self) -> std::result::Result<u32, tonic::Status> {
+            self.0
+                .pop_front()
+                .unwrap_or_else(|| Err(tonic::Status::internal("exhausted")))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retry_transient_rpc_retries_unavailable_and_rate_limited_and_fails_fast_on_unauthenticated() {
+        let mut op = FakeRpcOp(VecDeque::from([
+            Err(tonic::Status::unavailable("temporarily unavailable")),
+            Err(tonic::Status::resource_exhausted("rate limited")),
+            Ok(42),
+        ]));
+        let val = retry_transient_rpc(
+            std::time::Duration::from_secs(30),
+            "ListFaucetInstruments",
+            &mut op,
+        )
+        .await
+        .expect("should succeed after transient statuses");
+        assert_eq!(val, 42);
+
+        let mut perm = FakeRpcOp(VecDeque::from([
+            Err(tonic::Status::unauthenticated("token refused")),
+            Ok(99),
+        ]));
+        let err = retry_transient_rpc(
+            std::time::Duration::from_secs(30),
+            "ListFaucetInstruments",
+            &mut perm,
+        )
+        .await
+        .expect_err("Unauthenticated must not be retried");
+        assert!(err.to_string().contains("token refused"), "{err}");
+        assert_eq!(perm.0.len(), 1, "second response must remain unconsumed");
+    }
+
+    #[test]
+    fn replace_refused_key_preconditions_reject_party_flag_and_non_refused_status() {
+        let env_file = std::path::Path::new(".env");
+        assert!(check_replace_refused_preconditions(None, false, false, false, env_file).is_ok());
+        assert!(
+            check_replace_refused_preconditions(Some("agent::1220aa"), false, false, false, env_file)
+                .is_err()
+        );
+        assert!(check_replace_refused_preconditions(None, true, false, false, env_file).is_err());
+        assert!(check_replace_refused_preconditions(None, false, true, false, env_file).is_err());
+        let ext_err = check_replace_refused_preconditions(None, false, false, true, env_file)
+            .unwrap_err();
+        assert!(ext_err.to_string().contains("--env-file"), "{ext_err}");
+
+        assert!(check_replace_refused_server_status(ProtoOnboardingStatus::Refused as i32).is_ok());
+        assert!(check_replace_refused_server_status(ProtoOnboardingStatus::Requested as i32).is_err());
+        assert!(check_replace_refused_server_status(ProtoOnboardingStatus::SignatureRequired as i32).is_err());
+        assert!(check_replace_refused_server_status(ProtoOnboardingStatus::Onboarded as i32).is_err());
+    }
+
+    struct FakeRegisterOp {
+        registers: VecDeque<std::result::Result<RegisterAgentResponse, tonic::Status>>,
+        statuses: VecDeque<std::result::Result<GetOnboardingStatusResponse, tonic::Status>>,
+        status_calls: usize,
+    }
+
+    #[async_trait]
+    impl RegisterAgentOp for FakeRegisterOp {
+        async fn register(&mut self) -> std::result::Result<RegisterAgentResponse, tonic::Status> {
+            self.registers
+                .pop_front()
+                .unwrap_or_else(|| Err(tonic::Status::internal("exhausted")))
+        }
+        async fn status(
+            &mut self,
+        ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+            self.status_calls += 1;
+            Ok(self
+                .statuses
+                .pop_front()
+                .unwrap_or_else(|| Err(tonic::Status::not_found("missing"))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn register_agent_retrying_recovers_permission_denied_after_timeout_and_fails_fast_first() {
+        let env_file = std::env::temp_dir().join(format!(
+            "silvana-reg-recover-{}.env",
+            std::process::id()
+        ));
+        std::fs::write(&env_file, "PARTY_AGENT_PRIVATE_KEY=k\n").unwrap();
+        let polling = OnboardPolling {
+            interval: std::time::Duration::from_secs(1),
+            limit: std::time::Duration::from_secs(30),
+        };
+
+        // Timeout on attempt 0 -> PermissionDenied on attempt 1 -> status probe finds row -> succeeds.
+        let mut op = FakeRegisterOp {
+            registers: VecDeque::from([
+                Err(tonic::Status::deadline_exceeded("timeout")),
+                Err(tonic::Status::permission_denied("Invalid or expired invite code")),
+            ]),
+            statuses: VecDeque::from([Ok(GetOnboardingStatusResponse {
+                waiting_list_id: 91,
+                status: ProtoOnboardingStatus::Requested as i32,
+                ..Default::default()
+            })]),
+            status_calls: 0,
+        };
+        let resp = register_agent_retrying(
+            &mut op,
+            PartyKeySpec::EcP384,
+            true,
+            &env_file,
+            tokio::time::Instant::now(),
+            polling,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.waiting_list_id, 91);
+        assert_eq!(op.status_calls, 1);
+
+        // PermissionDenied on attempt 0 fails immediately without probing status.
+        let mut first_fail = FakeRegisterOp {
+            registers: VecDeque::from([Err(tonic::Status::permission_denied("bad invite"))]),
+            statuses: VecDeque::new(),
+            status_calls: 0,
+        };
+        let err = register_agent_retrying(
+            &mut first_fail,
+            PartyKeySpec::EcP384,
+            false,
+            &env_file,
+            tokio::time::Instant::now(),
+            polling,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("bad invite"), "{err:#}");
+        assert_eq!(first_fail.status_calls, 0);
+
+        // Repeated NotFound while earlier timed-out insert commits recovers within the polling window.
+        let polling_long = OnboardPolling {
+            interval: std::time::Duration::from_secs(1),
+            limit: std::time::Duration::from_secs(120),
+        };
+        let mut delayed_op = FakeRegisterOp {
+            registers: VecDeque::from([
+                Err(tonic::Status::deadline_exceeded("timeout")),
+                Err(tonic::Status::permission_denied("Invalid or expired invite code")),
+            ]),
+            statuses: VecDeque::from([
+                Err(tonic::Status::not_found("not yet")),
+                Err(tonic::Status::not_found("not yet")),
+                Err(tonic::Status::unavailable("transient")),
+                Ok(GetOnboardingStatusResponse {
+                    waiting_list_id: 95,
+                    status: ProtoOnboardingStatus::Requested as i32,
+                    ..Default::default()
+                }),
+            ]),
+            status_calls: 0,
+        };
+        let recovered = register_agent_retrying(
+            &mut delayed_op,
+            PartyKeySpec::EcP384,
+            true,
+            &env_file,
+            tokio::time::Instant::now(),
+            polling_long,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.waiting_list_id, 95);
+        assert_eq!(delayed_op.status_calls, 4);
+
+        // Persistent NotFound exhausts recovery budget and includes rerun guidance.
+        let mut never_op = FakeRegisterOp {
+            registers: VecDeque::from([
+                Err(tonic::Status::deadline_exceeded("timeout")),
+                Err(tonic::Status::permission_denied("Invalid or expired invite code")),
+            ]),
+            statuses: VecDeque::new(),
+            status_calls: 0,
+        };
+        let never_err = register_agent_retrying(
+            &mut never_op,
+            PartyKeySpec::EcP384,
+            true,
+            &env_file,
+            tokio::time::Instant::now(),
+            OnboardPolling {
+                interval: std::time::Duration::from_secs(1),
+                limit: std::time::Duration::from_secs(15),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{never_err:#}").contains("re-running `cloud-agent onboard` will resume"), "{never_err:#}");
+        assert!(never_op.status_calls >= 3);
+        let _ = std::fs::remove_file(&env_file);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn register_agent_retrying_only_sets_key_aside_on_first_attempt_refusal() {
+        let polling = OnboardPolling {
+            interval: std::time::Duration::from_secs(1),
+            limit: std::time::Duration::from_secs(30),
+        };
+
+        // Attempt 0 Unimplemented sets the generated P-384 key aside.
+        let env1 = std::env::temp_dir().join(format!(
+            "silvana-set-aside-first-{}.env",
+            std::process::id()
+        ));
+        std::fs::write(&env1, "PARTY_AGENT_PRIVATE_KEY=k1\nPARTY_AGENT_PUBLIC_KEY=p1\n").unwrap();
+        let mut op1 = FakeRegisterOp {
+            registers: VecDeque::from([Err(tonic::Status::unimplemented("p384 unsupported"))]),
+            statuses: VecDeque::new(),
+            status_calls: 0,
+        };
+        let err1 = register_agent_retrying(
+            &mut op1,
+            PartyKeySpec::EcP384,
+            true,
+            &env1,
+            tokio::time::Instant::now(),
+            polling,
+        )
+        .await
+        .unwrap_err();
+        assert!(err1.to_string().contains("commented out"), "{err1}");
+        let body1 = std::fs::read_to_string(&env1).unwrap();
+        assert!(body1.contains("# PARTY_AGENT_PRIVATE_KEY=k1"), "{body1}");
+        let _ = std::fs::remove_file(&env1);
+
+        // Rate-limited first try followed by Unimplemented still sets the generated key aside.
+        let env_rl = std::env::temp_dir().join(format!(
+            "silvana-set-aside-rl-{}.env",
+            std::process::id()
+        ));
+        std::fs::write(&env_rl, "PARTY_AGENT_PRIVATE_KEY=krl\nPARTY_AGENT_PUBLIC_KEY=prl\n").unwrap();
+        let mut op_rl = FakeRegisterOp {
+            registers: VecDeque::from([
+                Err(tonic::Status::resource_exhausted("rate limited")),
+                Err(tonic::Status::unimplemented("p384 unsupported")),
+            ]),
+            statuses: VecDeque::new(),
+            status_calls: 0,
+        };
+        let err_rl = register_agent_retrying(
+            &mut op_rl,
+            PartyKeySpec::EcP384,
+            true,
+            &env_rl,
+            tokio::time::Instant::now(),
+            polling,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_rl.to_string().contains("commented out"), "{err_rl}");
+        let body_rl = std::fs::read_to_string(&env_rl).unwrap();
+        assert!(body_rl.contains("# PARTY_AGENT_PRIVATE_KEY=krl"), "{body_rl}");
+        let _ = std::fs::remove_file(&env_rl);
+
+        // Timeout on attempt 0 -> Unimplemented on attempt 1 does NOT comment out the key.
+        let env2 = std::env::temp_dir().join(format!(
+            "silvana-set-aside-retry-{}.env",
+            std::process::id()
+        ));
+        std::fs::write(&env2, "PARTY_AGENT_PRIVATE_KEY=k2\nPARTY_AGENT_PUBLIC_KEY=p2\n").unwrap();
+        let mut op2 = FakeRegisterOp {
+            registers: VecDeque::from([
+                Err(tonic::Status::deadline_exceeded("timeout")),
+                Err(tonic::Status::unimplemented("p384 unsupported")),
+            ]),
+            statuses: VecDeque::new(),
+            status_calls: 0,
+        };
+        let err2 = register_agent_retrying(
+            &mut op2,
+            PartyKeySpec::EcP384,
+            true,
+            &env2,
+            tokio::time::Instant::now(),
+            polling,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err2.to_string().contains("commented out"), "{err2}");
+        let body2 = std::fs::read_to_string(&env2).unwrap();
+        assert!(body2.contains("PARTY_AGENT_PRIVATE_KEY=k2"), "{body2}");
+        assert!(!body2.contains("# PARTY_AGENT_PRIVATE_KEY=k2"), "{body2}");
+        let _ = std::fs::remove_file(&env2);
+    }
+
+    struct FakeSubmitSigOp {
+        submits: VecDeque<std::result::Result<SubmitOnboardingSignatureResponse, tonic::Status>>,
+        statuses: VecDeque<std::result::Result<GetOnboardingStatusResponse, tonic::Status>>,
+        status_calls: usize,
+    }
+
+    #[async_trait]
+    impl SubmitSignatureOp for FakeSubmitSigOp {
+        async fn submit(
+            &mut self,
+        ) -> std::result::Result<SubmitOnboardingSignatureResponse, tonic::Status> {
+            self.submits
+                .pop_front()
+                .unwrap_or_else(|| Err(tonic::Status::internal("exhausted")))
+        }
+        async fn status(
+            &mut self,
+        ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
+            self.status_calls += 1;
+            Ok(self
+                .statuses
+                .pop_front()
+                .unwrap_or_else(|| Err(tonic::Status::not_found("missing"))))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn submit_signature_retrying_recovers_failed_precondition_after_unavailable() {
+        let polling = OnboardPolling {
+            interval: std::time::Duration::from_secs(1),
+            limit: std::time::Duration::from_secs(30),
+        };
+        let mut op = FakeSubmitSigOp {
+            submits: VecDeque::from([
+                Err(tonic::Status::unavailable("connection reset")),
+                Err(tonic::Status::failed_precondition("already topology_created")),
+            ]),
+            statuses: VecDeque::from([Ok(GetOnboardingStatusResponse {
+                waiting_list_id: 92,
+                status: ProtoOnboardingStatus::TopologyCreated as i32,
+                ..Default::default()
+            })]),
+            status_calls: 0,
+        };
+        let resp = submit_signature_retrying(&mut op, tokio::time::Instant::now(), polling)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, ProtoOnboardingStatus::TopologyCreated as i32);
+        assert_eq!(op.status_calls, 1);
+
+        // SignatureRequired or Unspecified do not count as post-submit recovery.
+        for non_recovered in [
+            ProtoOnboardingStatus::SignatureRequired as i32,
+            ProtoOnboardingStatus::Unspecified as i32,
+        ] {
+            let mut bad_op = FakeSubmitSigOp {
+                submits: VecDeque::from([
+                    Err(tonic::Status::unavailable("connection reset")),
+                    Err(tonic::Status::failed_precondition("unexpected state")),
+                ]),
+                statuses: VecDeque::from([Ok(GetOnboardingStatusResponse {
+                    waiting_list_id: 93,
+                    status: non_recovered,
+                    ..Default::default()
+                })]),
+                status_calls: 0,
+            };
+            assert!(
+                submit_signature_retrying(&mut bad_op, tokio::time::Instant::now(), polling)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_invite_link_error_classification_preserves_resumable_failures() {
+        for terminal in [
+            "not confirmed: the text typed was not 'link'",
+            "the rpc reports this code as already used",
+            "the rpc reports this code as cancelled by the owner",
+            "the rpc reports this code as expired",
+            "the code has expired",
+        ] {
+            assert!(
+                is_terminal_invite_link_error(&anyhow::anyhow!("{terminal}")),
+                "{terminal}"
+            );
+        }
+        for resumable in [
+            "no terminal to confirm on",
+            "not confirmed within 15 min",
+            "fetching the code's descriptor failed: transport error",
+        ] {
+            assert!(
+                !is_terminal_invite_link_error(&anyhow::anyhow!("{resumable}")),
+                "{resumable}"
+            );
+        }
+    }
+
+    #[test]
+    fn upserted_env_avoids_reallocation_without_trailing_newline_and_pending_invite_link_round_trips() {
+        let dir = std::env::temp_dir().join(format!(
+            "silvana-env-cap-pending-{}",
+            agent_logic::clock::now_micros_i64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join(".env");
+        let existing = "A=1\nB=2";
+        std::fs::write(&env_path, existing).unwrap();
+        let key = "PARTY_AGENT_PRIVATE_KEY";
+        let value = "secret_value_without_newline";
+        let expected_cap = existing.len() + key.len() + value.len() + 4;
+        let out = upserted_env(&env_path, key, value).unwrap();
+        assert_eq!(out.capacity(), expected_cap);
+        assert_eq!(out.as_str(), "A=1\nB=2\nPARTY_AGENT_PRIVATE_KEY=secret_value_without_newline\n");
+
+        let party = agent_logic::control_store::testing::party_for([0x5a; 32], "agent-p").unwrap();
+        let store = agent_logic::control_store::ControlStore::open(
+            &dir,
+            agent_control::Network::Devnet,
+            &party,
+        );
+        let pending = agent_logic::control_store::PendingInviteLink {
+            invite_with_commitment: "AGT-TEST1234-COMMIT".to_string(),
+        };
+        assert_eq!(store.read_pending_invite_link().unwrap(), None);
+        store.write_pending_invite_link(&pending).unwrap();
+        assert_eq!(store.read_pending_invite_link().unwrap(), Some(pending));
+        store.clear_pending_invite_link().unwrap();
+        assert_eq!(store.read_pending_invite_link().unwrap(), None);
+        // Clearing when already absent is a no-op.
+        store.clear_pending_invite_link().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

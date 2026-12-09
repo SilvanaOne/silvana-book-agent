@@ -732,7 +732,7 @@ pub(crate) fn signed_command(
 #[derive(Default)]
 struct Receipts {
     listed: Mutex<Vec<PendingCommand>>,
-    posted: Mutex<Vec<(Vec<u8>, [u8; 64])>>,
+    posted: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     down: AtomicBool,
     /// How far, in seconds, the rpc clock runs ahead of this one.
     ahead: Arc<AtomicI64>,
@@ -746,7 +746,7 @@ impl Receipts {
         Arc::new(receipts)
     }
 
-    fn posted(&self) -> Vec<(Vec<u8>, [u8; 64])> {
+    fn posted(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
         agent_logic::sync::lock(&self.posted).clone()
     }
 
@@ -769,7 +769,7 @@ impl CommandRpc for Receipts {
         Ok(agent_logic::sync::lock(&self.listed).clone())
     }
 
-    async fn post_receipt(&self, receipt: Vec<u8>, signature: [u8; 64]) -> Result<(), RpcError> {
+    async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<(), RpcError> {
         if self.down.load(Ordering::SeqCst) {
             return Err(RpcError::Unreachable("down".into()));
         }

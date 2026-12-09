@@ -6,6 +6,8 @@ use std::path::PathBuf;
 
 use ::p256::ecdsa::Signature as P256Signature;
 use ::p256::ecdsa::signature::Signer as _;
+use ::p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
+use ::p384::elliptic_curve::bigint::Encoding as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -50,7 +52,7 @@ use crate::log::{
     ForkEvidence, HeadCheck, HeadRef, LogComparison, MAX_LOG_ENTRIES, VerifiedLog, check_head,
     compare_logs, decode_entries, verify_extension, verify_log,
 };
-use crate::party::{PartyId, namespace_for_key};
+use crate::party::{AgentKey, PartyId, namespace_for_key};
 use crate::policy::eval::{Delivery, Leg, SettleFee, SettleTerms, TRAFFIC_PURCHASE_MEMO_PREFIX};
 use crate::policy::{
     Allowlist, CommandScope, Coverage, DEFAULT_LINKED_RULES, EvalContext, Flow, Intent, LimitItem,
@@ -73,13 +75,12 @@ use crate::receipt::{
     AnyReceipt, BurnReceipt, BurnResult, CodeSource, MAX_RECEIPT_BYTES, MAX_RECEIPT_V2_BYTES,
     MAX_RECEIPT_V3_BYTES, Receipt, ReceiptOutcome, ReceiptSubject, SwapReceipt, SwapResult,
 };
-use crate::sig::ed25519::verify_ed25519_strict;
 use crate::sig::p256::{P256_SPKI_PREFIX, parse_p256_spki, verify_p256_p1363};
 use crate::sig::webauthn::{
     FLAG_AT, FLAG_BE, FLAG_BS, FLAG_ED, FLAG_UP, FLAG_UV, WebAuthnAssertion, WebAuthnParams,
     check_sign_count, verify_assertion,
 };
-use crate::signable::sign_agent;
+use crate::signable::{AgentSignable, sign_agent, sign_agent_p384};
 use crate::state::{
     AcceptedPolicy, ControlState, ControllerChange, MAX_AGENT_CONTROLLERS, PendingChange,
     PendingTarget, PolicyDocuments, controller_change_delay_secs, force_confirmation_phrase,
@@ -100,7 +101,7 @@ const DEVICE: u8 = FLAG_UP | FLAG_UV;
 const DEVNET_RPC: &str = "orderbook-devnet.silvana.dev";
 const MAINNET_RPC: &str = "orderbook-mainnet.silvana.dev";
 
-const NOTES: [&str; 18] = [
+const NOTES: [&str; 19] = [
     "Every key here is a deterministic test key; never use one for anything else.",
     "Bytes are UTF-8 text in a field such as `canonical`, or hex in `canonicalHex` when they are not UTF-8.",
     "u64 values and times are strings; `code` is the number of `codeName`; a decoding line is not part of conformance.",
@@ -119,6 +120,7 @@ const NOTES: [&str; 18] = [
     "`decisions`, `packageChecks` and `controllerChallenges` exercise checks that only the agent, the ledger-service and the rpc run.",
     "order-book vendors a verbatim copy at test-vectors/agent-control-vectors.json.",
     "A burn request id is the UUID v4 of SHA-256 over `usdcxBurnRequestDomain` and the network, agent_party and command_id lines; a v3 receipt must name it.",
+    "A P-384 agent_key is its 120-byte SPKI in hex; it signs with ECDSA P-384/SHA-384 in strict DER, and a high or a low S both verify.",
 ];
 
 // ---------------------------------------------------------------------------
@@ -195,8 +197,9 @@ fn b64_at(v: &Value, key: &str) -> Vec<u8> {
     decode_b64url(st(v, key)).unwrap()
 }
 
-fn sig_at(v: &Value, key: &str) -> [u8; 64] {
-    hex_at(v, key).try_into().unwrap()
+/// A 64-byte Ed25519 or a DER P-384 agent signature.
+fn sig_at(v: &Value, key: &str) -> Vec<u8> {
+    hex_at(v, key)
 }
 
 fn bytes_in(v: &Value, key: &str) -> Vec<u8> {
@@ -520,7 +523,7 @@ fn decode_kind(kind: &str, bytes: &[u8]) -> Result<(), CanonError> {
 
 #[derive(Default)]
 struct Ctx {
-    rows: BTreeMap<String, (Vec<u8>, [u8; 64])>,
+    rows: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     docs: BTreeMap<String, (Hash32, Vec<u8>)>,
     documents: BTreeMap<String, Vec<u8>>,
     controllers: BTreeMap<String, ControllerDescriptor>,
@@ -555,7 +558,7 @@ impl Ctx {
         ctx
     }
 
-    fn rows(&self, ids: &[Value]) -> Vec<(Vec<u8>, [u8; 64])> {
+    fn rows(&self, ids: &[Value]) -> Vec<(Vec<u8>, Vec<u8>)> {
         ids.iter()
             .map(|id| self.rows[id.as_str().unwrap()].clone())
             .collect()
@@ -733,8 +736,7 @@ fn run_id(c: &Value, _: &Ctx) -> Obj {
 }
 
 fn run_party(c: &Value, _: &Ctx) -> Obj {
-    let key: [u8; 32] = hex_at(c, "keyHex").try_into().unwrap();
-    let namespace = namespace_for_key(&key);
+    let namespace = namespace_for_key(&hex_at(c, "keyHex"));
     let party = format!("{}::{namespace}", st(c, "hint"));
     fields(json!({"namespace": namespace, "party": party}))
 }
@@ -803,8 +805,7 @@ fn run_document(c: &Value, ctx: &Ctx) -> Obj {
         }
         "log_entry" => {
             let signed = SignedEntry::new(bytes.clone(), sig_at(c, "signatureHex")).unwrap();
-            let verdict =
-                verify_ed25519_strict(signed.entry().agent_key(), &bytes, signed.signature());
+            let verdict = signed.entry().agent_key().verify(&bytes, signed.signature());
             out.insert("signature".into(), unit_outcome(verdict));
             view(&SignedEntryJson::from(&signed))
         }
@@ -1705,7 +1706,7 @@ fn forge(
 
 fn sign_entry(entry: LogEntry, key: &ed25519_dalek::SigningKey) -> SignedEntry {
     let bytes = entry.encode().unwrap();
-    let signature = key.sign(&bytes).to_bytes();
+    let signature = key.sign(&bytes).to_bytes().to_vec();
     SignedEntry::from_parts(entry, bytes, signature)
 }
 
@@ -2475,7 +2476,7 @@ impl Pool {
         self.row(id, entry.bytes(), entry.signature())
     }
 
-    fn row(&mut self, id: &str, bytes: &[u8], signature: &[u8; 64]) -> String {
+    fn row(&mut self, id: &str, bytes: &[u8], signature: &[u8]) -> String {
         assert!(
             self.entries.iter().all(|e| e["id"] != id),
             "duplicate row {id}"
@@ -2645,13 +2646,300 @@ fn set_line(text: &str, key: &str, value: &str) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// A P-384 agent: deterministic RFC 6979 signatures in DER
+
+/// Linked from the invite at T0, then given a read-only backup key at D+10.
+struct P384Agent {
+    key: P384SigningKey,
+    party: PartyId,
+    entries: Vec<SignedEntry>,
+    state: ControlState,
+}
+
+fn p384_agent() -> P384Agent {
+    let key = testkit::p384_key();
+    let party = testkit::p384_agent_party();
+    let empty = ControlState::empty(
+        Network::Devnet,
+        party.clone(),
+        AgentKey::EcP384(testkit::p384_spki(&key)),
+    );
+    let invite = testkit::invite_descriptor();
+    let link = EntryBuilder::new(&empty)
+        .link(
+            &invite.encode().unwrap(),
+            &invite.commitment().unwrap(),
+            &testkit::rp(),
+            true,
+            at(0),
+        )
+        .unwrap();
+    let linked = link.finish(sign_agent_p384(&key, link.signable())).unwrap();
+    let add = EntryBuilder::new(link.state_after())
+        .add_ed25519(
+            ed_public(0x81),
+            label("Backup key"),
+            caps(&[Capability::Read]),
+            at(DEVNET_DELAY + 10),
+        )
+        .unwrap();
+    let added = add.finish(sign_agent_p384(&key, add.signable())).unwrap();
+    P384Agent {
+        key,
+        party,
+        entries: vec![linked, added],
+        state: add.state_after().clone(),
+    }
+}
+
+/// The P-384 agent's v1, v2 and v3 receipts and its head claim: name, kind, bytes, signature.
+fn p384_signed_documents(p384: &P384Agent) -> Vec<(&'static str, &'static str, Vec<u8>, Vec<u8>)> {
+    let head = p384.state.head().unwrap();
+    let command = |id: &str, op: CommandOp, summary: &str| {
+        command_at(head, &p384.party, id, main_command_time(), 600, op, summary)
+    };
+    let pay = command(CMD_ID, pay_alice("10"), "Pay alice 10 CC");
+    let swap = command(SWAP_CMD_ID, sell_cc(), "Swap 1000 CC for USDCx");
+    let burned = command(BURN_CMD_ID, burn(), "Burn 100 USDCx");
+    let receipt = |command: &Command, update: &str| Receipt {
+        network: Network::Devnet,
+        agent_party: p384.party.clone(),
+        agent_key: *p384.state.agent_key(),
+        subject: ReceiptSubject::Command(command.command_id.clone()),
+        subject_hash: command.hash().unwrap(),
+        outcome: ReceiptOutcome::Executed,
+        update_id: Some(Token::parse(update).unwrap()),
+        reason_code: None,
+        code_source: None,
+        log_seq: head.seq,
+        issued_at: main_receipt_time(),
+    };
+    let executed = receipt(&pay, "update-0001");
+    let swapped = SwapReceipt {
+        receipt: receipt(&swap, "update-0002"),
+        result: SwapResult {
+            quote_id: Token::parse("quote-7f3a").unwrap(),
+            lp: lp_a(),
+            sold: amount("1000"),
+            received: amount("151"),
+            fee_cc: amount("1.5"),
+        },
+    };
+    let burn_executed = BurnReceipt {
+        receipt: receipt(&burned, "update-0003"),
+        result: BurnResult {
+            request_id: burned.usdcx_request_id(),
+            attestation_cid: Some(Token::parse(&attestation_cid()).unwrap()),
+            burned: amount("100"),
+            destination: eth(),
+            expected_received: Some(amount("99.8")),
+        },
+    };
+    let claim = HeadClaim::for_state(&p384.state, main_receipt_time());
+    let signed = |name, kind, signable: AgentSignable| {
+        let signature = sign_agent_p384(&p384.key, &signable);
+        (name, kind, signable.bytes().to_vec(), signature)
+    };
+    vec![
+        signed(
+            "receipt.p384.executed",
+            "receipt",
+            executed.signable().unwrap(),
+        ),
+        signed(
+            "receipt.p384.swap_executed",
+            "receipt",
+            swapped.signable().unwrap(),
+        ),
+        signed(
+            "receipt.p384.burn_executed",
+            "receipt",
+            burn_executed.signable().unwrap(),
+        ),
+        signed(
+            "head_claim.p384.linked",
+            "head_claim",
+            claim.signable().unwrap(),
+        ),
+    ]
+}
+
+/// The P-384 agent's log entries, receipts and head claim, as documents.
+fn p384_document_cases(p384: &P384Agent) -> Vec<Value> {
+    let entries = p384.entries.iter().enumerate().map(|(i, entry)| {
+        let name = format!("log_entry.p384.{}", i + 1);
+        (
+            name,
+            "log_entry",
+            entry.bytes().to_vec(),
+            entry.signature().to_vec(),
+        )
+    });
+    let others = p384_signed_documents(p384)
+        .into_iter()
+        .map(|(name, kind, bytes, signature)| (name.to_owned(), kind, bytes, signature));
+    entries
+        .chain(others)
+        .map(|(name, kind, bytes, signature)| {
+            let mut d = doc(&name, kind, &bytes);
+            put(&mut d, "signatureHex", hex::encode(signature));
+            d
+        })
+        .collect()
+}
+
+fn p384_receipt_cases(p384: &P384Agent) -> Vec<Value> {
+    p384_signed_documents(p384)
+        .into_iter()
+        .filter(|(_, kind, _, _)| *kind == "receipt")
+        .map(|(name, _, bytes, signature)| {
+            let case = json!({
+                "name": name,
+                "signatureHex": hex::encode(signature),
+                "expectedParty": p384.party.to_string(),
+            });
+            with_bytes(case, "canonical", &bytes)
+        })
+        .collect()
+}
+
+fn p384_head_claim_cases(p384: &P384Agent) -> Vec<Value> {
+    p384_signed_documents(p384)
+        .into_iter()
+        .filter(|(_, kind, _, _)| *kind == "head_claim")
+        .map(|(_, _, bytes, signature)| {
+            let case = json!({
+                "name": "the head of the P-384 agent's log",
+                "signatureHex": hex::encode(signature),
+                "network": "devnet",
+                "expectedParty": p384.party.to_string(),
+            });
+            with_bytes(case, "canonical", &bytes)
+        })
+        .collect()
+}
+
+/// The minimal DER INTEGER content of a non-negative big-endian number.
+fn der_uint(be: &[u8]) -> Vec<u8> {
+    let digits: Vec<u8> = be.iter().copied().skip_while(|b| *b == 0).collect();
+    match digits.first() {
+        None => vec![0],
+        Some(top) if top & 0x80 != 0 => [&[0][..], &digits].concat(),
+        Some(_) => digits,
+    }
+}
+
+/// `SEQUENCE { INTEGER r, INTEGER s }` with the INTEGER contents exactly as given.
+fn der_pair(r: &[u8], s: &[u8]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for content in [r, s] {
+        body.push(0x02);
+        body.push(u8::try_from(content.len()).unwrap());
+        body.extend_from_slice(content);
+    }
+    [&[0x30, u8::try_from(body.len()).unwrap()][..], &body].concat()
+}
+
+/// The P-384 agent's rows, then its add entry under one signature variant per case.
+fn p384_log_cases(pool: &mut Pool, p384: &P384Agent) -> Vec<Value> {
+    let d = DEVNET_DELAY;
+    let rows: Vec<String> = p384
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| pool.entry(&format!("p384.{}", i + 1), entry))
+        .collect();
+    let added = &p384.entries[1];
+    let der = added.signature();
+    let signature = P384Signature::from_der(der).unwrap();
+    let (r_bytes, s_bytes) = signature.split_bytes();
+    let (r, s) = (der_uint(&r_bytes), der_uint(&s_bytes));
+    assert_eq!(der_pair(&r, &s), der, "the helpers re-encode the signature");
+    let high = testkit::high_s_p384(&signature);
+    assert!(high.normalize_s().is_some(), "the variant is high-S");
+    let mut negative_r: Vec<u8> = r.iter().copied().skip_while(|b| *b == 0).collect();
+    negative_r[0] |= 0x80;
+    let order = <::p384::NistP384 as ::p384::elliptic_curve::Curve>::ORDER.to_be_bytes();
+    let refusal = "invalid_signature_encoding: P-384";
+    let variants = [
+        (
+            "high_s",
+            "a P-384 add signed with a high S verifies".to_owned(),
+            high.to_der().as_bytes().to_vec(),
+        ),
+        (
+            "der_trailing",
+            format!("{refusal} DER with a trailing 0x00"),
+            [der, &[0]].concat(),
+        ),
+        (
+            "der_long_length",
+            format!("{refusal} DER with a long-form 0x81 length"),
+            [&[0x30, 0x81][..], &der[1..]].concat(),
+        ),
+        (
+            "der_padded_r",
+            format!("{refusal} DER with a needless leading 00 on r"),
+            der_pair(&[&[0][..], &r].concat(), &s),
+        ),
+        (
+            "der_negative_r",
+            format!("{refusal} DER with a negative r"),
+            der_pair(&negative_r, &s),
+        ),
+        (
+            "der_zero_r",
+            format!("{refusal} DER with r = 0"),
+            der_pair(&[0], &s),
+        ),
+        (
+            "der_s_is_n",
+            format!("{refusal} DER with s = n"),
+            der_pair(&r, &der_uint(&order)),
+        ),
+        (
+            "raw_rs",
+            format!("{refusal} raw 96-byte r||s"),
+            signature.to_bytes().to_vec(),
+        ),
+    ];
+    let party = p384.party.to_string();
+    let case = |name: &str, entries: &[String], probes: &[UtcTime]| {
+        let mut c = log_case(name, entries, &[], probes);
+        put(&mut c, "agentParty", party.as_str());
+        c
+    };
+    let mut out = vec![case(
+        "a P-384 agent: linked from an invite, then a backup key added",
+        &rows,
+        &[at(d + 10), at(2 * d + 10)],
+    )];
+    for (id, name, signature) in variants {
+        let expected = match id {
+            "high_s" => Ok(()),
+            _ => Err(SignatureError::InvalidSignatureEncoding),
+        };
+        let key = added.entry().agent_key();
+        assert!(
+            key.signature_len_ok(&signature),
+            "{id} reaches the DER parser"
+        );
+        assert_eq!(key.verify(added.bytes(), &signature), expected, "{id}");
+        let row = pool.row(&format!("p384.{id}.2"), added.bytes(), &signature);
+        out.push(case(&name, &[rows[0].clone(), row], &[]));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
 // Inputs
 
 fn inputs() -> Value {
     let mut pool = Pool::default();
     let all = chains(&mut pool);
     let main = &all.main;
-    let documents = documents(main);
+    let mut documents = documents(main);
+    let p384 = p384_agent();
     let mut root = Map::new();
     let mut set = |key: &str, value: Value| {
         root.insert(key.to_owned(), value);
@@ -2670,12 +2958,13 @@ fn inputs() -> Value {
     set("controllers", controller_cases().into());
     set("codes", code_cases());
     set("negative", negative_cases(&documents).into());
+    documents.extend(p384_document_cases(&p384));
     set("documents", documents.into());
     set("webauthn", webauthn_cases().into());
     set("signCount", sign_count_cases().into());
     set("proofs", proof_cases().into());
     set("links", link_cases().into());
-    set("logs", log_cases(&mut pool, main).into());
+    let mut logs = log_cases(&mut pool, main);
     let mut timeline = timeline_cases(&mut pool, main);
     timeline.extend(rule_timeline_cases(&mut pool, &all));
     set("timeline", timeline.into());
@@ -2699,13 +2988,19 @@ fn inputs() -> Value {
     let (sessions, requests) = read_cases(&mut pool);
     set("readSessions", sessions.into());
     set("readRequests", requests.into());
-    set("receipts", receipt_cases(main).into());
-    set("headClaims", head_claim_cases(main).into());
+    let mut receipt_list = receipt_cases(main);
+    receipt_list.extend(p384_receipt_cases(&p384));
+    set("receipts", receipt_list.into());
+    let mut claims = head_claim_cases(main);
+    claims.extend(p384_head_claim_cases(&p384));
+    set("headClaims", claims.into());
     set("kinds", kind_cases());
     set("decisionContext", decision_context());
     set("decisions", decision_cases(&mut pool).into());
     set("packageChecks", package_check_cases(&mut pool).into());
     set("controllerChallenges", challenge_cases().into());
+    logs.extend(p384_log_cases(&mut pool, &p384));
+    set("logs", logs.into());
     set(
         "logPool",
         json!({"entries": pool.entries, "policyDocuments": pool.docs}),
@@ -2834,6 +3129,16 @@ fn key_list() -> Value {
         p256("session", 0x61, "read-session key"),
         p256("outsider", 0x71, "wrong key"),
     ]);
+    let p384 = testkit::p384_key();
+    keys.push(json!({
+        "name": "agent-p384",
+        "type": "p384",
+        "role": "agent",
+        "testOnly": true,
+        "scalarHex": hex::encode(p384.to_bytes()),
+        "spkiHex": hex::encode(testkit::p384_spki(&p384)),
+        "party": testkit::p384_agent_party().to_string(),
+    }));
     Value::Array(keys)
 }
 
@@ -3275,6 +3580,8 @@ fn party_cases() -> Vec<Value> {
     let mut identity = [0u8; 32];
     identity[0] = 1;
     out.push(json!({"hint": "weak", "keyHex": hex::encode(identity)}));
+    let spki = testkit::p384_spki(&testkit::p384_key());
+    out.push(json!({"hint": "agent-p384", "keyHex": hex::encode(spki)}));
     out
 }
 
@@ -3403,7 +3710,7 @@ fn swap_receipt(main: &Main) -> SwapReceipt {
         receipt: Receipt {
             network: Network::Devnet,
             agent_party: testkit::agent_party(),
-            agent_key: ed_public(1),
+            agent_key: AgentKey::Ed25519(ed_public(1)),
             subject: ReceiptSubject::Command(command.command_id.clone()),
             subject_hash: command.hash().unwrap(),
             outcome: ReceiptOutcome::Executed,
@@ -3448,7 +3755,7 @@ fn burn_receipt(main: &Main) -> BurnReceipt {
         receipt: Receipt {
             network: Network::Devnet,
             agent_party: testkit::agent_party(),
-            agent_key: ed_public(1),
+            agent_key: AgentKey::Ed25519(ed_public(1)),
             subject: ReceiptSubject::Command(command.command_id.clone()),
             subject_hash: command.hash().unwrap(),
             outcome: ReceiptOutcome::Executed,
@@ -3508,7 +3815,7 @@ fn receipts(main: &Main) -> Vec<(&'static str, Receipt)> {
                    reason: Option<(u64, CodeSource)>| Receipt {
         network: Network::Devnet,
         agent_party: party.clone(),
-        agent_key: ed_public(1),
+        agent_key: AgentKey::Ed25519(ed_public(1)),
         subject,
         subject_hash,
         outcome,
@@ -5612,12 +5919,12 @@ fn log_cases(pool: &mut Pool, main: &Main) -> Vec<Value> {
     entry.prev = Hash32([1; 32]);
     pool.entry("v.prev.2", &sign_entry(entry, &agent_key));
     let mut entry = main.chain.entries[0].entry().clone();
-    entry.agent_key = intruder.verifying_key().to_bytes();
+    entry.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
     pool.entry("v.key.1", &sign_entry(entry, &intruder));
     let mut entry = main.chain.entries[1].entry().clone();
-    entry.agent_key = intruder.verifying_key().to_bytes();
+    entry.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
     pool.entry("v.key.2", &sign_entry(entry, &intruder));
-    let mut signature = *main.chain.entries[2].signature();
+    let mut signature = main.chain.entries[2].signature().to_vec();
     signature[10] ^= 1;
     pool.row("v.sig.3", main.chain.entries[2].bytes(), &signature);
     let tampered = mutate(
@@ -5650,7 +5957,7 @@ fn log_cases(pool: &mut Pool, main: &Main) -> Vec<Value> {
     let weak = LogEntry {
         network: Network::Devnet,
         agent_party: weak_party.clone(),
-        agent_key: identity,
+        agent_key: AgentKey::Ed25519(identity),
         seq: 1,
         prev: Hash32([0; 32]),
         created_at: at(0),
@@ -8760,7 +9067,7 @@ fn receipt_cases(main: &Main) -> Vec<Value> {
     let refused_bytes = all[1].1.encode().unwrap();
     let intruder = testkit::ed_key(0x77);
     let mut foreign = all[0].1.clone();
-    foreign.agent_key = intruder.verifying_key().to_bytes();
+    foreign.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
     let foreign = foreign.encode().unwrap();
     out.push(case(
         "wrong_party",
@@ -8795,7 +9102,7 @@ fn receipt_cases(main: &Main) -> Vec<Value> {
         &agent(2).to_string(),
     ));
     let mut foreign_swap = swap.clone();
-    foreign_swap.receipt.agent_key = intruder.verifying_key().to_bytes();
+    foreign_swap.receipt.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
     let foreign_swap = foreign_swap.encode().unwrap();
     out.push(case(
         "key_party_mismatch: a v2 receipt",
@@ -8859,7 +9166,7 @@ fn receipt_cases(main: &Main) -> Vec<Value> {
         &agent(2).to_string(),
     ));
     let mut foreign_burn = burn.clone();
-    foreign_burn.receipt.agent_key = intruder.verifying_key().to_bytes();
+    foreign_burn.receipt.agent_key = AgentKey::Ed25519(intruder.verifying_key().to_bytes());
     let foreign_burn = foreign_burn.encode().unwrap();
     out.push(case(
         "key_party_mismatch: a v3 receipt",
@@ -8928,7 +9235,7 @@ fn head_claim_cases(main: &Main) -> Vec<Value> {
     let linked = HeadClaim::for_state(&main.chain.state, main_receipt_time());
     let intruder = testkit::ed_key(0x77);
     let foreign = HeadClaim {
-        agent_key: intruder.verifying_key().to_bytes(),
+        agent_key: AgentKey::Ed25519(intruder.verifying_key().to_bytes()),
         ..linked.clone()
     };
     let mut bad = case("bad_signature", &linked, &agent_key, "devnet", &agent1);

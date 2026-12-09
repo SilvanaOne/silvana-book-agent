@@ -6264,7 +6264,7 @@ mod tests {
     #[test]
     fn a_key_that_cannot_be_opened_fails_the_jwt() {
         let mut config = BaseConfig::test_minimal().unwrap();
-        config.private_key = crate::secret::Secret::corrupt_for_tests();
+        config.private_key = crate::secret::SealedPartyKey::corrupt_for_tests();
         let exec = plain_executor(&config).unwrap();
         assert_eq!(exec.create_jwt().unwrap_err().to_string(), "sealed secret is corrupt");
         assert!(config_jwt(&BaseConfig::test_minimal().unwrap()).is_ok());
