@@ -211,7 +211,12 @@ async fn settle_policy(
         let mut out = Vec::new();
         let result = tokio::time::timeout(
             POLICY_TIMEOUT,
-            policy_accept::accept_automatically(&ctx, &rpc, &candidate, &mut out),
+            Box::pin(policy_accept::accept_automatically(
+                &ctx,
+                &rpc,
+                &candidate,
+                &mut out,
+            )),
         )
         .await;
         let result =

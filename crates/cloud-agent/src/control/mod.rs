@@ -838,42 +838,46 @@ pub async fn run_control_with(
     if matches!(command, ControlCommands::Restore) {
         let ctx = ControlContext::open_for_restore(config, env, env_file)?;
         let rpc = connect(&ctx.config).await?;
-        return sync::run_restore(&ctx, &rpc, prompter, out).await;
+        return Box::pin(sync::run_restore(&ctx, &rpc, prompter, out)).await;
     }
     let ctx = ControlContext::open(config, env, env_file).await?;
     match command {
-        ControlCommands::Show { json, offline: true } => show::run_show(&ctx, None, out, json).await,
+        ControlCommands::Show { json, offline: true } => {
+            Box::pin(show::run_show(&ctx, None, out, json)).await
+        }
         ControlCommands::Show { json, offline: false } => {
             let rpc = connect(&ctx.config).await;
             match rpc {
-                Ok(rpc) => show::run_show(&ctx, Some(&rpc), out, json).await,
+                Ok(rpc) => Box::pin(show::run_show(&ctx, Some(&rpc), out, json)).await,
                 Err(e) => {
                     warn!("agent control: {e:#}; showing the local copy");
-                    show::run_show(&ctx, None, out, json).await
+                    Box::pin(show::run_show(&ctx, None, out, json)).await
                 }
             }
         }
         ControlCommands::Policy { command: PolicyCommands::Show { pending, json } } => {
             let rpc = if pending { Some(connect(&ctx.config).await?) } else { None };
-            show::run_policy_show(&ctx, rpc.as_ref(), out, json).await
+            Box::pin(show::run_policy_show(&ctx, rpc.as_ref(), out, json)).await
         }
         ControlCommands::Policy { command: PolicyCommands::Accept { hash, yes } } => {
             let rpc = connect(&ctx.config).await?;
-            policy_accept::run_accept(&ctx, &rpc, prompter, out, hash.as_deref(), yes).await.map(|_| ())
+            Box::pin(policy_accept::run_accept(&ctx, &rpc, prompter, out, hash.as_deref(), yes))
+                .await
+                .map(|_| ())
         }
         ControlCommands::Execute { code } => {
             let rpc = connect(&ctx.config).await?;
             let mut ledger = commands::LazyLedger::new(ctx.config.clone());
-            let handled = commands::run_execute(&ctx, &rpc, &mut ledger, prompter, out, &code).await?;
+            let handled = Box::pin(commands::run_execute(&ctx, &rpc, &mut ledger, prompter, out, &code)).await?;
             commands::exit_status(&handled)
         }
         ControlCommands::Commands => {
             let rpc = connect(&ctx.config).await?;
-            commands::run_list(&ctx, &rpc, out).await
+            Box::pin(commands::run_list(&ctx, &rpc, out)).await
         }
         ControlCommands::Link { code, yes } => {
             let rpc = connect(&ctx.config).await?;
-            link::run_link(&ctx, &rpc, prompter, out, &code, yes).await.map(|_| ())
+            Box::pin(link::run_link(&ctx, &rpc, prompter, out, &code, yes)).await.map(|_| ())
         }
         ControlCommands::Add { code, ed25519, label, capabilities, yes } => {
             let rpc = connect(&ctx.config).await?;
@@ -888,28 +892,37 @@ pub async fn run_control_with(
                 },
                 _ => bail!("give either --code or --ed25519"),
             };
-            link::run_add(&ctx, &rpc, prompter, out, source, yes).await.map(|_| ())
+            Box::pin(link::run_add(&ctx, &rpc, prompter, out, source, yes)).await.map(|_| ())
         }
         ControlCommands::Remove { controller, force, yes } => {
             let rpc = connect(&ctx.config).await?;
-            change::run_change(&ctx, &rpc, prompter, out, &controller, change::Change::Remove, force, yes)
+            Box::pin(change::run_change(&ctx, &rpc, prompter, out, &controller, change::Change::Remove, force, yes))
                 .await
                 .map(|_| ())
         }
         ControlCommands::Capabilities { controller, capabilities, force, yes } => {
             let set = link::parse_capabilities(&capabilities)?;
             let rpc = connect(&ctx.config).await?;
-            change::run_change(&ctx, &rpc, prompter, out, &controller, change::Change::Capabilities(set), force, yes)
-                .await
-                .map(|_| ())
+            Box::pin(change::run_change(
+                &ctx,
+                &rpc,
+                prompter,
+                out,
+                &controller,
+                change::Change::Capabilities(set),
+                force,
+                yes,
+            ))
+            .await
+            .map(|_| ())
         }
         ControlCommands::Sync => {
             let rpc = connect(&ctx.config).await?;
-            sync::run_sync(&ctx, &rpc, out).await
+            Box::pin(sync::run_sync(&ctx, &rpc, out)).await
         }
         ControlCommands::DiscardPending => {
             let rpc = connect(&ctx.config).await?;
-            sync::run_discard_pending(&ctx, &rpc, prompter, out).await
+            Box::pin(sync::run_discard_pending(&ctx, &rpc, prompter, out)).await
         }
         ControlCommands::Restore => bail!("internal: restore is handled above"),
     }

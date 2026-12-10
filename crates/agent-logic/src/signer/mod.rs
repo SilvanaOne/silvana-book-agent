@@ -373,6 +373,52 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
                 signature,
             })
         }
+        SealedPartyKey::MlDsa65Seed(secret) => {
+            use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+            let seed = secret.expose()?;
+            let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+            let party_pk = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
+            let PartyPublicKey::MlDsa65(spki_bytes) = party_pk else {
+                bail!("unexpected non-ML-DSA-65 public key");
+            };
+            let signature = match sign {
+                Some((_, intent)) => {
+                    let sig = sk
+                        .try_sign(&intent.message(), &[])
+                        .map_err(|e| anyhow!("ML-DSA-65 signing failed: {e}"))?;
+                    Some(sig.to_vec())
+                }
+                None => None,
+            };
+            Ok(Opened {
+                public_key: AgentKey::MlDsa65(spki_bytes),
+                signature,
+            })
+        }
+        SealedPartyKey::MlDsa65Expanded(secret) => {
+            use fips204::traits::{SerDes as _, Signer as _};
+            let expanded = secret.expose()?;
+            let sk = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*expanded)
+                .map_err(|e| anyhow!("invalid sealed ML-DSA-65 expanded key: {e}"))?;
+            let party_pk =
+                PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())?;
+            let PartyPublicKey::MlDsa65(spki_bytes) = party_pk else {
+                bail!("unexpected non-ML-DSA-65 public key");
+            };
+            let signature = match sign {
+                Some((_, intent)) => {
+                    let sig = sk
+                        .try_sign(&intent.message(), &[])
+                        .map_err(|e| anyhow!("ML-DSA-65 signing failed: {e}"))?;
+                    Some(sig.to_vec())
+                }
+                None => None,
+            };
+            Ok(Opened {
+                public_key: AgentKey::MlDsa65(spki_bytes),
+                signature,
+            })
+        }
     }
 }
 
@@ -638,6 +684,7 @@ impl AgentSigner {
         match self.public_key {
             AgentKey::Ed25519(raw) => PartyPublicKey::Ed25519(raw),
             AgentKey::EcP384(spki) => PartyPublicKey::EcP384(spki),
+            AgentKey::MlDsa65(spki) => PartyPublicKey::MlDsa65(spki),
         }
     }
 
@@ -649,6 +696,7 @@ impl AgentSigner {
         match self.public_key {
             AgentKey::Ed25519(_) => message_signing::SIGNING_SCHEME,
             AgentKey::EcP384(_) => message_signing::SIGNING_SCHEME_ECDSA_P384,
+            AgentKey::MlDsa65(_) => message_signing::SIGNING_SCHEME_ML_DSA_65,
         }
     }
 

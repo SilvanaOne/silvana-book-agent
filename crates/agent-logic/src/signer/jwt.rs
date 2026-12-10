@@ -126,6 +126,21 @@ pub(crate) fn signing_input_for(
                 }
             })
         }
+        AgentKey::MlDsa65(spki) => {
+            let party_key = PartyPublicKey::MlDsa65(*spki);
+            let raw = party_key
+                .ml_dsa_65_raw_bytes()
+                .ok_or_else(|| anyhow!("invalid ML-DSA-65 SPKI key for JWT header"))?;
+            serde_json::json!({
+                "typ": "JWT",
+                "alg": "ML-DSA-65",
+                "jwk": {
+                    "kty": "AKP",
+                    "alg": "ML-DSA-65",
+                    "pub": URL_SAFE_NO_PAD.encode(raw)
+                }
+            })
+        }
     };
     let header_json = serde_json::to_string(&header).context("Failed to serialize header")?;
     let claims_json = serde_json::to_string(&claims).context("Failed to serialize claims")?;
@@ -156,6 +171,17 @@ pub(crate) fn check_jwt_header(header: &serde_json::Value, public_key: &AgentKey
                 && header.pointer("/jwk/crv").and_then(|v| v.as_str()) == Some("P-384")
                 && header.pointer("/jwk/x").and_then(|v| v.as_str()) == Some(x.as_str())
                 && header.pointer("/jwk/y").and_then(|v| v.as_str()) == Some(y.as_str())
+        }
+        AgentKey::MlDsa65(spki) => {
+            let party_key = PartyPublicKey::MlDsa65(*spki);
+            let Some(raw) = party_key.ml_dsa_65_raw_bytes() else {
+                bail!("signing refused: invalid ML-DSA-65 key");
+            };
+            let pub_b64 = URL_SAFE_NO_PAD.encode(raw);
+            header.get("alg").and_then(|v| v.as_str()) == Some("ML-DSA-65")
+                && header.pointer("/jwk/kty").and_then(|v| v.as_str()) == Some("AKP")
+                && header.pointer("/jwk/alg").and_then(|v| v.as_str()) == Some("ML-DSA-65")
+                && header.pointer("/jwk/pub").and_then(|v| v.as_str()) == Some(pub_b64.as_str())
         }
     };
     ensure!(typ_ok && key_ok, "signing refused: not a JWT for this key");

@@ -702,11 +702,22 @@ mod tests {
         let max_party_len = crate::party::MAX_PARTY_HINT_LEN + 2 + 4 + 64;
         assert_eq!(max_party_len, 255);
         assert_eq!(
+            crate::MAX_INVITE_DESCRIPTOR_BYTES + key_free_overhead + 240 + max_party_len,
+            4096
+        );
+        assert!(
             crate::MAX_INVITE_DESCRIPTOR_BYTES
                 + key_free_overhead
                 + crate::party::AgentKey::max_hex_len()
-                + max_party_len,
-            crate::MAX_ENTRY_BYTES
+                + max_party_len
+                <= crate::MAX_ENTRY_BYTES
+        );
+        assert!(
+            crate::MAX_PROOF_BYTES
+                + key_free_overhead
+                + crate::party::AgentKey::max_hex_len()
+                + max_party_len
+                <= crate::MAX_ENTRY_BYTES
         );
         assert!(crate::MAX_LINK_BYTES + 450 <= crate::MAX_ENTRY_BYTES);
         assert!(crate::MAX_LINK_BYTES + 417 - 3 * 5 <= crate::MAX_ENTRY_BYTES);

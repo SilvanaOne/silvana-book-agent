@@ -11,12 +11,12 @@ use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::{SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3};
 
-/// Largest receipt, in bytes.
-pub const MAX_RECEIPT_BYTES: usize = 2048;
-/// Largest v2 receipt, in bytes.
-pub const MAX_RECEIPT_V2_BYTES: usize = 3072;
-/// Largest v3 receipt, in bytes.
-pub const MAX_RECEIPT_V3_BYTES: usize = 3072;
+/// Largest receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_BYTES: usize = 8192;
+/// Largest v2 receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_V2_BYTES: usize = 8192;
+/// Largest v3 receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_V3_BYTES: usize = 8192;
 
 /// What a receipt is about: a command by id, or a policy document by hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

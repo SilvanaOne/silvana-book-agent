@@ -124,6 +124,10 @@ pub use policy::{
 };
 pub use proof::{ControllerProof, ProofEnvelope, ProofOutcome, ProofType, verify_controller_proof};
 pub use sig::ed25519::{parse_ed25519_public_key, verify_ed25519_strict};
+pub use sig::mldsa65::{
+    ML_DSA_65_RAW_PK_LEN, ML_DSA_65_SIGNATURE_LEN, ML_DSA_65_SPKI_LEN, ML_DSA_65_SPKI_PREFIX,
+    MlDsa65PublicKey, parse_ml_dsa_65_spki, verify_ml_dsa_65,
+};
 pub use sig::p256::{P256PublicKey, parse_p256_spki, verify_p256_p1363};
 pub use sig::p384::{
     MAX_P384_DER_SIGNATURE, MIN_P384_DER_SIGNATURE, P384_SPKI_LEN, P384_SPKI_PREFIX, P384PublicKey,
@@ -132,7 +136,9 @@ pub use sig::p384::{
 pub use sig::webauthn::{
     AssertionInfo, WebAuthnAssertion, WebAuthnParams, check_sign_count, verify_assertion,
 };
-pub use signable::{AgentSignable, SignablePurpose, sign_agent, sign_agent_p384};
+pub use signable::{
+    AgentSignable, SignablePurpose, sign_agent, sign_agent_ml_dsa_65, sign_agent_p384,
+};
 pub use state::{
     AcceptedPolicy, ControlState, ControllerChange, ControllerRecord, EffectiveRules,
     MAX_AGENT_CONTROLLERS, MinimumRuleOutcome, PendingChange, PendingTarget, PolicyDocuments,
@@ -170,13 +176,14 @@ pub const CONTROLLER_ID_DOMAIN: &str = "silvana.agent.controller-id.v1\n";
 pub const MIN_DOCUMENT_BYTES: usize = 64;
 /// Largest link descriptor, in bytes.
 pub const MAX_LINK_BYTES: usize = 3584;
-/// Largest invite link descriptor, in bytes: `MAX_ENTRY_BYTES` (4096) minus the
-/// P-384 `link` entry overhead (449) and the longest valid party id (255).
+/// Largest invite link descriptor, in bytes: fixed at 3392 for backward compatibility
+/// (historically `4096` minus P-384 `link` entry overhead `449` and longest party id `255`);
+/// fits every supported key spec including ML-DSA-65 under `MAX_ENTRY_BYTES` (16384).
 pub const MAX_INVITE_DESCRIPTOR_BYTES: usize = 3392;
 /// Largest proof envelope, in bytes.
 pub const MAX_PROOF_BYTES: usize = 4096;
-/// Largest control log entry, in bytes.
-pub const MAX_ENTRY_BYTES: usize = 4096;
+/// Largest control log entry, in bytes (fits 3948-hex ML-DSA-65 `agent_key` + `MAX_PROOF_BYTES` or `MAX_LINK_BYTES`).
+pub const MAX_ENTRY_BYTES: usize = 16_384;
 
 /// Most log entries in one upload request.
 pub const MAX_APPEND_ENTRIES: usize = 64;

@@ -17,6 +17,7 @@ bs58 = "0.5"
 chrono = { workspace = true }
 futures = "0.3"
 ed25519-dalek = { workspace = true }
+fips204 = { workspace = true }
 hex = { workspace = true }
 indexmap = { version = "2", features = ["serde"] }
 p384 = { workspace = true }

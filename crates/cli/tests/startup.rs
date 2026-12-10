@@ -85,19 +85,29 @@ fn generate_private_key_needs_no_config() {
     }
 }
 
-// ML-DSA is not a --key-spec value: the usage error comes before any key or env file work
+// Non-65 ML-DSA variants are usage errors before any key or env file work;
+// ML-DSA-65 itself succeeds for key generation (both ML-DSA-65 and ml-dsa-65).
 #[test]
 fn an_ml_dsa_key_spec_is_a_usage_error_that_writes_nothing() {
     let dir = scratch_dir("ml-dsa");
+    let (ok_out, _) = run_in(
+        &dir,
+        &[],
+        &["generate-private-key", "--key-spec", "ML-DSA-65"],
+    );
+    assert!(ok_out.status.success(), "{}", stderr(&ok_out));
+    let ok_len = public_key_len(&String::from_utf8(ok_out.stdout).unwrap());
+    assert_eq!(ok_len, 1974);
+
     let (out, _) = run_in(
         &dir,
         &[],
-        &["generate-private-key", "--key-spec", "ml-dsa-65"],
+        &["generate-private-key", "--key-spec", "ml-dsa-44"],
     );
     assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
     assert!(out.stdout.is_empty(), "no key is printed");
     assert!(
-        stderr(&out).contains("invalid value 'ml-dsa-65'"),
+        stderr(&out).contains("invalid value 'ml-dsa-44'"),
         "{}",
         stderr(&out)
     );
@@ -110,7 +120,7 @@ fn an_ml_dsa_key_spec_is_a_usage_error_that_writes_nothing() {
         "--invite-code",
         "i",
         "--key-spec",
-        "ml-dsa-65",
+        "ml-dsa-44",
     ];
     let (fresh, _) = run_in(&dir, &[], &onboard);
     let created = dir.join(".env").exists();
@@ -121,7 +131,7 @@ fn an_ml_dsa_key_spec_is_a_usage_error_that_writes_nothing() {
     for out in [&fresh, &existing] {
         assert_eq!(out.status.code(), Some(2), "{}", stderr(out));
         assert!(
-            stderr(out).contains("invalid value 'ml-dsa-65'"),
+            stderr(out).contains("invalid value 'ml-dsa-44'"),
             "{}",
             stderr(out)
         );
@@ -132,7 +142,7 @@ fn an_ml_dsa_key_spec_is_a_usage_error_that_writes_nothing() {
 
 #[test]
 fn info_party_prints_the_same_public_key_with_and_without_the_private_key() {
-    for (spec, hex_len) in [("ed25519", 64), ("p384", 240)] {
+    for (spec, hex_len) in [("ed25519", 64), ("p384", 240), ("ml-dsa-65", 3948)] {
         let (keys, _) = cloud_agent(&["generate-private-key", "--key-spec", spec]);
         let keys = String::from_utf8(keys.stdout).unwrap();
         let (private_key, public_key) = (

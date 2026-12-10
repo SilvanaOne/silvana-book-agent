@@ -10,8 +10,8 @@ use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::state::ControlState;
 
-/// Largest head claim, in bytes.
-pub const MAX_HEAD_CLAIM_BYTES: usize = 1024;
+/// Largest head claim, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
+pub const MAX_HEAD_CLAIM_BYTES: usize = 8192;
 
 /// The head of the agent's accepted log, as the agent states it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

@@ -47,6 +47,8 @@ const CRYPTO_KEY_FORMAT_SPKI: i32 = 4;
 const SIGNING_KEY_SPEC_ED25519: i32 = 1;
 /// Canton `com.digitalasset.canton.crypto.v30.SigningKeySpec.SIGNING_KEY_SPEC_EC_P384` = 3.
 const SIGNING_KEY_SPEC_EC_P384: i32 = 3;
+/// Canton `com.digitalasset.canton.crypto.v30.SigningKeySpec.SIGNING_KEY_SPEC_ML_DSA_65` = 5.
+const SIGNING_KEY_SPEC_ML_DSA_65: i32 = 5;
 /// Deprecated `com.digitalasset.canton.crypto.v30.SigningKeyScheme.SIGNING_KEY_SCHEME_ED25519` = 1.
 const SIGNING_KEY_SCHEME_ED25519: i32 = 1;
 /// Deprecated `com.digitalasset.canton.crypto.v30.SigningKeyScheme.SIGNING_KEY_SCHEME_EC_DSA_P384` = 3.
@@ -613,6 +615,14 @@ fn signing_key_matches(proto_key: &SigningPublicKeyProto, expected: &PartyPublic
                 || proto_key.format == CRYPTO_KEY_FORMAT_DER)
                 && proto_key.public_key.as_slice() == spki.as_slice()
         }
+        PartyPublicKey::MlDsa65(spki) => {
+            if proto_key.key_spec != SIGNING_KEY_SPEC_ML_DSA_65 {
+                return false;
+            }
+            (proto_key.format == CRYPTO_KEY_FORMAT_SPKI
+                || proto_key.format == CRYPTO_KEY_FORMAT_DER)
+                && proto_key.public_key.as_slice() == spki.as_slice()
+        }
     }
 }
 
@@ -847,6 +857,13 @@ mod tests {
                 usage,
                 key_spec: SIGNING_KEY_SPEC_EC_P384,
             },
+            PartyPublicKey::MlDsa65(spki) => SigningPublicKeyProto {
+                format: CRYPTO_KEY_FORMAT_SPKI,
+                public_key: spki.to_vec(),
+                scheme: 0,
+                usage,
+                key_spec: SIGNING_KEY_SPEC_ML_DSA_65,
+            },
         }
     }
 
@@ -873,6 +890,7 @@ mod tests {
                 (s, 1)
             }
             PartyPublicKey::EcP384(spki) => (spki.to_vec(), 3),
+            PartyPublicKey::MlDsa65(spki) => (spki.to_vec(), 5),
         };
         let mut pub_key = vec![0x10, 0x04];
         push_ld(&mut pub_key, 0x1a, &spki_bytes);
@@ -1488,5 +1506,44 @@ mod tests {
         let err = verify_onboarding_topology(&outer_txs, &outer_mh, &our_key, Some(&party_id))
             .unwrap_err();
         assert!(err.to_string().contains("versioned topology wrapper"), "{err}");
+    }
+
+    fn sample_ml_dsa_65_key(seed_byte: u8) -> PartyPublicKey {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{KeyGen, SerDes};
+        let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&[seed_byte; 32]);
+        PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap()
+    }
+
+    #[test]
+    fn ml_dsa_65_v30_v31_and_legacy_3tx_topology_verify_and_reject_tamper() {
+        let our_key = sample_ml_dsa_65_key(0x55);
+        let other_key = sample_ml_dsa_65_key(0x66);
+
+        for (party_id, txs) in [
+            valid_v30_self_signed_p2p(&our_key),
+            valid_v31_self_signed_p2p(&our_key),
+            valid_legacy_3tx_v30(&our_key),
+            (
+                format!("agent::{}", our_key.canton_fingerprint()),
+                vec![raw_canton_wire_p2p(
+                    30,
+                    &our_key,
+                    &format!("agent::{}", our_key.canton_fingerprint()),
+                )],
+            ),
+            (
+                format!("agent::{}", our_key.canton_fingerprint()),
+                vec![raw_canton_wire_p2p(
+                    31,
+                    &our_key,
+                    &format!("agent::{}", our_key.canton_fingerprint()),
+                )],
+            ),
+        ] {
+            let mh = compute_multi_transaction_hash(&txs).unwrap();
+            verify_onboarding_topology(&txs, &mh, &our_key, Some(&party_id)).unwrap();
+            assert!(verify_onboarding_topology(&txs, &mh, &other_key, Some(&party_id)).is_err());
+        }
     }
 }

@@ -80,7 +80,9 @@ use crate::sig::webauthn::{
     FLAG_AT, FLAG_BE, FLAG_BS, FLAG_ED, FLAG_UP, FLAG_UV, WebAuthnAssertion, WebAuthnParams,
     check_sign_count, verify_assertion,
 };
-use crate::signable::{AgentSignable, sign_agent, sign_agent_p384};
+use crate::signable::{
+    AgentSignable, sign_agent, sign_agent_ml_dsa_65_deterministic, sign_agent_p384,
+};
 use crate::state::{
     AcceptedPolicy, ControlState, ControllerChange, MAX_AGENT_CONTROLLERS, PendingChange,
     PendingTarget, PolicyDocuments, controller_change_delay_secs, force_confirmation_phrase,
@@ -2931,6 +2933,210 @@ fn p384_log_cases(pool: &mut Pool, p384: &P384Agent) -> Vec<Value> {
     out
 }
 
+/// Linked from the invite at T0, then given a read-only backup key at D+10 (ML-DSA-65).
+struct MlDsa65Agent {
+    key: fips204::ml_dsa_65::PrivateKey,
+    party: PartyId,
+    entries: Vec<SignedEntry>,
+    state: ControlState,
+}
+
+fn ml_dsa_65_agent() -> MlDsa65Agent {
+    let (_pk, key, spki) = testkit::ml_dsa_65_keypair();
+    let party = testkit::ml_dsa_65_agent_party();
+    let empty = ControlState::empty(Network::Devnet, party.clone(), AgentKey::MlDsa65(spki));
+    let invite = testkit::invite_descriptor();
+    let link = EntryBuilder::new(&empty)
+        .link(
+            &invite.encode().unwrap(),
+            &invite.commitment().unwrap(),
+            &testkit::rp(),
+            true,
+            at(0),
+        )
+        .unwrap();
+    let linked = link
+        .finish(sign_agent_ml_dsa_65_deterministic(&key, link.signable()))
+        .unwrap();
+    let add = EntryBuilder::new(link.state_after())
+        .add_ed25519(
+            ed_public(0x81),
+            label("Backup key"),
+            caps(&[Capability::Read]),
+            at(DEVNET_DELAY + 10),
+        )
+        .unwrap();
+    let added = add
+        .finish(sign_agent_ml_dsa_65_deterministic(&key, add.signable()))
+        .unwrap();
+    MlDsa65Agent {
+        key,
+        party,
+        entries: vec![linked, added],
+        state: add.state_after().clone(),
+    }
+}
+
+/// The ML-DSA-65 agent's v1, v2 and v3 receipts and its head claim: name, kind, bytes, signature.
+fn ml_dsa_65_signed_documents(
+    mldsa: &MlDsa65Agent,
+) -> Vec<(&'static str, &'static str, Vec<u8>, Vec<u8>)> {
+    let head = mldsa.state.head().unwrap();
+    let command = |id: &str, op: CommandOp, summary: &str| {
+        command_at(head, &mldsa.party, id, main_command_time(), 600, op, summary)
+    };
+    let pay = command(CMD_ID, pay_alice("10"), "Pay alice 10 CC");
+    let swap = command(SWAP_CMD_ID, sell_cc(), "Swap 1000 CC for USDCx");
+    let burned = command(BURN_CMD_ID, burn(), "Burn 100 USDCx");
+    let receipt = |command: &Command, update: &str| Receipt {
+        network: Network::Devnet,
+        agent_party: mldsa.party.clone(),
+        agent_key: *mldsa.state.agent_key(),
+        subject: ReceiptSubject::Command(command.command_id.clone()),
+        subject_hash: command.hash().unwrap(),
+        outcome: ReceiptOutcome::Executed,
+        update_id: Some(Token::parse(update).unwrap()),
+        reason_code: None,
+        code_source: None,
+        log_seq: head.seq,
+        issued_at: main_receipt_time(),
+    };
+    let executed = receipt(&pay, "update-0001");
+    let swapped = SwapReceipt {
+        receipt: receipt(&swap, "update-0002"),
+        result: SwapResult {
+            quote_id: Token::parse("quote-7f3a").unwrap(),
+            lp: lp_a(),
+            sold: amount("1000"),
+            received: amount("151"),
+            fee_cc: amount("1.5"),
+        },
+    };
+    let burn_executed = BurnReceipt {
+        receipt: receipt(&burned, "update-0003"),
+        result: BurnResult {
+            request_id: burned.usdcx_request_id(),
+            attestation_cid: Some(Token::parse(&attestation_cid()).unwrap()),
+            burned: amount("100"),
+            destination: eth(),
+            expected_received: Some(amount("99.8")),
+        },
+    };
+    let claim = HeadClaim::for_state(&mldsa.state, main_receipt_time());
+    let signed = |name, kind, signable: AgentSignable| {
+        let signature = sign_agent_ml_dsa_65_deterministic(&mldsa.key, &signable);
+        (name, kind, signable.bytes().to_vec(), signature)
+    };
+    vec![
+        signed(
+            "receipt.mldsa65.executed",
+            "receipt",
+            executed.signable().unwrap(),
+        ),
+        signed(
+            "receipt.mldsa65.swap_executed",
+            "receipt",
+            swapped.signable().unwrap(),
+        ),
+        signed(
+            "receipt.mldsa65.burn_executed",
+            "receipt",
+            burn_executed.signable().unwrap(),
+        ),
+        signed(
+            "head_claim.mldsa65.linked",
+            "head_claim",
+            claim.signable().unwrap(),
+        ),
+    ]
+}
+
+fn ml_dsa_65_document_cases(mldsa: &MlDsa65Agent) -> Vec<Value> {
+    let entries = mldsa.entries.iter().enumerate().map(|(i, entry)| {
+        let name = format!("log_entry.mldsa65.{}", i + 1);
+        (
+            name,
+            "log_entry",
+            entry.bytes().to_vec(),
+            entry.signature().to_vec(),
+        )
+    });
+    let others = ml_dsa_65_signed_documents(mldsa)
+        .into_iter()
+        .map(|(name, kind, bytes, signature)| (name.to_owned(), kind, bytes, signature));
+    entries
+        .chain(others)
+        .map(|(name, kind, bytes, signature)| {
+            let mut d = doc(&name, kind, &bytes);
+            put(&mut d, "signatureHex", hex::encode(signature));
+            d
+        })
+        .collect()
+}
+
+fn ml_dsa_65_receipt_cases(mldsa: &MlDsa65Agent) -> Vec<Value> {
+    ml_dsa_65_signed_documents(mldsa)
+        .into_iter()
+        .filter(|(_, kind, _, _)| *kind == "receipt")
+        .map(|(name, _, bytes, signature)| {
+            let case = json!({
+                "name": name,
+                "signatureHex": hex::encode(signature),
+                "expectedParty": mldsa.party.to_string(),
+            });
+            with_bytes(case, "canonical", &bytes)
+        })
+        .collect()
+}
+
+fn ml_dsa_65_head_claim_cases(mldsa: &MlDsa65Agent) -> Vec<Value> {
+    ml_dsa_65_signed_documents(mldsa)
+        .into_iter()
+        .filter(|(_, kind, _, _)| *kind == "head_claim")
+        .map(|(_, _, bytes, signature)| {
+            let case = json!({
+                "name": "the head of the ML-DSA-65 agent's log",
+                "signatureHex": hex::encode(signature),
+                "network": "devnet",
+                "expectedParty": mldsa.party.to_string(),
+            });
+            with_bytes(case, "canonical", &bytes)
+        })
+        .collect()
+}
+
+fn ml_dsa_65_log_cases(pool: &mut Pool, mldsa: &MlDsa65Agent) -> Vec<Value> {
+    let d = DEVNET_DELAY;
+    let rows: Vec<String> = mldsa
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| pool.entry(&format!("mldsa65.{}", i + 1), entry))
+        .collect();
+    let added = &mldsa.entries[1];
+    let mut flipped = added.signature().to_vec();
+    flipped[0] ^= 0x01;
+    let party = mldsa.party.to_string();
+    let case = |name: &str, entries: &[String], probes: &[UtcTime]| {
+        let mut c = log_case(name, entries, &[], probes);
+        put(&mut c, "agentParty", party.as_str());
+        c
+    };
+    let flipped_row = pool.row("mldsa65.flipped.2", added.bytes(), &flipped);
+    vec![
+        case(
+            "an ML-DSA-65 agent: linked from an invite, then a backup key added",
+            &rows,
+            &[at(d + 10), at(2 * d + 10)],
+        ),
+        case(
+            "bad_signature: ML-DSA-65 add with a flipped signature byte",
+            &[rows[0].clone(), flipped_row],
+            &[],
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Inputs
 
@@ -2940,6 +3146,7 @@ fn inputs() -> Value {
     let main = &all.main;
     let mut documents = documents(main);
     let p384 = p384_agent();
+    let mldsa = ml_dsa_65_agent();
     let mut root = Map::new();
     let mut set = |key: &str, value: Value| {
         root.insert(key.to_owned(), value);
@@ -2959,6 +3166,7 @@ fn inputs() -> Value {
     set("codes", code_cases());
     set("negative", negative_cases(&documents).into());
     documents.extend(p384_document_cases(&p384));
+    documents.extend(ml_dsa_65_document_cases(&mldsa));
     set("documents", documents.into());
     set("webauthn", webauthn_cases().into());
     set("signCount", sign_count_cases().into());
@@ -2990,9 +3198,11 @@ fn inputs() -> Value {
     set("readRequests", requests.into());
     let mut receipt_list = receipt_cases(main);
     receipt_list.extend(p384_receipt_cases(&p384));
+    receipt_list.extend(ml_dsa_65_receipt_cases(&mldsa));
     set("receipts", receipt_list.into());
     let mut claims = head_claim_cases(main);
     claims.extend(p384_head_claim_cases(&p384));
+    claims.extend(ml_dsa_65_head_claim_cases(&mldsa));
     set("headClaims", claims.into());
     set("kinds", kind_cases());
     set("decisionContext", decision_context());
@@ -3000,6 +3210,7 @@ fn inputs() -> Value {
     set("packageChecks", package_check_cases(&mut pool).into());
     set("controllerChallenges", challenge_cases().into());
     logs.extend(p384_log_cases(&mut pool, &p384));
+    logs.extend(ml_dsa_65_log_cases(&mut pool, &mldsa));
     set("logs", logs.into());
     set(
         "logPool",
@@ -3138,6 +3349,16 @@ fn key_list() -> Value {
         "scalarHex": hex::encode(p384.to_bytes()),
         "spkiHex": hex::encode(testkit::p384_spki(&p384)),
         "party": testkit::p384_agent_party().to_string(),
+    }));
+    let (_pk, _sk, mldsa_spki) = testkit::ml_dsa_65_keypair();
+    keys.push(json!({
+        "name": "agent-mldsa65",
+        "type": "ml-dsa-65",
+        "role": "agent",
+        "testOnly": true,
+        "seedHex": hex::encode(testkit::ml_dsa_65_seed()),
+        "spkiHex": hex::encode(mldsa_spki),
+        "party": testkit::ml_dsa_65_agent_party().to_string(),
     }));
     Value::Array(keys)
 }

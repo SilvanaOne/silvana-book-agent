@@ -101,6 +101,29 @@ pub(crate) fn p384_agent_party() -> PartyId {
     PartyId::parse(&format!("agent-p384::{}", namespace_for_key(&spki))).unwrap()
 }
 
+pub(crate) fn ml_dsa_65_seed() -> [u8; 32] {
+    seed(0x81)
+}
+
+pub(crate) fn ml_dsa_65_keypair() -> (
+    fips204::ml_dsa_65::PublicKey,
+    fips204::ml_dsa_65::PrivateKey,
+    [u8; crate::sig::mldsa65::ML_DSA_65_SPKI_LEN],
+) {
+    use fips204::traits::{KeyGen as _, SerDes as _};
+    let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&ml_dsa_65_seed());
+    let mut spki = [0u8; crate::sig::mldsa65::ML_DSA_65_SPKI_LEN];
+    spki[..crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX.len()]
+        .copy_from_slice(&crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX);
+    spki[crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX.len()..].copy_from_slice(&pk.clone().into_bytes());
+    (pk, sk, spki)
+}
+
+pub(crate) fn ml_dsa_65_agent_party() -> PartyId {
+    let (_pk, _sk, spki) = ml_dsa_65_keypair();
+    PartyId::parse(&format!("agent-mldsa65::{}", namespace_for_key(&spki))).unwrap()
+}
+
 /// The same P-384 signature with s replaced by n - s when s is low.
 pub(crate) fn high_s_p384(signature: &P384Signature) -> P384Signature {
     if signature.normalize_s().is_some() {
