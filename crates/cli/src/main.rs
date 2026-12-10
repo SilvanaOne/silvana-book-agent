@@ -42,7 +42,7 @@ struct Cli {
     #[arg(long, global = true, value_name = "PARTY_ID")]
     party: Option<String>,
 
-    /// Party private key, Base58 Ed25519 or P-384 PKCS#8 (Base64, PEM or Base58); overrides PARTY_AGENT_PRIVATE_KEY.
+    /// Party private key, Base58 Ed25519, or P-384 / ML-DSA-65 PKCS#8 (Base64, PEM or Base58); overrides PARTY_AGENT_PRIVATE_KEY.
     /// Onboard keeps a key already in .env. Omit to be prompted when a party is set but no key is configured.
     #[arg(long, global = true, value_name = "KEY")]
     private_key: Option<String>,
@@ -232,8 +232,8 @@ enum Commands {
     },
     /// Generate a new agent private key (no config needed; defaults to Ed25519)
     GeneratePrivateKey {
-        /// Signing key algorithm: ed25519 (default) or p384
-        #[arg(long, value_enum, default_value_t = CliKeySpec::Ed25519)]
+        /// Signing key algorithm: ed25519 (default), p384, or ML-DSA-65
+        #[arg(long, value_enum, ignore_case = true, default_value_t = CliKeySpec::Ed25519)]
         key_spec: CliKeySpec,
     },
     /// Self-service onboarding: generate keys, register, sign topology, complete ledger setup
@@ -259,11 +259,11 @@ enum Commands {
         /// (prompts for the private key if none is configured)
         #[arg(long)]
         party: Option<String>,
-        /// Private key (Base58 Ed25519, or Base64/PEM PKCS#8 P-384) — optional, used with --party
+        /// Private key (Base58 Ed25519, or Base64/PEM PKCS#8 P-384 / ML-DSA-65) — optional, used with --party
         #[arg(long)]
         private_key: Option<String>,
-        /// Signing key algorithm for a newly generated key: ed25519 or p384 (defaults to server capability, ed25519 unless advertised)
-        #[arg(long, value_enum)]
+        /// Signing key algorithm for a newly generated key: ed25519 (default), p384, or ML-DSA-65
+        #[arg(long, value_enum, ignore_case = true)]
         key_spec: Option<CliKeySpec>,
         /// Back up the current key and generate a fresh one only if the server confirms status REFUSED
         #[arg(long)]
@@ -299,6 +299,9 @@ enum CliKeySpec {
     /// NIST P-384 (secp384r1, ECDSA)
     #[value(name = "p384", alias = "ec-p384")]
     P384,
+    /// Post-quantum FIPS 204 ML-DSA-65
+    #[value(name = "ml-dsa-65", alias = "mldsa65", alias = "ml_dsa_65", alias = "mldsa-65")]
+    MlDsa65,
 }
 
 impl From<CliKeySpec> for PartyKeySpec {
@@ -306,6 +309,7 @@ impl From<CliKeySpec> for PartyKeySpec {
         match spec {
             CliKeySpec::P384 => Self::EcP384,
             CliKeySpec::Ed25519 => Self::Ed25519,
+            CliKeySpec::MlDsa65 => Self::MlDsa65,
         }
     }
 }
@@ -400,6 +404,9 @@ fn main() -> Result<()> {
 /// Run `work` on a multi-threaded runtime; leftover tasks get `grace` to stop.
 fn run_on_runtime<T>(work: impl Future<Output = Result<T>>, grace: Duration) -> Result<T> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
+    // 8 MiB worker/blocking stacks prevent stack overflow when large ML-DSA-65 keys
+    // (~2 KiB public / ~4 KiB expanded secret) flow through deep async state machines.
+    builder.thread_stack_size(8 * 1024 * 1024);
     // Set explicitly: tokio panics on a bad TOKIO_WORKER_THREADS it reads itself
     if let Some(n) = worker_threads(std::env::var_os("TOKIO_WORKER_THREADS"))? {
         builder.worker_threads(n);
@@ -563,7 +570,7 @@ impl Job {
                     interval: Duration::from_secs(poll_interval),
                     limit: Duration::from_secs(timeout),
                 };
-                run_onboard(
+                Box::pin(run_onboard(
                     target,
                     party,
                     key,
@@ -576,12 +583,16 @@ impl Job {
                     agent_toml,
                     polling,
                     usdcx,
-                )
+                ))
                 .await
             }
-            Job::NetworkInfo { grpc_url } => network_info_within(&grpc_url, NETWORK_INFO_BUDGET).await,
-            Job::Controller(command, options) => cloud_agent::control::run_controller(*command, options).await,
-            Job::Command(command) => run_configured(*command).await,
+            Job::NetworkInfo { grpc_url } => {
+                Box::pin(network_info_within(&grpc_url, NETWORK_INFO_BUDGET)).await
+            }
+            Job::Controller(command, options) => {
+                Box::pin(cloud_agent::control::run_controller(*command, options)).await
+            }
+            Job::Command(command) => Box::pin(run_configured(*command)).await,
         }
     }
 }
@@ -1093,30 +1104,30 @@ async fn dispatch(
         } => {
             let version_info = version_info();
             let stop_timeout = shutdown_timeout_secs.map(Duration::from_secs);
-            run_cloud_agent(base_config, settlement_only, orders_only, no_restore, no_reject, verbose, dry_run, force, confirm, Some(&version_info), env_file, stop_timeout).await
+            Box::pin(run_cloud_agent(base_config, settlement_only, orders_only, no_restore, no_reject, verbose, dry_run, force, confirm, Some(&version_info), env_file, stop_timeout)).await
         }
-        Commands::Info { command } => run_info(base_config, command).await,
-        Commands::Preapproval { command } => run_preapproval(base_config, command, verbose, dry_run, force, confirm).await,
-        Commands::Subscription { command } => run_subscription(base_config, command, verbose, dry_run, force, confirm).await,
-        Commands::Transfer { command } => run_transfer(base_config, command, verbose, dry_run, force, confirm).await,
+        Commands::Info { command } => Box::pin(run_info(base_config, command)).await,
+        Commands::Preapproval { command } => Box::pin(run_preapproval(base_config, command, verbose, dry_run, force, confirm)).await,
+        Commands::Subscription { command } => Box::pin(run_subscription(base_config, command, verbose, dry_run, force, confirm)).await,
+        Commands::Transfer { command } => Box::pin(run_transfer(base_config, command, verbose, dry_run, force, confirm)).await,
         Commands::Sign { command } => run_sign(base_config, command),
-        Commands::UserService { command } => run_user_service(base_config, command, verbose, dry_run, force, confirm).await,
-        Commands::Faucet { command } => run_faucet(base_config, command, verbose).await,
-        Commands::Lock { command } => run_lock(base_config, command, verbose, dry_run, force, confirm).await,
-        Commands::Atomic { command } => run_atomic(base_config, command, verbose, dry_run, force, confirm, quote_for_atomic).await,
+        Commands::UserService { command } => Box::pin(run_user_service(base_config, command, verbose, dry_run, force, confirm)).await,
+        Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose)).await,
+        Commands::Lock { command } => Box::pin(run_lock(base_config, command, verbose, dry_run, force, confirm)).await,
+        Commands::Atomic { command } => Box::pin(run_atomic(base_config, command, verbose, dry_run, force, confirm, quote_for_atomic)).await,
         Commands::Usdcx { network, state_dir, yes, command } => {
             let options = UsdcxOptions { network, state_dir, yes };
-            cloud_agent::usdcx::run_usdcx(base_config, options, command, verbose, dry_run, force, confirm, eth_key).await
+            Box::pin(cloud_agent::usdcx::run_usdcx(base_config, options, command, verbose, dry_run, force, confirm, eth_key)).await
         }
         Commands::Buy { market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token } => {
-            run_fill(base_config, fill_loop::FillDirection::Buy, market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token, verbose, dry_run, force, confirm).await
+            Box::pin(run_fill(base_config, fill_loop::FillDirection::Buy, market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token, verbose, dry_run, force, confirm)).await
         }
         Commands::Sell { market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token } => {
-            run_fill(base_config, fill_loop::FillDirection::Sell, market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token, verbose, dry_run, force, confirm).await
+            Box::pin(run_fill(base_config, fill_loop::FillDirection::Sell, market, amount, price_limit, min_settlement, max_settlement, interval, atomic, fee_token, verbose, dry_run, force, confirm)).await
         }
         Commands::Control { control_dir, command } => {
             let options = cloud_agent::control::ControlOptions { control_dir, env_file, dry_run };
-            cloud_agent::control::run_control(base_config, options, command).await
+            Box::pin(cloud_agent::control::run_control(base_config, options, command)).await
         }
         Commands::GeneratePrivateKey { .. } | Commands::Onboard { .. } | Commands::Controller { .. } => {
             bail!("internal: command dispatched before config load")
@@ -1178,7 +1189,7 @@ fn prompt_private_key() -> Result<Zeroizing<String>> {
         || {
             read_key_with_retry(|| {
                 rpassword::prompt_password(
-                    "Private key (Ed25519 Base58 or P-384 Base64 PKCS#8, input hidden): ",
+                    "Private key (Ed25519 Base58 or P-384 / ML-DSA-65 Base64 PKCS#8, input hidden): ",
                 )
             })
         },
@@ -1998,23 +2009,24 @@ mod tests {
             Commands::Onboard { key_spec: None, .. }
         ));
         let invalid = |args: &[&str]| matches!(parse(args), Err(e) if e.kind() == clap::error::ErrorKind::InvalidValue);
-        let value = "ml-dsa-65";
-        assert!(
-            invalid(&["generate-private-key", "--key-spec", value]),
-            "{value}"
-        );
-        assert!(
-            invalid(&[
-                "onboard",
-                "--agent-name",
-                "a",
-                "--invite-code",
-                "i",
-                "--key-spec",
-                value
-            ]),
-            "{value}"
-        );
+        for value in ["ml-dsa-44", "ml-dsa-87"] {
+            assert!(
+                invalid(&["generate-private-key", "--key-spec", value]),
+                "{value}"
+            );
+            assert!(
+                invalid(&[
+                    "onboard",
+                    "--agent-name",
+                    "a",
+                    "--invite-code",
+                    "i",
+                    "--key-spec",
+                    value
+                ]),
+                "{value}"
+            );
+        }
     }
 
     #[test]
@@ -2248,5 +2260,65 @@ mod tests {
         let job = prepare(cli).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(job, Some(Job::Onboard(ref a)) if a.replace_refused_key && a.key.is_none()));
+    }
+
+    #[test]
+    fn ml_dsa_65_key_spec_flag_parses_case_insensitively_and_onboard_default_stays_none() {
+        for flag in ["ML-DSA-65", "ml-dsa-65", "mldsa65", "ml_dsa_65", "mldsa-65"] {
+            let cli = parse(&[
+                "onboard",
+                "--agent-name",
+                "mldsa-test",
+                "--invite-code",
+                "AGT-TEST",
+                "--network",
+                "devnet",
+                "--key-spec",
+                flag,
+            ])
+            .unwrap();
+            assert!(
+                matches!(
+                    cli.command,
+                    Commands::Onboard {
+                        key_spec: Some(CliKeySpec::MlDsa65),
+                        ..
+                    }
+                ),
+                "expected MlDsa65 for --key-spec {flag}"
+            );
+            assert_eq!(PartyKeySpec::from(CliKeySpec::MlDsa65), PartyKeySpec::MlDsa65);
+        }
+
+        let default_onboard = parse(&[
+            "onboard",
+            "--agent-name",
+            "mldsa-test",
+            "--invite-code",
+            "AGT-TEST",
+            "--network",
+            "devnet",
+        ])
+        .unwrap();
+        assert!(matches!(
+            default_onboard.command,
+            Commands::Onboard { key_spec: None, .. }
+        ));
+
+        let gen_cmd = parse(&["generate-private-key", "--key-spec", "ML-DSA-65"]).unwrap();
+        assert!(matches!(
+            gen_cmd.command,
+            Commands::GeneratePrivateKey {
+                key_spec: CliKeySpec::MlDsa65
+            }
+        ));
+
+        let (priv_b64, pub_b58) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        assert_eq!(priv_b64.len(), 72);
+        assert!(pub_b58.len() >= 2690 && pub_b58.len() <= 2700);
+        let signer = agent_logic::signer::AgentSigner::from_private_key(&priv_b64).unwrap();
+        assert_eq!(signer.key_spec(), PartyKeySpec::MlDsa65);
+        assert_eq!(signer.public_key().as_bytes().len(), 1974);
     }
 }

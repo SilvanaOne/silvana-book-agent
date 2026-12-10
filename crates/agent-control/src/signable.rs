@@ -71,6 +71,27 @@ pub fn sign_agent_p384(key: &::p384::ecdsa::SigningKey, signable: &AgentSignable
     signature.to_der().as_bytes().to_vec()
 }
 
+/// Pure FIPS 204 ML-DSA-65 (`ctx = ""`) over the full bytes (hedged OS RNG).
+pub fn sign_agent_ml_dsa_65(
+    key: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Result<Vec<u8>, &'static str> {
+    use fips204::traits::Signer as _;
+    key.try_sign(&signable.bytes, &[]).map(|s| s.to_vec())
+}
+
+/// Deterministic FIPS 204 ML-DSA-65 (`ctx = ""`, `rnd = [0; 32]`) over the full bytes (for golden vectors).
+#[cfg(test)]
+pub(crate) fn sign_agent_ml_dsa_65_deterministic(
+    key: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Vec<u8> {
+    use fips204::traits::Signer as _;
+    key.try_sign_with_seed(&[0u8; 32], &signable.bytes, &[])
+        .expect("deterministic ML-DSA-65 signing")
+        .to_vec()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

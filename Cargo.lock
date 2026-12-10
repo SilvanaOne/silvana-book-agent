@@ -41,11 +41,12 @@ dependencies = [
 
 [[package]]
 name = "agent-control"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "base64 0.22.1",
  "curve25519-dalek",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "p256",
  "p384",
@@ -59,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "agent-controller"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "agent-control",
  "base64 0.22.1",
@@ -82,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "agent-logic"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -94,6 +95,7 @@ dependencies = [
  "bs58",
  "chrono",
  "ed25519-dalek",
+ "fips204",
  "futures",
  "hex",
  "indexmap 2.13.0",
@@ -453,7 +455,7 @@ dependencies = [
  "rustc-hash",
  "secp256k1 0.31.1",
  "serde",
- "sha3",
+ "sha3 0.11.0",
 ]
 
 [[package]]
@@ -654,7 +656,7 @@ dependencies = [
  "proc-macro-error3",
  "proc-macro2",
  "quote",
- "sha3",
+ "sha3 0.11.0",
  "syn 2.0.115",
  "syn-solidity",
 ]
@@ -1144,7 +1146,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-quote"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -1566,7 +1568,7 @@ checksum = "3a822ea5bc7590f9d40f1ba12c0dc3c2760f3482c6984db1573ad11031420831"
 
 [[package]]
 name = "cli"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "agent-logic",
  "anyhow",
@@ -1584,7 +1586,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-agent"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "agent-control",
  "agent-controller",
@@ -2277,6 +2279,17 @@ name = "find-msvc-tools"
 version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
+
+[[package]]
+name = "fips204"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a823e139c2d539b1b735d31cdce8b0b356671585eac3d54dec79d1d15052093b"
+dependencies = [
+ "rand_core 0.6.4",
+ "sha3 0.10.9",
+ "zeroize",
+]
 
 [[package]]
 name = "fixed-cache"
@@ -3084,6 +3097,15 @@ dependencies = [
 
 [[package]]
 name = "keccak"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb26cec98cce3a3d96cbb7bced3c4b16e3d13f27ec56dbd62cbc8f39cfb9d653"
+dependencies = [
+ "cpufeatures 0.2.17",
+]
+
+[[package]]
+name = "keccak"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8f198d1db720e4940b5a493201d199d9f24f568f8f746bd13706243a2f71598"
@@ -3218,18 +3240,20 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "message-signing"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bs58",
  "ed25519-dalek",
+ "fips204",
  "hex",
  "p384",
  "rand 0.8.5",
  "serde_json",
  "sha2",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -3382,7 +3406,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "orderbook-proto"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "message-signing",
  "once_cell",
@@ -4617,12 +4641,23 @@ dependencies = [
 
 [[package]]
 name = "sha3"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77fd7028345d415a4034cf8777cd4f8ab1851274233b45f84e3d955502d93874"
+dependencies = [
+ "digest 0.10.7",
+ "keccak 0.1.6",
+ "zeroize",
+]
+
+[[package]]
+name = "sha3"
 version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be176f1a57ce4e3d31c1a166222d9768de5954f811601fb7ca06fc8203905ce1"
 dependencies = [
  "digest 0.11.3",
- "keccak",
+ "keccak 0.2.2",
 ]
 
 [[package]]
@@ -5295,7 +5330,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tx-verifier"
-version = "0.6.1"
+version = "0.6.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

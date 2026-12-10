@@ -12,6 +12,7 @@
 //!
 //! - `ed25519-sha256-v1`: Sign(Ed25519, SHA-256(canonical_payload))
 //! - `ecdsa-p384-sha256-v1`: Sign(ECDSA-P384/SHA-384, ASN.1 DER, SHA-256(canonical_payload))
+//! - `ml-dsa-65-sha256-v1`: Sign(Pure FIPS 204 ML-DSA-65, ctx = "", SHA-256(canonical_payload))
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
@@ -19,11 +20,15 @@ use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
 use base64::Engine;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as _, SerDes as _, Signer as _, Verifier as _};
 use p384::pkcs8::{DecodePublicKey, EncodePublicKey};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub const SIGNING_SCHEME: &str = "ed25519-sha256-v1";
 pub const SIGNING_SCHEME_ECDSA_P384: &str = "ecdsa-p384-sha256-v1";
+pub const SIGNING_SCHEME_ML_DSA_65: &str = "ml-dsa-65-sha256-v1";
 
 /// SPKI DER header for an uncompressed P-384 (secp384r1) point, ending with the 0x04 point tag.
 pub const P384_SPKI_PREFIX: [u8; 24] = [
@@ -36,13 +41,40 @@ pub const P384_SPKI_LEN: usize = 120;
 pub const MIN_P384_DER_SIGNATURE: usize = 8;
 pub const MAX_P384_DER_SIGNATURE: usize = 104;
 
-/// Longest base58 text of a supported public key: a P-384 SPKI is always 164 characters and an
-/// Ed25519 key at most 44. Longer text is refused before decoding.
-pub const MAX_PUBLIC_KEY_BASE58_LEN: usize = 164;
-/// Longest base64url text of a supported public key (a P-384 SPKI is 160 characters).
-pub const MAX_PUBLIC_KEY_BASE64URL_LEN: usize = 160;
-/// Longest hex text of a supported public key (a P-384 SPKI is 240 characters).
-pub const MAX_PUBLIC_KEY_HEX_LEN: usize = 240;
+/// FIPS 204 ML-DSA-65 seed length in bytes.
+pub const ML_DSA_65_SEED_LEN: usize = 32;
+/// FIPS 204 ML-DSA-65 raw public key length in bytes.
+pub const ML_DSA_65_RAW_PK_LEN: usize = ml_dsa_65::PK_LEN;
+/// FIPS 204 ML-DSA-65 expanded secret key length in bytes.
+pub const ML_DSA_65_RAW_SK_LEN: usize = ml_dsa_65::SK_LEN;
+/// FIPS 204 ML-DSA-65 signature length in bytes.
+pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
+/// RFC 9881 SPKI DER header for ML-DSA-65 (`OID 2.16.840.1.101.3.4.3.18`, absent parameters).
+pub const ML_DSA_65_SPKI_PREFIX: [u8; 22] = [
+    0x30, 0x82, 0x07, 0xb2, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03,
+    0x12, 0x03, 0x82, 0x07, 0xa1, 0x00,
+];
+/// Exact length of a canonical DER X.509 SPKI for ML-DSA-65: 22 + 1952.
+pub const ML_DSA_65_SPKI_LEN: usize = 1974;
+/// Exact length of a canonical RFC 9881 seed-only PKCS#8 DER for ML-DSA-65: 22 + 32.
+pub const ML_DSA_65_PKCS8_SEED_DER_LEN: usize = 54;
+/// Canonical RFC 9881 seed-only PKCS#8 DER prefix for ML-DSA-65 (`id-ml-dsa-65`, `[0] IMPLICIT OCTET STRING (32)`).
+pub const ML_DSA_65_PKCS8_SEED_PREFIX: [u8; 22] = [
+    0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+    0x03, 0x12, 0x04, 0x22, 0x80, 0x20,
+];
+/// OID value bytes for `2.16.840.1.101.3.4.3.*` (NIST sigAlgs: ML-DSA-44=0x11, ML-DSA-65=0x12, ML-DSA-87=0x13).
+const NIST_SIG_ALG_OID_PREFIX: [u8; 8] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+const ML_DSA_65_OID_BYTES: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12];
+
+/// Longest base58 text of a supported public key: an ML-DSA-65 SPKI (1974 bytes) is at most
+/// 2696 characters, a P-384 SPKI is 164, and an Ed25519 key at most 44. Longer text is refused
+/// before decoding.
+pub const MAX_PUBLIC_KEY_BASE58_LEN: usize = 2710;
+/// Longest base64url text of a supported public key (an ML-DSA-65 SPKI is 2632 characters).
+pub const MAX_PUBLIC_KEY_BASE64URL_LEN: usize = 2636;
+/// Longest hex text of a supported public key (an ML-DSA-65 SPKI is 3948 characters).
+pub const MAX_PUBLIC_KEY_HEX_LEN: usize = 3948;
 
 /// Canton `HashPurpose.PublicKeyFingerprint` (12 as 4-byte big-endian).
 const CANTON_FINGERPRINT_PURPOSE: [u8; 4] = [0x00, 0x00, 0x00, 0x0c];
@@ -53,6 +85,7 @@ const MULTIHASH_SHA256_PREFIX: &str = "1220";
 pub enum PartyKeySpec {
     Ed25519,
     EcP384,
+    MlDsa65,
 }
 
 impl PartyKeySpec {
@@ -60,6 +93,7 @@ impl PartyKeySpec {
         match self {
             Self::Ed25519 => "ed25519",
             Self::EcP384 => "p384",
+            Self::MlDsa65 => "ml-dsa-65",
         }
     }
 
@@ -67,8 +101,9 @@ impl PartyKeySpec {
         match s.trim().to_ascii_lowercase().as_str() {
             "ed25519" | "ec-curve25519" => Ok(Self::Ed25519),
             "p384" | "p-384" | "384" | "ec-p384" | "ecdsa-p384" | "secp384r1" => Ok(Self::EcP384),
+            "ml-dsa-65" | "mldsa65" | "ml_dsa_65" | "mldsa-65" => Ok(Self::MlDsa65),
             other => Err(anyhow!(
-                "Unsupported key spec '{other}'; expected ed25519 or p384"
+                "Unsupported key spec '{other}'; expected ed25519, p384, or ml-dsa-65"
             )),
         }
     }
@@ -77,17 +112,21 @@ impl PartyKeySpec {
         match self {
             Self::Ed25519 => SIGNING_SCHEME,
             Self::EcP384 => SIGNING_SCHEME_ECDSA_P384,
+            Self::MlDsa65 => SIGNING_SCHEME_ML_DSA_65,
         }
     }
 }
 
-/// Validated external party public key (Ed25519 or P-384).
+/// Validated external party public key (Ed25519, P-384, or ML-DSA-65).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PartyPublicKey {
     /// Raw 32-byte Ed25519 public key.
     Ed25519([u8; 32]),
     /// Canonical 120-byte DER X.509 SPKI for NIST P-384 (named curve secp384r1, uncompressed point).
     EcP384([u8; P384_SPKI_LEN]),
+    /// Canonical 1974-byte DER X.509 SPKI for FIPS 204 ML-DSA-65 (OID 2.16.840.1.101.3.4.3.18).
+    MlDsa65([u8; ML_DSA_65_SPKI_LEN]),
 }
 
 impl PartyPublicKey {
@@ -95,15 +134,18 @@ impl PartyPublicKey {
         match self {
             Self::Ed25519(_) => PartyKeySpec::Ed25519,
             Self::EcP384(_) => PartyKeySpec::EcP384,
+            Self::MlDsa65(_) => PartyKeySpec::MlDsa65,
         }
     }
 
-    /// Canonical wire bytes: 32 raw bytes for Ed25519, 120-byte DER SPKI for P-384.
+    /// Canonical wire bytes: 32 raw bytes for Ed25519, 120-byte DER SPKI for P-384,
+    /// 1974-byte DER SPKI for ML-DSA-65.
     /// These are also the exact bytes Canton hashes after `0x0000000C` to form the party fingerprint.
     pub fn as_bytes(&self) -> &[u8] {
         match self {
             Self::Ed25519(b) => b.as_slice(),
             Self::EcP384(b) => b.as_slice(),
+            Self::MlDsa65(b) => b.as_slice(),
         }
     }
 
@@ -121,7 +163,62 @@ impl PartyPublicKey {
         }
     }
 
-    /// Parse and cryptographically validate a raw 32-byte Ed25519 key or a 120-byte P-384 DER SPKI.
+    pub fn ml_dsa_65_spki_bytes(&self) -> Option<&[u8; ML_DSA_65_SPKI_LEN]> {
+        match self {
+            Self::MlDsa65(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// Extract the 1952-byte raw FIPS 204 ML-DSA-65 public key from an ML-DSA-65 SPKI key.
+    pub fn ml_dsa_65_raw_bytes(&self) -> Option<&[u8; ML_DSA_65_RAW_PK_LEN]> {
+        let Self::MlDsa65(spki) = self else {
+            return None;
+        };
+        spki.get(ML_DSA_65_SPKI_PREFIX.len()..)?.try_into().ok()
+    }
+
+    /// Build a validated 1974-byte ML-DSA-65 SPKI from a raw 1952-byte FIPS 204 public key.
+    pub fn from_ml_dsa_65_raw(raw: &[u8; ML_DSA_65_RAW_PK_LEN]) -> Result<Self> {
+        let _ = ml_dsa_65::PublicKey::try_from_bytes(*raw)
+            .map_err(|e| anyhow!("Invalid ML-DSA-65 public key: {e}"))?;
+        let mut spki = [0u8; ML_DSA_65_SPKI_LEN];
+        let (head, body) = spki.split_at_mut(ML_DSA_65_SPKI_PREFIX.len());
+        for (dst, &src) in head.iter_mut().zip(&ML_DSA_65_SPKI_PREFIX) {
+            *dst = src;
+        }
+        for (dst, &src) in body.iter_mut().zip(raw) {
+            *dst = src;
+        }
+        Ok(Self::MlDsa65(spki))
+    }
+
+    /// Parse and cryptographically validate a 1974-byte ML-DSA-65 DER SPKI.
+    pub fn from_ml_dsa_65_spki(bytes: &[u8]) -> Result<Self> {
+        let arr: [u8; ML_DSA_65_SPKI_LEN] = bytes.try_into().map_err(|_| {
+            anyhow!(
+                "Invalid ML-DSA-65 SPKI length: expected {ML_DSA_65_SPKI_LEN} bytes, got {}",
+                bytes.len()
+            )
+        })?;
+        if !arr.starts_with(&ML_DSA_65_SPKI_PREFIX) {
+            return Err(anyhow!(
+                "Invalid ML-DSA-65 SPKI header (must use OID 2.16.840.1.101.3.4.3.18 with absent parameters)"
+            ));
+        }
+        let raw_slice = arr
+            .get(ML_DSA_65_SPKI_PREFIX.len()..)
+            .ok_or_else(|| anyhow!("Invalid ML-DSA-65 SPKI payload"))?;
+        let raw: [u8; ML_DSA_65_RAW_PK_LEN] = raw_slice
+            .try_into()
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 raw key length"))?;
+        let _ = ml_dsa_65::PublicKey::try_from_bytes(raw)
+            .map_err(|e| anyhow!("Invalid ML-DSA-65 public key: {e}"))?;
+        Ok(Self::MlDsa65(arr))
+    }
+
+    /// Parse and cryptographically validate a raw 32-byte Ed25519 key, a 120-byte P-384 DER SPKI,
+    /// or a 1974-byte ML-DSA-65 DER SPKI.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         match bytes.len() {
             32 => {
@@ -145,8 +242,9 @@ impl PartyPublicKey {
                     .map_err(|e| anyhow!("Invalid P-384 public key: {e}"))?;
                 Ok(Self::EcP384(arr))
             }
+            ML_DSA_65_SPKI_LEN => Self::from_ml_dsa_65_spki(bytes),
             len => Err(anyhow!(
-                "Invalid public key length: expected 32 bytes (Ed25519) or {P384_SPKI_LEN} bytes (P-384 SPKI), got {len}"
+                "Invalid public key length: expected 32 bytes (Ed25519), {P384_SPKI_LEN} bytes (P-384 SPKI), or {ML_DSA_65_SPKI_LEN} bytes (ML-DSA-65 SPKI), got {len}"
             )),
         }
     }
@@ -306,6 +404,393 @@ pub fn sign_canonical_p384(
     })
 }
 
+/// Sign a canonical payload with Pure FIPS 204 ML-DSA-65: SHA-256 hash, then ML-DSA-65 sign (`ctx = ""`).
+pub fn sign_canonical_ml_dsa_65(
+    signing_key: &ml_dsa_65::PrivateKey,
+    canonical: &[u8],
+) -> Result<MessageSignatureData> {
+    let hash = Sha256::digest(canonical);
+    let signature = signing_key
+        .try_sign(&hash, &[])
+        .map_err(|e| anyhow!("ML-DSA-65 signing failed: {e}"))?;
+    let pk_raw = signing_key.get_public_key().into_bytes();
+    let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&pk_raw)?;
+
+    Ok(MessageSignatureData {
+        signature_b64: BASE64.encode(signature),
+        public_key_b64url: pub_key.to_base64url(),
+        signing_scheme: SIGNING_SCHEME_ML_DSA_65.to_string(),
+    })
+}
+
+/// Decoded ML-DSA-65 secret key material parsed from RFC 9881 PKCS#8 DER/PEM.
+#[allow(clippy::large_enum_variant)]
+pub enum MlDsa65SecretMaterial {
+    /// 32-byte FIPS 204 seed (`seed` or verified `both` RFC 9881 PKCS#8 form).
+    Seed(Zeroizing<[u8; ML_DSA_65_SEED_LEN]>),
+    /// 4032-byte expanded FIPS 204 secret key (`expandedKey`-only RFC 9881 PKCS#8 form).
+    Expanded(Box<Zeroizing<[u8; ML_DSA_65_RAW_SK_LEN]>>),
+}
+
+impl MlDsa65SecretMaterial {
+    /// Derive the `fips204::ml_dsa_65::PrivateKey` and canonical 1974-byte SPKI [`PartyPublicKey`].
+    pub fn expand(&self) -> Result<(PartyPublicKey, ml_dsa_65::PrivateKey)> {
+        match self {
+            Self::Seed(seed) => {
+                let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(seed);
+                let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
+                Ok((pub_key, sk))
+            }
+            Self::Expanded(raw) => {
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(***raw)
+                    .map_err(|e| anyhow!("Invalid ML-DSA-65 expanded secret key: {e}"))?;
+                let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())?;
+                Ok((pub_key, sk))
+            }
+        }
+    }
+}
+
+/// Encode a 32-byte FIPS 204 ML-DSA-65 seed as canonical 54-byte RFC 9881 PKCS#8 `PrivateKeyInfo` DER.
+pub fn encode_ml_dsa_65_pkcs8_seed(
+    seed: &[u8; ML_DSA_65_SEED_LEN],
+) -> Zeroizing<[u8; ML_DSA_65_PKCS8_SEED_DER_LEN]> {
+    let mut out = Zeroizing::new([0u8; ML_DSA_65_PKCS8_SEED_DER_LEN]);
+    let (head, body) = out.split_at_mut(ML_DSA_65_PKCS8_SEED_PREFIX.len());
+    for (dst, &src) in head.iter_mut().zip(&ML_DSA_65_PKCS8_SEED_PREFIX) {
+        *dst = src;
+    }
+    for (dst, &src) in body.iter_mut().zip(seed) {
+        *dst = src;
+    }
+    out
+}
+
+/// Read one strict definite-length DER TLV from `input`, returning `(value, remaining)`.
+fn read_der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
+    let (&tag, rest) = input
+        .split_first()
+        .ok_or_else(|| anyhow!("Truncated DER TLV"))?;
+    if tag != expected_tag {
+        return Err(anyhow!(
+            "Unexpected DER tag 0x{tag:02x} (expected 0x{expected_tag:02x})"
+        ));
+    }
+    let (&first_len, rest) = rest
+        .split_first()
+        .ok_or_else(|| anyhow!("Truncated DER length"))?;
+    let (len, after_len) = if first_len < 0x80 {
+        (usize::from(first_len), rest)
+    } else {
+        let num_octets = usize::from(first_len & 0x7f);
+        if num_octets == 0 || num_octets > 4 {
+            return Err(anyhow!("Unsupported or indefinite DER length"));
+        }
+        let (len_bytes, tail) = rest
+            .split_at_checked(num_octets)
+            .ok_or_else(|| anyhow!("Truncated long-form DER length"))?;
+        if len_bytes.first().copied() == Some(0) {
+            return Err(anyhow!("Non-minimal DER length encoding"));
+        }
+        let mut len: usize = 0;
+        for &b in len_bytes {
+            len = len
+                .checked_shl(8)
+                .and_then(|v| v.checked_add(usize::from(b)))
+                .ok_or_else(|| anyhow!("DER length overflow"))?;
+        }
+        if len < 0x80 {
+            return Err(anyhow!("Non-minimal long-form DER length"));
+        }
+        (len, tail)
+    };
+    let (value, trailing) = after_len
+        .split_at_checked(len)
+        .ok_or_else(|| anyhow!("DER value length exceeds remaining bytes"))?;
+    Ok((value, trailing))
+}
+
+/// Extract the `AlgorithmIdentifier` OID bytes from a PKCS#8 `PrivateKeyInfo` DER document.
+fn extract_pkcs8_oid(der: &[u8]) -> Option<&[u8]> {
+    let (pki_body, trailing) = read_der_tlv(der, 0x30).ok()?;
+    if !trailing.is_empty() {
+        return None;
+    }
+    let (version, after_ver) = read_der_tlv(pki_body, 0x02).ok()?;
+    if version != [0x00] && version != [0x01] {
+        return None;
+    }
+    let (alg_id, _after_alg) = read_der_tlv(after_ver, 0x30).ok()?;
+    let (oid, _params) = read_der_tlv(alg_id, 0x06).ok()?;
+    Some(oid)
+}
+
+/// Returns true if `oid` is an unsupported NIST ML-DSA / HashML-DSA parameter set OID
+/// (ML-DSA-44 `...03 11`, ML-DSA-87 `...03 13`, or HashML-DSA-44/65/87 `...03 20..=22`).
+fn is_unsupported_ml_dsa_oid(oid: &[u8]) -> bool {
+    matches!(
+        oid.strip_prefix(&NIST_SIG_ALG_OID_PREFIX),
+        Some([0x11 | 0x13 | 0x20..=0x22])
+    )
+}
+
+/// Read the body of an outer ASN.1 DER `SEQUENCE` (`0x30`), allowing trailing bytes or
+/// length truncation so malformed PKCS#8 / SEC1 DER keys are still recognized as DER.
+fn read_der_sequence_body_relaxed(input: &[u8]) -> Option<&[u8]> {
+    let (&0x30, rest) = input.split_first()? else {
+        return None;
+    };
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, after_len) = if first_len < 0x80 {
+        (usize::from(first_len), rest)
+    } else {
+        let num_octets = usize::from(first_len & 0x7f);
+        if num_octets == 0 || num_octets > 4 {
+            return None;
+        }
+        let (len_bytes, tail) = rest.split_at_checked(num_octets)?;
+        if len_bytes.first().copied() == Some(0) {
+            return None;
+        }
+        let mut len: usize = 0;
+        for &b in len_bytes {
+            len = len.checked_shl(8)?.checked_add(usize::from(b))?;
+        }
+        if len < 0x80 {
+            return None;
+        }
+        (len, tail)
+    };
+    Some(after_len.get(..len).unwrap_or(after_len))
+}
+
+/// Returns true if `der` looks like an ASN.1 DER private key container (PKCS#8 v0/v1
+/// `PrivateKeyInfo`, RFC 5915 SEC1 `ECPrivateKey`, or RFC 5958 `EncryptedPrivateKeyInfo`),
+/// even when trailing bytes or inner fields are malformed. Used to refuse silent fallback to
+/// raw 32-byte Ed25519 seed slicing.
+pub fn looks_like_der_private_key(der: &[u8]) -> bool {
+    if p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok() {
+        return true;
+    }
+    let Some(body) = read_der_sequence_body_relaxed(der) else {
+        return false;
+    };
+    // PKCS#8 v0/v1: SEQUENCE { INTEGER(0|1), SEQUENCE { OID, ... }, ... }
+    // RFC 5915 SEC1: SEQUENCE { INTEGER(1), OCTET STRING, ... }
+    if let Ok((version, after_ver)) = read_der_tlv(body, 0x02)
+        && (version == [0x00] || version == [0x01])
+    {
+        if let Ok((alg_id, _)) = read_der_tlv(after_ver, 0x30)
+            && read_der_tlv(alg_id, 0x06).is_ok()
+        {
+            return true;
+        }
+        if version == [0x01] && read_der_tlv(after_ver, 0x04).is_ok() {
+            return true;
+        }
+    }
+    // RFC 5958 EncryptedPrivateKeyInfo: SEQUENCE { SEQUENCE { OID, ... }, OCTET STRING }
+    if let Ok((alg_id, after_alg)) = read_der_tlv(body, 0x30)
+        && read_der_tlv(alg_id, 0x06).is_ok()
+        && read_der_tlv(after_alg, 0x04).is_ok()
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true if `der` is a PKCS#8 `PrivateKeyInfo` whose OID is another NIST ML-DSA parameter set
+/// (e.g. ML-DSA-44 `...03 11`, ML-DSA-87 `...03 13`, or HashML-DSA) rather than ML-DSA-65 (`...03 12`).
+pub fn is_non_65_ml_dsa_pkcs8_der(der: &[u8]) -> bool {
+    let Some(oid) = extract_pkcs8_oid(der) else {
+        return false;
+    };
+    is_unsupported_ml_dsa_oid(oid)
+}
+
+/// Parse an RFC 9881 PKCS#8 `PrivateKeyInfo` DER for ML-DSA-65 (OID `2.16.840.1.101.3.4.3.18`).
+///
+/// Accepts all three RFC 9881 `ML-DSA-65-PrivateKey` encodings (`seed`, `both`, and `expandedKey`),
+/// plus OpenSSL/draft raw 32-byte seed inside `privateKey`. For `both`, expands the seed and
+/// verifies it matches the embedded 4032-byte expanded secret key.
+pub fn parse_ml_dsa_65_pkcs8_der(der: &[u8]) -> Result<MlDsa65SecretMaterial> {
+    let (pki_body, trailing) = read_der_tlv(der, 0x30)?;
+    if !trailing.is_empty() {
+        return Err(anyhow!("Trailing bytes after PKCS#8 PrivateKeyInfo"));
+    }
+    let (version, after_ver) = read_der_tlv(pki_body, 0x02)?;
+    if version != [0x00] && version != [0x01] {
+        return Err(anyhow!("Unsupported PKCS#8 version"));
+    }
+    let (alg_id, after_alg) = read_der_tlv(after_ver, 0x30)?;
+    let (oid, alg_params) = read_der_tlv(alg_id, 0x06)?;
+    if oid != ML_DSA_65_OID_BYTES {
+        if is_unsupported_ml_dsa_oid(oid) {
+            return Err(anyhow!(
+                "Unsupported ML-DSA parameter set in PKCS#8 (only ML-DSA-65 is supported)"
+            ));
+        }
+        return Err(anyhow!("PKCS#8 OID is not ML-DSA-65"));
+    }
+    if !alg_params.is_empty() {
+        return Err(anyhow!(
+            "ML-DSA-65 AlgorithmIdentifier must have absent parameters"
+        ));
+    }
+    let (inner, mut optional_tail) = read_der_tlv(after_alg, 0x04)?;
+    let mut opt_public_key_raw: Option<&[u8]> = None;
+    if !optional_tail.is_empty() {
+        if optional_tail.first() == Some(&0xA0) {
+            let (_, rest) = read_der_tlv(optional_tail, 0xA0)?;
+            optional_tail = rest;
+        }
+        if !optional_tail.is_empty() {
+            if version == [0x01] && optional_tail.first() == Some(&0x81) {
+                let (bits, rest) = read_der_tlv(optional_tail, 0x81)?;
+                let Some((&0x00, pk_bytes)) = bits.split_first() else {
+                    return Err(anyhow!(
+                        "Invalid PKCS#8 publicKey BIT STRING unused-bits byte"
+                    ));
+                };
+                if pk_bytes.len() != ML_DSA_65_RAW_PK_LEN {
+                    return Err(anyhow!(
+                        "Invalid ML-DSA-65 PKCS#8 publicKey length: expected {ML_DSA_65_RAW_PK_LEN} bytes, got {}",
+                        pk_bytes.len()
+                    ));
+                }
+                opt_public_key_raw = Some(pk_bytes);
+                optional_tail = rest;
+            }
+            if !optional_tail.is_empty() {
+                return Err(anyhow!(
+                    "Unexpected trailing fields in PKCS#8 PrivateKeyInfo"
+                ));
+            }
+        }
+    }
+
+    let mat = if inner.len() == ML_DSA_65_SEED_LEN {
+        // 1. Raw 32-byte seed directly in privateKey OCTET STRING
+        let seed: [u8; ML_DSA_65_SEED_LEN] = inner
+            .try_into()
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 seed length"))?;
+        MlDsa65SecretMaterial::Seed(Zeroizing::new(seed))
+    } else if inner.len() == ML_DSA_65_RAW_SK_LEN {
+        // 2. Raw 4032-byte expanded secret key directly in privateKey OCTET STRING
+        let expanded: [u8; ML_DSA_65_RAW_SK_LEN] = inner
+            .try_into()
+            .map_err(|_| anyhow!("Invalid ML-DSA-65 expanded key length"))?;
+        let _ = ml_dsa_65::PrivateKey::try_from_bytes(expanded)
+            .map_err(|e| anyhow!("Invalid ML-DSA-65 expanded key: {e}"))?;
+        MlDsa65SecretMaterial::Expanded(Box::new(Zeroizing::new(expanded)))
+    } else {
+        // 3. RFC 9881 CHOICE inside privateKey OCTET STRING
+        match inner.first().copied() {
+            // [0] IMPLICIT OCTET STRING (SIZE (32)) — canonical RFC 9881 seed
+            Some(0x80) => {
+                let (seed_bytes, rem) = read_der_tlv(inner, 0x80)?;
+                if !rem.is_empty() || seed_bytes.len() != ML_DSA_65_SEED_LEN {
+                    return Err(anyhow!("Invalid RFC 9881 ML-DSA-65 seed encoding"));
+                }
+                let seed: [u8; ML_DSA_65_SEED_LEN] = seed_bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("Invalid ML-DSA-65 seed length"))?;
+                MlDsa65SecretMaterial::Seed(Zeroizing::new(seed))
+            }
+            // OCTET STRING (SIZE (32)) or OCTET STRING (SIZE (4032))
+            Some(0x04) => {
+                let (val, rem) = read_der_tlv(inner, 0x04)?;
+                if !rem.is_empty() {
+                    return Err(anyhow!("Trailing bytes inside ML-DSA-65 privateKey"));
+                }
+                if val.len() == ML_DSA_65_SEED_LEN {
+                    let seed: [u8; ML_DSA_65_SEED_LEN] = val
+                        .try_into()
+                        .map_err(|_| anyhow!("Invalid ML-DSA-65 seed length"))?;
+                    MlDsa65SecretMaterial::Seed(Zeroizing::new(seed))
+                } else if val.len() == ML_DSA_65_RAW_SK_LEN {
+                    let expanded: [u8; ML_DSA_65_RAW_SK_LEN] = val
+                        .try_into()
+                        .map_err(|_| anyhow!("Invalid ML-DSA-65 expanded key length"))?;
+                    let _ = ml_dsa_65::PrivateKey::try_from_bytes(expanded)
+                        .map_err(|e| anyhow!("Invalid ML-DSA-65 expanded key: {e}"))?;
+                    MlDsa65SecretMaterial::Expanded(Box::new(Zeroizing::new(expanded)))
+                } else {
+                    return Err(anyhow!(
+                        "Invalid ML-DSA-65 privateKey OCTET STRING length: {}",
+                        val.len()
+                    ));
+                }
+            }
+            // SEQUENCE { seed OCTET STRING (32), expandedKey OCTET STRING (4032) } — RFC 9881 `both`
+            Some(0x30) => {
+                let (seq_body, rem) = read_der_tlv(inner, 0x30)?;
+                if !rem.is_empty() {
+                    return Err(anyhow!(
+                        "Trailing bytes after RFC 9881 ML-DSA-65 both SEQUENCE"
+                    ));
+                }
+                let (seed_bytes, after_seed) = read_der_tlv(seq_body, 0x04)?;
+                let (expanded_bytes, seq_rem) = read_der_tlv(after_seed, 0x04)?;
+                if !seq_rem.is_empty()
+                    || seed_bytes.len() != ML_DSA_65_SEED_LEN
+                    || expanded_bytes.len() != ML_DSA_65_RAW_SK_LEN
+                {
+                    return Err(anyhow!("Invalid RFC 9881 ML-DSA-65 both encoding"));
+                }
+                let seed: [u8; ML_DSA_65_SEED_LEN] = seed_bytes
+                    .try_into()
+                    .map_err(|_| anyhow!("Invalid ML-DSA-65 seed length"))?;
+                let (_pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+                let derived = Zeroizing::new(sk.into_bytes());
+                if derived.as_slice() != expanded_bytes {
+                    return Err(anyhow!(
+                        "RFC 9881 ML-DSA-65 PKCS#8 seed does not match embedded expandedKey"
+                    ));
+                }
+                MlDsa65SecretMaterial::Seed(Zeroizing::new(seed))
+            }
+            _ => return Err(anyhow!("Unrecognized ML-DSA-65 PKCS#8 privateKey encoding")),
+        }
+    };
+
+    if let Some(expected_pk) = opt_public_key_raw {
+        let (derived_pub, _) = mat.expand()?;
+        if derived_pub.ml_dsa_65_raw_bytes().map(|b| b.as_slice()) != Some(expected_pk) {
+            return Err(anyhow!(
+                "ML-DSA-65 PKCS#8 publicKey does not match secret key"
+            ));
+        }
+    }
+
+    Ok(mat)
+}
+
+/// Parse a `-----BEGIN PRIVATE KEY-----` PEM containing an RFC 9881 ML-DSA-65 PKCS#8 key.
+pub fn parse_ml_dsa_65_pkcs8_pem(pem_text: &str) -> Result<MlDsa65SecretMaterial> {
+    const BEGIN: &str = "-----BEGIN PRIVATE KEY-----";
+    const END: &str = "-----END PRIVATE KEY-----";
+    let trimmed = pem_text.trim();
+    let after_begin = trimmed
+        .strip_prefix(BEGIN)
+        .ok_or_else(|| anyhow!("Not a PKCS#8 PRIVATE KEY PEM"))?;
+    let body = after_begin
+        .strip_suffix(END)
+        .ok_or_else(|| anyhow!("Missing PKCS#8 PRIVATE KEY PEM footer"))?;
+    let mut b64 = Zeroizing::new(String::with_capacity(body.len()));
+    for ch in body.chars() {
+        if !ch.is_ascii_whitespace() {
+            b64.push(ch);
+        }
+    }
+    let der = Zeroizing::new(
+        BASE64
+            .decode(b64.as_bytes())
+            .map_err(|e| anyhow!("Invalid base64 in PKCS#8 PEM: {e}"))?,
+    );
+    parse_ml_dsa_65_pkcs8_der(&der)
+}
+
 /// Verify a message signature against a canonical payload (Ed25519 convenience wrapper)
 pub fn verify_canonical(
     public_key_bytes: &[u8; 32],
@@ -351,6 +836,11 @@ pub fn verify_canonical_key(
             verify_p384_der_over_bytes(spki, &hash, signature_b64)
                 .map_err(|e| anyhow!("Message signature verification failed: {e}"))
         }
+        (PartyPublicKey::MlDsa65(spki), SIGNING_SCHEME_ML_DSA_65) => {
+            let hash = Sha256::digest(canonical);
+            verify_ml_dsa_65_over_bytes(spki, &hash, signature_b64)
+                .map_err(|e| anyhow!("Message signature verification failed: {e}"))
+        }
         (key, scheme) => Err(anyhow!(
             "Unsupported signing scheme '{scheme}' for key spec '{}' (expected '{}')",
             key.key_spec().as_str(),
@@ -360,7 +850,8 @@ pub fn verify_canonical_key(
 }
 
 /// Verify a Canton hash signature (prepared transaction hash or onboarding multihash) over `hash_bytes`:
-/// 64-byte PureEdDSA for Ed25519, ASN.1 DER `SHA384withECDSA` for P-384.
+/// 64-byte PureEdDSA for Ed25519, ASN.1 DER `SHA384withECDSA` for P-384, or 3309-byte Pure FIPS 204
+/// ML-DSA-65 (`ctx = ""`) for ML-DSA-65.
 pub fn verify_canton_hash_signature(
     public_key: &PartyPublicKey,
     hash_bytes: &[u8],
@@ -385,7 +876,38 @@ pub fn verify_canton_hash_signature(
                 .map_err(|_| anyhow!("Ed25519 hash signature verification failed"))
         }
         PartyPublicKey::EcP384(spki) => verify_p384_der_over_bytes(spki, hash_bytes, signature_b64),
+        PartyPublicKey::MlDsa65(spki) => {
+            verify_ml_dsa_65_over_bytes(spki, hash_bytes, signature_b64)
+        }
     }
+}
+
+fn verify_ml_dsa_65_over_bytes(
+    spki: &[u8; ML_DSA_65_SPKI_LEN],
+    message: &[u8],
+    signature_b64: &str,
+) -> Result<()> {
+    let raw_slice = spki
+        .get(ML_DSA_65_SPKI_PREFIX.len()..)
+        .ok_or_else(|| anyhow!("Invalid ML-DSA-65 SPKI"))?;
+    let raw_pk: [u8; ML_DSA_65_RAW_PK_LEN] = raw_slice
+        .try_into()
+        .map_err(|_| anyhow!("Invalid ML-DSA-65 raw public key length"))?;
+    let pk = ml_dsa_65::PublicKey::try_from_bytes(raw_pk)
+        .map_err(|e| anyhow!("Invalid ML-DSA-65 public key: {e}"))?;
+    let sig_bytes = BASE64
+        .decode(signature_b64)
+        .map_err(|e| anyhow!("Invalid ML-DSA-65 signature base64: {e}"))?;
+    let sig_array: [u8; ML_DSA_65_SIGNATURE_LEN] = sig_bytes.try_into().map_err(|v: Vec<u8>| {
+        anyhow!(
+            "Invalid ML-DSA-65 signature length: expected {ML_DSA_65_SIGNATURE_LEN} bytes, got {}",
+            v.len()
+        )
+    })?;
+    if !pk.verify(message, &sig_array, &[]) {
+        return Err(anyhow!("ML-DSA-65 signature verification failed"));
+    }
+    Ok(())
 }
 
 fn verify_p384_der_over_bytes(
@@ -2187,9 +2709,9 @@ mod tests {
             .to_string();
         let hex_err = PartyPublicKey::from_hex(&long_hex).unwrap_err().to_string();
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
-        assert!(base58.contains("longer than 164"), "{base58}");
-        assert!(base64url.contains("longer than 160"), "{base64url}");
-        assert!(hex_err.contains("longer than 240"), "{hex_err}");
+        assert!(base58.contains("longer than 2710"), "{base58}");
+        assert!(base64url.contains("longer than 2636"), "{base64url}");
+        assert!(hex_err.contains("longer than 3948"), "{hex_err}");
 
         let base58 = "z".repeat(MAX_PUBLIC_KEY_BASE58_LEN + 1);
         assert!(
@@ -2222,10 +2744,24 @@ mod tests {
                 .to_public_key_der()
                 .unwrap();
             let key = PartyPublicKey::from_bytes(spki.as_bytes()).unwrap();
-            assert_eq!(key.to_base58().len(), MAX_PUBLIC_KEY_BASE58_LEN);
-            assert_eq!(key.to_base64url().len(), MAX_PUBLIC_KEY_BASE64URL_LEN);
+            assert_eq!(key.to_base58().len(), 164);
+            assert_eq!(key.to_base64url().len(), 160);
+            assert_eq!(key.to_hex().len(), 240);
+            assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
+        }
+        for i in 0u8..4 {
+            let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&[i.wrapping_add(1); 32]);
+            let key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
+            assert!(key.to_base58().len() <= MAX_PUBLIC_KEY_BASE58_LEN);
+            assert!(key.to_base58().len() <= 2696, "got {}", key.to_base58().len());
+            assert_eq!(key.to_base64url().len(), 2632);
             assert_eq!(key.to_hex().len(), MAX_PUBLIC_KEY_HEX_LEN);
             assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
+            assert_eq!(
+                PartyPublicKey::from_base64url(&key.to_base64url()).unwrap(),
+                key
+            );
+            assert_eq!(PartyPublicKey::from_hex(&key.to_hex()).unwrap(), key);
         }
         for i in 0u32..256 {
             let seed: [u8; 32] = Sha256::digest(i.to_be_bytes()).into();
@@ -2297,11 +2833,229 @@ mod tests {
             PartyKeySpec::EcP384.signing_scheme(),
             "ecdsa-p384-sha256-v1"
         );
-        for spec in [PartyKeySpec::Ed25519, PartyKeySpec::EcP384] {
+        assert_eq!(
+            PartyKeySpec::MlDsa65.signing_scheme(),
+            "ml-dsa-65-sha256-v1"
+        );
+        for spec in [
+            PartyKeySpec::Ed25519,
+            PartyKeySpec::EcP384,
+            PartyKeySpec::MlDsa65,
+        ] {
             assert_eq!(PartyKeySpec::parse(spec.as_str()).unwrap(), spec);
         }
-        for unknown in ["ml-dsa-65", "mldsa65", "ml_dsa_65", "rsa", ""] {
+        for alias in ["ML-DSA-65", "ml-dsa-65", "mldsa65", "ml_dsa_65", "mldsa-65"] {
+            assert_eq!(PartyKeySpec::parse(alias).unwrap(), PartyKeySpec::MlDsa65);
+        }
+        for unknown in ["ml-dsa-44", "ml-dsa-87", "rsa", ""] {
             assert!(PartyKeySpec::parse(unknown).is_err(), "{unknown}");
         }
+    }
+
+    #[test]
+    fn test_ml_dsa_65_sign_verify_pkcs8_and_fingerprint() {
+        let seed = [0x42u8; 32];
+        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+        let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
+        assert_eq!(pub_key.key_spec(), PartyKeySpec::MlDsa65);
+        assert_eq!(pub_key.as_bytes().len(), ML_DSA_65_SPKI_LEN);
+        assert!(pub_key.as_bytes().starts_with(&ML_DSA_65_SPKI_PREFIX));
+
+        // Canton fingerprint hashes full 1974-byte SPKI with 0x0000000C
+        let fp = pub_key.canton_fingerprint();
+        assert!(fp.starts_with("1220"));
+        assert_eq!(fp.len(), 68);
+        assert!(pub_key.matches_party_id(&format!("pq::{fp}")).unwrap());
+
+        // Canonical message sign + verify
+        let canonical = b"msg_type=RegisterAgent\npublic_key=test\n";
+        let sig_data = sign_canonical_ml_dsa_65(&sk, canonical).unwrap();
+        assert_eq!(sig_data.signing_scheme, SIGNING_SCHEME_ML_DSA_65);
+        verify_canonical_key(
+            &pub_key,
+            canonical,
+            &sig_data.signature_b64,
+            &sig_data.signing_scheme,
+        )
+        .unwrap();
+        assert!(
+            verify_canonical_key(
+                &pub_key,
+                b"tampered",
+                &sig_data.signature_b64,
+                SIGNING_SCHEME_ML_DSA_65
+            )
+            .is_err()
+        );
+        assert!(
+            verify_canonical_key(
+                &pub_key,
+                canonical,
+                &sig_data.signature_b64,
+                SIGNING_SCHEME_ECDSA_P384
+            )
+            .is_err()
+        );
+
+        // Canton multihash sign + verify (Pure FIPS 204 ctx = "")
+        let multihash = [0x12u8; 34];
+        let canton_sig = sk.try_sign_with_seed(&[0u8; 32], &multihash, &[]).unwrap();
+        verify_canton_hash_signature(&pub_key, &multihash, &BASE64.encode(canton_sig)).unwrap();
+
+        // RFC 9881 PKCS#8 seed DER round-trip (54 bytes -> 72 Base64 chars)
+        let seed_der = encode_ml_dsa_65_pkcs8_seed(&seed);
+        assert_eq!(seed_der.len(), ML_DSA_65_PKCS8_SEED_DER_LEN);
+        assert_eq!(BASE64.encode(&*seed_der).len(), 72);
+        let parsed_seed = parse_ml_dsa_65_pkcs8_der(&*seed_der).unwrap();
+        let (derived_pk, _) = parsed_seed.expand().unwrap();
+        assert_eq!(derived_pk, pub_key);
+
+        // RFC 9881 PEM round-trip
+        let pem = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
+            BASE64.encode(&*seed_der)
+        );
+        let (pem_pk, _) = parse_ml_dsa_65_pkcs8_pem(&pem).unwrap().expand().unwrap();
+        assert_eq!(pem_pk, pub_key);
+
+        // RFC 9881 `both` SEQUENCE { OCTET STRING(32), OCTET STRING(4032) }
+        let expanded = sk.into_bytes();
+        let mut both_seq = Vec::new();
+        both_seq.extend_from_slice(&[0x30, 0x82, 0x0f, 0xe6]); // 34 + 4036 = 4070 = 0x0fe6
+        both_seq.extend_from_slice(&[0x04, 0x20]);
+        both_seq.extend_from_slice(&seed);
+        both_seq.extend_from_slice(&[0x04, 0x82, 0x0f, 0xc0]); // 4032 = 0x0fc0
+        both_seq.extend_from_slice(&expanded);
+        let mut pki_both = Vec::new();
+        // outer SEQUENCE len = 3 (ver) + 13 (alg) + 4 (04 82 xx yy) + 4074 = 4094 = 0x0ffe
+        pki_both.extend_from_slice(&[0x30, 0x82, 0x0f, 0xfe]);
+        pki_both.extend_from_slice(&[0x02, 0x01, 0x00]);
+        pki_both.extend_from_slice(&[
+            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ]);
+        pki_both.extend_from_slice(&[0x04, 0x82, 0x0f, 0xea]); // 4074 = 0x0fea
+        pki_both.extend_from_slice(&both_seq);
+        let (both_pk, _) = parse_ml_dsa_65_pkcs8_der(&pki_both).unwrap().expand().unwrap();
+        assert_eq!(both_pk, pub_key);
+
+        // Tampered `both` expanded key must be rejected
+        let mut bad_both = pki_both.clone();
+        let last = bad_both.len() - 1;
+        bad_both[last] ^= 0x01;
+        assert!(parse_ml_dsa_65_pkcs8_der(&bad_both).is_err());
+
+        // RFC 9881 `expandedKey` OCTET STRING(4032)
+        let mut pki_exp = Vec::new();
+        // outer len = 3 + 13 + 4 + 4036 = 4056 = 0x0fd8
+        pki_exp.extend_from_slice(&[0x30, 0x82, 0x0f, 0xd8]);
+        pki_exp.extend_from_slice(&[0x02, 0x01, 0x00]);
+        pki_exp.extend_from_slice(&[
+            0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+        ]);
+        pki_exp.extend_from_slice(&[0x04, 0x82, 0x0f, 0xc4]); // 4036 = 0x0fc4
+        pki_exp.extend_from_slice(&[0x04, 0x82, 0x0f, 0xc0]);
+        pki_exp.extend_from_slice(&expanded);
+        let (exp_pk, _) = parse_ml_dsa_65_pkcs8_der(&pki_exp).unwrap().expand().unwrap();
+        assert_eq!(exp_pk, pub_key);
+
+        // Non-65 ML-DSA OID (ML-DSA-87 = 0x13) is detected & refused
+        let mut wrong_oid = *seed_der;
+        wrong_oid[17] = 0x13;
+        assert!(is_non_65_ml_dsa_pkcs8_der(&wrong_oid));
+        assert!(parse_ml_dsa_65_pkcs8_der(&wrong_oid).is_err());
+
+        // RFC 5958 v1 [1] publicKey BIT STRING validation (M2)
+        let raw_pk = *pub_key.ml_dsa_65_raw_bytes().unwrap();
+        let build_v1 = |unused_bits: u8, pk_payload: &[u8]| {
+            let mut body = Vec::new();
+            body.extend_from_slice(&[0x02, 0x01, 0x01]); // version = 1
+            body.extend_from_slice(&[
+                0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+            ]);
+            body.extend_from_slice(&[0x04, 0x22, 0x80, 0x20]);
+            body.extend_from_slice(&seed);
+            let bits_len = 1 + pk_payload.len();
+            body.push(0x81);
+            if bits_len < 0x80 {
+                body.push(bits_len as u8);
+            } else if bits_len <= 0xff {
+                body.push(0x81);
+                body.push(bits_len as u8);
+            } else {
+                body.push(0x82);
+                body.push((bits_len >> 8) as u8);
+                body.push((bits_len & 0xff) as u8);
+            }
+            body.push(unused_bits);
+            body.extend_from_slice(pk_payload);
+
+            let mut out = vec![0x30];
+            let body_len = body.len();
+            if body_len < 0x80 {
+                out.push(body_len as u8);
+            } else if body_len <= 0xff {
+                out.push(0x81);
+                out.push(body_len as u8);
+            } else {
+                out.push(0x82);
+                out.push((body_len >> 8) as u8);
+                out.push((body_len & 0xff) as u8);
+            }
+            out.extend_from_slice(&body);
+            out
+        };
+        let v1_valid = build_v1(0x00, &raw_pk);
+        let (v1_pk, _) = parse_ml_dsa_65_pkcs8_der(&v1_valid).unwrap().expand().unwrap();
+        assert_eq!(v1_pk, pub_key);
+
+        // Wrong unused-bits byte rejected
+        assert!(parse_ml_dsa_65_pkcs8_der(&build_v1(0x01, &raw_pk)).is_err());
+        // Wrong publicKey length rejected
+        assert!(parse_ml_dsa_65_pkcs8_der(&build_v1(0x00, &raw_pk[..100])).is_err());
+        // Mismatched publicKey rejected
+        let mut wrong_pk = raw_pk;
+        wrong_pk[0] ^= 0xff;
+        assert!(parse_ml_dsa_65_pkcs8_der(&build_v1(0x00, &wrong_pk)).is_err());
+    }
+
+    #[test]
+    fn looks_like_der_private_key_detects_pkcs8_sec1_and_malformed_der() {
+        let seed = [0x55u8; ML_DSA_65_SEED_LEN];
+        let seed_der = encode_ml_dsa_65_pkcs8_seed(&seed);
+        assert!(looks_like_der_private_key(&*seed_der));
+
+        // Malformed ML-DSA-65 PKCS#8 with trailing byte must still be detected as DER
+        let mut trailing = seed_der.to_vec();
+        trailing.push(0x00);
+        assert!(looks_like_der_private_key(&trailing));
+
+        // Ed25519 PKCS#8 DER
+        let ed_pkcs8 = [
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+        ];
+        assert!(looks_like_der_private_key(&ed_pkcs8));
+
+        // SEC1 ECPrivateKey DER (P-256)
+        let mut sec1 = vec![0x30, 0x2e, 0x02, 0x01, 0x01, 0x04, 0x20];
+        sec1.extend_from_slice(&[0x11u8; 32]);
+        sec1.extend_from_slice(&[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a]);
+        assert!(looks_like_der_private_key(&sec1));
+
+        // EncryptedPrivateKeyInfo DER
+        let enc_pkcs8 = [
+            0x30, 0x0f, 0x30, 0x07, 0x06, 0x05, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x04, 0x04, 0xde,
+            0xad, 0xbe, 0xef,
+        ];
+        assert!(looks_like_der_private_key(&enc_pkcs8));
+
+        // Raw 32-byte and 64-byte Ed25519 keys (even starting with 0x30) must NOT match
+        let mut raw32 = [0x30u8; 32];
+        raw32[1] = 0x1e;
+        assert!(!looks_like_der_private_key(&raw32));
+        let mut raw64 = [0x77u8; 64];
+        raw64[0] = 0x30;
+        assert!(!looks_like_der_private_key(&raw64));
     }
 }

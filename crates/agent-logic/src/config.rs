@@ -1784,6 +1784,10 @@ pub fn decode_private_key(base58_key: &str) -> Result<[u8; 32]> {
             .context("Invalid base58 private key")?,
     );
 
+    if message_signing::looks_like_der_private_key(&key_bytes) {
+        bail!("DER private key passed to Ed25519 seed decoder; use decode_party_private_key");
+    }
+
     let seed = key_bytes.first_chunk::<32>().ok_or_else(|| {
         anyhow!(
             "Private key too short: expected at least 32 bytes, got {}",
@@ -1793,8 +1797,8 @@ pub fn decode_private_key(base58_key: &str) -> Result<[u8; 32]> {
     Ok(*seed)
 }
 
-/// Parses an agent private key: P-384 PKCS#8 (PEM, Base64 or Base58) or SEC1 PEM, else a Base58
-/// Ed25519 key of at least 32 bytes, whose first 32 bytes are the seed.
+/// Parses an agent private key: P-384 or ML-DSA-65 PKCS#8 (PEM, Base64 or Base58) or P-384 SEC1 PEM,
+/// else a Base58 Ed25519 key of at least 32 bytes, whose first 32 bytes are the seed.
 pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
     use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
     use p384::pkcs8::DecodePrivateKey;
@@ -1804,6 +1808,9 @@ pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
         bail!("Private key is empty");
     }
     if trimmed.contains("-----BEGIN ") {
+        if let Ok(mat) = message_signing::parse_ml_dsa_65_pkcs8_pem(trimmed) {
+            return seal_ml_dsa_65_material(mat);
+        }
         let sk = p384::SecretKey::from_pkcs8_pem(trimmed)
             .or_else(|_| {
                 let (label, der) = p384::pkcs8::der::pem::decode_vec(trimmed.as_bytes())
@@ -1814,10 +1821,20 @@ pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
                 }
                 p384::SecretKey::from_sec1_der(&der)
             })
-            .context("Invalid PEM private key: expected an unencrypted P-384 PKCS#8 or SEC1 key")?;
+            .context(
+                "Invalid PEM private key: expected an unencrypted P-384 or ML-DSA-65 PKCS#8 (or P-384 SEC1) key",
+            )?;
         return seal_p384_secret(&sk);
     }
-    let p384_or_refused = |der: &[u8]| -> Option<Result<SealedPartyKey>> {
+    let pkcs8_or_refused = |der: &[u8]| -> Option<Result<SealedPartyKey>> {
+        if let Ok(mat) = message_signing::parse_ml_dsa_65_pkcs8_der(der) {
+            return Some(seal_ml_dsa_65_material(mat));
+        }
+        if message_signing::is_non_65_ml_dsa_pkcs8_der(der) {
+            return Some(Err(anyhow!(
+                "Invalid private key: unsupported ML-DSA parameter set in PKCS#8 (only ML-DSA-65 is supported)"
+            )));
+        }
         if let Ok(sk) = p384::SecretKey::from_pkcs8_der(der) {
             return Some(seal_p384_secret(&sk));
         }
@@ -1828,12 +1845,12 @@ pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
                 return Some(seal_p384_secret(&sk));
             }
             return Some(Err(anyhow!(
-                "Invalid private key: DER key is not an unencrypted P-384 key"
+                "Invalid private key: DER key is not an unencrypted P-384 or ML-DSA-65 key"
             )));
         }
         if is_pkcs8_document(der) {
             return Some(Err(anyhow!(
-                "Invalid private key: DER key is not an unencrypted P-384 key"
+                "Invalid private key: DER key is not an unencrypted P-384 or ML-DSA-65 key"
             )));
         }
         None
@@ -1846,15 +1863,27 @@ pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
     );
     for engine in [&STANDARD, &URL_SAFE_NO_PAD] {
         if let Ok(der) = engine.decode(compact.as_str()).map(Zeroizing::new)
-            && let Some(decoded) = p384_or_refused(&der)
+            && let Some(decoded) = pkcs8_or_refused(&der)
         {
             return decoded;
         }
     }
     let raw = bs58::decode(trimmed).into_vec().map(Zeroizing::new).map_err(|_| {
-        anyhow!("Invalid private key: expected a P-384 PKCS#8 key (PEM, Base64 or Base58) or a Base58 Ed25519 key")
+        anyhow!("Invalid private key: expected a P-384 or ML-DSA-65 PKCS#8 key (PEM, Base64 or Base58) or a Base58 Ed25519 key")
     })?;
-    p384_or_refused(&raw).unwrap_or_else(|| seal_ed25519_prefix(&raw))
+    pkcs8_or_refused(&raw).unwrap_or_else(|| seal_ed25519_prefix(&raw))
+}
+
+/// Seals parsed ML-DSA-65 secret material into a [`SealedPartyKey`].
+fn seal_ml_dsa_65_material(mat: message_signing::MlDsa65SecretMaterial) -> Result<SealedPartyKey> {
+    match mat {
+        message_signing::MlDsa65SecretMaterial::Seed(mut seed) => {
+            SealedPartyKey::seal_ml_dsa_65_seed(&mut seed).map_err(Into::into)
+        }
+        message_signing::MlDsa65SecretMaterial::Expanded(mut expanded) => {
+            SealedPartyKey::seal_ml_dsa_65_expanded(&mut expanded).map_err(Into::into)
+        }
+    }
 }
 
 /// Seals the scalar of `key`; the copy taken for sealing is zeroed.
@@ -1881,7 +1910,9 @@ fn is_pkcs8_document(der: &[u8]) -> bool {
         })?;
         reader.finish(())
     };
-    p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok() || encrypted().is_ok()
+    p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok()
+        || encrypted().is_ok()
+        || message_signing::looks_like_der_private_key(der)
 }
 
 /// Inspects an RFC 5915 SEC1 `ECPrivateKey` DER document; returns `Some(true)` only for P-384.
@@ -1930,8 +1961,8 @@ fn inspect_sec1_ec_private_key(der: &[u8]) -> Option<bool> {
 fn seal_ed25519_prefix(raw: &[u8]) -> Result<SealedPartyKey> {
     let Some(prefix) = raw.first_chunk::<32>() else {
         bail!(
-            "Invalid private key: expected a P-384 PKCS#8 key (PEM, Base64 or Base58) or a Base58 \
-             Ed25519 key of at least 32 bytes, got {} bytes",
+            "Invalid private key: expected a P-384 or ML-DSA-65 PKCS#8 key (PEM, Base64 or Base58) \
+             or a Base58 Ed25519 key of at least 32 bytes, got {} bytes",
             raw.len()
         );
     };
@@ -1977,6 +2008,19 @@ pub fn derive_party_public_key(key: &SealedPartyKey) -> Result<message_signing::
                 .try_into()
                 .map_err(|_| anyhow!("unexpected P-384 SPKI length: {}", spki.as_bytes().len()))?;
             Ok(message_signing::PartyPublicKey::EcP384(spki_bytes))
+        }
+        SealedPartyKey::MlDsa65Seed(secret) => {
+            use fips204::traits::{KeyGen as _, SerDes as _};
+            let seed = secret.expose()?;
+            let (pk, _sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+            message_signing::PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())
+        }
+        SealedPartyKey::MlDsa65Expanded(secret) => {
+            use fips204::traits::{SerDes as _, Signer as _};
+            let expanded = secret.expose()?;
+            let sk = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*expanded)
+                .map_err(|e| anyhow!("invalid sealed ML-DSA-65 expanded key: {e}"))?;
+            message_signing::PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())
         }
     }
 }
@@ -4939,7 +4983,7 @@ mod control_section_tests {
                     .unwrap()
                     .to_string();
                 assert!(
-                    err.contains("not an unencrypted P-384 key"),
+                    err.contains("not an unencrypted P-384 or ML-DSA-65 key"),
                     "{encoded}: {err}"
                 );
             }
@@ -5053,6 +5097,48 @@ mod control_section_tests {
         ] {
             let err = decode_party_private_key(&encoded).err().unwrap();
             assert!(err.to_string().contains("unencrypted P-384"), "{err}");
+        }
+
+        // Malformed Base58/Base64 ML-DSA-65 PKCS#8 DER (extra trailing byte) must be refused,
+        // never silently sliced as a 32-byte Ed25519 seed.
+        let mut malformed_mldsa =
+            message_signing::encode_ml_dsa_65_pkcs8_seed(&[0x33u8; 32]).to_vec();
+        malformed_mldsa.push(0x00);
+        for encoded in [
+            STANDARD.encode(&malformed_mldsa),
+            bs58::encode(&malformed_mldsa).into_string(),
+        ] {
+            let err = decode_party_private_key(&encoded).err().unwrap();
+            assert!(err.to_string().contains("unencrypted P-384"), "{err}");
+        }
+    }
+
+    #[test]
+    fn decode_private_key_rejects_asn1_der_keys() {
+        use p384::pkcs8::EncodePrivateKey;
+
+        let seed = [0x55u8; 32];
+        assert_eq!(
+            decode_private_key(&bs58::encode(seed).into_string()).unwrap(),
+            seed
+        );
+        let pub_bytes = *ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .as_bytes();
+        assert_eq!(
+            decode_private_key(&bs58::encode([seed, pub_bytes].concat()).into_string()).unwrap(),
+            seed
+        );
+
+        let p384_der = p384::SecretKey::from_slice(&[0x42u8; 48])
+            .unwrap()
+            .to_pkcs8_der()
+            .unwrap();
+        let mldsa_der = message_signing::encode_ml_dsa_65_pkcs8_seed(&[0x33u8; 32]);
+        for der in [p384_der.as_bytes(), mldsa_der.as_slice()] {
+            let err = decode_private_key(&bs58::encode(der).into_string())
+                .expect_err("DER key must not be sliced as Ed25519 seed");
+            assert!(err.to_string().contains("DER private key"), "{err}");
         }
     }
 }

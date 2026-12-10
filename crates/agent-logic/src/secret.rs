@@ -139,13 +139,17 @@ impl<const N: usize> fmt::Debug for Exposed<N> {
     }
 }
 
-/// Sealed private key material for a Canton external party (Ed25519 or NIST P-384).
+/// Sealed private key material for a Canton external party (Ed25519, NIST P-384, or ML-DSA-65).
 #[derive(Clone, Debug)]
 pub enum SealedPartyKey {
     /// 32-byte Ed25519 signing seed.
     Ed25519(Secret<32>),
     /// 48-byte NIST P-384 (secp384r1) private scalar.
     EcP384(Secret<48>),
+    /// 32-byte FIPS 204 ML-DSA-65 seed.
+    MlDsa65Seed(Secret<32>),
+    /// 4032-byte FIPS 204 ML-DSA-65 expanded secret key (for expandedKey-only RFC 9881 PKCS#8 keys).
+    MlDsa65Expanded(Secret<{ message_signing::ML_DSA_65_RAW_SK_LEN }>),
 }
 
 impl SealedPartyKey {
@@ -159,11 +163,26 @@ impl SealedPartyKey {
         Secret::seal(scalar).map(Self::EcP384)
     }
 
+    /// Seal a 32-byte FIPS 204 ML-DSA-65 seed; zeroes `seed` before returning.
+    pub fn seal_ml_dsa_65_seed(seed: &mut [u8; 32]) -> Result<Self, SecretError> {
+        Secret::seal(seed).map(Self::MlDsa65Seed)
+    }
+
+    /// Seal a 4032-byte FIPS 204 ML-DSA-65 expanded secret key; zeroes `expanded` before returning.
+    pub fn seal_ml_dsa_65_expanded(
+        expanded: &mut [u8; message_signing::ML_DSA_65_RAW_SK_LEN],
+    ) -> Result<Self, SecretError> {
+        Secret::seal(expanded).map(Self::MlDsa65Expanded)
+    }
+
     /// Key algorithm specification for this sealed key.
     pub fn key_spec(&self) -> message_signing::PartyKeySpec {
         match self {
             Self::Ed25519(_) => message_signing::PartyKeySpec::Ed25519,
             Self::EcP384(_) => message_signing::PartyKeySpec::EcP384,
+            Self::MlDsa65Seed(_) | Self::MlDsa65Expanded(_) => {
+                message_signing::PartyKeySpec::MlDsa65
+            }
         }
     }
 

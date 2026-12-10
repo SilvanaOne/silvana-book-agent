@@ -1,4 +1,4 @@
-//! Canton party ids `<hint>::1220<64 hex>` and the namespace of an Ed25519 or P-384 key.
+//! Canton party ids `<hint>::1220<64 hex>` and the namespace of an Ed25519, P-384, or ML-DSA-65 key.
 
 use std::fmt;
 use std::str::FromStr;
@@ -8,6 +8,9 @@ use sha2::{Digest, Sha256};
 use crate::canon::values::{is_lower_hex, parse_hex_array};
 use crate::error::{SignatureError, ValueError, ValueKind};
 use crate::sig::ed25519::verify_ed25519_strict;
+use crate::sig::mldsa65::{
+    ML_DSA_65_SIGNATURE_LEN, ML_DSA_65_SPKI_LEN, parse_ml_dsa_65_spki, verify_ml_dsa_65,
+};
 use crate::sig::p384::{
     MAX_P384_DER_SIGNATURE, MIN_P384_DER_SIGNATURE, P384_SPKI_LEN, parse_p384_spki, verify_p384_der,
 };
@@ -15,7 +18,7 @@ use crate::sig::p384::{
 /// Longest party hint, in bytes.
 pub const MAX_PARTY_HINT_LEN: usize = 185;
 /// Longest agent signature `AgentKey::signature_len_ok` accepts for any key type, in bytes.
-pub const MAX_AGENT_SIGNATURE_BYTES: usize = MAX_P384_DER_SIGNATURE;
+pub const MAX_AGENT_SIGNATURE_BYTES: usize = ML_DSA_65_SIGNATURE_LEN;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const NAMESPACE_PREFIX: &str = "1220";
 const FINGERPRINT_PURPOSE: [u8; 4] = [0x00, 0x00, 0x00, 0x0c];
@@ -72,15 +75,17 @@ impl FromStr for PartyId {
     }
 }
 
-/// An agent's Canton party public key: 32-byte raw Ed25519 or 120-byte DER SPKI P-384.
+/// An agent's Canton party public key: 32-byte raw Ed25519, 120-byte DER SPKI P-384, or 1974-byte DER SPKI ML-DSA-65.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgentKey {
     Ed25519([u8; 32]),
     EcP384([u8; P384_SPKI_LEN]),
+    MlDsa65([u8; ML_DSA_65_SPKI_LEN]),
 }
 
 impl AgentKey {
-    /// Parses raw Ed25519 (32 bytes) or canonical P-384 SPKI (120 bytes).
+    /// Parses raw Ed25519 (32 bytes), canonical P-384 SPKI (120 bytes), or canonical ML-DSA-65 SPKI (1974 bytes).
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, SignatureError> {
         if let Ok(raw) = <[u8; 32]>::try_from(bytes) {
             return Ok(Self::Ed25519(raw));
@@ -89,10 +94,14 @@ impl AgentKey {
             let parsed = parse_p384_spki(bytes)?;
             return Ok(Self::EcP384(*parsed.spki()));
         }
+        if bytes.len() == ML_DSA_65_SPKI_LEN {
+            let parsed = parse_ml_dsa_65_spki(bytes)?;
+            return Ok(Self::MlDsa65(*parsed.spki()));
+        }
         Err(SignatureError::InvalidPublicKey)
     }
 
-    /// Parses lowercase hex: 64 chars for Ed25519 or 240 chars for canonical P-384 SPKI.
+    /// Parses lowercase hex: 64 chars for Ed25519, 240 chars for P-384 SPKI, or 3948 chars for ML-DSA-65 SPKI.
     pub fn parse_hex(s: &str) -> Result<Self, ValueError> {
         if s.len() == 64 {
             return parse_hex_array::<32>(s)
@@ -104,6 +113,12 @@ impl AgentKey {
             let parsed = parse_p384_spki(&raw).map_err(|_| ValueError(ValueKind::Spki))?;
             return Ok(Self::EcP384(*parsed.spki()));
         }
+        if s.len() == ML_DSA_65_SPKI_LEN.saturating_mul(2) {
+            let raw =
+                parse_hex_array::<ML_DSA_65_SPKI_LEN>(s).ok_or(ValueError(ValueKind::Spki))?;
+            let parsed = parse_ml_dsa_65_spki(&raw).map_err(|_| ValueError(ValueKind::Spki))?;
+            return Ok(Self::MlDsa65(*parsed.spki()));
+        }
         Err(ValueError(ValueKind::Hex32))
     }
 
@@ -111,6 +126,7 @@ impl AgentKey {
         match self {
             Self::Ed25519(raw) => raw.as_slice(),
             Self::EcP384(spki) => spki.as_slice(),
+            Self::MlDsa65(spki) => spki.as_slice(),
         }
     }
 
@@ -124,21 +140,29 @@ impl AgentKey {
             match key {
                 AgentKey::Ed25519(_) => 64,
                 AgentKey::EcP384(_) => 240,
+                AgentKey::MlDsa65(_) => 3948,
             }
         }
         let ed25519 = hex_len(&Self::Ed25519([0; 32]));
         let p384 = hex_len(&Self::EcP384([0; P384_SPKI_LEN]));
-        if ed25519 > p384 { ed25519 } else { p384 }
+        let ml_dsa_65 = hex_len(&Self::MlDsa65([0; ML_DSA_65_SPKI_LEN]));
+        let max_ec = if ed25519 > p384 { ed25519 } else { p384 };
+        if max_ec > ml_dsa_65 {
+            max_ec
+        } else {
+            ml_dsa_65
+        }
     }
 
     /// True when `signature` has a length this key type signs with: 64 bytes for Ed25519,
-    /// 8 to 104 bytes of DER for P-384.
+    /// 8 to 104 bytes of DER for P-384, or 3309 bytes for ML-DSA-65.
     pub fn signature_len_ok(&self, signature: &[u8]) -> bool {
         match self {
             Self::Ed25519(_) => signature.len() == ED25519_SIGNATURE_LEN,
             Self::EcP384(_) => {
                 (MIN_P384_DER_SIGNATURE..=MAX_P384_DER_SIGNATURE).contains(&signature.len())
             }
+            Self::MlDsa65(_) => signature.len() == ML_DSA_65_SIGNATURE_LEN,
         }
     }
 
@@ -150,10 +174,14 @@ impl AgentKey {
         matches!(self, Self::EcP384(_))
     }
 
+    pub fn is_ml_dsa_65(&self) -> bool {
+        matches!(self, Self::MlDsa65(_))
+    }
+
     pub fn as_ed25519(&self) -> Option<&[u8; 32]> {
         match self {
             Self::Ed25519(raw) => Some(raw),
-            Self::EcP384(_) => None,
+            Self::EcP384(_) | Self::MlDsa65(_) => None,
         }
     }
 
@@ -168,6 +196,10 @@ impl AgentKey {
             Self::EcP384(spki) => {
                 let public = parse_p384_spki(spki)?;
                 verify_p384_der(&public, message, signature)
+            }
+            Self::MlDsa65(spki) => {
+                let public = parse_ml_dsa_65_spki(spki)?;
+                verify_ml_dsa_65(&public, message, signature)
             }
         }
     }
@@ -281,6 +313,8 @@ mod tests {
     fn signature_lengths_follow_the_key_type() {
         let ed25519 = AgentKey::Ed25519(testkit::agent_key().verifying_key().to_bytes());
         let p384 = AgentKey::EcP384(testkit::p384_spki(&testkit::p384_key()));
+        let (_, _, mldsa_spki) = testkit::ml_dsa_65_keypair();
+        let mldsa = AgentKey::MlDsa65(mldsa_spki);
         for (key, len, ok) in [
             (ed25519, 64, true),
             (ed25519, 0, false),
@@ -293,12 +327,22 @@ mod tests {
             (p384, 0, false),
             (p384, 7, false),
             (p384, 105, false),
+            (mldsa, 3309, true),
+            (mldsa, 0, false),
+            (mldsa, 3308, false),
+            (mldsa, 3310, false),
         ] {
-            let name = if key.is_p384() { "p384" } else { "ed25519" };
+            let name = if key.is_ml_dsa_65() {
+                "ml-dsa-65"
+            } else if key.is_p384() {
+                "p384"
+            } else {
+                "ed25519"
+            };
             assert_eq!(key.signature_len_ok(&vec![7; len]), ok, "{name} {len}");
         }
-        assert_eq!(MAX_AGENT_SIGNATURE_BYTES, 104);
-        for key in [ed25519, p384] {
+        assert_eq!(MAX_AGENT_SIGNATURE_BYTES, 3309);
+        for key in [ed25519, p384, mldsa] {
             assert!(!key.signature_len_ok(&[7; MAX_AGENT_SIGNATURE_BYTES + 1]));
         }
     }
@@ -307,8 +351,11 @@ mod tests {
     fn max_hex_len_is_the_longest_key_hex() {
         let ed25519 = AgentKey::Ed25519(testkit::agent_key().verifying_key().to_bytes());
         let p384 = AgentKey::EcP384(testkit::p384_spki(&testkit::p384_key()));
+        let (_, _, mldsa_spki) = testkit::ml_dsa_65_keypair();
+        let mldsa = AgentKey::MlDsa65(mldsa_spki);
         assert_eq!(ed25519.to_hex().len(), 64);
         assert_eq!(p384.to_hex().len(), 240);
-        assert_eq!(AgentKey::max_hex_len(), 240);
+        assert_eq!(mldsa.to_hex().len(), 3948);
+        assert_eq!(AgentKey::max_hex_len(), 3948);
     }
 }

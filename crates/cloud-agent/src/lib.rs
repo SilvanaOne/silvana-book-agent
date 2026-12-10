@@ -3305,6 +3305,7 @@ fn to_proto_key_spec(spec: PartyKeySpec) -> ProtoPartyKeySpec {
     match spec {
         PartyKeySpec::Ed25519 => ProtoPartyKeySpec::Ed25519,
         PartyKeySpec::EcP384 => ProtoPartyKeySpec::EcP384,
+        PartyKeySpec::MlDsa65 => ProtoPartyKeySpec::MlDsa65,
     }
 }
 
@@ -3971,18 +3972,12 @@ fn onboarding_status_name(status: i32) -> Option<&'static str> {
     }
 }
 
-/// Default key spec for a freshly generated key from `GetAgentConfigResponse`:
-/// chooses P-384 only when the server advertises `EC_P384`, otherwise Ed25519.
+/// Default key spec for a freshly generated key on `cloud-agent onboard` when
+/// `--key-spec` is omitted: always Ed25519 even when the server advertises
+/// `EC_P384` and/or `ML_DSA_65`.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
-fn preferred_key_spec_from_config(config_resp: &GetAgentConfigResponse) -> PartyKeySpec {
-    if config_resp
-        .supported_party_key_specs
-        .contains(&(ProtoPartyKeySpec::EcP384 as i32))
-    {
-        PartyKeySpec::EcP384
-    } else {
-        PartyKeySpec::Ed25519
-    }
+fn preferred_key_spec_from_config(_config_resp: &GetAgentConfigResponse) -> PartyKeySpec {
+    PartyKeySpec::Ed25519
 }
 
 /// Rename existing `PARTY_AGENT_PRIVATE_KEY` and `PARTY_AGENT_PUBLIC_KEY` in `env_file`
@@ -4121,6 +4116,7 @@ fn start_over_hint(env_file: &std::path::Path, spec: PartyKeySpec) -> String {
     let (name, flag) = match spec {
         PartyKeySpec::Ed25519 => ("Ed25519", "ed25519"),
         PartyKeySpec::EcP384 => ("P-384", "p384"),
+        PartyKeySpec::MlDsa65 => ("ML-DSA-65", "ml-dsa-65"),
     };
     format!(
         "To start over with a new {name} key: keep a copy of {}, then run `cloud-agent onboard --key-spec {flag} \
@@ -4296,10 +4292,11 @@ const ONBOARDING_MAX_DECODING_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retry budget for transient post-onboarding RPCs.
 const LEDGER_ONBOARDING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// P-384 always requires verified topology transactions; Ed25519 tolerates older servers omitting `key_spec`.
+/// Non-Ed25519 keys (P-384, ML-DSA-65) always require verified topology transactions;
+/// Ed25519 tolerates older servers omitting `key_spec`.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 fn should_refuse_empty_topology(signer_spec: PartyKeySpec, reported_key_spec: i32) -> bool {
-    signer_spec == PartyKeySpec::EcP384
+    matches!(signer_spec, PartyKeySpec::EcP384 | PartyKeySpec::MlDsa65)
         || reported_key_spec != ProtoPartyKeySpec::Unspecified as i32
 }
 
@@ -4380,10 +4377,10 @@ fn check_registered_key_spec(reported: i32, signer: PartyKeySpec) -> Result<()> 
     )
 }
 
-/// Whether RegisterAgent refused a P-384 key this run generated: a refusal status, never a
-/// transport error, so nothing was registered.
+/// Whether RegisterAgent refused a non-Ed25519 key (P-384 or ML-DSA-65) this run generated:
+/// a refusal status, never a transport error, so nothing was registered.
 fn refuses_new_key(spec: PartyKeySpec, code: tonic::Code) -> bool {
-    spec == PartyKeySpec::EcP384
+    matches!(spec, PartyKeySpec::EcP384 | PartyKeySpec::MlDsa65)
         && matches!(
             code,
             tonic::Code::Unauthenticated
@@ -4395,7 +4392,7 @@ fn refuses_new_key(spec: PartyKeySpec, code: tonic::Code) -> bool {
 /// Comments out a refused new key's lines, so a rerun with `--key-spec ed25519` starts afresh.
 fn set_aside_refused_key(env_file: &std::path::Path, status: &tonic::Status) -> anyhow::Error {
     let refused = format!(
-        "RegisterAgent refused the new P-384 key ({:?}: {}): this server does not accept P-384 agent keys yet",
+        "RegisterAgent refused the new key ({:?}: {}): this server does not accept this agent key spec yet",
         status.code(),
         quoted_server_text(status.message())
     );
@@ -4643,7 +4640,7 @@ pub async fn run_onboard(
     let env_has_public = read_env_value(&env_file, "PARTY_AGENT_PUBLIC_KEY")
         .is_some_and(|v| !v.is_empty());
 
-    // Reusable connection and config fetched early for --replace-refused-key or key-spec selection.
+    // Reusable connection and config fetched early for --replace-refused-key or server config lookup.
     let mut early_client: Option<DAppProviderServiceClient<tonic::transport::Channel>> = None;
     let mut early_config: Option<GetAgentConfigResponse> = None;
 
@@ -4692,8 +4689,9 @@ pub async fn run_onboard(
         }
     }
 
-    // When generating a fresh key without --key-spec, query GetAgentConfig first so the
-    // server's advertised supported_party_key_specs selects the default key type.
+    // When generating a fresh key without --key-spec, query GetAgentConfig first and resolve the
+    // default key spec (Ed25519 remains the default when --key-spec is omitted; P-384 and
+    // ML-DSA-65 are opt-in via --key-spec).
     let needs_fresh_key = private_key.is_none()
         && party.is_none()
         && !env_has_party
@@ -9232,7 +9230,7 @@ mod onboard_key_tests {
         )
         .to_string();
         assert!(
-            err.contains("does not accept P-384 agent keys yet; rerun with --key-spec ed25519"),
+            err.contains("does not accept this agent key spec yet; rerun with --key-spec ed25519"),
             "{err}"
         );
         assert!(err.contains("--env-file <new file>"), "{err}");
@@ -9258,9 +9256,10 @@ mod onboard_key_tests {
 
     #[test]
     fn the_registered_key_spec_is_checked_before_signing() {
-        let (ed, p384) = (
+        let (ed, p384, mldsa65) = (
             ProtoPartyKeySpec::Ed25519 as i32,
             ProtoPartyKeySpec::EcP384 as i32,
+            ProtoPartyKeySpec::MlDsa65 as i32,
         );
         assert!(
             check_registered_key_spec(ProtoPartyKeySpec::Unspecified as i32, PartyKeySpec::Ed25519)
@@ -9270,8 +9269,13 @@ mod onboard_key_tests {
             check_registered_key_spec(ProtoPartyKeySpec::Unspecified as i32, PartyKeySpec::EcP384)
                 .is_ok()
         );
+        assert!(
+            check_registered_key_spec(ProtoPartyKeySpec::Unspecified as i32, PartyKeySpec::MlDsa65)
+                .is_ok()
+        );
         assert!(check_registered_key_spec(ed, PartyKeySpec::Ed25519).is_ok());
         assert!(check_registered_key_spec(p384, PartyKeySpec::EcP384).is_ok());
+        assert!(check_registered_key_spec(mldsa65, PartyKeySpec::MlDsa65).is_ok());
         let err = check_registered_key_spec(p384, PartyKeySpec::Ed25519)
             .unwrap_err()
             .to_string();
@@ -9279,12 +9283,19 @@ mod onboard_key_tests {
             err.contains("PARTY_KEY_SPEC_EC_P384") && err.contains("nothing was signed"),
             "{err}"
         );
+        let ml_err = check_registered_key_spec(mldsa65, PartyKeySpec::Ed25519)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            ml_err.contains("PARTY_KEY_SPEC_ML_DSA_65") && ml_err.contains("nothing was signed"),
+            "{ml_err}"
+        );
         assert!(check_registered_key_spec(ed, PartyKeySpec::EcP384).is_err());
         assert!(
-            check_registered_key_spec(3, PartyKeySpec::Ed25519)
+            check_registered_key_spec(99, PartyKeySpec::Ed25519)
                 .unwrap_err()
                 .to_string()
-                .contains(" 3,")
+                .contains(" 99,")
         );
     }
 
@@ -9703,7 +9714,7 @@ mod onboard_key_tests {
     }
 
     #[test]
-    fn preferred_key_spec_follows_server_capabilities_and_defaults_to_ed25519() {
+    fn preferred_key_spec_defaults_to_ed25519_regardless_of_advertised_specs() {
         let older_server = GetAgentConfigResponse::default();
         assert_eq!(preferred_key_spec_from_config(&older_server), PartyKeySpec::Ed25519);
 
@@ -9720,7 +9731,17 @@ mod onboard_key_tests {
             ],
             ..Default::default()
         };
-        assert_eq!(preferred_key_spec_from_config(&p384_ready), PartyKeySpec::EcP384);
+        assert_eq!(preferred_key_spec_from_config(&p384_ready), PartyKeySpec::Ed25519);
+
+        let mldsa_ready = GetAgentConfigResponse {
+            supported_party_key_specs: vec![
+                ProtoPartyKeySpec::Ed25519 as i32,
+                ProtoPartyKeySpec::EcP384 as i32,
+                ProtoPartyKeySpec::MlDsa65 as i32,
+            ],
+            ..Default::default()
+        };
+        assert_eq!(preferred_key_spec_from_config(&mldsa_ready), PartyKeySpec::Ed25519);
     }
 
     #[test]

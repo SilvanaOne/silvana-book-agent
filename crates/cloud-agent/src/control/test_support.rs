@@ -897,14 +897,14 @@ impl TestAgent {
     pub(crate) async fn run(&self, command: ControlCommands, answers: &[&str]) -> (anyhow::Result<()>, String) {
         let prompter = Scripted::new(answers.iter().copied());
         let mut out = Vec::new();
-        let result = super::run_control_with(
+        let result = Box::pin(super::run_control_with(
             self.config.clone(),
             &self.env(),
             Some(self.env_file.clone()),
             command,
             &prompter,
             &mut out,
-        )
+        ))
         .await;
         (result, String::from_utf8_lossy(&out).into_owned())
     }

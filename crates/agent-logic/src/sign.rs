@@ -70,12 +70,31 @@ pub fn generate_p384_keypair() -> Result<(Zeroizing<String>, String)> {
     generate_p384_keypair_with(&mut rand::rngs::OsRng)
 }
 
+/// A new FIPS 204 ML-DSA-65 keypair: (Base64 RFC 9881 seed-only PKCS#8 private key, Base58 SPKI public key).
+pub fn generate_ml_dsa_65_keypair() -> Result<(Zeroizing<String>, String)> {
+    generate_ml_dsa_65_keypair_with(&mut rand::rngs::OsRng)
+}
+
 /// A new keypair for `spec`: (private key, Base58 public key).
 pub fn generate_keypair_for_spec(spec: PartyKeySpec) -> Result<(Zeroizing<String>, String)> {
     match spec {
         PartyKeySpec::Ed25519 => generate_keypair(),
         PartyKeySpec::EcP384 => generate_p384_keypair(),
+        PartyKeySpec::MlDsa65 => generate_ml_dsa_65_keypair(),
     }
+}
+
+fn generate_ml_dsa_65_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
+    use fips204::traits::{KeyGen as _, SerDes as _};
+    let mut seed = Zeroizing::new([0u8; message_signing::ML_DSA_65_SEED_LEN]);
+    rng.try_fill_bytes(seed.as_mut_slice())
+        .map_err(|e| anyhow!("random source failed: {e}"))?;
+    let (pk, _sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+    let pkcs8_der = message_signing::encode_ml_dsa_65_pkcs8_seed(&seed);
+    let private_key_b64 = Zeroizing::new(BASE64.encode(&*pkcs8_der));
+    let pub_key = message_signing::PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
+    let public_key_b58 = pub_key.to_base58();
+    Ok((private_key_b64, public_key_b58))
 }
 
 fn generate_p384_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
@@ -170,6 +189,8 @@ mod tests {
         assert!(err.to_string().contains("random source failed"), "{err}");
         let err = generate_p384_keypair_with(&mut FailingRng).unwrap_err();
         assert!(err.to_string().contains("random source failed"), "{err}");
+        let err = generate_ml_dsa_65_keypair_with(&mut FailingRng).unwrap_err();
+        assert!(err.to_string().contains("random source failed"), "{err}");
     }
 
     #[test]
@@ -186,7 +207,11 @@ mod tests {
     #[test]
     fn generated_keys_have_the_requested_spec() {
         use crate::config::{decode_party_private_key, derive_party_public_key};
-        for (spec, public_len) in [(PartyKeySpec::Ed25519, 32), (PartyKeySpec::EcP384, 120)] {
+        for (spec, public_len) in [
+            (PartyKeySpec::Ed25519, 32),
+            (PartyKeySpec::EcP384, 120),
+            (PartyKeySpec::MlDsa65, message_signing::ML_DSA_65_SPKI_LEN),
+        ] {
             let (private_key, public_b58) = generate_keypair_for_spec(spec).unwrap();
             let sealed = decode_party_private_key(&private_key).unwrap();
             assert_eq!(sealed.key_spec(), spec);

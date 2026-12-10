@@ -669,19 +669,10 @@ mod tests {
         assert_eq!(refusal(&t), "capability_not_covered");
         let t = link.replacen("controllers.count=2", "controllers.count=3", 1);
         assert_eq!(refusal(&t), "missing_line");
-        let oversized = {
-            let mut entry = entries[5].clone();
-            if let EntryBody::AcceptPolicy(AcceptPolicyBody {
-                proof: ControllerProof::WebAuthn(a),
-                ..
-            }) = &mut entry.body
-            {
-                a.client_data_json = vec![b'x'; 2048];
-                a.authenticator_data = vec![0; 1024];
-            }
-            entry
-        };
-        assert_eq!(oversized.encode().unwrap_err().code_name(), "too_large");
+        assert_eq!(
+            refusal(&format!("{link}{}", "x".repeat(crate::MAX_ENTRY_BYTES))),
+            "too_large"
+        );
     }
 
     #[test]

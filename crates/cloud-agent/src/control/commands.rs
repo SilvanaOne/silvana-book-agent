@@ -2244,7 +2244,7 @@ impl CommandExecutor for DaemonExecutor {
             rpc,
             ledger: ledger.as_mut(),
         };
-        let handled = run_pending(&mut exec, command, mode).await?;
+        let handled = Box::pin(run_pending(&mut exec, command, mode)).await?;
         self.log(&command.command_id, &handled);
         Ok(())
     }
@@ -2266,7 +2266,7 @@ impl CommandExecutor for DaemonExecutor {
             rpc,
             ledger: ledger.as_mut(),
         };
-        for (id, handled) in settle_open(&mut exec, &skip).await? {
+        for (id, handled) in Box::pin(settle_open(&mut exec, &skip)).await? {
             self.log(&id, &handled);
         }
         Ok(())
