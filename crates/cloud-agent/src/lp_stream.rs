@@ -289,6 +289,12 @@ pub async fn run_lp_settlement_stream(
     rfq_handler: Arc<RfqHandler>,
     shutdown: Shutdown,
 ) -> Result<()> {
+    Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+        &config,
+        None,
+        Some(shutdown.clone()),
+    ))
+    .await?;
     settlement_stream(config, rfq_handler, shutdown, Timing::default()).await
 }
 
@@ -365,6 +371,18 @@ async fn settlement_stream(
             None => return Ok(()),
             Some(Ok(Ok(r))) => r,
             Some(Ok(Err(e))) => {
+                if agent_logic::signer::is_unknown_agent_session_status(&e)
+                    && let Ok(signer) = config.signer()
+                {
+                    warn!("Settlement stream received 4185 (UnknownAgentSession); re-registering session");
+                    match agent_logic::signer::SessionManager::reopen_for_signer(&signer).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(reopen_err) => {
+                            warn!("Settlement stream 4185 session recovery failed: {reopen_err}");
+                        }
+                    }
+                }
                 error!("Failed to open settlement stream: {}, retrying in {}s", e, retry_secs);
                 if shutdown.sleep(timing.reconnect).await {
                     return Ok(());
@@ -593,6 +611,12 @@ pub async fn run_lp_atomic_stream(
     agent_version: String,
     shutdown: Shutdown,
 ) -> Result<()> {
+    Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+        &config,
+        None,
+        Some(shutdown.clone()),
+    ))
+    .await?;
     // Settle-observation consumer: lives across stream reconnects so watcher
     // events are handled even while the stream is down.
     let consumer = {
@@ -722,6 +746,18 @@ async fn atomic_stream(
             None => return Ok(()),
             Some(Ok(Ok(r))) => r,
             Some(Ok(Err(e))) => {
+                if agent_logic::signer::is_unknown_agent_session_status(&e)
+                    && let Ok(signer) = config.signer()
+                {
+                    warn!("Atomic RFQ stream received 4185 (UnknownAgentSession); re-registering session");
+                    match agent_logic::signer::SessionManager::reopen_for_signer(&signer).await {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(reopen_err) => {
+                            warn!("Atomic RFQ stream 4185 session recovery failed: {reopen_err}");
+                        }
+                    }
+                }
                 error!("Failed to open atomic RFQ stream: {}, retrying in {}s", e, retry_secs);
                 if shutdown.sleep(timing.reconnect).await {
                     return Ok(());

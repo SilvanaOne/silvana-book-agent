@@ -106,6 +106,10 @@ pub static RFQV2_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
 // Re-export commonly used types for convenience
 pub use orderbook::{
     orderbook_service_client::OrderbookServiceClient,
+    agent_session_service_client::AgentSessionServiceClient,
+    AgentSessionCredential,
+    OpenSessionRequest, OpenSessionResponse,
+    RevokeSessionRequest, RevokeSessionResponse,
     GetMarketsRequest, GetMarketsResponse,
     GetInstrumentsRequest, GetInstrumentsResponse,
     GetOrderbookDepthRequest, GetOrderbookDepthResponse,

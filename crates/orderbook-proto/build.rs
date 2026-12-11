@@ -17,6 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // agent_control.proto imports agent_account.proto, so both compile in this unit.
     let agent_account_proto = "../../proto/silvana/orderbook/v1/agent_account.proto";
     let agent_control_proto = "../../proto/silvana/orderbook/v1/agent_control.proto";
+    let agent_session_proto = "../../proto/silvana/orderbook/v1/agent_session.proto";
     let settlement_proto = "../../proto/silvana/settlement/v1/settlement.proto";
     let pricing_proto = "../../proto/silvana/pricing/v1/pricing.proto";
     let proto_includes = vec!["../../proto"];
@@ -69,7 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .descriptor_pool("crate::ORDERBOOK_DESCRIPTOR_POOL")
         .configure(
             &mut config_orderbook,
-            &[orderbook_proto, agent_account_proto, agent_control_proto],
+            &[orderbook_proto, agent_account_proto, agent_control_proto, agent_session_proto],
             &proto_includes
         )
         .expect("Failed to configure reflection for orderbook proto");
@@ -81,7 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .file_descriptor_set_path(&orderbook_descriptor_path)
         .compile_with_config(
             config_orderbook,
-            &[orderbook_proto, agent_account_proto, agent_control_proto],
+            &[orderbook_proto, agent_account_proto, agent_control_proto, agent_session_proto],
             &proto_includes
         )?;
 

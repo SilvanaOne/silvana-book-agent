@@ -445,6 +445,67 @@ impl BaseConfig {
         .flatten()
         .collect()
     }
+
+    /// Infer the canonical session network (`"mainnet"`, `"testnet"`, or `"devnet"`) for
+    /// `AgentSessionService::OpenSession` certificates.
+    pub fn session_network(&self) -> &'static str {
+        infer_session_network(
+            self.canton_chain.as_deref(),
+            &self.synchronizer_id,
+            &self.orderbook_grpc_url,
+        )
+    }
+}
+
+const MAINNET_SYNCHRONIZER_PREFIX: &str =
+    "global-domain::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc";
+const TESTNET_SYNCHRONIZER_PREFIX: &str =
+    "global-domain::1220f22a8b8f2d813c25b9a684dc4dd52b532a0174d8e73a13cdf2baabfff7518337";
+
+/// Infer the canonical session network (`"mainnet"`, `"testnet"`, or `"devnet"`) from
+/// explicit `CANTON_CHAIN`, Canton `synchronizer_id`, or `orderbook_grpc_url`.
+pub fn infer_session_network(
+    canton_chain: Option<&str>,
+    synchronizer_id: &str,
+    grpc_url: &str,
+) -> &'static str {
+    let env_chain = std::env::var(crate::control_store::CHAIN_ENV).ok();
+    let chain = canton_chain
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_chain.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    if let Some(c) = chain {
+        if c.eq_ignore_ascii_case("mainnet") {
+            return "mainnet";
+        }
+        if c.eq_ignore_ascii_case("testnet") {
+            return "testnet";
+        }
+        if c.eq_ignore_ascii_case("devnet") {
+            return "devnet";
+        }
+    }
+    let sync = synchronizer_id.trim();
+    if sync.starts_with(MAINNET_SYNCHRONIZER_PREFIX) {
+        return "mainnet";
+    }
+    if sync.starts_with(TESTNET_SYNCHRONIZER_PREFIX) {
+        return "testnet";
+    }
+    let url = grpc_url.to_ascii_lowercase();
+    if url.contains("devnet") {
+        return "devnet";
+    }
+    if url.contains("testnet") {
+        return "testnet";
+    }
+    if url.contains("mainnet")
+        || url.contains("book-rpc.silvana.link")
+        || url.contains("rpc.silvana.one")
+    {
+        return "mainnet";
+    }
+    "devnet"
 }
 
 /// The fee token that needs no stable rate.
@@ -681,7 +742,10 @@ impl BaseConfig {
             prepaid_traffic_topup_tokens: vec![CC_FEE_TOKEN.to_string()],
             rfq_v2_fee_tokens: Vec::new(),
             atomic_quote_key: None,
-            canton_chain: None,
+            canton_chain: std::env::var(crate::control_store::CHAIN_ENV)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             party_fee: None,
             party_prepaid_traffic: None,
             party_traffic_fee: None,
@@ -1403,7 +1467,7 @@ impl BaseConfig {
             1..=crate::sync::MAX_PERMITS,
         )?;
         check_positive("merge_poll_interval_sec (MERGE_POLL_INTERVAL_SEC)", self.merge_poll_interval_sec)?;
-        check_range("token_ttl_secs", self.token_ttl_secs, 60..=86_400)?;
+        check_range("token_ttl_secs", self.token_ttl_secs, 60..=3600)?;
         check_range("connection_timeout_secs", self.connection_timeout_secs, 1..=300)?;
         check_range("request_timeout_secs", self.request_timeout_secs, 1..=3600)?;
         check_range("canton_op_timeout_secs", self.canton_op_timeout_secs, 1..=86_400)?;
@@ -4216,7 +4280,7 @@ max_quantity = "0"
             ("SETTLEMENT_THREAD_COUNT", |c| c.settlement_thread_count = 1025),
             ("MERGE_POLL_INTERVAL_SEC", |c| c.merge_poll_interval_sec = 0),
             ("token_ttl_secs", |c| c.token_ttl_secs = 59),
-            ("token_ttl_secs", |c| c.token_ttl_secs = 86_401),
+            ("token_ttl_secs", |c| c.token_ttl_secs = 3601),
             ("connection_timeout_secs", |c| c.connection_timeout_secs = 0),
             ("connection_timeout_secs", |c| c.connection_timeout_secs = 301),
             ("request_timeout_secs", |c| c.request_timeout_secs = 0),
@@ -4249,7 +4313,7 @@ max_quantity = "0"
         let mut config = BaseConfig::test_minimal().unwrap();
         with_v2(&mut config);
         config.settlement_thread_count = 1024;
-        config.token_ttl_secs = 86_400;
+        config.token_ttl_secs = 3600;
         config.connection_timeout_secs = 300;
         config.request_timeout_secs = 3600;
         config.canton_op_timeout_secs = 86_400;

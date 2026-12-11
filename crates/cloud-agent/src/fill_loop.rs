@@ -757,7 +757,8 @@ pub async fn run_fill_loop(
         OrderbookRpcClient::connect(&config.orderbook_grpc_url, None),
     )
     .await
-    .context("Failed to create orderbook-rpc client")?;
+    .context("Failed to create orderbook-rpc client")?
+    .with_config(&config)?;
     rpc_client.set_jwt(rpc_token(&config)?);
 
     // Best-effort error reporter (ReportErrors -> orderbook-rpc). Idempotent
@@ -1510,13 +1511,14 @@ async fn monitor_settlement_progress(
     use orderbook_proto::settlement::NextAction;
 
     let connect = OrderbookRpcClient::connect(&config.orderbook_grpc_url, None);
-    let Ok(mut rpc) = within("orderbook-rpc connect", RPC_CONNECT_BUDGET, connect).await else {
+    let Ok(rpc) = within("orderbook-rpc connect", RPC_CONNECT_BUDGET, connect).await else {
         warn!("[round {}] Could not connect RPC for progress monitoring {}", round, proposal_id);
         return;
     };
-    if let Ok(jwt) = config.jwt() {
-        rpc.set_jwt(jwt);
-    }
+    let Ok(mut rpc) = rpc.with_config(&config) else {
+        warn!("[round {}] Could not attach signer for progress monitoring {}", round, proposal_id);
+        return;
+    };
 
     let deadline = clock::deadline_after(Duration::from_secs(300));
     let mut last_stage = String::new();

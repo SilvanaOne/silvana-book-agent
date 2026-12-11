@@ -67,6 +67,11 @@ async fn run(args: Args) -> Result<()> {
     let mut config = BaseConfig::load_or_defaults("agent.toml")
         .context("Failed to load config")?;
 
+    let shutdown = agent_logic::shutdown::Shutdown::new();
+    agent_logic::signer::SessionManager::ensure_for_config(&config, None, Some(shutdown.clone()))
+        .await
+        .context("Failed to activate 1-hour ML-DSA-65 session")?;
+
     // Populate instrument registry from orderbook-rpc
     populate_instruments(&mut config).await
         .context("Failed to populate instruments")?;
@@ -95,7 +100,7 @@ async fn run(args: Args) -> Result<()> {
         false, // confirm
         confirm_lock.clone(),
         lm,
-        agent_logic::shutdown::Shutdown::new(),
+        shutdown,
         cloud_agent::holdings_cache::HoldingsCache::new(false),
     )?;
 

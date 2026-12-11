@@ -89,6 +89,7 @@ pub struct OrderbookClient {
 impl OrderbookClient {
     /// Create a new orderbook client with external account authentication
     pub async fn new(config: &BaseConfig) -> Result<Self> {
+        Box::pin(crate::signer::SessionManager::ensure_for_config(config, None, None)).await?;
         let channel = Self::create_channel(&config.orderbook_grpc_url, ChannelOpts::default()).await?;
         Self::with_channel(channel, config)
     }
@@ -116,9 +117,16 @@ impl OrderbookClient {
         })?;
 
         let now = clock::now_secs();
+        let initial_iat = crate::auth::extract_iat_from_jwt(&jwt).unwrap_or(now);
+        let initial_exp =
+            crate::auth::extract_exp_from_jwt(&jwt).unwrap_or_else(|| now.saturating_add(config.token_ttl_secs));
+        let initial_sid = crate::signer::active_session_for(&signer.public_key())
+            .map(|s| s.session_id().to_string());
         let token_arc = Arc::new(RwLock::new(jwt));
         let minted_head = Arc::new(RwLock::new(minted_head));
-        let expires_at = Arc::new(RwLock::new(now.saturating_add(config.token_ttl_secs)));
+        let minted_sid = Arc::new(RwLock::new(initial_sid));
+        let minted_iat = Arc::new(RwLock::new(initial_iat));
+        let expires_at = Arc::new(RwLock::new(initial_exp));
 
         let auth_data = ExternalAuthData {
             party_id: config.party_id.clone(),
@@ -132,8 +140,10 @@ impl OrderbookClient {
 
         let auth_interceptor = AuthInterceptor {
             token: token_arc.clone(),
+            minted_iat,
             expires_at: expires_at.clone(),
             minted_head,
+            minted_sid,
             auth_data: auth_data.clone(),
         };
 
@@ -168,14 +178,18 @@ impl OrderbookClient {
 
     /// Get current price for a market
     pub async fn get_price(&mut self, market_id: &str) -> Result<GetPriceResponse> {
-        let request = Request::new(GetPriceRequest {
+        let req = GetPriceRequest {
             market_id: market_id.to_string(),
             source: None,
-        });
-
-        let response = within(self.deadline, self.pricing_client.get_price(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_price failed: {}", e.message()))?;
+        };
+        let client = self.pricing_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_price(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_price failed: {}", e.message()))?;
 
         Ok(response.into_inner())
     }
@@ -184,22 +198,28 @@ impl OrderbookClient {
     pub async fn get_markets(&mut self) -> Result<Vec<Market>> {
         // The server defaults to 50 per page and caps a request at 1000
         let client = self.orderbook_client.clone();
+        let signer = self.auth_data.signer.clone();
         let deadline = self.deadline;
         collect_pages("get_markets", MAX_MARKET_PAGES, move |offset| {
-            let mut client = client.clone();
+            let client = client.clone();
+            let signer = signer.clone();
             async move {
-                let request = Request::new(GetMarketsRequest {
+                let req = GetMarketsRequest {
                     market_type: None,
                     base_instrument: None,
                     quote_instrument: None,
                     active_only: Some(true),
                     limit: Some(1000),
                     offset: Some(offset),
-                });
-                let response = within(deadline, client.get_markets(request))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get_markets failed: {}", e.message()))?
-                    .into_inner();
+                };
+                let response = within_retry(deadline, &signer, || {
+                    let mut c = client.clone();
+                    let r = req.clone();
+                    async move { c.get_markets(Request::new(r)).await }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("get_markets failed: {}", e.message()))?
+                .into_inner();
                 Ok(Page { total: response.total, ends: false, items: response.markets })
             }
         })
@@ -215,19 +235,25 @@ impl OrderbookClient {
         // The server defaults to 50 per page and caps a request at 1000, so
         // page until `total` is covered rather than silently truncating.
         let client = self.orderbook_client.clone();
+        let signer = self.auth_data.signer.clone();
         let deadline = self.deadline;
         collect_pages("get_instruments", MAX_INSTRUMENT_PAGES, move |offset| {
-            let mut client = client.clone();
+            let client = client.clone();
+            let signer = signer.clone();
             async move {
-                let request = Request::new(GetInstrumentsRequest {
+                let req = GetInstrumentsRequest {
                     instrument_type: None,
                     limit: Some(1000),
                     offset: Some(offset),
-                });
-                let response = within(deadline, client.get_instruments(request))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get_instruments failed: {}", e.message()))?
-                    .into_inner();
+                };
+                let response = within_retry(deadline, &signer, || {
+                    let mut c = client.clone();
+                    let r = req.clone();
+                    async move { c.get_instruments(Request::new(r)).await }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("get_instruments failed: {}", e.message()))?
+                .into_inner();
                 Ok(Page { total: response.total, ends: false, items: response.instruments })
             }
         })
@@ -277,7 +303,7 @@ impl OrderbookClient {
         time_in_force: TimeInForce,
         expires_at: Option<prost_types::Timestamp>,
     ) -> Result<SubmitOrderResponse> {
-        let request = Request::new(SubmitOrderRequest {
+        let req = SubmitOrderRequest {
             market_id: market_id.to_string(),
             order_type: order_type as i32,
             price,
@@ -296,11 +322,16 @@ impl OrderbookClient {
             only_liquidity_providers: Some(false),
             liquidity_provider_name: None,
             fee_tokens: Vec::new(),
-        });
+        };
 
-        let response = within(self.deadline, self.orderbook_client.submit_order(request))
-            .await
-            .map_err(submit_order_error)?;
+        let client = self.orderbook_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.submit_order(Request::new(r)).await }
+        })
+        .await
+        .map_err(submit_order_error)?;
 
         Ok(response.into_inner())
     }
@@ -312,15 +343,20 @@ impl OrderbookClient {
         depth: u32,
         only_liquidity_providers: bool,
     ) -> Result<OrderbookDepth> {
-        let request = Request::new(GetOrderbookDepthRequest {
+        let req = GetOrderbookDepthRequest {
             market_id: market_id.to_string(),
             depth: Some(depth),
             only_liquidity_providers: Some(only_liquidity_providers),
-        });
-        let inner = within(self.deadline, self.orderbook_client.get_orderbook_depth(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_orderbook_depth failed: {}", e.message()))?
-            .into_inner();
+        };
+        let client = self.orderbook_client.clone();
+        let inner = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_orderbook_depth(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_orderbook_depth failed: {}", e.message()))?
+        .into_inner();
         if !inner.success {
             anyhow::bail!("get_orderbook_depth failed: {}", inner.message);
         }
@@ -333,14 +369,19 @@ impl OrderbookClient {
         market_id: &str,
         price: Option<String>,
     ) -> Result<GetMinOrderValueResponse> {
-        let request = Request::new(GetMinOrderValueRequest {
+        let req = GetMinOrderValueRequest {
             market_id: Some(market_id.to_string()),
             price,
-        });
-        let inner = within(self.deadline, self.orderbook_client.get_min_order_value(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_min_order_value failed: {}", e.message()))?
-            .into_inner();
+        };
+        let client = self.orderbook_client.clone();
+        let inner = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_min_order_value(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_min_order_value failed: {}", e.message()))?
+        .into_inner();
         if !inner.success {
             anyhow::bail!("get_min_order_value failed: {}", inner.message);
         }
@@ -355,23 +396,29 @@ impl OrderbookClient {
     ) -> Result<Vec<Settlement>> {
         const PAGE_SIZE: u32 = 100;
         let client = self.orderbook_client.clone();
+        let signer = self.auth_data.signer.clone();
         let deadline = self.deadline;
         let market_id = market_id.map(str::to_string);
         collect_pages("get_settlements", MAX_SETTLEMENT_PAGES, move |offset| {
-            let mut client = client.clone();
+            let client = client.clone();
+            let signer = signer.clone();
             let (market_id, from_time) = (market_id.clone(), from_time);
             async move {
-                let request = Request::new(GetSettlementsRequest {
+                let req = GetSettlementsRequest {
                     market_id,
                     from_time,
                     to_time: None,
                     limit: Some(PAGE_SIZE),
                     offset: Some(offset),
-                });
-                let inner = within(deadline, client.get_settlements(request))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get_settlements failed: {}", e.message()))?
-                    .into_inner();
+                };
+                let inner = within_retry(deadline, &signer, || {
+                    let mut c = client.clone();
+                    let r = req.clone();
+                    async move { c.get_settlements(Request::new(r)).await }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("get_settlements failed: {}", e.message()))?
+                .into_inner();
                 let short = u32::try_from(inner.settlements.len()).is_ok_and(|n| n < PAGE_SIZE);
                 Ok(Page { total: inner.total, ends: short, items: inner.settlements })
             }
@@ -381,11 +428,15 @@ impl OrderbookClient {
 
     /// Cancel an existing order
     pub async fn cancel_order(&mut self, order_id: u64) -> Result<CancelOrderResponse> {
-        let request = Request::new(CancelOrderRequest { order_id });
-
-        let response = within(self.deadline, self.orderbook_client.cancel_order(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("Cancel order failed: {}", e.message()))?;
+        let req = CancelOrderRequest { order_id };
+        let client = self.orderbook_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req;
+            async move { c.cancel_order(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("Cancel order failed: {}", e.message()))?;
 
         Ok(response.into_inner())
     }
@@ -393,9 +444,10 @@ impl OrderbookClient {
     /// Get live orders for a market (Active + Partial)
     pub async fn get_active_orders(&mut self, market_id: &str) -> Result<Vec<Order>> {
         let mut pages = Vec::new();
+        let client = self.orderbook_client.clone();
 
         for status in [OrderStatus::Active, OrderStatus::Partial] {
-            let request = Request::new(GetOrdersRequest {
+            let req = GetOrdersRequest {
                 market_id: Some(market_id.to_string()),
                 status: Some(status as i32),
                 order_type: None,
@@ -403,11 +455,15 @@ impl OrderbookClient {
                 offset: None,
                 liquidity_provider_active_seconds: None,
                 liquidity_provider_names: vec![],
-            });
+            };
 
-            let response = within(self.deadline, self.orderbook_client.get_orders(request))
-                .await
-                .map_err(|e| anyhow::anyhow!("get_orders failed: {}", e.message()))?;
+            let response = within_retry(self.deadline, &self.auth_data.signer, || {
+                let mut c = client.clone();
+                let r = req.clone();
+                async move { c.get_orders(Request::new(r)).await }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("get_orders failed: {}", e.message()))?;
 
             pages.push(response.into_inner().orders);
         }
@@ -418,9 +474,10 @@ impl OrderbookClient {
     /// Get ALL live orders for this party (across all markets)
     pub async fn get_all_active_orders(&mut self) -> Result<Vec<Order>> {
         let mut pages = Vec::new();
+        let client = self.orderbook_client.clone();
 
         for status in [OrderStatus::Active, OrderStatus::Partial] {
-            let request = Request::new(GetOrdersRequest {
+            let req = GetOrdersRequest {
                 market_id: None,
                 status: Some(status as i32),
                 order_type: None,
@@ -428,11 +485,15 @@ impl OrderbookClient {
                 offset: None,
                 liquidity_provider_active_seconds: None,
                 liquidity_provider_names: vec![],
-            });
+            };
 
-            let response = within(self.deadline, self.orderbook_client.get_orders(request))
-                .await
-                .map_err(|e| anyhow::anyhow!("get_all_active_orders failed: {}", e.message()))?;
+            let response = within_retry(self.deadline, &self.auth_data.signer, || {
+                let mut c = client.clone();
+                let r = req.clone();
+                async move { c.get_orders(Request::new(r)).await }
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("get_all_active_orders failed: {}", e.message()))?;
 
             pages.push(response.into_inner().orders);
         }
@@ -444,20 +505,26 @@ impl OrderbookClient {
     pub async fn get_pending_proposals(&mut self) -> Result<Vec<SettlementProposal>> {
         const PAGE_SIZE: u32 = 50;
         let client = self.orderbook_client.clone();
+        let signer = self.auth_data.signer.clone();
         let deadline = self.deadline;
         collect_pages("get_settlement_proposals", MAX_PROPOSAL_PAGES, move |offset| {
-            let mut client = client.clone();
+            let client = client.clone();
+            let signer = signer.clone();
             async move {
-                let request = Request::new(GetSettlementProposalsRequest {
+                let req = GetSettlementProposalsRequest {
                     market_id: None,
                     status: Some(SettlementStatus::Pending as i32),
                     limit: Some(PAGE_SIZE),
                     offset: Some(offset),
-                });
-                let inner = within(deadline, client.get_settlement_proposals(request))
-                    .await
-                    .map_err(|e| anyhow::anyhow!("get_settlement_proposals failed: {}", e.message()))?
-                    .into_inner();
+                };
+                let inner = within_retry(deadline, &signer, || {
+                    let mut c = client.clone();
+                    let r = req.clone();
+                    async move { c.get_settlement_proposals(Request::new(r)).await }
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("get_settlement_proposals failed: {}", e.message()))?
+                .into_inner();
                 let short = u32::try_from(inner.proposals.len()).is_ok_and(|n| n < PAGE_SIZE);
                 Ok(Page { total: inner.total, ends: short, items: inner.proposals })
             }
@@ -467,12 +534,16 @@ impl OrderbookClient {
 
     /// One settlement proposal of this party by id, in any status; None when the server has none.
     pub async fn get_settlement_proposal(&self, proposal_id: &str) -> Result<Option<SettlementProposal>> {
-        let mut client = self.orderbook_client.clone();
-        let request = Request::new(GetSettlementProposalRequest { proposal_id: proposal_id.to_string() });
-        let inner = within(self.deadline, client.get_settlement_proposal(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_settlement_proposal failed: {}", e.message()))?
-            .into_inner();
+        let client = self.orderbook_client.clone();
+        let req = GetSettlementProposalRequest { proposal_id: proposal_id.to_string() };
+        let inner = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_settlement_proposal(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_settlement_proposal failed: {}", e.message()))?
+        .into_inner();
         Ok(proposal_reply(proposal_id, inner))
     }
 
@@ -483,26 +554,36 @@ impl OrderbookClient {
         &mut self,
         market_id: Option<String>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<SettlementUpdate, tonic::Status>> + Send>>> {
-        let mut request = Request::new(SubscribeSettlementsRequest { market_id });
-
-        // Add authorization header
-        let jwt = self.auth_data.signer.sign_jwt(&JwtRequest {
-            sub: &self.auth_data.party_id,
-            role: &self.auth_data.role,
-            ttl_secs: self.auth_data.ttl_secs,
-            node_name: Some(self.auth_data.node_name.as_str()),
-            venue_branch: None,
-        })?;
-        request.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {}", jwt)
-                .parse()
-                .context("Failed to parse JWT")?,
-        );
-
-        let response = within(self.deadline, self.raw_orderbook_client.subscribe_settlements(request))
-            .await
-            .context("Failed to subscribe to settlements")?;
+        let req_body = SubscribeSettlementsRequest { market_id };
+        let client = self.raw_orderbook_client.clone();
+        let auth_data = self.auth_data.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req_body.clone();
+            let auth = auth_data.clone();
+            async move {
+                let jwt = auth
+                    .signer
+                    .sign_jwt(&JwtRequest {
+                        sub: &auth.party_id,
+                        role: &auth.role,
+                        ttl_secs: auth.ttl_secs,
+                        node_name: Some(auth.node_name.as_str()),
+                        venue_branch: auth.venue_branch.as_deref(),
+                    })
+                    .map_err(|e| tonic::Status::internal(format!("Failed to sign JWT: {e}")))?;
+                let mut request = Request::new(r);
+                request.metadata_mut().insert(
+                    "authorization",
+                    format!("Bearer {}", jwt)
+                        .parse()
+                        .map_err(|_| tonic::Status::internal("Failed to parse JWT"))?,
+                );
+                c.subscribe_settlements(request).await
+            }
+        })
+        .await
+        .context("Failed to subscribe to settlements")?;
 
         Ok(Box::pin(response.into_inner()))
     }
@@ -516,17 +597,21 @@ impl OrderbookClient {
         lp_names: Vec<String>,
         timeout_secs: Option<u32>,
     ) -> Result<RequestQuotesResponse> {
-        let request = Request::new(RequestQuotesRequest {
+        let req = RequestQuotesRequest {
             market_id: market_id.to_string(),
             direction: direction.to_string(),
             quantity: quantity.to_string(),
             lp_names,
             timeout_secs,
-        });
-
-        let response = within(self.deadline, self.orderbook_client.request_quotes(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("request_quotes failed: {}", e.message()))?;
+        };
+        let client = self.orderbook_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.request_quotes(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("request_quotes failed: {}", e.message()))?;
 
         Ok(response.into_inner())
     }
@@ -537,15 +622,19 @@ impl OrderbookClient {
         rfq_id: &str,
         quote_id: &str,
     ) -> Result<AcceptQuoteResponse> {
-        let request = Request::new(AcceptQuoteRequest {
+        let req = AcceptQuoteRequest {
             rfq_id: rfq_id.to_string(),
             quote_id: quote_id.to_string(),
             fee_tokens: Vec::new(),
-        });
-
-        let response = within(self.deadline, self.orderbook_client.accept_quote(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("accept_quote failed: {}", e.message()))?;
+        };
+        let client = self.orderbook_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.accept_quote(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("accept_quote failed: {}", e.message()))?;
 
         Ok(response.into_inner())
     }
@@ -569,7 +658,7 @@ impl OrderbookClient {
         timeout_secs: Option<u32>,
         fee_tokens: Vec<String>,
     ) -> Result<RequestQuotesV2Response> {
-        let request = Request::new(RequestQuotesV2Request {
+        let req = RequestQuotesV2Request {
             market_id: market_id.to_string(),
             direction: direction.to_string(),
             quantity: quantity.to_string(),
@@ -579,11 +668,15 @@ impl OrderbookClient {
             // No swap-venue delegation: the agent always acts as its own party.
             user: None,
             quote_quantity: quote_quantity.map(str::to_string),
-        });
-
-        let response = within(self.deadline, self.rfqv2_client.request_quotes(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("request_quotes_atomic failed: {}", e.message()))?;
+        };
+        let client = self.rfqv2_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.request_quotes(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("request_quotes_atomic failed: {}", e.message()))?;
 
         Ok(response.into_inner())
     }
@@ -601,29 +694,38 @@ impl OrderbookClient {
         quote_id: &str,
         timeout_secs: Option<u32>,
     ) -> Result<AcceptQuoteAtomicResponse> {
-        let request = Request::new(AcceptQuoteAtomicRequest {
+        let req = AcceptQuoteAtomicRequest {
             rfq_id: rfq_id.to_string(),
             quote_id: quote_id.to_string(),
             timeout_secs,
             // No swap-venue delegation: the agent accepts as its own party.
             user: None,
-        });
-
-        let response = within(self.deadline, self.rfqv2_client.accept_quote_atomic(request))
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("accept_quote_atomic failed ({}): {}", e.code(), e.message())
-            })?;
+        };
+        let client = self.rfqv2_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.accept_quote_atomic(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("accept_quote_atomic failed ({}): {}", e.code(), e.message())
+        })?;
 
         Ok(response.into_inner())
     }
 
     /// The RFQ V2 liquidity providers connected now: name, party and markets.
     pub async fn get_atomic_liquidity_providers(&mut self) -> Result<Vec<AtomicLpInfo>> {
-        let request = Request::new(GetAtomicLiquidityProvidersRequest {});
-        let response = within(self.deadline, self.rfqv2_client.get_atomic_liquidity_providers(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_atomic_liquidity_providers failed: {}", e.message()))?;
+        let req = GetAtomicLiquidityProvidersRequest {};
+        let client = self.rfqv2_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req;
+            async move { c.get_atomic_liquidity_providers(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_atomic_liquidity_providers failed: {}", e.message()))?;
         Ok(response.into_inner().lps)
     }
 
@@ -639,10 +741,15 @@ impl OrderbookClient {
 
     /// Get rounds data including issuance forecast
     pub async fn get_rounds_data(&mut self, limit: Option<u32>) -> Result<GetRoundsDataResponse> {
-        let request = Request::new(GetRoundsDataRequest { limit });
-        let response = within(self.deadline, self.orderbook_client.get_rounds_data(request))
-            .await
-            .map_err(|e| anyhow::anyhow!("get_rounds_data failed: {}", e.message()))?;
+        let req = GetRoundsDataRequest { limit };
+        let client = self.orderbook_client.clone();
+        let response = within_retry(self.deadline, &self.auth_data.signer, || {
+            let mut c = client.clone();
+            let r = req;
+            async move { c.get_rounds_data(Request::new(r)).await }
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("get_rounds_data failed: {}", e.message()))?;
         Ok(response.into_inner())
     }
 }
@@ -655,6 +762,43 @@ async fn within<T>(
     tokio::time::timeout(d, call)
         .await
         .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded(format!("client deadline {d:?} exceeded"))))
+}
+
+/// Run one call under `d`, recovering once from `4185` (`UnknownAgentSession`) by
+/// idempotently re-registering the active session cert (0 KMS signatures).
+/// Heap-boxed so caller state machines stay compact in debug builds.
+fn within_retry<'a, T, F, Fut>(
+    d: Duration,
+    signer: &'a AgentSigner,
+    mut make_call: F,
+) -> Pin<Box<dyn Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a>>
+where
+    T: Send + 'a,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
+{
+    Box::pin(async move {
+        let mut retried = false;
+        loop {
+            match within(d, make_call()).await {
+                Ok(resp) => return Ok(resp),
+                Err(status)
+                    if !retried && crate::signer::is_unknown_agent_session_status(&status) =>
+                {
+                    retried = true;
+                    match crate::signer::SessionManager::reopen_for_signer(signer).await {
+                        Ok(true) => continue,
+                        Ok(false) => return Err(status),
+                        Err(e) => {
+                            tracing::warn!("4185 session re-registration failed: {e}");
+                            return Err(status);
+                        }
+                    }
+                }
+                Err(status) => return Err(status),
+            }
+        }
+    })
 }
 
 /// The proposal a GetSettlementProposal reply carries for `proposal_id`; an unsuccessful
@@ -725,23 +869,29 @@ pub fn atomic_reject_reason_name(code: i32) -> &'static str {
 #[derive(Clone)]
 struct AuthInterceptor {
     token: Arc<RwLock<String>>,
+    minted_iat: Arc<RwLock<u64>>,
     expires_at: Arc<RwLock<u64>>,
     /// The control head the current token carries; a new head mints a new token.
     minted_head: Arc<RwLock<Option<agent_control::HeadRef>>>,
+    /// Active 1-hour ML-DSA-65 session ID when the current token was minted; a rotation mints immediately.
+    minted_sid: Arc<RwLock<Option<String>>>,
     auth_data: ExternalAuthData,
 }
-
-/// Refresh JWT 5 minutes before expiry
-const REFRESH_BEFORE_EXPIRY_SECS: u64 = 300;
 
 impl tonic::service::Interceptor for AuthInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, tonic::Status> {
         let now = clock::now_secs();
         let expires_at = *sync::read(&self.expires_at);
+        let minted_iat = *sync::read(&self.minted_iat);
         let head_changed = self.auth_data.signer.guard().head() != *sync::read(&self.minted_head);
+        let minted_sid_val = sync::read(&self.minted_sid).clone();
+        let current_sid = crate::signer::active_session_for(&self.auth_data.signer.public_key())
+            .map(|s| s.session_id().to_string());
+        let sid_changed = current_sid != minted_sid_val;
 
-        if head_changed || now.saturating_add(REFRESH_BEFORE_EXPIRY_SECS) >= expires_at {
-            // On failure the previous token is kept
+        let actual_ttl = expires_at.saturating_sub(minted_iat);
+        let refresh_margin = crate::signer::refresh_margin_secs(actual_ttl);
+        if head_changed || sid_changed || now.saturating_add(refresh_margin) >= expires_at {
             let refreshed = self.auth_data.signer.sign_jwt_with_head(&JwtRequest {
                 sub: &self.auth_data.party_id,
                 role: &self.auth_data.role,
@@ -751,17 +901,30 @@ impl tonic::service::Interceptor for AuthInterceptor {
             });
             match refreshed {
                 Ok((new_jwt, head)) => {
+                    let next_iat = crate::auth::extract_iat_from_jwt(&new_jwt).unwrap_or(now);
+                    let next_exp = crate::auth::extract_exp_from_jwt(&new_jwt)
+                        .unwrap_or_else(|| now.saturating_add(self.auth_data.ttl_secs));
                     debug!(
-                        "JWT token refreshed (was expiring in {}s{})",
+                        "JWT token refreshed (was expiring in {}s{}{})",
                         expires_at.saturating_sub(now),
-                        if head_changed { ", control head changed" } else { "" }
+                        if head_changed { ", control head changed" } else { "" },
+                        if sid_changed { ", session rotated" } else { "" },
                     );
                     *sync::write(&self.token) = new_jwt;
-                    *sync::write(&self.expires_at) = now.saturating_add(self.auth_data.ttl_secs);
+                    *sync::write(&self.minted_iat) = next_iat;
+                    *sync::write(&self.expires_at) = next_exp;
                     *sync::write(&self.minted_head) = head;
+                    *sync::write(&self.minted_sid) = current_sid;
                 }
                 Err(e) => {
                     tracing::error!("Failed to refresh JWT: {}", e);
+                    // Fail closed if a previously active session rotated/expired so we never
+                    // keep re-sending a dead or expired `sid` token across RPCs.
+                    if sid_changed || (minted_sid_val.is_some() && now >= expires_at) {
+                        return Err(tonic::Status::unauthenticated(format!(
+                            "Failed to refresh agent session JWT: {e}"
+                        )));
+                    }
                 }
             }
         }
@@ -935,8 +1098,10 @@ mod tests {
     fn interceptor(signer: AgentSigner, expires_at: u64) -> AuthInterceptor {
         AuthInterceptor {
             token: Arc::new(RwLock::new("previous".to_string())),
+            minted_iat: Arc::new(RwLock::new(expires_at.saturating_sub(3600))),
             expires_at: Arc::new(RwLock::new(expires_at)),
             minted_head: Arc::new(RwLock::new(None)),
+            minted_sid: Arc::new(RwLock::new(None)),
             auth_data: ExternalAuthData {
                 party_id: "party".to_string(),
                 public_key_hex: String::new(),
@@ -961,6 +1126,15 @@ mod tests {
         let mut i = interceptor(AgentSigner::corrupt_for_tests(), 0);
         assert_eq!(sent_token(&mut i), "Bearer previous");
         assert_eq!(*sync::read(&i.expires_at), 0, "the expiry is not advanced");
+    }
+
+    #[test]
+    fn interceptor_fails_closed_when_expired_session_token_cannot_refresh() {
+        use tonic::service::Interceptor;
+        let mut i = interceptor(AgentSigner::corrupt_for_tests(), 0);
+        *sync::write(&i.minted_sid) = Some("expired-sid-1".to_string());
+        let status = i.call(Request::new(())).unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unauthenticated);
     }
 
     #[test]
@@ -1007,6 +1181,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(claims["ctl_seq"], 2);
+    }
+
+    #[test]
+    fn interceptor_does_not_thrash_on_900s_session_jwt_with_3600s_config_ttl() {
+        let mut seed = [0x91u8; 32];
+        let sealed = Secret::seal(&mut seed).unwrap();
+        let signer = crate::signer::resolve(&sealed).unwrap();
+        let now = clock::now_secs();
+        // Simulate a 900s session JWT minted 650s ago (250s left, > 150s margin, < 300s legacy margin).
+        let mut i = AuthInterceptor {
+            token: Arc::new(RwLock::new("session-jwt-v1".to_string())),
+            minted_iat: Arc::new(RwLock::new(now.saturating_sub(650))),
+            expires_at: Arc::new(RwLock::new(now.saturating_add(250))),
+            minted_head: Arc::new(RwLock::new(None)),
+            minted_sid: Arc::new(RwLock::new(None)),
+            auth_data: ExternalAuthData {
+                party_id: "party".to_string(),
+                public_key_hex: String::new(),
+                signer,
+                role: "agent".to_string(),
+                ttl_secs: 3600,
+                node_name: "node".to_string(),
+                venue_branch: None,
+            },
+        };
+        assert_eq!(
+            sent_token(&mut i),
+            "Bearer session-jwt-v1",
+            "actual_ttl=900s has 150s margin, so 250s remaining must NOT trigger refresh"
+        );
     }
 
     #[tokio::test]

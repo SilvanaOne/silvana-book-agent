@@ -672,6 +672,23 @@ pub async fn run_cloud_agent(
         std::time::Duration::from_secs(config.balance_stale_after_secs)
     });
 
+    // Single Shutdown shared by every background task (LP stream, mid-price
+    // poller, ACS / merge / payment-queue / topup workers, runner main loop,
+    // and 1-hour ML-DSA-65 session rotation).
+    let lp_shutdown = Shutdown::new();
+
+    // Activate 1-hour post-quantum (ML-DSA-65) delegated session key BEFORE the
+    // first authenticated RPC (including startup `get_markets`), so JWTs,
+    // request_signatures, and order signatures use the local session key
+    // (1 party-key/KMS signature per hour instead of thousands).
+    let state_path = PathBuf::from("agent-state.json");
+    agent_logic::signer::SessionManager::ensure_for_config(
+        &config,
+        Some(&state_path),
+        Some(lp_shutdown.clone()),
+    )
+    .await?;
+
     // Register token aliases from server market data (symbol → instrument_id).
     // Also capture market_id → (base_instrument, quote_instrument) for the
     // RFQ V2 venue validation / split targets.
@@ -716,11 +733,7 @@ pub async fn run_cloud_agent(
     // A market with a leg the registry cannot resolve is left out of every quoting path
     disable_unresolvable_markets(&mut config, &market_instrument_ids);
 
-    // Single Shutdown shared by every background task (LP stream, mid-price
-    // poller, ACS / merge / payment-queue / topup workers, runner main loop).
-    // The runner's Ctrl-C handler signals it on first Ctrl-C; every loop with
-    // a clone wakes immediately.
-    let lp_shutdown = Shutdown::new();
+    agent_logic::signer::telemetry::spawn_hourly_signing_audit(lp_shutdown.clone());
     control_survey::spawn_summary(lp_shutdown.clone(), &config);
     // Pending policies and direct commands of a linked agent, polled every 60 s.
     control::poller::spawn(
@@ -1120,6 +1133,14 @@ pub async fn setup_rfq_v2(
         .liquidity_provider
         .as_ref()
         .ok_or_else(|| anyhow!("LP config required for RFQ V2"))?;
+
+    // Ensure 1-hour PQ ML-DSA-65 session + rotation task is active for standalone setup_rfq_v2 callers.
+    Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+        config,
+        None,
+        Some(lp_shutdown.clone()),
+    ))
+    .await?;
 
     // Per-market V2 metadata: resolved instruments, expected venue shape,
     // split targets.
@@ -1563,6 +1584,12 @@ pub async fn run_fill(
     // handling — both observe the same signal; `tokio::signal::ctrl_c()` is
     // idempotent across multiple awaiters.)
     let fill_backend_shutdown = Shutdown::new();
+    agent_logic::signer::SessionManager::ensure_for_config(
+        &config,
+        Some(&state_file),
+        Some(fill_backend_shutdown.clone()),
+    )
+    .await?;
     control_survey::spawn_summary(fill_backend_shutdown.clone(), &config);
     let s = fill_backend_shutdown.clone();
     let ctrl_c = agent_logic::supervise::try_spawn("fill backend Ctrl-C", async move {
@@ -4147,8 +4174,24 @@ impl StatusSource for RpcStatus<'_> {
     async fn read(
         &mut self,
     ) -> Result<std::result::Result<GetOnboardingStatusResponse, tonic::Status>> {
-        let canonical = message_signing::canonical_get_onboarding_status(self.public_key_b58);
-        let sig = sign_onboarding_request(self.signer, &canonical)?;
+        static ONBOARDING_STATUS_SIG_CACHE: std::sync::LazyLock<
+            std::sync::Mutex<std::collections::HashMap<(agent_control::AgentKey, String), MessageSignature>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        let cache_key = (self.signer.public_key(), self.public_key_b58.to_string());
+        let cached = agent_logic::sync::lock(&ONBOARDING_STATUS_SIG_CACHE)
+            .get(&cache_key)
+            .cloned();
+        let sig = match cached {
+            Some(sig) => sig,
+            None => {
+                let canonical = message_signing::canonical_get_onboarding_status(self.public_key_b58);
+                let fresh = sign_onboarding_request(self.signer, &canonical)?;
+                agent_logic::sync::lock(&ONBOARDING_STATUS_SIG_CACHE)
+                    .insert(cache_key, fresh.clone());
+                fresh
+            }
+        };
         let request = GetOnboardingStatusRequest {
             public_key: self.public_key_b58.to_string(),
             request_signature: Some(sig),

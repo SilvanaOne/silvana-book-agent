@@ -146,6 +146,29 @@ pub fn extract_user_id_from_jwt(jwt: &str) -> Result<String> {
         .ok_or_else(|| anyhow!("Missing 'sub' claim in JWT"))
 }
 
+/// Extract the numeric `exp` claim (unix seconds) from a JWT without verifying it.
+pub fn extract_exp_from_jwt(jwt: &str) -> Option<u64> {
+    extract_numeric_claim_from_jwt(jwt, "exp")
+}
+
+/// Extract the numeric `iat` claim (unix seconds) from a JWT without verifying it.
+pub fn extract_iat_from_jwt(jwt: &str) -> Option<u64> {
+    extract_numeric_claim_from_jwt(jwt, "iat")
+}
+
+fn extract_numeric_claim_from_jwt(jwt: &str, claim: &str) -> Option<u64> {
+    let mut parts = jwt.split('.');
+    let _header = parts.next()?;
+    let payload = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let payload_bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
+    claims.get(claim).and_then(|v| v.as_u64())
+}
+
 /// Sign order data with Ed25519, returning base64-encoded signature (tests only;
 /// orders are signed through the signer).
 #[cfg(test)]
