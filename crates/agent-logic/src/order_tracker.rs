@@ -16,7 +16,6 @@ use tracing::{debug, info, warn};
 use orderbook_proto::orderbook::{Order, OrderType, SettlementProposal};
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::auth::verify_order_signature_with_agent_key;
 use crate::signer::{AgentSigner, OrderToSign};
 use crate::state::{AdoptedTerms, SavedSettlementOrder, SavedTrackedOrder, StrategyStarts};
 
@@ -442,7 +441,7 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !verify_order_signature_with_agent_key(&signer.public_key(), &tracked.signed_data, &tracked.signature) {
+        if !signer.verify_order_signature(&tracked.signed_data, &tracked.signature) {
             return VerifyResult::Rejected {
                 reason: format!("Order {} has invalid signature", order_id),
             };
@@ -487,7 +486,7 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !verify_order_signature_with_agent_key(&signer.public_key(), &order.signed_data, &signature) {
+        if !signer.verify_order_signature(&order.signed_data, &signature) {
             return VerifyResult::Rejected {
                 reason: format!("Order {} signature verification failed (not signed by our key)", order_id),
             };
@@ -733,6 +732,22 @@ impl OrderTracker {
                 terms: entry.terms.clone(),
             })
             .collect();
+
+        if let Some(signer) = self.signer.get() {
+            let mut keep_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for o in self.orders.values() {
+                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&o.signed_data)
+                    && let Some(sid) = payload.get("sid").and_then(|v| v.as_str())
+                {
+                    keep_sids.insert(sid.to_string());
+                }
+            }
+            crate::signer::prune_slot_archived_certs(
+                &signer.public_key(),
+                crate::clock::now_secs(),
+                &keep_sids,
+            );
+        }
 
         (self.start_time_ms, orders, settlement_orders)
     }

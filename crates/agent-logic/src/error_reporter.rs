@@ -76,28 +76,7 @@ static REPORTER: OnceLock<Reporter> = OnceLock::new();
 /// equivalent). Requires a tokio runtime; if none is active the reporter is
 /// NOT installed (a live sender with no flusher would fill and drop forever).
 pub fn init(orderbook_url: String, jwt_source: JwtSource) {
-    // Spawn the flusher FIRST, so REPORTER is only ever set once a receiver
-    // exists. If there is no runtime, `spawn` would panic — guard on it and
-    // stay uninstalled rather than leave a senders-only Reporter behind.
-    let Ok(rt) = tokio::runtime::Handle::try_current() else {
-        tracing::warn!("error reporter init called outside a tokio runtime — not installed");
-        return;
-    };
-    let (tx, rx) = mpsc::channel(BUFFER_EVENTS);
-    let handle = rt.spawn(run_flusher(orderbook_url, jwt_source, rx, FLUSH_BOUNDS));
-    if REPORTER
-        .set(Reporter {
-            tx,
-            dropped: AtomicU64::new(0),
-            last_warn: Mutex::new(None),
-        })
-        .is_ok()
-    {
-        tracing::info!("error reporter installed (ReportErrors -> orderbook-rpc)");
-    } else {
-        // Lost the init race: abort our flusher and drop our channel.
-        handle.abort();
-    }
+    init_with_config(orderbook_url, jwt_source, None);
 }
 
 pub fn is_installed() -> bool {
@@ -111,12 +90,13 @@ pub fn init_from_config(config: &crate::config::BaseConfig) {
         return;
     }
     let url = config.orderbook_grpc_url.clone();
+    let cfg = config.clone();
     let party_id = config.party_id.clone();
     let role = config.role.clone();
     let private_key = config.private_key.clone();
     let token_ttl_secs = config.token_ttl_secs;
     let node_name = config.node_name.clone();
-    init(
+    init_with_config(
         url,
         Arc::new(move || {
             crate::signer::resolve(&private_key)?.sign_jwt(&crate::signer::JwtRequest {
@@ -127,7 +107,43 @@ pub fn init_from_config(config: &crate::config::BaseConfig) {
                 venue_branch: None,
             })
         }),
+        Some(cfg),
     );
+}
+
+fn init_with_config(
+    orderbook_url: String,
+    jwt_source: JwtSource,
+    config: Option<crate::config::BaseConfig>,
+) {
+    // Spawn the flusher FIRST, so REPORTER is only ever set once a receiver
+    // exists. If there is no runtime, `spawn` would panic — guard on it and
+    // stay uninstalled rather than leave a senders-only Reporter behind.
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        tracing::warn!("error reporter init called outside a tokio runtime — not installed");
+        return;
+    };
+    let (tx, rx) = mpsc::channel(BUFFER_EVENTS);
+    let handle = rt.spawn(run_flusher_with_config(
+        orderbook_url,
+        jwt_source,
+        config,
+        rx,
+        FLUSH_BOUNDS,
+    ));
+    if REPORTER
+        .set(Reporter {
+            tx,
+            dropped: AtomicU64::new(0),
+            last_warn: Mutex::new(None),
+        })
+        .is_ok()
+    {
+        tracing::info!("error reporter installed (ReportErrors -> orderbook-rpc)");
+    } else {
+        // Lost the init race: abort our flusher and drop our channel.
+        handle.abort();
+    }
 }
 
 /// Queue one error event. Sync, never blocks, never awaits, never fails the
@@ -153,9 +169,20 @@ fn report_to(r: &Reporter, event: ErrorEvent) {
     }
 }
 
+#[cfg(test)]
 async fn run_flusher(
     url: String,
     jwt_source: JwtSource,
+    rx: mpsc::Receiver<ErrorEvent>,
+    bounds: FlushBounds,
+) {
+    run_flusher_with_config(url, jwt_source, None, rx, bounds).await;
+}
+
+async fn run_flusher_with_config(
+    url: String,
+    jwt_source: JwtSource,
+    config: Option<crate::config::BaseConfig>,
     mut rx: mpsc::Receiver<ErrorEvent>,
     bounds: FlushBounds,
 ) {
@@ -178,7 +205,23 @@ async fn run_flusher(
         let c = match client {
             Some(ref mut c) => c,
             None => match tokio::time::timeout(bounds.connect, OrderbookRpcClient::connect(&url, None)).await {
-                Ok(Ok(c)) => client.insert(c),
+                Ok(Ok(c)) => {
+                    let configured = match config.as_ref() {
+                        Some(cfg) => match c.with_config(cfg) {
+                            Ok(configured) => configured,
+                            Err(e) => {
+                                warn_rate_limited(
+                                    &mut last_warn,
+                                    &format!("rpc auth setup failed: {e:#}"),
+                                    batch.len(),
+                                );
+                                continue;
+                            }
+                        },
+                        None => c,
+                    };
+                    client.insert(configured)
+                }
                 Ok(Err(e)) => {
                     warn_rate_limited(&mut last_warn, &format!("connect failed: {e:#}"), batch.len());
                     continue; // batch dropped, never re-queued
@@ -190,11 +233,13 @@ async fn run_flusher(
                 }
             },
         };
-        match jwt_source() {
-            Ok(jwt) => c.set_jwt(jwt),
-            Err(e) => {
-                warn_rate_limited(&mut last_warn, &format!("jwt mint failed: {e:#}"), batch.len());
-                continue;
+        if config.is_none() {
+            match jwt_source() {
+                Ok(jwt) => c.set_jwt(jwt),
+                Err(e) => {
+                    warn_rate_limited(&mut last_warn, &format!("jwt mint failed: {e:#}"), batch.len());
+                    continue;
+                }
             }
         }
 

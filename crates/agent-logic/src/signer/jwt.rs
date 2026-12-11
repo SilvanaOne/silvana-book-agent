@@ -151,6 +151,63 @@ pub(crate) fn signing_input_for(
     ))
 }
 
+/// Unsigned `header.claims` for a 1-hour `ML-DSA-65` delegated session bearer JWT
+/// (`header: {"typ":"JWT","alg":"ML-DSA-65","sid":"<session_id>"}`, no `jwk` or `kid`).
+pub(crate) fn session_signing_input_for(
+    session_id: &str,
+    req: &JwtRequest<'_>,
+    now: u64,
+    expires_at: u64,
+    head: Option<&HeadRef>,
+    audience: Option<&str>,
+) -> Result<String> {
+    let mut claims = serde_json::json!({
+        "sub": req.sub,
+        "exp": expires_at,
+        "iat": now,
+        "role": req.role,
+    });
+    if let Some(obj) = claims.as_object_mut() {
+        if let Some(nn) = req.node_name {
+            obj.insert(
+                "node_name".to_string(),
+                serde_json::Value::String(nn.to_string()),
+            );
+        }
+        if let Some(branch) = req.venue_branch.filter(|b| !b.is_empty()) {
+            obj.insert(
+                "venue_branch".to_string(),
+                serde_json::Value::String(branch.to_string()),
+            );
+        }
+        if let Some(head) = head {
+            obj.insert("ctl_seq".to_string(), serde_json::Value::from(head.seq));
+            obj.insert(
+                "ctl_head".to_string(),
+                serde_json::Value::String(head.hash.to_string()),
+            );
+        }
+        if let Some(audience) = audience {
+            obj.insert(
+                "aud".to_string(),
+                serde_json::Value::String(audience.to_string()),
+            );
+        }
+    }
+    let header = serde_json::json!({
+        "typ": "JWT",
+        "alg": "ML-DSA-65",
+        "sid": session_id,
+    });
+    let header_json = serde_json::to_string(&header).context("Failed to serialize session header")?;
+    let claims_json = serde_json::to_string(&claims).context("Failed to serialize session claims")?;
+    Ok(format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header_json.as_bytes()),
+        URL_SAFE_NO_PAD.encode(claims_json.as_bytes())
+    ))
+}
+
 /// Verify that a decoded JWT header matches `public_key` (`EdDSA` for Ed25519, `ES384` for P-384).
 pub(crate) fn check_jwt_header(header: &serde_json::Value, public_key: &AgentKey) -> Result<()> {
     let typ_ok = header.get("typ").and_then(|v| v.as_str()) == Some("JWT");

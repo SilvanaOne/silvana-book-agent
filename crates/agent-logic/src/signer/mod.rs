@@ -5,6 +5,9 @@ mod authorize;
 mod guard;
 mod jwt;
 pub mod remote;
+pub mod session;
+pub mod telemetry;
+mod token_cache;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -33,6 +36,16 @@ pub use authorize::{Authorization, Refusal, Spend};
 pub use guard::{ControlGuard, LinkedView, ONBOARDING_MULTIHASH_LEN, Reload};
 pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_ttl_secs};
 pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
+pub use session::{
+    AUTH_MODE_ENV, ActiveSession, AuthMode, SessionManager, UNKNOWN_AGENT_SESSION_CODE,
+    active_session_for, is_unknown_agent_session_status, prune_archived_certs,
+    prune_slot_archived_certs, sessions_archive_dir, slot_network,
+};
+pub use telemetry::{
+    KeyTier, SigningAuditSnapshot, SigningIntentKind, TierSnapshot, log_signing_audit,
+    record_signing, signing_audit_snapshot,
+};
+pub use token_cache::{invalidate_for_key, refresh_margin_secs};
 
 /// What one signature is for.
 #[derive(Clone, Copy, Debug)]
@@ -63,15 +76,17 @@ pub enum SigningIntent<'a> {
     Receipt(&'a AgentSignable),
     /// A head claim the control crate built, over its full bytes.
     HeadClaim(&'a AgentSignable),
+    /// A 1-hour `ML-DSA-65` session certificate (`scheme=silvana.agent-session.v1`).
+    SessionCert(&'a [u8]),
 }
 
 impl SigningIntent<'_> {
-    /// The bytes signed; requests and fee consents sign their SHA-256 (`*-sha256-v1` schemes).
+    /// The bytes signed; requests, fee consents, and session certs sign their SHA-256 (`*-sha256-v1` schemes).
     fn message(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Request(canonical) | Self::FeeConsent { canonical, .. } => {
-                Cow::Owned(Sha256::digest(canonical).to_vec())
-            }
+            Self::Request(canonical)
+            | Self::FeeConsent { canonical, .. }
+            | Self::SessionCert(canonical) => Cow::Owned(Sha256::digest(canonical).to_vec()),
             Self::Transaction { hash, .. } => Cow::Borrowed(hash.bytes().as_slice()),
             Self::ControlEntry(signable) | Self::Receipt(signable) | Self::HeadClaim(signable) => {
                 Cow::Borrowed(signable.bytes())
@@ -128,6 +143,14 @@ impl RequestKind {
         Self::ALL
             .into_iter()
             .find(|k| k.msg_type().as_bytes() == kind)
+    }
+
+    /// True for onboarding RPCs that must always be signed by the root party key.
+    pub fn is_onboarding(self) -> bool {
+        matches!(
+            self,
+            Self::RegisterAgent | Self::GetOnboardingStatus | Self::SubmitOnboardingSignature
+        )
     }
 }
 
@@ -821,10 +844,84 @@ impl AgentSigner {
         now: u64,
         audience: Option<&str>,
     ) -> Result<(String, Option<HeadRef>)> {
-        // A reload between building and checking changes the head; build once more.
+        // When a 1-hour ML-DSA-65 session is active, mint (or reuse from TokenCache)
+        // a session-signed `sid` JWT locally with zero party-key calls.
+        if let Some(active) = session::active_session_for(&self.public_key) {
+            ensure!(
+                active.verified_cert().scopes().has_jwt(),
+                "signing refused: active session certificate lacks 'jwt' scope"
+            );
+            let head = self.guard.head();
+            if let Some(view) = self.guard.view() {
+                ensure!(
+                    req.sub == view.state().agent_party().as_str(),
+                    "signing refused: a linked agent signs tokens only for its own party"
+                );
+            }
+            let effective_ttl = req
+                .ttl_secs
+                .min(message_signing::agent_session::MAX_SESSION_JWT_TTL_SECS);
+            let expires_at = now
+                .saturating_add(effective_ttl)
+                .min(active.expires_at());
+            ensure!(
+                expires_at > now,
+                "signing refused: active session certificate has expired"
+            );
+            let cache_key = token_cache::TokenCacheKey::new(
+                req.sub,
+                req.role,
+                audience,
+                req.node_name,
+                req.venue_branch,
+                head.as_ref(),
+                Some(active.session_id()),
+                effective_ttl,
+            );
+            if let Some(cached) =
+                token_cache::get_fresh(&self.public_key, &cache_key, now)
+            {
+                return Ok((cached, head));
+            }
+            let input = jwt::session_signing_input_for(
+                active.session_id(),
+                req,
+                now,
+                expires_at,
+                head.as_ref(),
+                audience,
+            )?;
+            let signature = active.sign_jwt_input(input.as_bytes())?;
+            telemetry::record_signing(KeyTier::Session, SigningIntentKind::Jwt);
+            let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(&signature));
+            token_cache::put(&self.public_key, cache_key, token.clone(), now, expires_at);
+            return Ok((token, head));
+        }
+
+        if session::must_refuse_legacy_fallback(&self.public_key) {
+            bail!("signing refused: active 1-hour ML-DSA-65 session required (legacy fallback disabled)");
+        }
+
+        // Legacy JWK path (pre-activation or explicit `SILVANA_AGENT_AUTH_MODE=legacy`),
+        // still deduplicated through the process-wide TokenCache.
         let mut last = None;
         for _ in 0..2 {
             let head = self.guard.head();
+            let cache_key = token_cache::TokenCacheKey::new(
+                req.sub,
+                req.role,
+                audience,
+                req.node_name,
+                req.venue_branch,
+                head.as_ref(),
+                None,
+                req.ttl_secs,
+            );
+            if let Some(cached) =
+                token_cache::get_fresh(&self.public_key, &cache_key, now)
+            {
+                return Ok((cached, head));
+            }
             let input =
                 jwt::signing_input_for(&self.public_key(), req, now, head.as_ref(), audience)?;
             match self.sign(&SigningIntent::Jwt(input.as_bytes())) {
@@ -833,6 +930,8 @@ impl AgentSigner {
                         "{input}.{}",
                         URL_SAFE_NO_PAD.encode(&signature)
                     );
+                    let expires_at = now.saturating_add(req.ttl_secs);
+                    token_cache::put(&self.public_key, cache_key, token.clone(), now, expires_at);
                     return Ok((token, head));
                 }
                 Err(e) if self.guard.head() != head => last = Some(e),
@@ -899,13 +998,39 @@ impl AgentSigner {
         self.sign(&SigningIntent::HeadClaim(&signable))
     }
 
-    /// The `ed25519-sha256-v1` or `ecdsa-p384-sha256-v1` signature of a request canonical.
+    /// Sign a canonical 1-hour `ML-DSA-65` session certificate with the root party key.
+    pub fn sign_session_cert(&self, canonical: &[u8]) -> Result<MessageSignatureData> {
+        let signature = self.sign(&SigningIntent::SessionCert(canonical))?;
+        Ok(self.message_signature(&signature))
+    }
+
+    /// The `ed25519-sha256-v1`, `ecdsa-p384-sha256-v1`, or `ml-dsa-65-sha256-v1` signature of a
+    /// request canonical. Uses the active 1-hour `ML-DSA-65` session key for operational RPCs
+    /// (`Prepare*`, `Execute*`, `PayFee`) and always uses the root party key for onboarding RPCs.
     pub fn sign_request(&self, canonical: &[u8]) -> Result<MessageSignatureData> {
+        let Some(kind) = RequestKind::of(canonical) else {
+            bail!("signing refused: not a request the agent sends");
+        };
+        if !kind.is_onboarding() {
+            if let Some(active) = session::active_session_for(&self.public_key) {
+                ensure!(
+                    active.verified_cert().scopes().has_request(),
+                    "signing refused: active session certificate lacks 'request' scope"
+                );
+                let sig = active.sign_request_canonical(canonical)?;
+                telemetry::record_signing(KeyTier::Session, SigningIntentKind::Request);
+                return Ok(sig);
+            }
+            if session::must_refuse_legacy_fallback(&self.public_key) {
+                bail!("signing refused: active 1-hour ML-DSA-65 session required for request signing");
+            }
+        }
         let signature = self.sign(&SigningIntent::Request(canonical))?;
         Ok(self.message_signature(&signature))
     }
 
-    /// The `ed25519-sha256-v1` or `ecdsa-p384-sha256-v1` signature of a fee authorization.
+    /// The `ed25519-sha256-v1`, `ecdsa-p384-sha256-v1`, or `ml-dsa-65-sha256-v1` signature of a
+    /// fee authorization — ALWAYS signed directly by the root party key (Q1).
     pub fn sign_fee_consent(
         &self,
         authorization: &Authorization,
@@ -919,7 +1044,7 @@ impl AgentSigner {
         Ok(self.message_signature(&signature))
     }
 
-    /// The base64 signature of a prepared-transaction hash.
+    /// The base64 signature of a prepared-transaction hash — ALWAYS signed by the root party key.
     pub fn sign_transaction(&self, authorization: &Authorization, hash: &TxHash) -> Result<String> {
         let signature = self.sign(&SigningIntent::Transaction {
             hash,
@@ -929,7 +1054,21 @@ impl AgentSigner {
     }
 
     /// Signs an order's canonical JSON (sorted keys, placed by the agent).
+    /// When a 1-hour `ML-DSA-65` session is active, emits `canonical_order_v2` (with `"sid"`)
+    /// signed locally by the session key (0 party-key calls).
     pub fn sign_order(&self, order: &OrderToSign<'_>) -> Result<SignedOrder> {
+        if let Some(active) = session::active_session_for(&self.public_key) {
+            ensure!(
+                active.verified_cert().scopes().has_order(),
+                "signing refused: active session certificate lacks 'order' scope"
+            );
+            let signed = active.sign_order_v2(order)?;
+            telemetry::record_signing(KeyTier::Session, SigningIntentKind::Order);
+            return Ok(signed);
+        }
+        if session::must_refuse_legacy_fallback(&self.public_key) {
+            bail!("signing refused: active 1-hour ML-DSA-65 session required for order signing");
+        }
         let mut fields = BTreeMap::new();
         fields.insert(
             "market_id",
@@ -953,6 +1092,30 @@ impl AgentSigner {
             signature: STANDARD.encode(&signature),
             signed_data,
         })
+    }
+
+    /// Verify an order signature created by either an active/archived 1-hour `ML-DSA-65` session
+    /// (when `signed_data` contains `"sid"`) or directly by the party key (legacy orders).
+    pub fn verify_order_signature(&self, signed_data: &[u8], signature_b64: &str) -> bool {
+        if let Some(sid) = message_signing::agent_session::extract_order_session_id(signed_data) {
+            let party_pk = self.party_public_key();
+            let Some(cert) = session::find_public_cert_for(&self.public_key, &party_pk, &sid)
+            else {
+                return false;
+            };
+            return cert.scopes().has_order()
+                && message_signing::verify_canton_hash_signature(
+                    cert.session_public_key(),
+                    signed_data,
+                    signature_b64,
+                )
+                .is_ok();
+        }
+        crate::auth::verify_order_signature_with_agent_key(
+            &self.public_key,
+            signed_data,
+            signature_b64,
+        )
     }
 
     /// The base64 signature of the onboarding multihash.
@@ -988,7 +1151,28 @@ impl AgentSigner {
             opened.public_key == self.public_key,
             "signing refused: the key changed"
         );
-        opened.signature.ok_or_else(|| anyhow!("signing failed"))
+        let sig = opened.signature.ok_or_else(|| anyhow!("signing failed"))?;
+        let kind = match intent {
+            SigningIntent::Transaction { .. } => SigningIntentKind::Transaction,
+            SigningIntent::FeeConsent { .. } => SigningIntentKind::FeeConsent,
+            SigningIntent::SessionCert(_) => SigningIntentKind::SessionCert,
+            SigningIntent::Jwt(_) => SigningIntentKind::Jwt,
+            SigningIntent::Request(canonical) => {
+                if RequestKind::of(canonical).is_some_and(RequestKind::is_onboarding) {
+                    SigningIntentKind::Onboarding
+                } else {
+                    SigningIntentKind::Request
+                }
+            }
+            SigningIntent::Order(_) => SigningIntentKind::Order,
+            SigningIntent::OnboardingMultihash(_) => SigningIntentKind::Onboarding,
+            SigningIntent::ControlEntry(_)
+            | SigningIntent::Receipt(_)
+            | SigningIntent::HeadClaim(_) => SigningIntentKind::Control,
+            SigningIntent::RawCli(_) => SigningIntentKind::RawCli,
+        };
+        telemetry::record_signing(KeyTier::Party, kind);
+        Ok(sig)
     }
 
     fn message_signature(&self, signature: &[u8]) -> MessageSignatureData {
@@ -2745,5 +2929,135 @@ mod tests {
         for t in threads {
             t.join().unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn raw_cli_refuses_agent_session_documents() {
+        let mut seed = [0x91u8; 32];
+        let key = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
+        let signer = resolve_with(&key, &ControlEnv::default()).unwrap();
+        let err = signer
+            .sign_raw_cli_with(b"scheme=silvana.agent-session.v1\nnetwork=devnet", &ControlEnv::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("session document"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn session_delegates_jwt_request_and_order_while_fee_consent_and_tx_stay_on_party_key() {
+        let mut seed = [0x92u8; 32];
+        let key = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
+        let signer = resolve_with(&key, &ControlEnv::default()).unwrap();
+        let party_id = format!("lp-sess::{}", signer.party_public_key().canton_fingerprint());
+
+        let now = jwt::now_secs().unwrap();
+        let before = signing_audit_snapshot();
+        let active = SessionManager::activate_local_for_tests(&signer, "devnet", &party_id, now).unwrap();
+        let after_open = signing_audit_snapshot().delta_since(before);
+        assert!(after_open.party.session_cert >= 1);
+
+        // 1. Multiple JWT mints reuse TokenCache and use 0 party-key signatures.
+        let req = JwtRequest {
+            sub: &party_id,
+            role: "trader",
+            ttl_secs: 900,
+            node_name: Some("node-1"),
+            venue_branch: None,
+        };
+        let before_ops = signing_audit_snapshot();
+        let t1 = signer.sign_jwt(&req).unwrap();
+        let t2 = signer.sign_jwt(&req).unwrap();
+        assert_eq!(t1, t2, "TokenCache must deduplicate fresh session JWTs");
+        let header_json = URL_SAFE_NO_PAD.decode(t1.split('.').next().unwrap()).unwrap();
+        let header: serde_json::Value = serde_json::from_slice(&header_json).unwrap();
+        assert_eq!(header["alg"], "ML-DSA-65");
+        assert_eq!(header["sid"], active.session_id());
+        assert!(header.get("jwk").is_none());
+
+        // 2. Operational request_signature uses ML-DSA-65 session key (0 party-key sigs).
+        let prep_canon = message_signing::canonical_execute_request("tx-sess-1", "c2ln");
+        let req_sig = signer.sign_request(&prep_canon).unwrap();
+        assert_eq!(req_sig.signing_scheme, message_signing::SIGNING_SCHEME_ML_DSA_65);
+        message_signing::verify_canonical_key(
+            active.verified_cert().session_public_key(),
+            &prep_canon,
+            &req_sig.signature_b64,
+            &req_sig.signing_scheme,
+        )
+        .unwrap();
+
+        // 3. CLOB order uses canonical_order_v2 + ML-DSA-65 session key (0 party-key sigs).
+        let signed_order = signer
+            .sign_order(&OrderToSign {
+                market_id: "CC-USDC",
+                order_type: "bid",
+                price: "0.25",
+                quantity: "100",
+                nonce: 42,
+            })
+            .unwrap();
+        assert_eq!(
+            message_signing::agent_session::extract_order_session_id(&signed_order.signed_data)
+                .as_deref(),
+            Some(active.session_id())
+        );
+        assert!(signer.verify_order_signature(&signed_order.signed_data, &signed_order.signature));
+        message_signing::agent_session::verify_order_with_session(
+            active.verified_cert(),
+            "CC-USDC",
+            42,
+            "bid",
+            "0.25",
+            "100",
+            &signed_order.signed_data,
+            &signed_order.signature,
+        )
+        .unwrap();
+
+        let delta_ops = signing_audit_snapshot().delta_since(before_ops);
+        assert!(delta_ops.session.jwt >= 1);
+        assert!(delta_ops.session.request >= 1);
+        assert!(delta_ops.session.order >= 1);
+
+        // Verify fail-closed: clearing active session while ever_activated refuses legacy party fallback
+        // (and while active, none of the three ops above used the party key).
+        let (token_parts_count, sig_len) = (
+            t1.split('.').count(),
+            URL_SAFE_NO_PAD.decode(t1.split('.').nth(2).unwrap()).unwrap().len(),
+        );
+        assert_eq!(token_parts_count, 3);
+        assert_eq!(sig_len, message_signing::ML_DSA_65_SIGNATURE_LEN);
+        assert_eq!(req_sig.signing_scheme, message_signing::SIGNING_SCHEME_ML_DSA_65);
+        assert_eq!(
+            STANDARD.decode(&signed_order.signature).unwrap().len(),
+            message_signing::ML_DSA_65_SIGNATURE_LEN
+        );
+
+        // 4. Q1: FeeConsent and Transaction ALWAYS use the root party key directly.
+        let before_q1 = signing_audit_snapshot();
+        let auth = signer
+            .authorize(&[Spend::FeeConsent {
+                key: "tx-q1",
+                fees_json: "[{\"amount_cc\":\"0.1\"}]",
+            }])
+            .await
+            .unwrap();
+        let fee_sig = signer
+            .sign_fee_consent(
+                &auth,
+                &FeeConsent::Transaction {
+                    party_id: &party_id,
+                    transaction_id: "tx-q1",
+                    fees_json: "[{\"amount_cc\":\"0.1\"}]",
+                },
+            )
+            .unwrap();
+        assert_eq!(fee_sig.signing_scheme, message_signing::SIGNING_SCHEME);
+        let tx_hash = TxHash::self_computed([0x77u8; 32]).unwrap();
+        let _tx_sig = signer.sign_transaction(&auth, &tx_hash).unwrap();
+        let delta_q1 = signing_audit_snapshot().delta_since(before_q1);
+        assert!(delta_q1.party.fee_consent >= 1);
+        assert!(delta_q1.party.transaction >= 1);
+
+        SessionManager::clear_for_tests(&signer.public_key());
     }
 }

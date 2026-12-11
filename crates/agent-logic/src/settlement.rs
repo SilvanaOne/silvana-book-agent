@@ -835,7 +835,10 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                     return;
                 }
             };
-            let mut client = match OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt)).await {
+            let mut client = match OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt))
+                .await
+                .and_then(|c| c.with_config(&config))
+            {
                 Ok(c) => c,
                 Err(e) => {
                     debug!("[{}] Best-effort cancel: RPC connect failed: {}", pid, e);
@@ -881,8 +884,13 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 return;
             }
         };
-        let mut rpc_client =
-            match OrderbookRpcClient::connect(&self.config.orderbook_grpc_url, Some(jwt)).await {
+        let mut rpc_client = match OrderbookRpcClient::connect(
+            &self.config.orderbook_grpc_url,
+            Some(jwt),
+        )
+        .await
+        .and_then(|c| c.with_config(&self.config))
+        {
                 Ok(c) => c,
                 Err(e) => {
                     warn!("[{}] rfq_v2_only abort: RPC connect failed: {:#} — retrying next poll", proposal_id, e);
@@ -1174,7 +1182,9 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
     /// The streaming event will also arrive via handle_settlement_update.
     pub async fn cancel_settlement(&mut self, proposal_id: &str, reason: &str, config: &BaseConfig) -> Result<()> {
         let jwt = config_jwt(config)?;
-        let mut rpc_client = OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt)).await?;
+        let mut rpc_client = OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt))
+            .await?
+            .with_config(config)?;
         let success = rpc_client.cancel_settlement(proposal_id, reason).await?;
         if success {
             info!("[{}] Settlement cancelled: {}", proposal_id, reason);
@@ -2034,7 +2044,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                         if !jwt.is_empty() {
                             if let Ok(mut rpc_client) = OrderbookRpcClient::connect(
                                 &config.orderbook_grpc_url, Some(jwt),
-                            ).await {
+                            ).await.and_then(|c| c.with_config(&config)) {
                                 record_step_completed(
                                     &mut rpc_client, proposal_id, &config.party_id,
                                     is_buyer, event_type,
@@ -2984,7 +2994,10 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             std::future::pending::<()>().await;
         }
         let jwt = self.create_jwt()?;
-        let mut rpc_client = OrderbookRpcClient::connect(&self.config.orderbook_grpc_url, Some(jwt)).await?;
+        let mut rpc_client =
+            OrderbookRpcClient::connect(&self.config.orderbook_grpc_url, Some(jwt))
+                .await?
+                .with_config(&self.config)?;
         rpc_client.submit_preconfirmation(
             proposal_id,
             proposal_id,
@@ -3488,7 +3501,10 @@ async fn advance_single<B: SettlementBackend>(
         },
     };
 
-    let mut rpc_client = match OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt)).await {
+    let mut rpc_client = match OrderbookRpcClient::connect(&config.orderbook_grpc_url, Some(jwt))
+        .await
+        .and_then(|c| c.with_config(&config))
+    {
         Ok(c) => c,
         Err(e) => return AdvanceResult::Error {
             proposal_id,

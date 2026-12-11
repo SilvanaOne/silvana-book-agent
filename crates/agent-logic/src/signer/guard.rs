@@ -323,7 +323,37 @@ impl ControlGuard {
             }
             SigningIntent::Receipt(signable) => self.check_receipt(signable),
             SigningIntent::HeadClaim(signable) => self.check_head_claim(signable),
+            SigningIntent::SessionCert(canonical) => self.check_session_cert(canonical),
         }
+    }
+
+    /// Validates a 1-hour ML-DSA-65 session certificate before opening the party key.
+    fn check_session_cert(&self, canonical: &[u8]) -> Result<()> {
+        let cert = message_signing::agent_session::SessionCert::parse_canonical(canonical)
+            .map_err(|e| anyhow!("signing refused: invalid session certificate: {e}"))?;
+        let expected_pk = match self.public_key {
+            AgentKey::Ed25519(raw) => message_signing::PartyPublicKey::Ed25519(raw),
+            AgentKey::EcP384(spki) => message_signing::PartyPublicKey::EcP384(spki),
+            AgentKey::MlDsa65(spki) => message_signing::PartyPublicKey::MlDsa65(spki),
+        };
+        ensure!(
+            cert.party_public_key == expected_pk,
+            "signing refused: session certificate is for another party key"
+        );
+        if let Some(view) = self.view() {
+            ensure!(
+                cert.network == view.state.network().as_str()
+                    && cert.party_id == view.state.agent_party().as_str(),
+                "signing refused: session certificate is for another party or network"
+            );
+        }
+        let now = super::jwt::now_secs()?;
+        ensure!(
+            cert.not_before >= now.saturating_sub(message_signing::agent_session::SESSION_CLOCK_SKEW_SECS)
+                && cert.not_before <= now.saturating_add(60),
+            "signing refused: session certificate not_before is outside allowed clock skew"
+        );
+        Ok(())
     }
 
     /// A receipt of this linked agent, for its own party, network and key: v1, or v2 or v3,
@@ -445,6 +475,10 @@ fn check_raw_cli(bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.starts_with(b"scheme=silvana.agent."),
         "signing refused: an agent control document"
+    );
+    ensure!(
+        !bytes.starts_with(message_signing::agent_session::AGENT_SESSION_SCHEME_PREFIX),
+        "signing refused: an agent session document"
     );
     ensure!(
         !bytes.starts_with(b"msg_type="),

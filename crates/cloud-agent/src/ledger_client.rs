@@ -290,9 +290,12 @@ fn build_canonical_from_prepare_request(req: &PrepareTransactionRequest) -> Resu
 #[derive(Clone)]
 struct AuthIdentity {
     token: Arc<RwLock<String>>,
+    minted_iat: Arc<RwLock<u64>>,
     expires_at: Arc<RwLock<u64>>,
     /// The control head the token carries; a new head mints a new token.
     minted_head: Arc<RwLock<Option<HeadRef>>>,
+    /// Active 1-hour ML-DSA-65 session ID when the current token was minted; a rotation mints immediately.
+    minted_sid: Arc<RwLock<Option<String>>>,
     party_id: String,
     role: String,
     signer: AgentSigner,
@@ -330,11 +333,18 @@ impl AuthInterceptor {
         let (jwt, head) =
             signer.sign_jwt_with_head(&JwtRequest { sub: party_id, role, ttl_secs, node_name, venue_branch: None })?;
         let now = agent_logic::clock::now_secs();
+        let initial_iat = agent_logic::auth::extract_iat_from_jwt(&jwt).unwrap_or(now);
+        let initial_exp = agent_logic::auth::extract_exp_from_jwt(&jwt)
+            .unwrap_or_else(|| now.saturating_add(ttl_secs));
+        let initial_sid = agent_logic::signer::active_session_for(&signer.public_key())
+            .map(|s| s.session_id().to_string());
         Ok(Self {
             identity: Some(AuthIdentity {
                 token: Arc::new(RwLock::new(jwt)),
-                expires_at: Arc::new(RwLock::new(now.saturating_add(ttl_secs))),
+                minted_iat: Arc::new(RwLock::new(initial_iat)),
+                expires_at: Arc::new(RwLock::new(initial_exp)),
                 minted_head: Arc::new(RwLock::new(head)),
+                minted_sid: Arc::new(RwLock::new(initial_sid)),
                 party_id: party_id.to_string(),
                 role: role.to_string(),
                 signer,
@@ -345,20 +355,23 @@ impl AuthInterceptor {
     }
 }
 
-/// Refresh JWT 5 minutes before expiry
-const REFRESH_BEFORE_EXPIRY_SECS: u64 = 300;
-
 impl tonic::service::Interceptor for AuthInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, tonic::Status> {
         let Some(identity) = self.identity.as_ref() else {
             return Ok(request);
         };
         let now = agent_logic::clock::now_secs();
+        let minted_iat = *agent_logic::sync::read(&identity.minted_iat);
         let expires_at = *agent_logic::sync::read(&identity.expires_at);
         let head_changed = identity.signer.guard().head() != *agent_logic::sync::read(&identity.minted_head);
+        let minted_sid_val = agent_logic::sync::read(&identity.minted_sid).clone();
+        let current_sid = agent_logic::signer::active_session_for(&identity.signer.public_key())
+            .map(|s| s.session_id().to_string());
+        let sid_changed = current_sid != minted_sid_val;
 
-        if head_changed || now.saturating_add(REFRESH_BEFORE_EXPIRY_SECS) >= expires_at {
-            // On failure the previous token is kept
+        let actual_ttl = expires_at.saturating_sub(minted_iat);
+        let refresh_margin = agent_logic::signer::refresh_margin_secs(actual_ttl);
+        if head_changed || sid_changed || now.saturating_add(refresh_margin) >= expires_at {
             let refreshed = identity.signer.sign_jwt_with_head(&JwtRequest {
                 sub: &identity.party_id,
                 role: &identity.role,
@@ -368,13 +381,23 @@ impl tonic::service::Interceptor for AuthInterceptor {
             });
             match refreshed {
                 Ok((new_jwt, head)) => {
+                    let next_iat = agent_logic::auth::extract_iat_from_jwt(&new_jwt).unwrap_or(now);
+                    let next_exp = agent_logic::auth::extract_exp_from_jwt(&new_jwt)
+                        .unwrap_or_else(|| now.saturating_add(identity.ttl_secs));
                     debug!("JWT token refreshed (was expiring in {}s)", expires_at.saturating_sub(now));
                     *agent_logic::sync::write(&identity.token) = new_jwt;
-                    *agent_logic::sync::write(&identity.expires_at) = now.saturating_add(identity.ttl_secs);
+                    *agent_logic::sync::write(&identity.minted_iat) = next_iat;
+                    *agent_logic::sync::write(&identity.expires_at) = next_exp;
                     *agent_logic::sync::write(&identity.minted_head) = head;
+                    *agent_logic::sync::write(&identity.minted_sid) = current_sid;
                 }
                 Err(e) => {
                     tracing::error!("Failed to refresh JWT: {}", e);
+                    if sid_changed || (minted_sid_val.is_some() && now >= expires_at) {
+                        return Err(tonic::Status::unauthenticated(format!(
+                            "Failed to refresh agent session JWT: {e}"
+                        )));
+                    }
                 }
             }
         }
@@ -444,6 +467,64 @@ pub(crate) fn call_wait(request_timeout_secs: u64) -> Duration {
 pub(crate) fn stream_wait(request_timeout_secs: u64) -> Duration {
     let bounds = CallBounds::for_request_secs(Some(request_timeout_secs));
     bounds.call.saturating_add(bounds.stream_total).saturating_add(OUTER_WAIT_SLACK)
+}
+
+/// Run one gRPC call under `d`, recovering once from `4185` (`UnknownAgentSession`) by
+/// idempotently re-registering the active session cert (0 party-key / KMS signatures).
+/// Heap-boxed so callers' async state machines stay compact in unoptimized debug builds.
+fn with_deadline_retry<'a, T, F, Fut>(
+    d: Duration,
+    what: &'static str,
+    signer: &'a AgentSigner,
+    mut make_call: F,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>
+where
+    T: Send + 'a,
+    F: FnMut() -> Fut + Send + 'a,
+    Fut: std::future::Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>>
+        + Send
+        + 'a,
+{
+    Box::pin(async move {
+        let mut retried = false;
+        loop {
+            match tokio::time::timeout(d, make_call()).await {
+                Ok(Ok(response)) => return Ok(response.into_inner()),
+                Ok(Err(status))
+                    if !retried
+                        && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                {
+                    retried = true;
+                    match agent_logic::signer::SessionManager::reopen_for_signer(signer).await {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            return Err(anyhow!(
+                                "{what} RPC failed ({}): {}",
+                                status.code(),
+                                status.message()
+                            ));
+                        }
+                        Err(e) => {
+                            warn!("{what}: 4185 session re-registration failed: {e}");
+                            return Err(anyhow!(
+                                "{what} RPC failed ({}): {}",
+                                status.code(),
+                                status.message()
+                            ));
+                        }
+                    }
+                }
+                Ok(Err(s)) => {
+                    return Err(anyhow!("{what} RPC failed ({}): {}", s.code(), s.message()));
+                }
+                Err(_) => {
+                    return Err(anyhow!(
+                        "{what} RPC failed (Unavailable): client deadline {d:?} exceeded"
+                    ));
+                }
+            }
+        }
+    })
 }
 
 /// `work` bounded by `budget`; running out is an error naming `what`.
@@ -554,8 +635,16 @@ impl DAppProviderClient {
         connection_timeout_secs: Option<u64>,
         request_timeout_secs: Option<u64>,
     ) -> Result<Self> {
-        let channel = Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
         let signer = agent_logic::signer::resolve(private_key)?;
+        let sync_id = std::env::var("SYNCHRONIZER_ID").unwrap_or_default();
+        let network = agent_logic::signer::slot_network(&signer.public_key()).unwrap_or_else(|| {
+            agent_logic::config::infer_session_network(None, &sync_id, grpc_url).to_string()
+        });
+        Box::pin(agent_logic::signer::SessionManager::ensure_for_signer(
+            &signer, grpc_url, &network, party_id, None, None,
+        ))
+        .await?;
+        let channel = Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
         let client = DAppProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
@@ -678,10 +767,16 @@ impl DAppProviderClient {
         &mut self,
         template_filters: &[String],
     ) -> Result<(Vec<ActiveContractInfo>, bool)> {
-        let open = self.client.get_active_contracts(GetActiveContractsRequest {
+        let req = GetActiveContractsRequest {
             template_filters: template_filters.to_vec(),
-        });
-        let stream = transport::with_deadline(self.bounds.call, "GetActiveContracts", open).await?;
+        };
+        let client = self.client.clone();
+        let stream = with_deadline_retry(self.bounds.call, "GetActiveContracts", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_active_contracts(r).await }
+        })
+        .await?;
         let (responses, end) =
             transport::collect_stream(stream, self.bounds.stream_idle, self.bounds.stream_total).await;
         let contracts: Vec<ActiveContractInfo> =
@@ -704,8 +799,13 @@ impl DAppProviderClient {
 
     /// Get current ledger end offset
     pub async fn get_ledger_end(&mut self) -> Result<i64> {
-        let call = self.client.get_ledger_end(GetLedgerEndRequest {});
-        Ok(transport::with_deadline(self.bounds.call, "GetLedgerEnd", call).await?.offset)
+        let client = self.client.clone();
+        Ok(with_deadline_retry(self.bounds.call, "GetLedgerEnd", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_ledger_end(GetLedgerEndRequest {}).await }
+        })
+        .await?
+        .offset)
     }
 
     /// Ledger updates in an offset range (streaming RPC, collected into a Vec).
@@ -716,12 +816,18 @@ impl DAppProviderClient {
         end_inclusive: Option<i64>,
         template_filters: &[String],
     ) -> Result<(Vec<GetUpdatesResponse>, bool)> {
-        let open = self.client.get_updates(GetUpdatesRequest {
+        let req = GetUpdatesRequest {
             begin_exclusive,
             end_inclusive,
             template_filters: template_filters.to_vec(),
-        });
-        let stream = transport::with_deadline(self.bounds.call, "GetUpdates", open).await?;
+        };
+        let client = self.client.clone();
+        let stream = with_deadline_retry(self.bounds.call, "GetUpdates", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_updates(r).await }
+        })
+        .await?;
         let (updates, end) =
             transport::collect_stream(stream, self.bounds.stream_idle, self.bounds.stream_total).await;
         match &end {
@@ -738,8 +844,13 @@ impl DAppProviderClient {
 
     /// Get token balances
     pub async fn get_balances(&mut self) -> Result<Vec<TokenBalance>> {
-        let call = self.client.get_balances(GetBalancesRequest {});
-        Ok(transport::with_deadline(self.bounds.call, "GetBalances", call).await?.balances)
+        let client = self.client.clone();
+        Ok(with_deadline_retry(self.bounds.call, "GetBalances", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_balances(GetBalancesRequest {}).await }
+        })
+        .await?
+        .balances)
     }
 
     /// Get off-chain prepaid traffic balance + credit limit for the
@@ -748,8 +859,12 @@ impl DAppProviderClient {
     pub async fn get_prepaid_traffic_balance(
         &mut self,
     ) -> Result<crate::PrepaidTrafficBalance> {
-        let call = self.client.get_prepaid_traffic_balance(GetPrepaidTrafficBalanceRequest {});
-        let r = transport::with_deadline(self.bounds.call, "GetPrepaidTrafficBalance", call).await?;
+        let client = self.client.clone();
+        let r = with_deadline_retry(self.bounds.call, "GetPrepaidTrafficBalance", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_prepaid_traffic_balance(GetPrepaidTrafficBalanceRequest {}).await }
+        })
+        .await?;
         Ok(crate::PrepaidTrafficBalance {
             balance_cc: r.balance_cc.parse()
                 .map_err(|e| anyhow!("invalid balance_cc '{}': {}", r.balance_cc, e))?,
@@ -767,14 +882,23 @@ impl DAppProviderClient {
 
     /// Fetch TransferPreapproval contracts
     pub async fn get_preapprovals(&mut self) -> Result<Vec<PreapprovalInfo>> {
-        let call = self.client.get_preapprovals(GetPreapprovalsRequest {});
-        Ok(transport::with_deadline(self.bounds.call, "GetPreapprovals", call).await?.preapprovals)
+        let client = self.client.clone();
+        Ok(with_deadline_retry(self.bounds.call, "GetPreapprovals", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_preapprovals(GetPreapprovalsRequest {}).await }
+        })
+        .await?
+        .preapprovals)
     }
 
     /// Get DSO rates (CC/USD rate, current round)
     pub async fn get_dso_rates(&mut self) -> Result<GetDsoRatesResponse> {
-        let call = self.client.get_dso_rates(GetDsoRatesRequest {});
-        transport::with_deadline(self.bounds.call, "GetDsoRates", call).await
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "GetDsoRates", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_dso_rates(GetDsoRatesRequest {}).await }
+        })
+        .await
     }
 
     /// Discover on-chain DvpProposal/Dvp contracts for active settlements
@@ -782,18 +906,29 @@ impl DAppProviderClient {
         &mut self,
         settlement_ids: &[String],
     ) -> Result<Vec<DiscoveredContract>> {
-        let call = self.client.get_settlement_contracts(GetSettlementContractsRequest {
+        let req = GetSettlementContractsRequest {
             settlement_ids: settlement_ids.to_vec(),
-        });
-        Ok(transport::with_deadline(self.bounds.call, "GetSettlementContracts", call).await?.contracts)
+        };
+        let client = self.client.clone();
+        Ok(with_deadline_retry(self.bounds.call, "GetSettlementContracts", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_settlement_contracts(r).await }
+        })
+        .await?
+        .contracts)
     }
 
     /// Get unlocked amulets via the dedicated GetAmulets RPC
     pub async fn get_amulets(&mut self) -> Result<Vec<crate::acs_worker::AmuletInfo>> {
         use orderbook_proto::ledger::GetAmuletsRequest;
 
-        let call = self.client.get_amulets(GetAmuletsRequest {});
-        let resp = transport::with_deadline(self.bounds.call, "GetAmulets", call).await?;
+        let client = self.client.clone();
+        let resp = with_deadline_retry(self.bounds.call, "GetAmulets", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.get_amulets(GetAmuletsRequest {}).await }
+        })
+        .await?;
 
         Ok(resp
             .amulets
@@ -855,8 +990,13 @@ impl DAppProviderClient {
             signing_scheme: sig_data.signing_scheme,
         });
 
-        let call = self.client.prepare_transaction(req);
-        let response = transport::with_deadline(self.bounds.call, "PrepareTransaction", call).await?;
+        let client = self.client.clone();
+        let response = with_deadline_retry(self.bounds.call, "PrepareTransaction", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.prepare_transaction(r).await }
+        })
+        .await?;
 
         // Verify response signature
         let resp_sig = response.response_signature.as_ref()
@@ -924,15 +1064,27 @@ impl DAppProviderClient {
         let canonical = canonical_execute_request(transaction_id, signature);
         let sig_data = self.signer.sign_request(&canonical)?;
 
-        // Independently sign the context-bound fees authorization. Bound to
-        // (party, transaction_id, fees_json) — single-use because the
-        // server's SessionStore consumes transaction_id atomically.
-        let fees_auth_data = self.signer.sign_fee_consent(
-            authorization,
-            &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
-        )?;
+        // Q1: Off-chain fee debits are signed directly by the party root key.
+        // When `fees_json` is empty ("[]") and a 1-hour session is active (0.4.4+ server),
+        // no `prepaid_traffic_authorization` row is written server-side, so omit `fees_authorization`
+        // (0 extra KMS calls). In legacy fallback mode (e.g. older 0.4.3 server), keep signing it.
+        let has_fees = fees_json.trim() != "[]";
+        let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
+        let fees_authorization = if has_fees || !session_active {
+            let fees_auth_data = self.signer.sign_fee_consent(
+                authorization,
+                &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
+            )?;
+            Some(MessageSignature {
+                signature: fees_auth_data.signature_b64,
+                public_key: fees_auth_data.public_key_b64url,
+                signing_scheme: fees_auth_data.signing_scheme,
+            })
+        } else {
+            None
+        };
 
-        let call = self.client.execute_transaction(ExecuteTransactionRequest {
+        let req = ExecuteTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
@@ -941,13 +1093,15 @@ impl DAppProviderClient {
                 public_key: sig_data.public_key_b64url,
                 signing_scheme: sig_data.signing_scheme,
             }),
-            fees_authorization: Some(MessageSignature {
-                signature: fees_auth_data.signature_b64,
-                public_key: fees_auth_data.public_key_b64url,
-                signing_scheme: fees_auth_data.signing_scheme,
-            }),
-        });
-        let response = transport::with_deadline(self.bounds.call, "ExecuteTransaction", call).await?;
+            fees_authorization,
+        };
+        let client = self.client.clone();
+        let response = with_deadline_retry(self.bounds.call, "ExecuteTransaction", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.execute_transaction(r).await }
+        })
+        .await?;
 
         // Verify response signature
         let resp_sig = response.response_signature.as_ref()
@@ -1686,30 +1840,63 @@ impl DAppProviderClient {
             signing_scheme: sig_data.signing_scheme,
         });
 
-        let call = self.client.request_faucet(req);
-        transport::with_deadline(self.bounds.call, "RequestFaucet", call).await
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "RequestFaucet", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.request_faucet(r).await }
+        })
+        .await
     }
 
     /// List instruments supported by the faucet (drives both faucet calls and
     /// CIP-56 preapproval creation on the agent side).
     pub async fn list_faucet_instruments(&mut self) -> Result<Vec<FaucetInstrument>> {
-        let call = self.client.list_faucet_instruments(ListFaucetInstrumentsRequest {});
-        Ok(transport::with_deadline(self.bounds.call, "ListFaucetInstruments", call).await?.instruments)
+        let client = self.client.clone();
+        Ok(with_deadline_retry(self.bounds.call, "ListFaucetInstruments", &self.signer, || {
+            let mut c = client.clone();
+            async move { c.list_faucet_instruments(ListFaucetInstrumentsRequest {}).await }
+        })
+        .await?
+        .instruments)
     }
 
     /// Typed-status variant of [`Self::list_faucet_instruments`] so onboarding can retry transient gRPC statuses.
     pub async fn try_list_faucet_instruments(
         &mut self,
     ) -> std::result::Result<Vec<FaucetInstrument>, tonic::Status> {
-        let call = self.client.list_faucet_instruments(ListFaucetInstrumentsRequest {});
-        match tokio::time::timeout(self.bounds.call, call).await {
-            Ok(Ok(resp)) => Ok(resp.into_inner().instruments),
-            Ok(Err(status)) => Err(status),
-            Err(_) => Err(tonic::Status::deadline_exceeded(format!(
-                "ListFaucetInstruments client deadline {:?} exceeded",
-                self.bounds.call
-            ))),
-        }
+        let mut client = self.client.clone();
+        let signer = self.signer.clone();
+        let deadline = self.bounds.call;
+        Box::pin(async move {
+            let mut retried = false;
+            loop {
+                let call = client.list_faucet_instruments(ListFaucetInstrumentsRequest {});
+                match tokio::time::timeout(deadline, call).await {
+                    Ok(Ok(resp)) => return Ok(resp.into_inner().instruments),
+                    Ok(Err(status))
+                        if !retried
+                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                    {
+                        retried = true;
+                        if matches!(
+                            agent_logic::signer::SessionManager::reopen_for_signer(&signer).await,
+                            Ok(true)
+                        ) {
+                            continue;
+                        }
+                        return Err(status);
+                    }
+                    Ok(Err(status)) => return Err(status),
+                    Err(_) => {
+                        return Err(tonic::Status::deadline_exceeded(format!(
+                            "ListFaucetInstruments client deadline {deadline:?} exceeded"
+                        )));
+                    }
+                }
+            }
+        })
+        .await
     }
 
     // ========================================================================
@@ -1737,7 +1924,7 @@ impl DAppProviderClient {
         let canonical = message_signing::canonical_prepare_pay_fee_request(proposal_id, fee_type);
         let sig_data = self.signer.sign_request(&canonical)?;
 
-        let call = self.client.prepare_pay_fee(PreparePayFeeRequest {
+        let req = PreparePayFeeRequest {
             proposal_id: proposal_id.to_string(),
             fee_type: fee_type.to_string(),
             request_signature: Some(MessageSignature {
@@ -1745,8 +1932,14 @@ impl DAppProviderClient {
                 public_key: sig_data.public_key_b64url,
                 signing_scheme: sig_data.signing_scheme,
             }),
-        });
-        let response = transport::with_deadline(self.bounds.call, "PreparePayFee", call).await?;
+        };
+        let client = self.client.clone();
+        let response = with_deadline_retry(self.bounds.call, "PreparePayFee", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.prepare_pay_fee(r).await }
+        })
+        .await?;
 
         // Verify response_signature over the full canonical (includes session_id).
         let resp_sig = response
@@ -1812,7 +2005,7 @@ impl DAppProviderClient {
         let authorization = self.signer.authorize(&[consent.spend()]).await?;
         let fees_auth_data = self.signer.sign_fee_consent(&authorization, &consent)?;
 
-        let call = self.client.execute_pay_fee(ExecutePayFeeRequest {
+        let req = ExecutePayFeeRequest {
             proposal_id: proposal_id.to_string(),
             fee_type: fee_type.to_string(),
             fees_json: fees_json.to_string(),
@@ -1827,8 +2020,14 @@ impl DAppProviderClient {
                 public_key: fees_auth_data.public_key_b64url,
                 signing_scheme: fees_auth_data.signing_scheme,
             }),
-        });
-        let response = transport::with_deadline(self.bounds.call, "ExecutePayFee", call).await?;
+        };
+        let client = self.client.clone();
+        let response = with_deadline_retry(self.bounds.call, "ExecutePayFee", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.execute_pay_fee(r).await }
+        })
+        .await?;
 
         // Verify response_signature.
         let resp_sig = response
@@ -2562,17 +2761,26 @@ impl AtomicProviderClient {
         connection_timeout_secs: Option<u64>,
         request_timeout_secs: Option<u64>,
     ) -> Result<Self> {
+        let signer = agent_logic::signer::resolve(private_key)?;
+        let sync_id = std::env::var("SYNCHRONIZER_ID").unwrap_or_default();
+        let network = agent_logic::signer::slot_network(&signer.public_key()).unwrap_or_else(|| {
+            agent_logic::config::infer_session_network(None, &sync_id, grpc_url).to_string()
+        });
+        Box::pin(agent_logic::signer::SessionManager::ensure_for_signer(
+            &signer, grpc_url, &network, party_id, None, None,
+        ))
+        .await?;
         let channel = DAppProviderClient::create_channel(
             grpc_url,
             connection_timeout_secs,
             request_timeout_secs,
         )
         .await?;
-        Self::with_channel(
+        Self::with_signer_channel(
             channel,
             party_id,
             role,
-            private_key,
+            signer,
             ttl_secs,
             node_name,
             ledger_service_public_key,
@@ -2580,6 +2788,7 @@ impl AtomicProviderClient {
         )
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn with_channel(
         channel: Channel,
@@ -2592,6 +2801,29 @@ impl AtomicProviderClient {
         bounds: CallBounds,
     ) -> Result<Self> {
         let signer = agent_logic::signer::resolve(private_key)?;
+        Self::with_signer_channel(
+            channel,
+            party_id,
+            role,
+            signer,
+            ttl_secs,
+            node_name,
+            ledger_service_public_key,
+            bounds,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_signer_channel(
+        channel: Channel,
+        party_id: &str,
+        role: &str,
+        signer: AgentSigner,
+        ttl_secs: u64,
+        node_name: Option<&str>,
+        ledger_service_public_key: &[u8; 32],
+        bounds: CallBounds,
+    ) -> Result<Self> {
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
         let client = AtomicDvpProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
@@ -2642,9 +2874,18 @@ impl AtomicProviderClient {
         let canonical = build_canonical_from_prepare_atomic_request(&req)?;
         req.request_signature = Some(self.sign_as_atomic(&canonical)?);
 
-        let call = self.client.prepare_atomic_transaction(req);
-        let response =
-            transport::with_deadline(self.bounds.call, "PrepareAtomicTransaction", call).await?;
+        let client = self.client.clone();
+        let response = with_deadline_retry(
+            self.bounds.call,
+            "PrepareAtomicTransaction",
+            &self.signer,
+            || {
+                let mut c = client.clone();
+                let r = req.clone();
+                async move { c.prepare_atomic_transaction(r).await }
+            },
+        )
+        .await?;
 
         let resp_sig = response
             .response_signature
@@ -2710,20 +2951,38 @@ impl AtomicProviderClient {
         let canonical = canonical_execute_request(transaction_id, signature);
         let request_signature = Some(self.sign_as_atomic(&canonical)?);
 
-        let fees_authorization = Some(atomic_signature(self.signer.sign_fee_consent(
-            authorization,
-            &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
-        )?));
+        // Q1: Only omit TxFeesAuthorization on empty fees ("[]") when a 1-hour session
+        // is active (0.4.4+ server); in legacy mode keep signing for 0.4.3 compatibility.
+        let has_fees = fees_json.trim() != "[]";
+        let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
+        let fees_authorization = if has_fees || !session_active {
+            Some(atomic_signature(self.signer.sign_fee_consent(
+                authorization,
+                &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
+            )?))
+        } else {
+            None
+        };
 
-        let call = self.client.execute_atomic_transaction(ExecuteAtomicTransactionRequest {
+        let req = ExecuteAtomicTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
             request_signature,
             fees_authorization,
-        });
-        let response =
-            transport::with_deadline(self.bounds.call, "ExecuteAtomicTransaction", call).await?;
+        };
+        let client = self.client.clone();
+        let response = with_deadline_retry(
+            self.bounds.call,
+            "ExecuteAtomicTransaction",
+            &self.signer,
+            || {
+                let mut c = client.clone();
+                let r = req.clone();
+                async move { c.execute_atomic_transaction(r).await }
+            },
+        )
+        .await?;
 
         // Response canonical: the ExecuteAtomicTransactionResponse's `message`
         // field maps to the v1 canonical's error_message slot (empty = None);
@@ -2759,11 +3018,17 @@ impl AtomicProviderClient {
         template_ids: &[String],
         contract_ids: &[String],
     ) -> Result<GetAtomicContractsResponse> {
-        let call = self.client.get_atomic_contracts(GetAtomicContractsRequest {
+        let req = GetAtomicContractsRequest {
             template_ids: template_ids.to_vec(),
             contract_ids: contract_ids.to_vec(),
-        });
-        transport::with_deadline(self.bounds.call, "GetAtomicContracts", call).await
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "GetAtomicContracts", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_atomic_contracts(r).await }
+        })
+        .await
     }
 
     /// High-level: prepare → tx-verify → sign → execute, mirroring

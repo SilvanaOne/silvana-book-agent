@@ -109,6 +109,7 @@ type TokenSource = Arc<dyn Fn() -> Result<String> + Send + Sync>;
 pub struct PurchaseClient {
     channel: Channel,
     token: TokenSource,
+    signer: Option<agent_logic::signer::AgentSigner>,
     timeout: Duration,
 }
 
@@ -120,11 +121,12 @@ impl std::fmt::Debug for PurchaseClient {
 
 impl PurchaseClient {
     pub fn new(channel: Channel, token: TokenSource) -> Self {
-        Self { channel, token, timeout: PURCHASE_CALL_TIMEOUT }
+        Self { channel, token, signer: None, timeout: PURCHASE_CALL_TIMEOUT }
     }
 
     /// Connects to the config's rpc within [`PURCHASE_CALL_TIMEOUT`].
     pub async fn connect(config: &BaseConfig) -> Result<Self> {
+        Box::pin(agent_logic::signer::SessionManager::ensure_for_config(config, None, None)).await?;
         let open = crate::DAppProviderClient::create_channel(
             &config.orderbook_grpc_url,
             Some(config.connection_timeout_secs),
@@ -133,8 +135,11 @@ impl PurchaseClient {
         let channel = tokio::time::timeout(PURCHASE_CALL_TIMEOUT, open)
             .await
             .map_err(|_| anyhow!("no connection to the rpc within {PURCHASE_CALL_TIMEOUT:?}"))??;
+        let signer = config.signer().ok();
         let config = config.clone();
-        Ok(Self::new(channel, Arc::new(move || config.jwt())))
+        let mut client = Self::new(channel, Arc::new(move || config.jwt()));
+        client.signer = signer;
+        Ok(client)
     }
 
     fn request<T>(&self, message: T) -> Result<tonic::Request<T>, PurchaseError> {
@@ -148,15 +153,52 @@ impl PurchaseClient {
         Ok(request)
     }
 
-    async fn call<T, F>(&self, what: &str, call: F) -> Result<T, PurchaseError>
+    fn call_retry<'a, T, F, Fut>(
+        &'a self,
+        what: &'static str,
+        mut make_call: F,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<T, PurchaseError>> + Send + 'a>>
     where
-        F: Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+        T: Send + 'a,
+        F: FnMut() -> Result<Fut, PurchaseError> + Send + 'a,
+        Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
     {
-        match tokio::time::timeout(self.timeout, call).await {
-            Err(_) => Err(PurchaseError::Failed(format!("{what}: no answer within {:?}", self.timeout))),
-            Ok(Err(status)) => Err(PurchaseError::from_status(&status)),
-            Ok(Ok(response)) => Ok(response.into_inner()),
-        }
+        Box::pin(async move {
+            let mut retried = false;
+            loop {
+                let fut = make_call()?;
+                match tokio::time::timeout(self.timeout, fut).await {
+                    Err(_) => {
+                        return Err(PurchaseError::Failed(format!(
+                            "{what}: no answer within {:?}",
+                            self.timeout
+                        )));
+                    }
+                    Ok(Err(status))
+                        if !retried
+                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                    {
+                        if let Some(ref signer) = self.signer {
+                            retried = true;
+                            match agent_logic::signer::SessionManager::reopen_for_signer(signer)
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(reopen_err) => {
+                                    tracing::warn!(
+                                        "{what}: 4185 session recovery failed: {reopen_err}"
+                                    );
+                                }
+                            }
+                        }
+                        return Err(PurchaseError::from_status(&status));
+                    }
+                    Ok(Err(status)) => return Err(PurchaseError::from_status(&status)),
+                    Ok(Ok(response)) => return Ok(response.into_inner()),
+                }
+            }
+        })
     }
 
     fn client(&self) -> AgentTrafficServiceClient<Channel> {
@@ -172,24 +214,45 @@ fn purchase_of(purchase: Option<AgentTrafficPurchase>) -> Result<AgentTrafficPur
 #[async_trait::async_trait]
 impl PurchaseApi for PurchaseClient {
     async fn create(&self, token: &str, token_amount: &str) -> Result<CreateTrafficPurchaseResponse, PurchaseError> {
-        let request = self.request(CreateAgentTrafficPurchaseRequest {
-            token: token.to_string(),
-            token_amount: token_amount.to_string(),
-        })?;
-        let mut client = self.client();
-        self.call("CreateAgentTrafficPurchase", client.create_agent_traffic_purchase(request)).await
+        let token = token.to_string();
+        let token_amount = token_amount.to_string();
+        self.call_retry("CreateAgentTrafficPurchase", || {
+            let request = self.request(CreateAgentTrafficPurchaseRequest {
+                token: token.clone(),
+                token_amount: token_amount.clone(),
+            })?;
+            let mut client = self.client();
+            Ok(async move { client.create_agent_traffic_purchase(request).await })
+        })
+        .await
     }
 
     async fn get(&self, purchase_id: &str) -> Result<AgentTrafficPurchase, PurchaseError> {
-        let request = self.request(GetAgentTrafficPurchaseRequest { purchase_id: purchase_id.to_string() })?;
-        let mut client = self.client();
-        purchase_of(self.call("GetAgentTrafficPurchase", client.get_agent_traffic_purchase(request)).await?.purchase)
+        let purchase_id = purchase_id.to_string();
+        let resp = self
+            .call_retry("GetAgentTrafficPurchase", || {
+                let request = self.request(GetAgentTrafficPurchaseRequest {
+                    purchase_id: purchase_id.clone(),
+                })?;
+                let mut client = self.client();
+                Ok(async move { client.get_agent_traffic_purchase(request).await })
+            })
+            .await?;
+        purchase_of(resp.purchase)
     }
 
     async fn cancel(&self, purchase_id: &str) -> Result<AgentTrafficPurchase, PurchaseError> {
-        let request = self.request(CancelAgentTrafficPurchaseRequest { purchase_id: purchase_id.to_string() })?;
-        let mut client = self.client();
-        purchase_of(self.call("CancelAgentTrafficPurchase", client.cancel_agent_traffic_purchase(request)).await?.purchase)
+        let purchase_id = purchase_id.to_string();
+        let resp = self
+            .call_retry("CancelAgentTrafficPurchase", || {
+                let request = self.request(CancelAgentTrafficPurchaseRequest {
+                    purchase_id: purchase_id.clone(),
+                })?;
+                let mut client = self.client();
+                Ok(async move { client.cancel_agent_traffic_purchase(request).await })
+            })
+            .await?;
+        purchase_of(resp.purchase)
     }
 }
 

@@ -11,6 +11,7 @@
 use anyhow::{anyhow, Result};
 use std::collections::BTreeMap;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
@@ -18,6 +19,8 @@ use tonic::transport::Channel;
 use tonic::Request;
 use tracing::{info, warn};
 
+use crate::config::BaseConfig;
+use crate::signer::{AgentSigner, JwtRequest, SessionManager, is_unknown_agent_session_status};
 use crate::transport::{self, ChannelOpts};
 use crate::{clock, sync};
 
@@ -76,15 +79,40 @@ use orderbook_proto::{
     settlement::{ErrorEvent, ReportErrorsRequest},
 };
 
+#[derive(Clone)]
+struct DynamicRpcAuth {
+    signer: AgentSigner,
+    party_id: String,
+    role: String,
+    ttl_secs: u64,
+    node_name: String,
+    venue_branch: Option<String>,
+}
+
 /// Authentication interceptor for gRPC requests
 #[derive(Clone)]
 struct AuthInterceptor {
     token: Arc<RwLock<String>>,
+    dynamic: Arc<RwLock<Option<DynamicRpcAuth>>>,
 }
 
 impl tonic::service::Interceptor for AuthInterceptor {
     fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, tonic::Status> {
-        let token = sync::read(&self.token).clone();
+        let token = if let Some(auth) = sync::read(&self.dynamic).clone() {
+            auth.signer
+                .sign_jwt(&JwtRequest {
+                    sub: &auth.party_id,
+                    role: &auth.role,
+                    ttl_secs: auth.ttl_secs,
+                    node_name: Some(auth.node_name.as_str()),
+                    venue_branch: auth.venue_branch.as_deref(),
+                })
+                .map_err(|e| {
+                    tonic::Status::unauthenticated(format!("Failed to mint RPC JWT: {e}"))
+                })?
+        } else {
+            sync::read(&self.token).clone()
+        };
         if !token.is_empty() {
             request.metadata_mut().insert(
                 "authorization",
@@ -101,6 +129,7 @@ impl tonic::service::Interceptor for AuthInterceptor {
 pub struct OrderbookRpcClient {
     settlement_client: SettlementServiceClient<tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>>,
     token: Arc<RwLock<String>>,
+    dynamic: Arc<RwLock<Option<DynamicRpcAuth>>>,
     deadline: Duration,
 }
 
@@ -123,6 +152,29 @@ impl OrderbookRpcClient {
         Self::connect_with(url, jwt, CHANNEL_OPTS, RPC_DEADLINE).await
     }
 
+    /// Connect using `config`'s signer so every call mints/reuses a fresh cached JWT
+    /// (tracking 1-hour ML-DSA-65 session rotations & control heads) and recovers once
+    /// from `4185` (`UnknownAgentSession`).
+    pub async fn connect_for_config(config: &BaseConfig) -> Result<Self> {
+        Box::pin(SessionManager::ensure_for_config(config, None, None)).await?;
+        let client = Self::connect(&config.orderbook_grpc_url, None).await?;
+        client.with_config(config)
+    }
+
+    /// Attach `config`'s dynamic signer + 1-shot `4185` session recovery to an existing client.
+    pub fn with_config(self, config: &BaseConfig) -> Result<Self> {
+        let signer = config.signer()?;
+        *sync::write(&self.dynamic) = Some(DynamicRpcAuth {
+            signer,
+            party_id: config.party_id.clone(),
+            role: config.role.clone(),
+            ttl_secs: config.token_ttl_secs,
+            node_name: config.node_name.clone(),
+            venue_branch: config.venue_branch.clone(),
+        });
+        Ok(self)
+    }
+
     async fn connect_with(url: &str, jwt: Option<String>, opts: ChannelOpts, deadline: Duration) -> Result<Self> {
         let channel = Self::get_or_create_channel(url, opts).await?;
         Ok(Self::with_channel(channel, jwt, deadline))
@@ -130,13 +182,18 @@ impl OrderbookRpcClient {
 
     pub(crate) fn with_channel(channel: Channel, jwt: Option<String>, deadline: Duration) -> Self {
         let token = Arc::new(RwLock::new(jwt.unwrap_or_default()));
-        let auth_interceptor = AuthInterceptor { token: token.clone() };
+        let dynamic = Arc::new(RwLock::new(None));
+        let auth_interceptor = AuthInterceptor {
+            token: token.clone(),
+            dynamic: dynamic.clone(),
+        };
         let settlement_client = SettlementServiceClient::with_interceptor(channel, auth_interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
 
         Self {
             settlement_client,
             token,
+            dynamic,
             deadline,
         }
     }
@@ -146,17 +203,84 @@ impl OrderbookRpcClient {
         *sync::write(&self.token) = jwt;
     }
 
+    fn call_with_retry<'a, T, F, Fut>(
+        &'a self,
+        what: &'static str,
+        mut make_call: F,
+    ) -> Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>
+    where
+        T: Send + 'a,
+        F: FnMut() -> Fut + Send + 'a,
+        Fut: Future<Output = std::result::Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
+    {
+        let deadline = self.deadline;
+        let signer = sync::read(&self.dynamic).as_ref().map(|a| a.signer.clone());
+        Box::pin(async move {
+            let mut retried = false;
+            loop {
+                match tokio::time::timeout(deadline, make_call()).await {
+                    Ok(Ok(response)) => return Ok(response.into_inner()),
+                    Ok(Err(status)) if !retried && is_unknown_agent_session_status(&status) => {
+                        if let Some(ref s) = signer {
+                            retried = true;
+                            match SessionManager::reopen_for_signer(s).await {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    return Err(anyhow!(
+                                        "{what} RPC failed ({:?}): {}",
+                                        status.code(),
+                                        status.message()
+                                    ));
+                                }
+                                Err(reopen_err) => {
+                                    warn!(
+                                        "{what}: 4185 session re-registration failed: {reopen_err}"
+                                    );
+                                    return Err(anyhow!(
+                                        "{what} RPC failed ({:?}): {}",
+                                        status.code(),
+                                        status.message()
+                                    ));
+                                }
+                            }
+                        }
+                        return Err(anyhow!(
+                            "{what} RPC failed ({:?}): {}",
+                            status.code(),
+                            status.message()
+                        ));
+                    }
+                    Ok(Err(status)) => {
+                        return Err(anyhow!(
+                            "{what} RPC failed ({:?}): {}",
+                            status.code(),
+                            status.message()
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(anyhow!(
+                            "{what} RPC failed (Unavailable): client deadline {deadline:?} exceeded"
+                        ));
+                    }
+                }
+            }
+        })
+    }
+
     /// Report structured errors to the server (best-effort ingestion).
     /// Returns (accepted, rejected). Callers are expected to swallow errors
     /// with a warn — reporting must never affect the calling flow, and an
     /// older server answering UNIMPLEMENTED is a normal rollout state.
     pub async fn report_errors(&mut self, errors: Vec<ErrorEvent>) -> Result<(u32, u32)> {
-        let inner = transport::with_deadline(
-            self.deadline,
-            "ReportErrors",
-            self.settlement_client.report_errors(ReportErrorsRequest { errors }),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let req = ReportErrorsRequest { errors };
+        let inner = self
+            .call_with_retry("ReportErrors", || {
+                let mut c = client.clone();
+                let r = req.clone();
+                async move { c.report_errors(r).await }
+            })
+            .await?;
         Ok((inner.accepted, inner.rejected))
     }
 
@@ -167,12 +291,14 @@ impl OrderbookRpcClient {
         &mut self,
         request: RecordTransactionRequest,
     ) -> Result<u64> {
-        let inner = transport::with_deadline(
-            self.deadline,
-            "RecordTransaction",
-            self.settlement_client.record_transaction(request),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let inner = self
+            .call_with_retry("RecordTransaction", || {
+                let mut c = client.clone();
+                let r = request.clone();
+                async move { c.record_transaction(r).await }
+            })
+            .await?;
 
         if !inner.success {
             return Err(anyhow!("RecordTransaction failed: {}", inner.message));
@@ -188,12 +314,14 @@ impl OrderbookRpcClient {
         &mut self,
         request: RecordSettlementEventRequest,
     ) -> Result<u64> {
-        let inner = transport::with_deadline(
-            self.deadline,
-            "RecordSettlementEvent",
-            self.settlement_client.record_settlement_event(request),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let inner = self
+            .call_with_retry("RecordSettlementEvent", || {
+                let mut c = client.clone();
+                let r = request.clone();
+                async move { c.record_settlement_event(r).await }
+            })
+            .await?;
 
         if !inner.success {
             return Err(anyhow!("RecordSettlementEvent failed: {}", inner.message));
@@ -210,12 +338,14 @@ impl OrderbookRpcClient {
         &mut self,
         request: SaveDisclosedContractRequest,
     ) -> Result<()> {
-        let inner = transport::with_deadline(
-            self.deadline,
-            "SaveDisclosedContract",
-            self.settlement_client.save_disclosed_contract(request),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let inner = self
+            .call_with_retry("SaveDisclosedContract", || {
+                let mut c = client.clone();
+                let r = request.clone();
+                async move { c.save_disclosed_contract(r).await }
+            })
+            .await?;
 
         if !inner.success {
             return Err(anyhow!("SaveDisclosedContract failed: {}", inner.message));
@@ -237,13 +367,14 @@ impl OrderbookRpcClient {
             canton_auth: None,  // External parties use metadata auth
             proposal_id: proposal_id.to_string(),
         };
-
-        let inner = transport::with_deadline(
-            self.deadline,
-            "GetSettlementProposalById",
-            self.settlement_client.get_settlement_proposal_by_id(request),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let inner = self
+            .call_with_retry("GetSettlementProposalById", || {
+                let mut c = client.clone();
+                let r = request.clone();
+                async move { c.get_settlement_proposal_by_id(r).await }
+            })
+            .await?;
 
         if inner.found {
             Ok(inner.proposal)
@@ -284,12 +415,12 @@ impl OrderbookRpcClient {
             auth: None, // External parties use metadata auth
             decision: Some(decision),
         };
-
-        transport::with_deadline(
-            self.deadline,
-            "SubmitPreconfirmation",
-            self.settlement_client.submit_preconfirmation(request),
-        )
+        let client = self.settlement_client.clone();
+        self.call_with_retry("SubmitPreconfirmation", || {
+            let mut c = client.clone();
+            let r = request.clone();
+            async move { c.submit_preconfirmation(r).await }
+        })
         .await?;
 
         Ok(())
@@ -306,13 +437,14 @@ impl OrderbookRpcClient {
             proposal_id: proposal_id.to_string(),
             reason: reason.to_string(),
         };
-
-        let resp = transport::with_deadline(
-            self.deadline,
-            "CancelSettlement",
-            self.settlement_client.cancel_settlement(request),
-        )
-        .await?;
+        let client = self.settlement_client.clone();
+        let resp = self
+            .call_with_retry("CancelSettlement", || {
+                let mut c = client.clone();
+                let r = request.clone();
+                async move { c.cancel_settlement(r).await }
+            })
+            .await?;
 
         if !resp.success {
             warn!("CancelSettlement rejected: {}", resp.message);
@@ -344,12 +476,12 @@ impl OrderbookRpcClient {
             settlement_id: settlement_id.to_string(),
             supports_multicall,
         };
-
-        transport::with_deadline(
-            self.deadline,
-            "GetSettlementStatus",
-            self.settlement_client.get_settlement_status(request),
-        )
+        let client = self.settlement_client.clone();
+        self.call_with_retry("GetSettlementStatus", || {
+            let mut c = client.clone();
+            let r = request.clone();
+            async move { c.get_settlement_status(r).await }
+        })
         .await
     }
 
@@ -576,7 +708,10 @@ mod tests {
         assert!(poisoner.join().is_err());
         assert!(client.token.is_poisoned());
 
-        let mut interceptor = AuthInterceptor { token: client.token.clone() };
+        let mut interceptor = AuthInterceptor {
+            token: client.token.clone(),
+            dynamic: client.dynamic.clone(),
+        };
         let header = |r: Request<()>| r.metadata().get("authorization").unwrap().to_str().unwrap().to_string();
         assert_eq!(header(interceptor.call(Request::new(())).unwrap()), "Bearer t0");
         client.set_jwt("t1".to_string());

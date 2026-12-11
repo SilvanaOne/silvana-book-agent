@@ -874,6 +874,18 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Checks that need no network fail before any registry wait
     preflight(&base_config, &command)?;
 
+    // Activate 1-hour ML-DSA-65 session before control::attach and load_registry so
+    // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
+    // Skip `control` commands so `control show --offline` makes zero network calls.
+    if !matches!(command, Commands::Control { .. }) {
+        agent_logic::signer::SessionManager::ensure_for_config(
+            &base_config,
+            Some(std::path::Path::new("agent-state.json")),
+            None,
+        )
+        .await?;
+    }
+
     // A linked agent refuses to run on a missing, stale or forked control log; control
     // commands open the store themselves (restore must work while it is missing).
     if let Some(opts) = attach_options(&command, flags) {

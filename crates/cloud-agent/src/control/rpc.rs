@@ -288,6 +288,7 @@ pub struct ControlRpc {
     channel: Channel,
     token: TokenSource,
     append_token: AppendTokenSource,
+    signer: Option<agent_logic::signer::AgentSigner>,
     timeout: Duration,
     clock: Arc<Mutex<Clock>>,
 }
@@ -308,12 +309,29 @@ fn local_now() -> Result<i64> {
 impl ControlRpc {
     /// A client over `channel`; appends take their tokens from `append_token`, other calls from `token`.
     pub fn new(channel: Channel, token: TokenSource, append_token: AppendTokenSource) -> Self {
-        Self { channel, token, append_token, timeout: CALL_TIMEOUT, clock: Arc::new(Mutex::new(Clock::default())) }
+        Self {
+            channel,
+            token,
+            append_token,
+            signer: None,
+            timeout: CALL_TIMEOUT,
+            clock: Arc::new(Mutex::new(Clock::default())),
+        }
     }
 
     /// Connects to the config's rpc. Tokens (at most 900 s) claim the accepted head,
     /// except an append's, which claims the head after it.
     pub async fn connect(config: &BaseConfig) -> Result<Self, RpcError> {
+        if let Err(e) = Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+            config, None, None,
+        ))
+        .await
+        {
+            return Err(RpcError::Refused {
+                code: None,
+                status: format!("session activation failed: {e:#}"),
+            });
+        }
         let opts = agent_logic::transport::ChannelOpts::default();
         let connect = agent_logic::transport::connect_channel(&config.orderbook_grpc_url, opts);
         let channel = match tokio::time::timeout(CALL_TIMEOUT, connect).await {
@@ -321,15 +339,18 @@ impl ControlRpc {
             Ok(Err(e)) => return Err(RpcError::Unreachable(format!("{e:#}"))),
             Err(_) => return Err(RpcError::Unreachable(format!("no connection within {CALL_TIMEOUT:?}"))),
         };
+        let signer = config.signer().ok();
         let config = config.clone();
         let append_config = config.clone();
-        Ok(Self::new(
+        let mut rpc = Self::new(
             channel,
             Arc::new(move || config.control_jwt().map(|(token, _)| token)),
             Arc::new(move |store: &ControlStore, lock: &ControlLock, head: &HeadRef| {
                 append_config.control_jwt_for_head(store, lock, head)
             }),
-        ))
+        );
+        rpc.signer = signer;
+        Ok(rpc)
     }
 
     /// Every later call is bounded by `timeout`.
@@ -359,27 +380,68 @@ impl ControlRpc {
         Ok(request)
     }
 
-    /// Runs one call within the bound and reads the rpc's clock from its answer.
-    async fn call<T, F>(&self, call: F) -> Result<T, RpcError>
+    /// Runs one call within the bound, recovering once from `4185` (`UnknownAgentSession`)
+    /// by re-registering/refreshing the active ML-DSA-65 session, and reads the rpc's clock.
+    fn call_retry<'a, T, F, Fut>(
+        &'a self,
+        mut make_call: F,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, RpcError>> + Send + 'a>>
     where
-        T: ServerTime,
-        F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+        T: ServerTime + Send + 'a,
+        F: FnMut() -> Result<Fut, RpcError> + Send + 'a,
+        Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
     {
-        match tokio::time::timeout(self.timeout, call).await {
-            Err(_) => Err(RpcError::Unreachable(format!("no answer within {:?}", self.timeout))),
-            Ok(Err(status)) => {
-                if let Some(secs) = date_header_secs(status.metadata()) {
-                    self.observe(ClockSource::Response, secs);
+        Box::pin(async move {
+            let mut retried = false;
+            loop {
+                let fut = make_call()?;
+                match tokio::time::timeout(self.timeout, fut).await {
+                    Err(_) => {
+                        return Err(RpcError::Unreachable(format!(
+                            "no answer within {:?}",
+                            self.timeout
+                        )));
+                    }
+                    Ok(Err(status))
+                        if !retried
+                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                    {
+                        if let Some(ref signer) = self.signer {
+                            retried = true;
+                            match agent_logic::signer::SessionManager::reopen_for_signer(signer)
+                                .await
+                            {
+                                Ok(true) => continue,
+                                Ok(false) => {}
+                                Err(reopen_err) => {
+                                    tracing::warn!(
+                                        "agent control: 4185 session recovery failed: {reopen_err}"
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(secs) = date_header_secs(status.metadata()) {
+                            self.observe(ClockSource::Response, secs);
+                        }
+                        return Err(RpcError::from_status(&status));
+                    }
+                    Ok(Err(status)) => {
+                        if let Some(secs) = date_header_secs(status.metadata()) {
+                            self.observe(ClockSource::Response, secs);
+                        }
+                        return Err(RpcError::from_status(&status));
+                    }
+                    Ok(Ok(response)) => {
+                        if let Some(secs) =
+                            response_secs(response.get_ref().server_time(), response.metadata())
+                        {
+                            self.observe(ClockSource::Response, secs);
+                        }
+                        return Ok(response.into_inner());
+                    }
                 }
-                Err(RpcError::from_status(&status))
             }
-            Ok(Ok(response)) => {
-                if let Some(secs) = response_secs(response.get_ref().server_time(), response.metadata()) {
-                    self.observe(ClockSource::Response, secs);
-                }
-                Ok(response.into_inner())
-            }
-        }
+        })
     }
 
     fn observe(&self, source: ClockSource, server_secs: i64) {
@@ -445,9 +507,14 @@ impl ControlRpc {
         let mut from_seq: u64 = 1;
         let mut next_contiguous: u64 = 1;
         loop {
-            let request = self.request(GetAgentControlLogRequest { from_seq, limit: PAGE_LIMIT })?;
-            let mut client = self.client();
-            let page = self.call(client.get_control_log(request)).await?;
+            let page = self
+                .call_retry(|| {
+                    let request =
+                        self.request(GetAgentControlLogRequest { from_seq, limit: PAGE_LIMIT })?;
+                    let mut client = self.client();
+                    Ok(async move { client.get_control_log(request).await })
+                })
+                .await?;
             let got = page.entries.len();
             for entry in page.entries {
                 if entry.seq < from_seq || entry.seq == 0 {
@@ -526,25 +593,41 @@ impl ControlRpc {
                 status: format!("the claim (seq {}) is below the upload's last entry (seq {})", claim.seq, last.seq),
             });
         }
-        let token = (self.append_token)(store, lock, claim)
-            .map_err(|e| RpcError::Refused { code: None, status: format!("no append token: {e:#}") })?;
-        let request = self.request_with(&token, AppendControlEntriesRequest {
-            entries: entries
-                .iter()
-                .map(|e| ControlLogEntry {
-                    seq: e.seq(),
-                    canonical: e.bytes().to_vec(),
-                    signature: e.signature().to_vec(),
-                    entry_hash: e.hash().to_string(),
-                })
-                .collect(),
-            documents: documents
-                .iter()
-                .map(|d| ControlPolicyDocument { policy_hash: document_hash(d).to_string(), document: d.clone() })
-                .collect(),
-        })?;
-        let mut client = self.client();
-        let response = self.call(client.append_control_entries(request)).await?;
+        let proto_entries: Vec<ControlLogEntry> = entries
+            .iter()
+            .map(|e| ControlLogEntry {
+                seq: e.seq(),
+                canonical: e.bytes().to_vec(),
+                signature: e.signature().to_vec(),
+                entry_hash: e.hash().to_string(),
+            })
+            .collect();
+        let proto_docs: Vec<ControlPolicyDocument> = documents
+            .iter()
+            .map(|d| ControlPolicyDocument {
+                policy_hash: document_hash(d).to_string(),
+                document: d.clone(),
+            })
+            .collect();
+        let response = self
+            .call_retry(|| {
+                let token = (self.append_token)(store, lock, claim).map_err(|e| {
+                    RpcError::Refused {
+                        code: None,
+                        status: format!("no append token: {e:#}"),
+                    }
+                })?;
+                let request = self.request_with(
+                    &token,
+                    AppendControlEntriesRequest {
+                        entries: proto_entries.clone(),
+                        documents: proto_docs.clone(),
+                    },
+                )?;
+                let mut client = self.client();
+                Ok(async move { client.append_control_entries(request).await })
+            })
+            .await?;
         head_of(response.head.as_ref())?
             .ok_or_else(|| RpcError::Refused { code: None, status: "the rpc reported no head".into() })
     }
@@ -588,9 +671,16 @@ impl ControlRpc {
 
     /// The link descriptor stored under `commitment` (32 lowercase hex).
     pub async fn descriptor(&self, commitment: &agent_control::Commitment) -> Result<Descriptor, RpcError> {
-        let request = self.request(GetControlDescriptorRequest { commitment: commitment.to_string() })?;
-        let mut client = self.client();
-        let response = self.call(client.get_control_descriptor(request)).await?;
+        let commitment_str = commitment.to_string();
+        let response = self
+            .call_retry(|| {
+                let request = self.request(GetControlDescriptorRequest {
+                    commitment: commitment_str.clone(),
+                })?;
+                let mut client = self.client();
+                Ok(async move { client.get_control_descriptor(request).await })
+            })
+            .await?;
         Ok(Descriptor {
             purpose: ControlLinkPurpose::try_from(response.purpose).unwrap_or(ControlLinkPurpose::Unspecified),
             status: ControlLinkStatus::try_from(response.status).unwrap_or(ControlLinkStatus::Unspecified),
@@ -601,17 +691,27 @@ impl ControlRpc {
 
     /// Pending policies and commands, as the rpc lists them.
     pub async fn pending(&self) -> Result<ListPendingControlResponse, RpcError> {
-        let request = self.request(ListPendingControlRequest {})?;
-        let mut client = self.client();
-        self.call(client.list_pending_control(request)).await
+        self.call_retry(|| {
+            let request = self.request(ListPendingControlRequest {})?;
+            let mut client = self.client();
+            Ok(async move { client.list_pending_control(request).await })
+        })
+        .await
     }
 
     /// The policy stored under `policy_hash`; only its document and proof are trusted,
     /// after re-hashing.
     pub async fn policy(&self, policy_hash: &Hash32) -> Result<ControlPolicyView, RpcError> {
-        let request = self.request(GetPolicyRequest { policy_hash: policy_hash.to_string() })?;
-        let mut client = self.client();
-        let response = self.call(client.get_policy(request)).await?;
+        let hash_str = policy_hash.to_string();
+        let response = self
+            .call_retry(|| {
+                let request = self.request(GetPolicyRequest {
+                    policy_hash: hash_str.clone(),
+                })?;
+                let mut client = self.client();
+                Ok(async move { client.get_policy(request).await })
+            })
+            .await?;
         let view = response
             .policy
             .ok_or_else(|| RpcError::Refused { code: None, status: "the rpc returned no policy".into() })?;
@@ -631,28 +731,41 @@ impl ControlRpc {
         receipt: Vec<u8>,
         signature: Vec<u8>,
     ) -> Result<AckPolicyResponse, RpcError> {
-        let request = self.request(AckPolicyRequest {
-            policy_hash: policy_hash.to_string(),
-            receipt,
-            signature,
-        })?;
-        let mut client = self.client();
-        self.call(client.ack_policy(request)).await
+        let hash_str = policy_hash.to_string();
+        self.call_retry(|| {
+            let request = self.request(AckPolicyRequest {
+                policy_hash: hash_str.clone(),
+                receipt: receipt.clone(),
+                signature: signature.clone(),
+            })?;
+            let mut client = self.client();
+            Ok(async move { client.ack_policy(request).await })
+        })
+        .await
     }
 
     /// Delivers the agent's signed receipt for a command.
     pub async fn post_receipt(&self, receipt: Vec<u8>, signature: Vec<u8>) -> Result<PostReceiptResponse, RpcError> {
-        let request = self.request(PostReceiptRequest { receipt, signature })?;
-        let mut client = self.client();
-        self.call(client.post_receipt(request)).await
+        self.call_retry(|| {
+            let request = self.request(PostReceiptRequest {
+                receipt: receipt.clone(),
+                signature: signature.clone(),
+            })?;
+            let mut client = self.client();
+            Ok(async move { client.post_receipt(request).await })
+        })
+        .await
     }
 
     /// The packages the node vets, as the rpc lists them; `include_removed` adds those it
     /// no longer vets.
     pub async fn node_packages(&self, include_removed: bool) -> Result<ListNodePackagesResponse, RpcError> {
-        let request = self.request(ListNodePackagesRequest { include_removed })?;
-        let mut client = self.client();
-        self.call(client.list_node_packages(request)).await
+        self.call_retry(|| {
+            let request = self.request(ListNodePackagesRequest { include_removed })?;
+            let mut client = self.client();
+            Ok(async move { client.list_node_packages(request).await })
+        })
+        .await
     }
 }
 

@@ -11,7 +11,7 @@
 //! [`StopWindow`] ends. The select arm only fires when the loop is *idle*; once a
 //! non-shutdown branch has been chosen, its body runs to completion.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -21,6 +21,46 @@ use tokio::time::Instant;
 pub struct Shutdown {
     flag: Arc<AtomicBool>,
     notify: Arc<Notify>,
+}
+
+/// Non-owning handle to a [`Shutdown`] signal.
+///
+/// Treats both an explicit [`Shutdown::signal`] and the dropping of all owning
+/// [`Shutdown`] clones as terminated so background tasks never leak when a
+/// caller exits early without calling `.signal()`.
+#[derive(Clone)]
+pub struct ShutdownWatcher {
+    flag: Weak<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl ShutdownWatcher {
+    /// True while at least one owning [`Shutdown`] clone is still alive and unsignalled.
+    pub fn is_live(&self) -> bool {
+        self.flag
+            .upgrade()
+            .is_some_and(|f| !f.load(Ordering::Acquire))
+    }
+
+    /// True if both watchers observe the exact same underlying [`Shutdown`] instance.
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.flag, &other.flag)
+    }
+
+    /// Sleep up to `duration`, returning `true` early if the watched [`Shutdown`]
+    /// was signalled or all owning clones were dropped.
+    pub async fn sleep(&self, duration: Duration) -> bool {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_live() {
+            return true;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(duration) => !self.is_live(),
+            _ = notified.as_mut() => !self.is_live(),
+        }
+    }
 }
 
 impl Shutdown {
@@ -53,6 +93,14 @@ impl Shutdown {
     /// Raw flag handle for code paths that already store an `Arc<AtomicBool>`.
     pub fn flag(&self) -> Arc<AtomicBool> {
         self.flag.clone()
+    }
+
+    /// Non-owning watcher that observes both [`Self::signal`] and dropping of all clones.
+    pub fn weak_watcher(&self) -> ShutdownWatcher {
+        ShutdownWatcher {
+            flag: Arc::downgrade(&self.flag),
+            notify: self.notify.clone(),
+        }
     }
 
     /// Future that resolves the moment shutdown is signalled (or immediately
