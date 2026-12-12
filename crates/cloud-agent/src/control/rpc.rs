@@ -306,6 +306,46 @@ fn local_now() -> Result<i64> {
         .ok_or_else(|| anyhow!("the local clock is unreadable"))
 }
 
+/// Classify errors from `SessionManager::ensure_for_config` during `ControlRpc::connect`
+/// so unreachable endpoints, timeouts, and `Unavailable`/`Unimplemented` map to the proper
+/// `RpcError` variant instead of being treated as a hard refusal.
+fn classify_session_activation_error(err: &anyhow::Error) -> RpcError {
+    for cause in err.chain() {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            return match status.code() {
+                tonic::Code::Unimplemented => {
+                    RpcError::Unimplemented(format!("session activation unsupported: {}", status.message()))
+                }
+                tonic::Code::Unavailable | tonic::Code::DeadlineExceeded | tonic::Code::Cancelled => {
+                    RpcError::Unreachable(format!(
+                        "session activation failed ({}): {}",
+                        status.code(),
+                        status.message()
+                    ))
+                }
+                _ => RpcError::from_status(status),
+            };
+        }
+        if cause.downcast_ref::<tonic::transport::Error>().is_some() {
+            return RpcError::Unreachable(format!("session activation transport error: {err:#}"));
+        }
+    }
+    let rendered = format!("{err:#}");
+    let lower = rendered.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("unavailable")
+        || lower.contains("connect error")
+        || lower.contains("connection refused")
+        || lower.contains("transport error")
+    {
+        return RpcError::Unreachable(format!("session activation failed: {rendered}"));
+    }
+    RpcError::Refused {
+        code: None,
+        status: format!("session activation failed: {rendered}"),
+    }
+}
+
 impl ControlRpc {
     /// A client over `channel`; appends take their tokens from `append_token`, other calls from `token`.
     pub fn new(channel: Channel, token: TokenSource, append_token: AppendTokenSource) -> Self {
@@ -327,10 +367,7 @@ impl ControlRpc {
         ))
         .await
         {
-            return Err(RpcError::Refused {
-                code: None,
-                status: format!("session activation failed: {e:#}"),
-            });
+            return Err(classify_session_activation_error(&e));
         }
         let opts = agent_logic::transport::ChannelOpts::default();
         let connect = agent_logic::transport::connect_channel(&config.orderbook_grpc_url, opts);
@@ -392,6 +429,12 @@ impl ControlRpc {
         Fut: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
     {
         Box::pin(async move {
+            if let Some(ref signer) = self.signer
+                && let Err(e) =
+                    agent_logic::signer::SessionManager::ensure_active_or_reopen(signer).await
+            {
+                tracing::warn!("agent control: proactive ML-DSA-65 session reopen failed: {e}");
+            }
             let mut retried = false;
             loop {
                 let fut = make_call()?;
@@ -404,7 +447,10 @@ impl ControlRpc {
                     }
                     Ok(Err(status))
                         if !retried
-                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                            && (agent_logic::signer::is_unknown_agent_session_status(&status)
+                                || agent_logic::signer::is_local_expired_session_status(
+                                    &status,
+                                )) =>
                     {
                         if let Some(ref signer) = self.signer {
                             retried = true;
@@ -415,7 +461,7 @@ impl ControlRpc {
                                 Ok(false) => {}
                                 Err(reopen_err) => {
                                     tracing::warn!(
-                                        "agent control: 4185 session recovery failed: {reopen_err}"
+                                        "agent control: session recovery failed: {reopen_err}"
                                     );
                                 }
                             }
@@ -959,5 +1005,30 @@ mod tests {
         assert!(rpc.checked_now().is_ok());
         agent_logic::sync::lock(&rpc.clock).heartbeat = None;
         assert!(rpc.checked_now().unwrap_err().to_string().contains("too long ago"));
+    }
+
+    #[test]
+    fn session_activation_transport_and_unavailable_errors_are_unreachable() {
+        let unavailable = anyhow::Error::new(tonic::Status::unavailable("rpc restarting"))
+            .context("AgentSessionService::OpenSession failed");
+        assert!(matches!(
+            classify_session_activation_error(&unavailable),
+            RpcError::Unreachable(_)
+        ));
+        let deadline = anyhow::Error::new(tonic::Status::deadline_exceeded("timed out"));
+        assert!(matches!(
+            classify_session_activation_error(&deadline),
+            RpcError::Unreachable(_)
+        ));
+        let unimpl = anyhow::Error::new(tonic::Status::unimplemented("old rpc"));
+        assert!(matches!(
+            classify_session_activation_error(&unimpl),
+            RpcError::Unimplemented(_)
+        ));
+        let perm = anyhow::Error::new(tonic::Status::permission_denied("bad key"));
+        assert!(matches!(
+            classify_session_activation_error(&perm),
+            RpcError::Refused { .. }
+        ));
     }
 }

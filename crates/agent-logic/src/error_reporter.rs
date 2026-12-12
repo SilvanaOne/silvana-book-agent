@@ -204,34 +204,43 @@ async fn run_flusher_with_config(
         // cheap after the first success) and refresh the short-TTL JWT.
         let c = match client {
             Some(ref mut c) => c,
-            None => match tokio::time::timeout(bounds.connect, OrderbookRpcClient::connect(&url, None)).await {
-                Ok(Ok(c)) => {
-                    let configured = match config.as_ref() {
-                        Some(cfg) => match c.with_config(cfg) {
-                            Ok(configured) => configured,
-                            Err(e) => {
-                                warn_rate_limited(
-                                    &mut last_warn,
-                                    &format!("rpc auth setup failed: {e:#}"),
-                                    batch.len(),
-                                );
-                                continue;
-                            }
-                        },
-                        None => c,
-                    };
-                    client.insert(configured)
+            None => {
+                let connect_res = match config.as_ref() {
+                    Some(cfg) => {
+                        tokio::time::timeout(
+                            bounds.connect,
+                            OrderbookRpcClient::connect_for_config(cfg),
+                        )
+                        .await
+                    }
+                    None => {
+                        tokio::time::timeout(
+                            bounds.connect,
+                            OrderbookRpcClient::connect(&url, None),
+                        )
+                        .await
+                    }
+                };
+                match connect_res {
+                    Ok(Ok(configured)) => client.insert(configured),
+                    Ok(Err(e)) => {
+                        warn_rate_limited(
+                            &mut last_warn,
+                            &format!("connect failed: {e:#}"),
+                            batch.len(),
+                        );
+                        continue; // batch dropped, never re-queued
+                    }
+                    Err(_) => {
+                        let msg = format!(
+                            "connect failed: (Unavailable) connect to {url} timed out after {:?}",
+                            bounds.connect
+                        );
+                        warn_rate_limited(&mut last_warn, &msg, batch.len());
+                        continue;
+                    }
                 }
-                Ok(Err(e)) => {
-                    warn_rate_limited(&mut last_warn, &format!("connect failed: {e:#}"), batch.len());
-                    continue; // batch dropped, never re-queued
-                }
-                Err(_) => {
-                    let msg = format!("connect failed: (Unavailable) connect to {url} timed out after {:?}", bounds.connect);
-                    warn_rate_limited(&mut last_warn, &msg, batch.len());
-                    continue;
-                }
-            },
+            }
         };
         if config.is_none() {
             match jwt_source() {

@@ -56,11 +56,11 @@ const MAX_KNOWN_PUBLIC_CERTS: usize = 256;
 pub enum AuthMode {
     /// Try `OpenSession`; fall back to legacy party-key signing only on `Unimplemented`
     /// before any session has succeeded, and fail closed once a session is active.
-    #[default]
     Auto,
-    /// Legacy party-key signing (explicit operator escape hatch).
+    /// Legacy party-key signing (explicit operator escape hatch; rejected by default on RPC).
     Legacy,
     /// Require an active 1-hour `ML-DSA-65` session; never fall back to party-key JWT/request/order.
+    #[default]
     Session,
 }
 
@@ -74,8 +74,16 @@ impl AuthMode {
             .as_deref()
         {
             Some("legacy") => Self::Legacy,
-            Some("session") => Self::Session,
-            _ => Self::Auto,
+            Some("auto") => Self::Auto,
+            Some("session") | None => Self::Session,
+            Some(other) => {
+                warn!(
+                    value = other,
+                    env = AUTH_MODE_ENV,
+                    "Unknown auth mode; defaulting to 'session'"
+                );
+                Self::Session
+            }
         }
     }
 }
@@ -245,6 +253,9 @@ struct KeySessionSlot {
     /// Rate-limits emergency fresh party-key mints during `4185` recovery (max 1 per 30 s).
     last_fresh_mint: Mutex<Option<Instant>>,
     auth_mode: RwLock<AuthMode>,
+    /// True only for ephemeral unit-test keys created by `BaseConfig::test_minimal()`
+    /// whose local stub servers do not serve `AgentSessionService`.
+    test_minimal_legacy: AtomicBool,
     known_public_certs: RwLock<HashMap<String, VerifiedSessionCert>>,
     archive_dir: RwLock<Option<PathBuf>>,
 }
@@ -263,6 +274,7 @@ impl KeySessionSlot {
             fallback_until: Mutex::new(None),
             last_fresh_mint: Mutex::new(None),
             auth_mode: RwLock::new(AuthMode::from_env()),
+            test_minimal_legacy: AtomicBool::new(false),
             known_public_certs: RwLock::new(HashMap::new()),
             archive_dir: RwLock::new(None),
         }
@@ -347,11 +359,16 @@ pub fn active_session_for(key: &AgentKey) -> Option<Arc<ActiveSession>> {
 }
 
 /// True when `key` must refuse legacy party-key fallback for `{Jwt, Request, Order}`
-/// (either `AuthMode::Session` was configured, or a session has already been activated
+/// (either `AuthMode::Session` was configured on its slot or explicitly via
+/// `SILVANA_AGENT_AUTH_MODE=session`, or a session has already been activated
 /// in this process so silent downgrade to party-key signing is forbidden).
 pub(crate) fn must_refuse_legacy_fallback(key: &AgentKey) -> bool {
     let Some(slot) = crate::sync::read(&SESSIONS).get(key).cloned() else {
-        return AuthMode::from_env() == AuthMode::Session;
+        return std::env::var(AUTH_MODE_ENV)
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|v| v.eq_ignore_ascii_case("session"));
     };
     let mode = *crate::sync::read(&slot.auth_mode);
     mode == AuthMode::Session || slot.ever_activated.load(Ordering::Acquire)
@@ -397,6 +414,39 @@ pub fn is_unknown_agent_session_status(status: &tonic::Status) -> bool {
     }
     let msg = status.message();
     msg.contains(UNKNOWN_AGENT_SESSION_CODE) || msg.to_ascii_lowercase().contains("unknown agent session")
+}
+
+/// True if `message` came from local `AgentSigner` refusal because a previously
+/// activated 1-hour `ML-DSA-65` session has expired locally (e.g. a client without
+/// a background rotation task or after an outage longer than the rotation lead window).
+fn is_local_expired_session_message(msg: &str) -> bool {
+    msg.contains("active 1-hour ML-DSA-65 session required")
+        || msg.contains("active session certificate has expired")
+}
+
+/// True if `status` indicates a local interceptor refused to sign because the 1-hour
+/// `ML-DSA-65` session expired locally and needs to be re-minted.
+pub fn is_local_expired_session_status(status: &tonic::Status) -> bool {
+    is_local_expired_session_message(status.message())
+}
+
+/// True if `err` indicates local signing failed because the 1-hour `ML-DSA-65` session
+/// expired locally and needs to be re-minted.
+pub fn is_local_expired_session_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| is_local_expired_session_message(&cause.to_string()))
+}
+
+/// Jittered backoff in `500ms..=2000ms` for transient `OpenSession` retries
+/// (`ResourceExhausted` / `Unavailable`) reusing the already-signed certificate.
+fn open_session_retry_delay() -> Duration {
+    let mut jitter_bytes = [0u8; 4];
+    let jitter_ms = if rand::rngs::OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
+        u64::from(u32::from_le_bytes(jitter_bytes)) % 1501
+    } else {
+        250
+    };
+    Duration::from_millis(500u64.saturating_add(jitter_ms))
 }
 
 /// Directory storing public archived session certificates for `state_file`.
@@ -518,6 +568,41 @@ pub fn prune_archived_certs(
 pub struct SessionManager;
 
 impl SessionManager {
+    fn attach_state_archive(
+        slot: &KeySessionSlot,
+        signer: &AgentSigner,
+        state_file: Option<&Path>,
+    ) {
+        let Some(sf) = state_file else {
+            return;
+        };
+        let dir = sessions_archive_dir(sf);
+        let already_same = crate::sync::read(&slot.archive_dir)
+            .as_ref()
+            .is_some_and(|existing| existing == &dir);
+        if already_same {
+            return;
+        }
+        let loaded = load_all_archived_certs(&dir, &signer.party_public_key());
+        if !loaded.is_empty() {
+            debug!(
+                count = loaded.len(),
+                dir = %dir.display(),
+                "Loaded archived public session certificates for order verification"
+            );
+            crate::sync::write(&slot.known_public_certs).extend(loaded);
+        }
+        *crate::sync::write(&slot.archive_dir) = Some(dir.clone());
+        if let Some(active) = crate::sync::read(&slot.active).clone()
+            && let Err(e) = save_public_cert(&dir, &active)
+        {
+            warn!(
+                "Failed to archive active public session cert to {}: {e}",
+                dir.display()
+            );
+        }
+    }
+
     /// Open and activate an initial 1-hour `ML-DSA-65` session against `grpc_url`.
     ///
     /// Returns `Ok(None)` only when `auth_mode == AuthMode::Legacy` or when `auth_mode == AuthMode::Auto`
@@ -540,22 +625,15 @@ impl SessionManager {
             *crate::sync::write(&slot.meta) = Some((network.to_string(), party_id.to_string()));
         }
 
-        if let Some(sf) = state_file {
-            let dir = sessions_archive_dir(sf);
-            let loaded = load_all_archived_certs(&dir, &signer.party_public_key());
-            if !loaded.is_empty() {
-                debug!(
-                    count = loaded.len(),
-                    dir = %dir.display(),
-                    "Loaded archived public session certificates for order verification"
-                );
-                crate::sync::write(&slot.known_public_certs).extend(loaded);
-            }
-            *crate::sync::write(&slot.archive_dir) = Some(dir);
-        }
+        Self::attach_state_archive(&slot, signer, state_file);
 
         if auth_mode == AuthMode::Legacy {
-            info!("SILVANA_AGENT_AUTH_MODE=legacy: skipping 1-hour ML-DSA-65 session registration");
+            if !slot.test_minimal_legacy.load(Ordering::Acquire) {
+                warn!(
+                    "SILVANA_AGENT_AUTH_MODE=legacy: skipping 1-hour ML-DSA-65 session registration \
+                     (explicit escape hatch; rejected by default on orderbook-rpc)"
+                );
+            }
             return Ok(None);
         }
 
@@ -564,57 +642,88 @@ impl SessionManager {
         let active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
 
         let mut client = AgentSessionServiceClient::new(channel);
-        let req = OpenSessionRequest {
-            credential: Some(active.credential()),
-        };
+        const OPEN_SESSION_MAX_RETRIES: u32 = 2;
+        let mut last_err = None;
+        for attempt in 0..=OPEN_SESSION_MAX_RETRIES {
+            let req = OpenSessionRequest {
+                credential: Some(active.credential()),
+            };
 
-        match tokio::time::timeout(transport::RPC_TIMEOUT, client.open_session(req)).await {
-            Ok(Ok(resp)) => {
-                let inner = resp.into_inner();
-                ensure!(
-                    inner.session_id == active.session_id(),
-                    "OpenSession returned unexpected session_id '{}' (expected '{}')",
-                    inner.session_id,
-                    active.session_id()
-                );
-                *crate::sync::lock(&slot.fallback_until) = None;
-                activate_slot(&agent_key, &slot, Arc::clone(&active));
-                Self::maybe_spawn_rotation_if_watched(&slot, signer, grpc_url, network, party_id);
-                info!(
-                    session_id = %active.session_id(),
-                    expires_at = active.expires_at(),
-                    network,
-                    "Activated 1-hour post-quantum (ML-DSA-65) agent session"
-                );
-                Ok(Some(active))
+            match tokio::time::timeout(transport::RPC_TIMEOUT, client.open_session(req)).await {
+                Ok(Ok(resp)) => {
+                    let inner = resp.into_inner();
+                    ensure!(
+                        inner.session_id == active.session_id(),
+                        "OpenSession returned unexpected session_id '{}' (expected '{}')",
+                        inner.session_id,
+                        active.session_id()
+                    );
+                    *crate::sync::lock(&slot.fallback_until) = None;
+                    activate_slot(&agent_key, &slot, Arc::clone(&active));
+                    Self::maybe_spawn_rotation_if_watched(
+                        &slot, signer, grpc_url, network, party_id,
+                    );
+                    info!(
+                        session_id = %active.session_id(),
+                        expires_at = active.expires_at(),
+                        network,
+                        "Activated 1-hour post-quantum (ML-DSA-65) agent session"
+                    );
+                    return Ok(Some(active));
+                }
+                Ok(Err(status))
+                    if matches!(
+                        status.code(),
+                        tonic::Code::Unimplemented | tonic::Code::FailedPrecondition
+                    ) && auth_mode == AuthMode::Auto
+                        && !slot.ever_activated.load(Ordering::Acquire) =>
+                {
+                    *crate::sync::lock(&slot.fallback_until) =
+                        Instant::now().checked_add(FALLBACK_COOLDOWN);
+                    warn!(
+                        code = ?status.code(),
+                        "orderbook-rpc does not currently serve AgentSessionService::OpenSession ({}); \
+                         staying in legacy auth mode (will re-check in {}s)",
+                        status.message(),
+                        FALLBACK_COOLDOWN.as_secs()
+                    );
+                    return Ok(None);
+                }
+                Ok(Err(status))
+                    if attempt < OPEN_SESSION_MAX_RETRIES
+                        && matches!(
+                            status.code(),
+                            tonic::Code::ResourceExhausted | tonic::Code::Unavailable
+                        ) =>
+                {
+                    let delay = open_session_retry_delay();
+                    warn!(
+                        attempt = attempt.saturating_add(1),
+                        code = ?status.code(),
+                        delay_ms = delay.as_millis(),
+                        "AgentSessionService::OpenSession transiently failed ({}); \
+                         retrying with the same session cert (0 extra party-key signatures)",
+                        status.message()
+                    );
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                Ok(Err(status)) => {
+                    last_err = Some(
+                        anyhow::Error::new(status)
+                            .context("AgentSessionService::OpenSession failed"),
+                    );
+                    break;
+                }
+                Err(_) => {
+                    last_err = Some(anyhow::Error::new(tonic::Status::deadline_exceeded(
+                        "AgentSessionService::OpenSession timed out",
+                    )));
+                    break;
+                }
             }
-            Ok(Err(status))
-                if matches!(
-                    status.code(),
-                    tonic::Code::Unimplemented | tonic::Code::FailedPrecondition
-                ) && auth_mode == AuthMode::Auto
-                    && !slot.ever_activated.load(Ordering::Acquire) =>
-            {
-                *crate::sync::lock(&slot.fallback_until) =
-                    Instant::now().checked_add(FALLBACK_COOLDOWN);
-                warn!(
-                    code = ?status.code(),
-                    "orderbook-rpc does not currently serve AgentSessionService::OpenSession ({}); \
-                     staying in legacy auth mode (will re-check in {}s)",
-                    status.message(),
-                    FALLBACK_COOLDOWN.as_secs()
-                );
-                Ok(None)
-            }
-            Ok(Err(status)) => {
-                bail!(
-                    "AgentSessionService::OpenSession failed ({}): {}",
-                    status.code(),
-                    status.message()
-                )
-            }
-            Err(_) => bail!("AgentSessionService::OpenSession timed out"),
         }
+        Err(last_err.unwrap_or_else(|| anyhow!("AgentSessionService::OpenSession failed")))
     }
 
     /// Idempotently re-register the already-signed active session credential on `4185`
@@ -704,7 +813,10 @@ impl SessionManager {
             return Ok(true);
         }
 
-        let need_fresh_mint = if active_session_for(&agent_key).is_some() {
+        let now = crate::clock::now_secs();
+        let can_reregister_existing = active_session_for(&agent_key)
+            .is_some_and(|active| now.saturating_add(5) < active.expires_at());
+        let need_fresh_mint = if can_reregister_existing {
             match Self::reopen_current_classified(signer, &grpc_url).await {
                 Ok(true) => {
                     *last_reopen = Some(Instant::now());
@@ -723,7 +835,9 @@ impl SessionManager {
                 Err(ReopenOutcome::Other(e)) => return Err(e),
             }
         } else {
-            slot.ever_activated.load(Ordering::Acquire)
+            *crate::sync::write(&slot.active) = None;
+            token_cache::invalidate_for_key(&agent_key);
+            slot.ever_activated.load(Ordering::Acquire) || must_refuse_legacy_fallback(&agent_key)
         };
 
         if !need_fresh_mint {
@@ -764,6 +878,22 @@ impl SessionManager {
         }
     }
 
+    /// If a previously activated 1-hour `ML-DSA-65` session has expired locally (for example,
+    /// in a long-lived client created without a `Shutdown` rotator, or after a network outage
+    /// longer than the rotation lead window), re-mint and activate a fresh session before signing.
+    ///
+    /// Fast `O(1)` no-op when a live session is already active or legacy mode is configured.
+    pub async fn ensure_active_or_reopen(signer: &AgentSigner) -> Result<bool> {
+        let key = signer.public_key();
+        if active_session_for(&key).is_some() {
+            return Ok(false);
+        }
+        if !must_refuse_legacy_fallback(&key) {
+            return Ok(false);
+        }
+        Self::reopen_for_signer(signer).await
+    }
+
     /// Ensure a 1-hour `ML-DSA-65` session is active for `config`'s party key.
     ///
     /// Fast `O(1)` in-memory return when an active session already exists for that key;
@@ -798,6 +928,17 @@ impl SessionManager {
         Self::ensure_for_signer(&signer, grpc_url, network, party_id, None, None).await
     }
 
+    /// Mark a key created by test fixtures (`BaseConfig::test_minimal()` or fake-server
+    /// test harnesses) so offline/stub unit tests that do not serve `AgentSessionService`
+    /// skip session registration unless `SILVANA_AGENT_AUTH_MODE` is explicitly overridden
+    /// or a session is activated. Hidden from docs — never use outside tests.
+    #[doc(hidden)]
+    pub fn mark_test_minimal_key(key: &AgentKey) {
+        let slot = slot_for(key);
+        slot.test_minimal_legacy.store(true, Ordering::Release);
+        *crate::sync::write(&slot.auth_mode) = AuthMode::Legacy;
+    }
+
     /// Ensure a 1-hour `ML-DSA-65` session is active for an already-resolved [`AgentSigner`].
     pub async fn ensure_for_signer(
         signer: &AgentSigner,
@@ -809,6 +950,38 @@ impl SessionManager {
     ) -> Result<()> {
         let agent_key = signer.public_key();
         let slot = slot_for(&agent_key);
+        let auth_mode = if std::env::var_os(AUTH_MODE_ENV).is_none()
+            && slot.test_minimal_legacy.load(Ordering::Acquire)
+            && !slot.ever_activated.load(Ordering::Acquire)
+        {
+            AuthMode::Legacy
+        } else {
+            AuthMode::from_env()
+        };
+        Self::ensure_for_signer_with_mode(
+            signer,
+            grpc_url,
+            network,
+            party_id,
+            state_file,
+            shutdown,
+            auth_mode,
+        )
+        .await
+    }
+
+    async fn ensure_for_signer_with_mode(
+        signer: &AgentSigner,
+        grpc_url: &str,
+        network: &str,
+        party_id: &str,
+        state_file: Option<&Path>,
+        shutdown: Option<Shutdown>,
+        auth_mode: AuthMode,
+    ) -> Result<()> {
+        let agent_key = signer.public_key();
+        let slot = slot_for(&agent_key);
+        *crate::sync::write(&slot.auth_mode) = auth_mode;
         if !grpc_url.trim().is_empty() {
             *crate::sync::write(&slot.grpc_url) = Some(grpc_url.to_string());
         }
@@ -818,7 +991,7 @@ impl SessionManager {
         if let Some(sd) = shutdown {
             slot.add_watcher(sd);
         }
-        let auth_mode = AuthMode::from_env();
+        Self::attach_state_archive(&slot, signer, state_file);
         let now = crate::clock::now_secs();
         if let Some(active) = active_session_for(&agent_key) {
             Self::maybe_spawn_rotation_if_watched(&slot, signer, grpc_url, network, party_id);
@@ -924,26 +1097,34 @@ impl SessionManager {
         party_id: String,
     ) -> Option<JoinHandle<()>> {
         crate::supervise::try_spawn("agent-session-rotation", async move {
+            let mut skip_next_wait = false;
             while let Some(watcher) = slot.next_live_watcher() {
-                let wait_secs = match active_session_for(&signer.public_key()) {
-                    Some(active) => {
-                        let now = crate::clock::now_secs();
-                        let mut jitter_bytes = [0u8; 4];
-                        let jitter = if rand::rngs::OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
-                            u64::from(u32::from_le_bytes(jitter_bytes)) % ROTATION_JITTER_SECS
-                        } else {
-                            0
-                        };
-                        let target = active
-                            .expires_at()
-                            .saturating_sub(ROTATION_LEAD_SECS.saturating_add(jitter));
-                        target.saturating_sub(now).max(30)
+                if skip_next_wait {
+                    skip_next_wait = false;
+                } else {
+                    let wait_secs = match active_session_for(&signer.public_key()) {
+                        Some(active) => {
+                            let now = crate::clock::now_secs();
+                            let mut jitter_bytes = [0u8; 4];
+                            let jitter =
+                                if rand::rngs::OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
+                                    u64::from(u32::from_le_bytes(jitter_bytes))
+                                        % ROTATION_JITTER_SECS
+                                } else {
+                                    0
+                                };
+                            let target = active
+                                .expires_at()
+                                .saturating_sub(ROTATION_LEAD_SECS.saturating_add(jitter));
+                            target.saturating_sub(now).max(30)
+                        }
+                        None if slot.ever_activated.load(Ordering::Acquire) => 0,
+                        None => 60,
+                    };
+                    if wait_secs > 0 && watcher.sleep(Duration::from_secs(wait_secs)).await {
+                        // Re-check whether another stack/caller sharing this key is still alive.
+                        continue;
                     }
-                    None => 60,
-                };
-                if watcher.sleep(Duration::from_secs(wait_secs)).await {
-                    // Re-check whether another stack/caller sharing this key is still alive.
-                    continue;
                 }
                 let current_url = crate::sync::read(&slot.grpc_url)
                     .clone()
@@ -967,11 +1148,14 @@ impl SessionManager {
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        warn!("Failed to rotate 1-hour ML-DSA-65 agent session (will retry in 30s): {e}");
+                        warn!(
+                            "Failed to rotate 1-hour ML-DSA-65 agent session (will retry in 30s): {e}"
+                        );
                         let Some(w) = slot.next_live_watcher() else {
                             break;
                         };
                         let _ = w.sleep(Duration::from_secs(30)).await;
+                        skip_next_wait = true;
                     }
                 }
             }
@@ -1161,18 +1345,67 @@ mod tests {
         *crate::sync::lock(&slot.fallback_until) = Some(Instant::now() + Duration::from_secs(60));
         // Even with an unreachable URL, cooldown returns Ok(()) immediately with 0 party-key sigs.
         let before = super::super::signing_audit_snapshot().party.session_cert;
-        SessionManager::ensure_for_signer(
+        SessionManager::ensure_for_signer_with_mode(
             &signer,
             "http://127.0.0.1:1",
             "devnet",
             &party_id,
             None,
             None,
+            AuthMode::Auto,
         )
         .await
         .unwrap();
         let after = super::super::signing_audit_snapshot().party.session_cert;
         assert_eq!(before, after, "cooldown must not burn party-key signatures");
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[tokio::test]
+    async fn default_auth_mode_is_session_and_refuses_legacy_fallback_after_failed_open() {
+        assert_eq!(AuthMode::default(), AuthMode::Session);
+
+        let mut seed = [0x7au8; 32];
+        let party_id = crate::control_store::testing::party_for(seed, "strict-session")
+            .unwrap()
+            .to_string();
+        let sealed = Secret::seal(&mut seed).unwrap();
+        let signer = crate::signer::resolve(&sealed).unwrap();
+        let key = signer.public_key();
+        SessionManager::clear_for_tests(&key);
+
+        let err = SessionManager::ensure_for_signer_with_mode(
+            &signer,
+            "http://127.0.0.1:1",
+            "devnet",
+            &party_id,
+            None,
+            None,
+            AuthMode::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            !err.to_string().is_empty(),
+            "Session mode must fail closed when OpenSession cannot reach orderbook-rpc"
+        );
+        assert!(
+            must_refuse_legacy_fallback(&key),
+            "slot registered under default Session mode must refuse legacy jwk fallback"
+        );
+        let jwt_err = signer
+            .sign_jwt(&super::super::JwtRequest {
+                sub: &party_id,
+                role: "agent",
+                ttl_secs: 900,
+                node_name: None,
+                venue_branch: None,
+            })
+            .unwrap_err();
+        assert!(
+            jwt_err.to_string().contains("ML-DSA-65 session required"),
+            "unexpected error: {jwt_err}"
+        );
         SessionManager::clear_for_tests(&key);
     }
 
@@ -1350,6 +1583,226 @@ mod tests {
             .unwrap();
         assert_ne!(jwt1, jwt2, "TOKEN_CACHE must not return stale sid1 JWT after re-mint");
 
+        server_handle.abort();
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[tokio::test]
+    async fn ensure_attaches_state_archive_on_fast_path_and_reopens_expired_session() {
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Context, Poll};
+        use orderbook_proto::orderbook::OpenSessionResponse;
+        use tonic::codegen::http;
+
+        #[derive(Clone)]
+        struct RetryableSessionServer {
+            fail_first_n: Arc<AtomicUsize>,
+            seen_sids: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl tonic::server::NamedService for RetryableSessionServer {
+            const NAME: &'static str = "silvana.orderbook.v1.AgentSessionService";
+        }
+
+        struct Svc(RetryableSessionServer);
+        impl tonic::server::UnaryService<OpenSessionRequest> for Svc {
+            type Response = OpenSessionResponse;
+            type Future = tonic::codegen::BoxFuture<
+                tonic::Response<Self::Response>,
+                tonic::Status,
+            >;
+
+            fn call(&mut self, request: tonic::Request<OpenSessionRequest>) -> Self::Future {
+                let server = self.0.clone();
+                Box::pin(async move {
+                    let cred = request
+                        .into_inner()
+                        .credential
+                        .ok_or_else(|| tonic::Status::invalid_argument("missing credential"))?;
+                    let sid = compute_session_id(&cred.cert_canonical);
+                    server.seen_sids.lock().unwrap().push(sid.clone());
+                    let prev = server.fail_first_n.load(Ordering::Acquire);
+                    if prev > 0 {
+                        server.fail_first_n.fetch_sub(1, Ordering::AcqRel);
+                        return Err(tonic::Status::resource_exhausted("too many opens"));
+                    }
+                    Ok(tonic::Response::new(OpenSessionResponse {
+                        session_id: sid,
+                        expires_at_unix: crate::clock::now_secs() + 3600,
+                    }))
+                })
+            }
+        }
+
+        struct TestCodec<T, U>(std::marker::PhantomData<(T, U)>);
+        struct TestEnc<T>(std::marker::PhantomData<T>);
+        struct TestDec<U>(std::marker::PhantomData<U>);
+        impl<T: prost::Message + 'static> tonic::codec::Encoder for TestEnc<T> {
+            type Item = T;
+            type Error = tonic::Status;
+            fn encode(
+                &mut self,
+                item: Self::Item,
+                dst: &mut tonic::codec::EncodeBuf<'_>,
+            ) -> std::result::Result<(), Self::Error> {
+                item.encode(dst)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))
+            }
+        }
+        impl<U: prost::Message + Default + 'static> tonic::codec::Decoder for TestDec<U> {
+            type Item = U;
+            type Error = tonic::Status;
+            fn decode(
+                &mut self,
+                src: &mut tonic::codec::DecodeBuf<'_>,
+            ) -> std::result::Result<Option<Self::Item>, Self::Error> {
+                U::decode(src)
+                    .map(Some)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))
+            }
+        }
+        impl<T: prost::Message + 'static, U: prost::Message + Default + 'static>
+            tonic::codec::Codec for TestCodec<T, U>
+        {
+            type Encode = T;
+            type Decode = U;
+            type Encoder = TestEnc<T>;
+            type Decoder = TestDec<U>;
+            fn encoder(&mut self) -> Self::Encoder {
+                TestEnc(std::marker::PhantomData)
+            }
+            fn decoder(&mut self) -> Self::Decoder {
+                TestDec(std::marker::PhantomData)
+            }
+        }
+        impl<B> tonic::codegen::Service<http::Request<B>> for RetryableSessionServer
+        where
+            B: tonic::codegen::Body + Send + 'static,
+            B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+        {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = tonic::codegen::BoxFuture<Self::Response, Infallible>;
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+            fn call(&mut self, req: http::Request<B>) -> Self::Future {
+                let server = self.clone();
+                Box::pin(async move {
+                    let mut grpc = tonic::server::Grpc::new(TestCodec::<
+                        OpenSessionResponse,
+                        OpenSessionRequest,
+                    >(std::marker::PhantomData));
+                    Ok(grpc.unary(Svc(server), req).await)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen_sids = Arc::new(Mutex::new(Vec::<String>::new()));
+        let mock = RetryableSessionServer {
+            fail_first_n: Arc::new(AtomicUsize::new(1)),
+            seen_sids: Arc::clone(&seen_sids),
+        };
+        let server_handle = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(mock)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+
+        let mut seed = [0x83u8; 32];
+        let party_id = crate::control_store::testing::party_for(seed, "archive-reopen")
+            .unwrap()
+            .to_string();
+        let sealed = Secret::seal(&mut seed).unwrap();
+        let signer = crate::signer::resolve(&sealed).unwrap();
+        let key = signer.public_key();
+        SessionManager::clear_for_tests(&key);
+
+        // 1. Initial OpenSession hits one ResourceExhausted and retries with the SAME cert (0 extra party sigs).
+        SessionManager::ensure_for_signer_with_mode(
+            &signer,
+            &url,
+            "devnet",
+            &party_id,
+            None,
+            None,
+            AuthMode::Session,
+        )
+        .await
+        .unwrap();
+        let sid1 = active_session_for(&key).unwrap().session_id().to_string();
+        {
+            let seen = seen_sids.lock().unwrap();
+            assert_eq!(seen.len(), 2, "expected 1 ResourceExhausted + 1 retry");
+            assert_eq!(seen[0], sid1);
+            assert_eq!(seen[1], sid1, "retry must reuse the exact same minted session cert");
+        }
+
+        // 2. Subsequent ensure_for_signer_with_mode with Some(state_file) hits fast-path
+        //    but STILL attaches archive_dir and persists sid1 to disk.
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silvana-session-archive-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let state_file = tmp_dir.join("agent_state.json");
+        SessionManager::ensure_for_signer_with_mode(
+            &signer,
+            &url,
+            "devnet",
+            &party_id,
+            Some(&state_file),
+            None,
+            AuthMode::Session,
+        )
+        .await
+        .unwrap();
+        let archived_path = sessions_archive_dir(&state_file).join(format!("{sid1}.json"));
+        assert!(
+            archived_path.exists(),
+            "fast-path ensure with state_file must persist active cert to {}",
+            archived_path.display()
+        );
+
+        // 3. Simulate local 60-minute expiry: slot.active holds an expired session so
+        //    active_session_for returns None, sign_jwt fails with local expired error,
+        //    and ensure_active_or_reopen skips re-registering the expired cert and mints fresh.
+        let mut expired = ActiveSession::mint(
+            &signer,
+            "devnet",
+            &party_id,
+            crate::clock::now_secs(),
+        )
+        .unwrap();
+        expired.verified.cert.expires_at = crate::clock::now_secs().saturating_sub(10);
+        {
+            let slot = slot_for(&key);
+            *crate::sync::write(&slot.active) = Some(Arc::new(expired));
+        }
+        assert!(active_session_for(&key).is_none());
+        let local_err = signer
+            .sign_jwt(&super::super::JwtRequest {
+                sub: &party_id,
+                role: "agent",
+                ttl_secs: 900,
+                node_name: None,
+                venue_branch: None,
+            })
+            .unwrap_err();
+        assert!(is_local_expired_session_error(&local_err));
+
+        let reopened = SessionManager::ensure_active_or_reopen(&signer).await.unwrap();
+        assert!(reopened, "ensure_active_or_reopen must mint a fresh session after 60m expiry");
+        let sid2 = active_session_for(&key).unwrap().session_id().to_string();
+        assert_ne!(sid1, sid2);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         server_handle.abort();
         SessionManager::clear_for_tests(&key);
     }

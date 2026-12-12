@@ -38,8 +38,9 @@ pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_
 pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
 pub use session::{
     AUTH_MODE_ENV, ActiveSession, AuthMode, SessionManager, UNKNOWN_AGENT_SESSION_CODE,
-    active_session_for, is_unknown_agent_session_status, prune_archived_certs,
-    prune_slot_archived_certs, sessions_archive_dir, slot_network,
+    active_session_for, is_local_expired_session_error, is_local_expired_session_status,
+    is_unknown_agent_session_status, prune_archived_certs, prune_slot_archived_certs,
+    sessions_archive_dir, slot_network,
 };
 pub use telemetry::{
     KeyTier, SigningAuditSnapshot, SigningIntentKind, TierSnapshot, log_signing_audit,
@@ -775,10 +776,57 @@ impl AgentSigner {
             ..*req
         };
         let audience = control_audience(held.network);
+        let now = jwt::now_secs()?;
+
+        // When a 1-hour ML-DSA-65 session is active, sign the control token with the
+        // session key (`sid` header, 0 party-key signatures) while enforcing the same
+        // held-head subject & audience invariants.
+        if let Some(active) = session::active_session_for(&self.public_key) {
+            ensure!(
+                active.verified_cert().scopes().has_jwt(),
+                "signing refused: active session certificate lacks 'jwt' scope"
+            );
+            ensure!(
+                req.sub == held.party.as_str(),
+                "signing refused: a control head token signs only for its own party"
+            );
+            let effective_ttl = req
+                .ttl_secs
+                .min(message_signing::agent_session::MAX_SESSION_JWT_TTL_SECS);
+            let expires_at = now
+                .saturating_add(effective_ttl)
+                .min(active.expires_at());
+            ensure!(
+                expires_at > now,
+                "signing refused: active session certificate has expired"
+            );
+            let input = jwt::session_signing_input_for(
+                active.session_id(),
+                &req,
+                now,
+                expires_at,
+                Some(head),
+                Some(&audience),
+            )?;
+            let signature = active.sign_jwt_input(input.as_bytes())?;
+            telemetry::record_signing(KeyTier::Session, SigningIntentKind::Jwt);
+            return Ok(format!(
+                "{input}.{}",
+                URL_SAFE_NO_PAD.encode(&signature)
+            ));
+        }
+
+        if session::must_refuse_legacy_fallback(&self.public_key) {
+            bail!(
+                "signing refused: active 1-hour ML-DSA-65 session required for control JWT \
+                 (legacy fallback disabled)"
+            );
+        }
+
         let input = jwt::signing_input_for(
             &self.public_key(),
             &req,
-            jwt::now_secs()?,
+            now,
             Some(head),
             Some(&audience),
         )?;
@@ -2385,6 +2433,96 @@ mod tests {
         let copy_lock = copy.lock().await.unwrap();
         let err = linked.sign_control_jwt_for_head(&req, &copy, &copy_lock, &ahead).unwrap_err();
         assert!(err.to_string().contains("not the one in force"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn sign_control_jwt_for_head_uses_active_mldsa65_session_with_zero_party_sigs() {
+        let (linked, store, chain) = linked_signer([0x67; 32], 2, "append-session").await;
+        let party = chain.state.agent_party().clone();
+        let key = linked.public_key();
+        SessionManager::clear_for_tests(&key);
+
+        let now = crate::clock::now_secs();
+        let active = SessionManager::activate_local_for_tests(
+            &linked,
+            "devnet",
+            party.as_str(),
+            now,
+        )
+        .unwrap();
+
+        let lock = store.lock().await.unwrap();
+        let head = chain.state.head().unwrap();
+        let req = JwtRequest {
+            sub: party.as_str(),
+            role: "agent",
+            ttl_secs: 600,
+            node_name: None,
+            venue_branch: None,
+        };
+
+        let before = signing_audit_snapshot();
+        let token = linked
+            .sign_control_jwt_for_head(&req, &store, &lock, &head)
+            .unwrap();
+        let after = signing_audit_snapshot();
+
+        assert!(
+            after.session.jwt > before.session.jwt,
+            "control head JWT must record a session-tier JWT signature"
+        );
+
+        let parts: Vec<&str> = token.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"].as_str(), Some("ML-DSA-65"));
+        assert_eq!(header["sid"].as_str(), Some(active.session_id()));
+        assert!(header.get("jwk").is_none());
+
+        // Verify cryptographically against the ephemeral ML-DSA-65 session public key
+        // (proving the root Ed25519 party key was not used).
+        use fips204::traits::{SerDes as _, Verifier as _};
+        let spki = active.verified_cert().session_public_key().as_bytes();
+        let pk_bytes: [u8; fips204::ml_dsa_65::PK_LEN] = spki
+            [spki.len() - fips204::ml_dsa_65::PK_LEN..]
+            .try_into()
+            .unwrap();
+        let pk = fips204::ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).unwrap();
+        let sig_bytes: [u8; fips204::ml_dsa_65::SIG_LEN] = URL_SAFE_NO_PAD
+            .decode(parts[2])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let signing_input = format!("{}.{}", parts[0], parts[1]);
+        assert!(
+            pk.verify(signing_input.as_bytes(), &sig_bytes, &[]),
+            "ML-DSA-65 session public key must verify control head JWT"
+        );
+
+        let claims = claims_of(&token);
+        assert_eq!(claims["sub"].as_str(), Some(party.as_str()));
+        assert_eq!(claims["ctl_seq"].as_u64(), Some(head.seq));
+        assert_eq!(
+            claims["ctl_head"].as_str(),
+            Some(head.hash.to_string().as_str())
+        );
+        assert_eq!(
+            claims["aud"].as_str(),
+            Some("silvana.agent.control.devnet")
+        );
+
+        // Wrong subject is still refused under an active session.
+        let other = JwtRequest {
+            sub: "someone::1220ab",
+            ..req
+        };
+        let err = linked
+            .sign_control_jwt_for_head(&other, &store, &lock, &head)
+            .unwrap_err();
+        assert!(err.to_string().contains("own party"), "{err}");
+
+        SessionManager::clear_for_tests(&key);
     }
 
     #[tokio::test]

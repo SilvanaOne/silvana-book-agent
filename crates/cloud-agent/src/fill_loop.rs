@@ -754,11 +754,10 @@ pub async fn run_fill_loop(
     let mut rpc_client = within(
         "orderbook-rpc connect",
         RPC_CONNECT_BUDGET,
-        OrderbookRpcClient::connect(&config.orderbook_grpc_url, None),
+        OrderbookRpcClient::connect_for_config(&config),
     )
     .await
-    .context("Failed to create orderbook-rpc client")?
-    .with_config(&config)?;
+    .context("Failed to create orderbook-rpc client")?;
     rpc_client.set_jwt(rpc_token(&config)?);
 
     // Best-effort error reporter (ReportErrors -> orderbook-rpc). Idempotent
@@ -1510,13 +1509,9 @@ async fn monitor_settlement_progress(
 ) {
     use orderbook_proto::settlement::NextAction;
 
-    let connect = OrderbookRpcClient::connect(&config.orderbook_grpc_url, None);
-    let Ok(rpc) = within("orderbook-rpc connect", RPC_CONNECT_BUDGET, connect).await else {
+    let connect = OrderbookRpcClient::connect_for_config(&config);
+    let Ok(mut rpc) = within("orderbook-rpc connect", RPC_CONNECT_BUDGET, connect).await else {
         warn!("[round {}] Could not connect RPC for progress monitoring {}", round, proposal_id);
-        return;
-    };
-    let Ok(mut rpc) = rpc.with_config(&config) else {
-        warn!("[round {}] Could not attach signer for progress monitoring {}", round, proposal_id);
         return;
     };
 
@@ -2996,7 +2991,17 @@ mod tests {
     #[tokio::test]
     async fn the_dvp_proposal_lookup_is_bounded_by_its_deadline() {
         let ledger = FakeLedger::start(Fake::Stall).await;
-        let key = agent_logic::secret::Secret::seal(&mut [7u8; 32]).unwrap();
+        let mut seed = [
+            0xf1, 0x11, 0x10, 0x09, 0xde, 0xad, 0x11, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ];
+        let vk = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        agent_logic::signer::SessionManager::mark_test_minimal_key(
+            &agent_control::AgentKey::Ed25519(vk),
+        );
+        let key = agent_logic::secret::Secret::seal(&mut seed).unwrap();
         let mut client =
             DAppProviderClient::new(&ledger.url, "p", "agent", &key, 60, None, &[0u8; 32], Some(1), Some(30))
                 .await

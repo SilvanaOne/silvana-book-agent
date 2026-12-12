@@ -864,6 +864,12 @@ impl TestAgent {
     pub(crate) fn new(seed: [u8; 32], rpc: &FakeRpc, tag: &str) -> Self {
         let party = party_for(seed, "agent-1").unwrap();
         let mut config = BaseConfig::test_minimal().unwrap();
+        let vk = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        agent_logic::signer::SessionManager::mark_test_minimal_key(
+            &agent_control::AgentKey::Ed25519(vk),
+        );
         config.private_key = agent_logic::secret::SealedPartyKey::seal_ed25519(&mut { seed }).unwrap();
         config.party_id = party.to_string();
         config.canton_chain = Some("devnet".into());
@@ -2870,6 +2876,9 @@ mod tests {
         let mut scalar: [u8; 48] = sk.to_bytes().into();
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
+        agent_logic::signer::SessionManager::mark_test_minimal_key(&agent_control::AgentKey::EcP384(
+            pub_key.as_bytes().try_into().unwrap(),
+        ));
         let party = PartyId::parse(&format!(
             "p384-agent::{}",
             agent_control::namespace_for_key(pub_key.as_bytes())
@@ -2894,6 +2903,9 @@ mod tests {
         let mut scalar: [u8; 48] = sk.to_bytes().into();
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
+        agent_logic::signer::SessionManager::mark_test_minimal_key(&agent_control::AgentKey::EcP384(
+            pub_key.as_bytes().try_into().unwrap(),
+        ));
         let party = PartyId::parse(&format!(
             "p384-agent::{}",
             agent_control::namespace_for_key(pub_key.as_bytes())
