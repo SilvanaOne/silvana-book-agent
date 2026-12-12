@@ -486,13 +486,17 @@ where
         + 'a,
 {
     Box::pin(async move {
+        if let Err(e) = agent_logic::signer::SessionManager::ensure_active_or_reopen(signer).await {
+            warn!("{what}: proactive ML-DSA-65 session reopen failed: {e}");
+        }
         let mut retried = false;
         loop {
             match tokio::time::timeout(d, make_call()).await {
                 Ok(Ok(response)) => return Ok(response.into_inner()),
                 Ok(Err(status))
                     if !retried
-                        && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                        && (agent_logic::signer::is_unknown_agent_session_status(&status)
+                            || agent_logic::signer::is_local_expired_session_status(&status)) =>
                 {
                     retried = true;
                     match agent_logic::signer::SessionManager::reopen_for_signer(signer).await {
@@ -505,7 +509,7 @@ where
                             ));
                         }
                         Err(e) => {
-                            warn!("{what}: 4185 session re-registration failed: {e}");
+                            warn!("{what}: session recovery failed: {e}");
                             return Err(anyhow!(
                                 "{what} RPC failed ({}): {}",
                                 status.code(),
@@ -1869,6 +1873,11 @@ impl DAppProviderClient {
         let signer = self.signer.clone();
         let deadline = self.bounds.call;
         Box::pin(async move {
+            if let Err(e) =
+                agent_logic::signer::SessionManager::ensure_active_or_reopen(&signer).await
+            {
+                warn!("ListFaucetInstruments: proactive ML-DSA-65 session reopen failed: {e}");
+            }
             let mut retried = false;
             loop {
                 let call = client.list_faucet_instruments(ListFaucetInstrumentsRequest {});
@@ -1876,7 +1885,10 @@ impl DAppProviderClient {
                     Ok(Ok(resp)) => return Ok(resp.into_inner().instruments),
                     Ok(Err(status))
                         if !retried
-                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                            && (agent_logic::signer::is_unknown_agent_session_status(&status)
+                                || agent_logic::signer::is_local_expired_session_status(
+                                    &status,
+                                )) =>
                     {
                         retried = true;
                         if matches!(

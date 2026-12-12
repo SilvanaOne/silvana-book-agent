@@ -334,11 +334,25 @@ impl BaseConfig {
     /// outside tests.
     #[doc(hidden)]
     pub fn test_minimal() -> Result<Self> {
+        static NEXT_TEST_KEY_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT_TEST_KEY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let [b0, b1, b2, b3, b4, b5, b6, b7] = id.to_le_bytes();
+        let mut seed = [
+            b0, b1, b2, b3, b4, b5, b6, b7, b't', b'e', b's', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let verifying = ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes();
+        crate::signer::SessionManager::mark_test_minimal_key(
+            &agent_control::AgentKey::Ed25519(verifying),
+        );
         Ok(Self {
             orderbook_grpc_url: String::new(),
             synchronizer_id: String::new(),
             party_id: "test-party".to_string(),
-            private_key: SealedPartyKey::seal_ed25519(&mut [0u8; 32])?,
+            private_key: SealedPartyKey::seal_ed25519(&mut seed)?,
             public_key_hex: String::new(),
             settlement_operator: String::new(),
             fee_reserve_cc: 5.0,

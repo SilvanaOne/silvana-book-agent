@@ -764,8 +764,8 @@ async fn within<T>(
         .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded(format!("client deadline {d:?} exceeded"))))
 }
 
-/// Run one call under `d`, recovering once from `4185` (`UnknownAgentSession`) by
-/// idempotently re-registering the active session cert (0 KMS signatures).
+/// Run one call under `d`, recovering once from `4185` (`UnknownAgentSession`) or
+/// local 60-minute session expiry by re-registering/re-minting the active session.
 /// Heap-boxed so caller state machines stay compact in debug builds.
 fn within_retry<'a, T, F, Fut>(
     d: Duration,
@@ -778,19 +778,24 @@ where
     Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
 {
     Box::pin(async move {
+        if let Err(e) = crate::signer::SessionManager::ensure_active_or_reopen(signer).await {
+            tracing::warn!("proactive ML-DSA-65 session reopen failed: {e}");
+        }
         let mut retried = false;
         loop {
             match within(d, make_call()).await {
                 Ok(resp) => return Ok(resp),
                 Err(status)
-                    if !retried && crate::signer::is_unknown_agent_session_status(&status) =>
+                    if !retried
+                        && (crate::signer::is_unknown_agent_session_status(&status)
+                            || crate::signer::is_local_expired_session_status(&status)) =>
                 {
                     retried = true;
                     match crate::signer::SessionManager::reopen_for_signer(signer).await {
                         Ok(true) => continue,
                         Ok(false) => return Err(status),
                         Err(e) => {
-                            tracing::warn!("4185 session re-registration failed: {e}");
+                            tracing::warn!("session recovery failed: {e}");
                             return Err(status);
                         }
                     }

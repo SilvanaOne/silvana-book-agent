@@ -164,6 +164,12 @@ impl PurchaseClient {
         Fut: Future<Output = Result<tonic::Response<T>, tonic::Status>> + Send + 'a,
     {
         Box::pin(async move {
+            if let Some(ref signer) = self.signer
+                && let Err(e) =
+                    agent_logic::signer::SessionManager::ensure_active_or_reopen(signer).await
+            {
+                tracing::warn!("{what}: proactive ML-DSA-65 session reopen failed: {e}");
+            }
             let mut retried = false;
             loop {
                 let fut = make_call()?;
@@ -176,7 +182,10 @@ impl PurchaseClient {
                     }
                     Ok(Err(status))
                         if !retried
-                            && agent_logic::signer::is_unknown_agent_session_status(&status) =>
+                            && (agent_logic::signer::is_unknown_agent_session_status(&status)
+                                || agent_logic::signer::is_local_expired_session_status(
+                                    &status,
+                                )) =>
                     {
                         if let Some(ref signer) = self.signer {
                             retried = true;
@@ -187,7 +196,7 @@ impl PurchaseClient {
                                 Ok(false) => {}
                                 Err(reopen_err) => {
                                     tracing::warn!(
-                                        "{what}: 4185 session recovery failed: {reopen_err}"
+                                        "{what}: session recovery failed: {reopen_err}"
                                     );
                                 }
                             }

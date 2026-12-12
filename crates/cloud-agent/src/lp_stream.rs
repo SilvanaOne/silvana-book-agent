@@ -351,6 +351,11 @@ async fn settlement_stream(
             SettlementServiceClient::new(channel).max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<CantonToServerMessage>(OUTBOUND_CAPACITY);
+        if let Ok(signer) = config.signer()
+            && let Err(e) = agent_logic::signer::SessionManager::ensure_active_or_reopen(&signer).await
+        {
+            warn!("LP settlement stream: proactive ML-DSA-65 session reopen failed: {e}");
+        }
         let auth_header = match bearer(&config) {
             Ok(h) => h,
             Err(e) => {
@@ -645,16 +650,25 @@ pub(crate) fn spawn_atomic_stream(
     )?;
     let s = shutdown.clone();
     let stream = supervise::spawn_supervised("LP atomic stream", shutdown, Policy::Restart, move || {
-        let run = atomic_stream(
-            config.clone(),
-            Arc::clone(&rfq_handler),
-            Arc::clone(&state),
-            agent_version.clone(),
-            s.clone(),
-            Timing::default(),
-        );
+        let config = config.clone();
+        let rfq_handler = Arc::clone(&rfq_handler);
+        let state = Arc::clone(&state);
+        let agent_version = agent_version.clone();
+        let s = s.clone();
         async move {
-            if let Err(e) = run.await {
+            if let Err(e) = Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+                &config,
+                None,
+                Some(s.clone()),
+            ))
+            .await
+            {
+                error!("LP atomic stream session activation failed: {}", e);
+                return;
+            }
+            if let Err(e) =
+                atomic_stream(config, rfq_handler, state, agent_version, s, Timing::default()).await
+            {
                 error!("LP atomic stream failed: {}", e);
             }
         }
@@ -729,6 +743,11 @@ async fn atomic_stream(
 
         // The V2 stream requires a Bearer JWT at open (no CantonNodeAuth
         // fallback, unlike the v1 settlement stream). Fresh per reconnect.
+        if let Ok(signer) = config.signer()
+            && let Err(e) = agent_logic::signer::SessionManager::ensure_active_or_reopen(&signer).await
+        {
+            warn!("Atomic stream: proactive ML-DSA-65 session reopen failed: {e}");
+        }
         let auth_header = match bearer(&config) {
             Ok(h) => h,
             Err(e) => {

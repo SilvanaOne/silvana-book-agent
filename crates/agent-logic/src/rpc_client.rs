@@ -216,11 +216,20 @@ impl OrderbookRpcClient {
         let deadline = self.deadline;
         let signer = sync::read(&self.dynamic).as_ref().map(|a| a.signer.clone());
         Box::pin(async move {
+            if let Some(ref s) = signer
+                && let Err(e) = SessionManager::ensure_active_or_reopen(s).await
+            {
+                warn!("{what}: proactive ML-DSA-65 session reopen failed: {e}");
+            }
             let mut retried = false;
             loop {
                 match tokio::time::timeout(deadline, make_call()).await {
                     Ok(Ok(response)) => return Ok(response.into_inner()),
-                    Ok(Err(status)) if !retried && is_unknown_agent_session_status(&status) => {
+                    Ok(Err(status))
+                        if !retried
+                            && (is_unknown_agent_session_status(&status)
+                                || crate::signer::is_local_expired_session_status(&status)) =>
+                    {
                         if let Some(ref s) = signer {
                             retried = true;
                             match SessionManager::reopen_for_signer(s).await {
@@ -234,7 +243,7 @@ impl OrderbookRpcClient {
                                 }
                                 Err(reopen_err) => {
                                     warn!(
-                                        "{what}: 4185 session re-registration failed: {reopen_err}"
+                                        "{what}: session recovery failed: {reopen_err}"
                                     );
                                     return Err(anyhow!(
                                         "{what} RPC failed ({:?}): {}",
