@@ -141,6 +141,9 @@ pub(crate) fn signing_input_for(
                 }
             })
         }
+        AgentKey::CompositeP384MlDsa65(_) => {
+            bail!("composite P-384+ML-DSA-65 parties must authenticate via 1-hour ML-DSA-65 session JWTs (no legacy JWK JWT)")
+        }
     };
     let header_json = serde_json::to_string(&header).context("Failed to serialize header")?;
     let claims_json = serde_json::to_string(&claims).context("Failed to serialize claims")?;
@@ -239,6 +242,9 @@ pub(crate) fn check_jwt_header(header: &serde_json::Value, public_key: &AgentKey
                 && header.pointer("/jwk/kty").and_then(|v| v.as_str()) == Some("AKP")
                 && header.pointer("/jwk/alg").and_then(|v| v.as_str()) == Some("ML-DSA-65")
                 && header.pointer("/jwk/pub").and_then(|v| v.as_str()) == Some(pub_b64.as_str())
+        }
+        AgentKey::CompositeP384MlDsa65(_) => {
+            bail!("signing refused: composite parties do not sign legacy JWK JWTs");
         }
     };
     ensure!(typ_ok && key_ok, "signing refused: not a JWT for this key");

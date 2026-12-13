@@ -37,6 +37,7 @@ pub mod accept_settle;
 pub mod acs_worker;
 pub mod atomic_swap;
 pub mod backend;
+pub mod composite_ops;
 pub mod config;
 pub mod control;
 pub mod control_survey;
@@ -44,6 +45,7 @@ pub mod dvp_gc_worker;
 pub mod env;
 pub mod fill_loop;
 pub mod holdings_cache;
+pub mod hosting_script;
 pub mod ledger_client;
 mod log_text;
 mod lp_stream;
@@ -68,6 +70,10 @@ pub mod venue_registry;
 pub use accept_settle::MulticallSettler;
 pub use atomic_swap::AtomicSwapper;
 pub use backend::CloudSettlementBackend;
+pub use composite_ops::{
+    CompositeOnboardOptions, HostingCommands, KeyCommands, run_generate_composite_key,
+    run_hosting_command, run_key_command, run_onboard_composite,
+};
 pub use holdings_cache::HoldingsCache;
 pub use ledger_client::{AtomicProviderClient, DAppProviderClient};
 pub use lp_stream::{run_lp_atomic_stream, run_lp_settlement_stream};
@@ -3759,6 +3765,15 @@ fn write_server_config_with(
                 "PARTY_AGENT"
                     | "PARTY_AGENT_PRIVATE_KEY"
                     | "PARTY_AGENT_PUBLIC_KEY"
+                    | "PARTY_AGENT_KEY_SPEC"
+                    | "PARTY_AGENT_ROOT_P384_PRIVATE_KEY"
+                    | "PARTY_AGENT_ROOT_P384_PUBLIC_KEY"
+                    | "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"
+                    | "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY"
+                    | "PARTY_AGENT_OP_P384_PRIVATE_KEY"
+                    | "PARTY_AGENT_OP_P384_PUBLIC_KEY"
+                    | "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY"
+                    | "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY"
                     | "ORDERBOOK_GRPC_URL"
                     | "ETHEREUM_RPC_URL"
                     | agent_logic::control_store::MARKER_ENV
@@ -3778,7 +3793,7 @@ fn write_server_config_with(
 }
 
 /// The onboarding summary's lines on the platform parties.
-fn print_pins(states: &[(&'static str, control::pins::PinState)]) {
+pub(crate) fn print_pins(states: &[(&'static str, control::pins::PinState)]) {
     let mut out = Vec::new();
     control::pins::write_states(&mut out, states);
     println!("Platform parties (pinned once, never replaced):\n{}", String::from_utf8_lossy(&out).trim_end());
@@ -3921,7 +3936,7 @@ fn check_template_network(target: &OnboardTarget, config_resp: &GetAgentConfigRe
 }
 
 /// Fetches the agent config template and checks its network before anything of it is written.
-async fn fetch_agent_config(
+pub(crate) async fn fetch_agent_config(
     client: &mut DAppProviderServiceClient<tonic::transport::Channel>,
     target: &OnboardTarget,
 ) -> Result<GetAgentConfigResponse> {
@@ -4799,7 +4814,7 @@ pub async fn run_onboard(
             }
             println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
             complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
-            match complete_pending_after_registration(&env_file, &rpc, &effective_key, true).await {
+            match complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), true).await {
                 Ok(resumed_link) => {
                     if !resumed_link && link_commitment.is_some() {
                         println!(
@@ -4850,7 +4865,7 @@ pub async fn run_onboard(
     let canonical = message_signing::canonical_register_agent(&public_key_b58, Some(&register_code));
     let sig = sign_onboarding_request(&signer, &canonical)?;
     let evidence = agent_logic::control_store::RegisterEvidence {
-        public_key_hex: hex::encode(agent_public_key),
+        public_key_hex: hex::encode(&agent_public_key),
         invite_code: register_code.clone(),
         canonical_b64: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &canonical),
         signature_b64: sig.signature.clone(),
@@ -5095,7 +5110,7 @@ pub async fn run_onboard(
     persist_registration_artifacts(
         &env_file,
         &rpc,
-        &effective_key,
+        Some(&effective_key),
         &evidence,
         link_commitment.is_some().then_some(invite_code.trim()),
     )?;
@@ -5103,7 +5118,7 @@ pub async fn run_onboard(
     // Steps 9-11: Complete ledger onboarding; step 12, the USDCx bridge agreement, comes last
     let party_id = read_env_value(&env_file, "PARTY_AGENT");
     complete_ledger_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key)).await?;
-    let _ = complete_pending_after_registration(&env_file, &rpc, &effective_key, false).await?;
+    let _ = complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), false).await?;
     finish_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key), usdcx).await
 }
 
@@ -5128,7 +5143,7 @@ fn split_onboarding_invite(code: &str) -> Result<(String, Option<agent_control::
 fn onboarding_control_config(
     env_file: &std::path::Path,
     rpc: &str,
-    key: &agent_logic::secret::Zeroizing<String>,
+    key: Option<&agent_logic::secret::Zeroizing<String>>,
     process: &dyn Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Result<BaseConfig> {
     let file_vars = env::FileVars::load_if_exists(env_file)?;
@@ -5138,11 +5153,24 @@ fn onboarding_control_config(
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
+    let get_secret_or_val = |name: &str| {
+        file_vars
+            .get_secret_with(name, process)
+            .map(|z| z.as_str().to_string())
+            .or_else(|| get(name))
+    };
     let party = get("PARTY_AGENT").ok_or_else(|| anyhow::anyhow!("PARTY_AGENT is not recorded"))?;
     let node_name = get("NODE_NAME").ok_or_else(|| anyhow::anyhow!("NODE_NAME is not recorded"))?;
     let ledger_key = get("LEDGER_SERVICE_PUBLIC_KEY")
         .ok_or_else(|| anyhow::anyhow!("LEDGER_SERVICE_PUBLIC_KEY is not recorded"))?;
-    let mut config = BaseConfig::for_party(&party, key, rpc, "", "", "", &node_name, &ledger_key)?;
+    let mut config = match key {
+        Some(k) => BaseConfig::for_party(&party, k, rpc, "", "", "", &node_name, &ledger_key)?,
+        None => {
+            let sealed = agent_logic::config::load_composite_party_key_from_lookup(&get_secret_or_val)?
+                .ok_or_else(|| anyhow::anyhow!("PARTY_AGENT_KEY_SPEC=composite keyset missing from env"))?;
+            BaseConfig::for_sealed_party(&party, sealed, rpc, "", "", "", &node_name, &ledger_key)?
+        }
+    };
     config.role = get("AGENT_ROLE").unwrap_or_else(|| "agent".to_string());
     config.token_ttl_secs = 3600;
     config.canton_chain = get(agent_logic::control_store::CHAIN_ENV);
@@ -5154,10 +5182,10 @@ fn onboarding_control_config(
 }
 
 /// Writes RegisterAgent evidence and any pending invite link as soon as PARTY_AGENT is recorded.
-fn persist_registration_artifacts(
+pub(crate) fn persist_registration_artifacts(
     env_file: &std::path::Path,
     rpc: &str,
-    key: &agent_logic::secret::Zeroizing<String>,
+    key: Option<&agent_logic::secret::Zeroizing<String>>,
     evidence: &agent_logic::control_store::RegisterEvidence,
     pending_invite: Option<&str>,
 ) -> Result<()> {
@@ -5203,10 +5231,10 @@ fn is_terminal_invite_link_error(err: &anyhow::Error) -> bool {
 }
 
 /// Runs any pending invite-link commitment stored during registration; returns true if handled.
-async fn complete_pending_after_registration(
+pub(crate) async fn complete_pending_after_registration(
     env_file: &std::path::Path,
     rpc: &str,
-    key: &agent_logic::secret::Zeroizing<String>,
+    key: Option<&agent_logic::secret::Zeroizing<String>>,
     is_rerun: bool,
 ) -> Result<bool> {
     use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
@@ -5356,7 +5384,7 @@ mod onboarding_invite_tests {
             ),
         )
         .unwrap();
-        let config = onboarding_control_config(&env_file, "http://127.0.0.1:1", &key, &|_| None).unwrap();
+        let config = onboarding_control_config(&env_file, "http://127.0.0.1:1", Some(&key), &|_| None).unwrap();
         assert_eq!(config.party_id, party.to_string());
         assert_eq!(config.canton_chain.as_deref(), Some("devnet"));
         assert_eq!(config.orderbook_grpc_url, "http://127.0.0.1:1");
@@ -5364,7 +5392,7 @@ mod onboarding_invite_tests {
         assert_eq!((config.party_fee, config.party_prepaid_traffic), (Some(fee), Some(traffic)));
         assert_eq!(config.party_traffic_fee, Some(traffic_fee));
         std::fs::write(&env_file, format!("PARTY_AGENT={party}\n")).unwrap();
-        assert!(onboarding_control_config(&env_file, "http://127.0.0.1:1", &key, &|_| None).is_err());
+        assert!(onboarding_control_config(&env_file, "http://127.0.0.1:1", Some(&key), &|_| None).is_err());
     }
 }
 
@@ -5560,15 +5588,22 @@ impl OnboardConfig {
             None => get("PARTY_AGENT")
                 .ok_or_else(|| anyhow::anyhow!("PARTY_AGENT env var is required"))?,
         };
-        let private_key_base58 = match key_override {
-            Some(k) => agent_logic::secret::Zeroizing::new(k.to_string()),
-            None => agent_logic::secret::Zeroizing::new(
-                get("PARTY_AGENT_PRIVATE_KEY").ok_or_else(|| {
-                    anyhow::anyhow!("PARTY_AGENT_PRIVATE_KEY env var (or --private-key) is required")
-                })?,
-            ),
+        let private_key = match key_override {
+            Some(k) => agent_logic::config::decode_party_private_key(k)?,
+            None => match agent_logic::config::load_composite_party_key_from_lookup(get)? {
+                Some(comp) => comp,
+                None => {
+                    let private_key_base58 = agent_logic::secret::Zeroizing::new(
+                        get("PARTY_AGENT_PRIVATE_KEY").ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "PARTY_AGENT_PRIVATE_KEY env var (or --private-key) is required"
+                            )
+                        })?,
+                    );
+                    agent_logic::config::decode_party_private_key(&private_key_base58)?
+                }
+            },
         };
-        let private_key = agent_logic::config::decode_party_private_key(&private_key_base58)?;
         let node_name = get("NODE_NAME")
             .ok_or_else(|| anyhow::anyhow!("NODE_NAME env var is required"))?;
         let ledger_service_public_key_base58 = get("LEDGER_SERVICE_PUBLIC_KEY")
@@ -5606,7 +5641,12 @@ fn onboard_env(
     };
     let effective_key = key_override.or(file_key.as_ref());
     let cfg = OnboardConfig::from_lookup(
-        &|name| file_vars.get_with(name, process),
+        &|name| {
+            file_vars
+                .get_secret_with(name, process)
+                .map(|z| z.as_str().to_string())
+                .or_else(|| file_vars.get_with(name, process))
+        },
         party_override,
         effective_key,
     )
@@ -5626,9 +5666,35 @@ pub async fn complete_ledger_onboarding(
     // run, apply from the next start.
     let process = |name: &str| std::env::var_os(name);
     let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
-    let agent_public_key = agent_logic::signer::resolve(&cfg.private_key)?.public_key();
-    agent_logic::config::require_party_matches_key(&cfg.party_id, agent_public_key.as_bytes())
-        .context("refusing to complete onboarding")?;
+    let signer = agent_logic::signer::resolve(&cfg.private_key)?;
+    let agent_public_key = signer.public_key();
+    if !signer.is_composite() {
+        agent_logic::config::require_party_matches_key(&cfg.party_id, agent_public_key.as_bytes())
+            .context("refusing to complete onboarding")?;
+    } else {
+        if let Ok(base_dir) = agent_logic::agent_dir::of_env_file(Some(env_file)) {
+            let _ = crate::composite_ops::try_load_op_cert_into_session_manager(&base_dir, &signer);
+        }
+        let sync_id = file_vars
+            .get_with("SYNCHRONIZER_ID", &process)
+            .unwrap_or_default();
+        let network = file_vars
+            .get_with(agent_logic::control_store::CHAIN_ENV, &process)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                agent_logic::config::infer_session_network(None, &sync_id, rpc).to_string()
+            });
+        agent_logic::signer::SessionManager::ensure_for_signer(
+            &signer,
+            rpc,
+            &network,
+            &cfg.party_id,
+            None,
+            None,
+        )
+        .await
+        .context("Failed to activate 1-hour ML-DSA-65 session for composite party")?;
+    }
 
     println!(
         "\nCompleting ledger onboarding for party {}...",
@@ -6109,7 +6175,7 @@ pub async fn complete_ledger_onboarding(
 /// `usdcx onboard` does), on a network with the bridge unless `--no-usdcx`; then the
 /// closing line. It runs after every other step, so that waiting for Digital Asset's
 /// answer, or a refused request, costs the agent none of them.
-async fn finish_onboarding(
+pub(crate) async fn finish_onboarding(
     env_file: &std::path::Path,
     rpc: &str,
     party_override: Option<&str>,

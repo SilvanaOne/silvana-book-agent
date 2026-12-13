@@ -197,19 +197,19 @@ use tx_verifier::facts::TxFacts;
 use tx_verifier::{HashCheck, OperationExpectation, VerifyMode};
 use orderbook_proto::ledger::{
     d_app_provider_service_client::DAppProviderServiceClient,
-    ActiveContractInfo, DiscoveredContract, ExecuteTransactionRequest,
-    ExecuteTransactionResponse, GetActiveContractsRequest, GetBalancesRequest,
-    GetPrepaidTrafficBalanceRequest,
-    GetDsoRatesRequest, GetDsoRatesResponse, GetLedgerEndRequest,
-    GetPreapprovalsRequest, GetSettlementContractsRequest, GetUpdatesRequest,
-    GetUpdatesResponse, MessageSignature, PreapprovalInfo, PrepareTransactionRequest,
-    get_updates_response, ledger_event,
-    PrepareTransactionResponse, TokenBalance,
-    FaucetRequest, FaucetResponse,
-    FaucetInstrument, ListFaucetInstrumentsRequest,
-    PreparePayFeeRequest, PreparePayFeeResponse,
-    ExecutePayFeeRequest, ExecutePayFeeResponse,
-    TransactionOperation,
+    ActiveContractInfo, CantonSignature, DiscoveredContract, ExecuteKeyRotationRequest,
+    ExecuteKeyRotationResponse, ExecutePayFeeRequest, ExecutePayFeeResponse,
+    ExecuteTransactionRequest, ExecuteTransactionResponse, ExportHostingAcsRequest,
+    ExportHostingAcsResponse, FaucetInstrument, FaucetRequest, FaucetResponse,
+    GetActiveContractsRequest, GetBalancesRequest, GetDsoRatesRequest, GetDsoRatesResponse,
+    GetLedgerEndRequest, GetPartyTopologyStateRequest, GetPartyTopologyStateResponse,
+    GetPreapprovalsRequest, GetPrepaidTrafficBalanceRequest, GetSettlementContractsRequest,
+    GetUpdatesRequest, GetUpdatesResponse, ListFaucetInstrumentsRequest, MessageSignature,
+    PreapprovalInfo, PrepareHostingUpdateRequest, PrepareHostingUpdateResponse,
+    PrepareKeyRotationRequest, PrepareKeyRotationResponse, PreparePayFeeRequest,
+    PreparePayFeeResponse, PrepareTransactionRequest, PrepareTransactionResponse,
+    SubmitHostingProposalRequest, SubmitHostingProposalResponse, TokenBalance,
+    TransactionOperation, get_updates_response, ledger_event,
 };
 
 /// Whether an operation is background housekeeping — work with no deadline that
@@ -640,6 +640,33 @@ impl DAppProviderClient {
         request_timeout_secs: Option<u64>,
     ) -> Result<Self> {
         let signer = agent_logic::signer::resolve(private_key)?;
+        Self::with_signer(
+            grpc_url,
+            party_id,
+            role,
+            signer,
+            ttl_secs,
+            node_name,
+            ledger_service_public_key,
+            connection_timeout_secs,
+            request_timeout_secs,
+        )
+        .await
+    }
+
+    /// Build a `DAppProviderClient` from an already-resolved [`AgentSigner`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn with_signer(
+        grpc_url: &str,
+        party_id: &str,
+        role: &str,
+        signer: AgentSigner,
+        ttl_secs: u64,
+        node_name: Option<&str>,
+        ledger_service_public_key: &[u8; 32],
+        connection_timeout_secs: Option<u64>,
+        request_timeout_secs: Option<u64>,
+    ) -> Result<Self> {
         let sync_id = std::env::var("SYNCHRONIZER_ID").unwrap_or_default();
         let network = agent_logic::signer::slot_network(&signer.public_key()).unwrap_or_else(|| {
             agent_logic::config::infer_session_network(None, &sync_id, grpc_url).to_string()
@@ -1051,7 +1078,7 @@ impl DAppProviderClient {
         fees_json: &str,
     ) -> Result<ExecuteTransactionResponse> {
         let authorization = self.signer.authorize(&[Spend::FeeConsent { key: transaction_id, fees_json }]).await?;
-        self.execute_transaction_authorized(&authorization, transaction_id, signature, fees_json).await
+        self.execute_transaction_authorized(&authorization, transaction_id, signature, Vec::new(), fees_json).await
     }
 
     /// [`Self::execute_transaction`] with the fee consent already authorized.
@@ -1060,44 +1087,67 @@ impl DAppProviderClient {
         authorization: &Authorization,
         transaction_id: &str,
         signature: &str,
+        party_signatures: Vec<CantonSignature>,
         fees_json: &str,
     ) -> Result<ExecuteTransactionResponse> {
-        // Sign the (Canton-required) request canonical with the existing
-        // request_signature — UNCHANGED so the Canton multihash signature
-        // stays untouched.
-        let canonical = canonical_execute_request(transaction_id, signature);
+        let canonical = if party_signatures.is_empty() {
+            canonical_execute_request(transaction_id, signature)
+        } else {
+            let pairs: Vec<(String, String)> = party_signatures
+                .iter()
+                .map(|s| (s.signed_by.clone(), s.signature.clone()))
+                .collect();
+            message_signing::canonical_execute_request_v2(transaction_id, &pairs)
+        };
         let sig_data = self.signer.sign_request(&canonical)?;
 
-        // Q1: Off-chain fee debits are signed directly by the party root key.
-        // When `fees_json` is empty ("[]") and a 1-hour session is active (0.4.4+ server),
-        // no `prepaid_traffic_authorization` row is written server-side, so omit `fees_authorization`
-        // (0 extra KMS calls). In legacy fallback mode (e.g. older 0.4.3 server), keep signing it.
+        // Q1: Off-chain fee debits are signed directly by the party key (2-of-2 operational for composite).
         let has_fees = fees_json.trim() != "[]";
         let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
-        let fees_authorization = if has_fees || !session_active {
-            let fees_auth_data = self.signer.sign_fee_consent(
-                authorization,
-                &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
-            )?;
-            Some(MessageSignature {
-                signature: fees_auth_data.signature_b64,
-                public_key: fees_auth_data.public_key_b64url,
-                signing_scheme: fees_auth_data.signing_scheme,
-            })
+        let (fees_authorization, fees_authorizations) = if has_fees || !session_active {
+            let consent = FeeConsent::Transaction {
+                party_id: &self.party_id,
+                transaction_id,
+                fees_json,
+            };
+            if self.signer.is_composite() {
+                let multi = self.signer.sign_fee_consent_multi(authorization, &consent)?;
+                let protos = multi
+                    .into_iter()
+                    .map(|d| MessageSignature {
+                        signature: d.signature_b64,
+                        public_key: d.public_key_b64url,
+                        signing_scheme: d.signing_scheme,
+                    })
+                    .collect();
+                (None, protos)
+            } else {
+                let fees_auth_data = self.signer.sign_fee_consent(authorization, &consent)?;
+                (
+                    Some(MessageSignature {
+                        signature: fees_auth_data.signature_b64,
+                        public_key: fees_auth_data.public_key_b64url,
+                        signing_scheme: fees_auth_data.signing_scheme,
+                    }),
+                    Vec::new(),
+                )
+            }
         } else {
-            None
+            (None, Vec::new())
         };
 
         let req = ExecuteTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
+            party_signatures,
             request_signature: Some(MessageSignature {
                 signature: sig_data.signature_b64,
                 public_key: sig_data.public_key_b64url,
                 signing_scheme: sig_data.signing_scheme,
             }),
             fees_authorization,
+            fees_authorizations,
         };
         let client = self.client.clone();
         let response = with_deadline_retry(self.bounds.call, "ExecuteTransaction", &self.signer, || {
@@ -1489,7 +1539,17 @@ impl DAppProviderClient {
                 self.signer.release(authorization).await;
                 bail!("the control state changed before signing; nothing was signed: retry");
             }
-            let signature = self.signer.sign_transaction(&authorization, &hash_to_sign)?;
+            let (signature, party_signatures) = if self.signer.is_composite() {
+                (
+                    String::new(),
+                    self.signer.sign_transaction_multi(&authorization, &hash_to_sign)?,
+                )
+            } else {
+                (
+                    self.signer.sign_transaction(&authorization, &hash_to_sign)?,
+                    Vec::new(),
+                )
+            };
             let request = crate::control::OwnRequest::Ledger(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
@@ -1497,7 +1557,13 @@ impl DAppProviderClient {
             //    Echo back the server's fees_json verbatim — the server
             //    tampering check rejects substitutions.
             let result = match self
-                .execute_transaction_authorized(&authorization, &prepared.transaction_id, &signature, &prepared.fees_json)
+                .execute_transaction_authorized(
+                    &authorization,
+                    &prepared.transaction_id,
+                    &signature,
+                    party_signatures,
+                    &prepared.fees_json,
+                )
                 .await
             {
                 Ok(r) => r,
@@ -2015,7 +2081,28 @@ impl DAppProviderClient {
 
         let consent = FeeConsent::PayFee { party_id: &self.party_id, session_id, proposal_id, fee_type, fees_json };
         let authorization = self.signer.authorize(&[consent.spend()]).await?;
-        let fees_auth_data = self.signer.sign_fee_consent(&authorization, &consent)?;
+        let (fees_authorization, fees_authorizations) = if self.signer.is_composite() {
+            let multi = self.signer.sign_fee_consent_multi(&authorization, &consent)?;
+            let protos = multi
+                .into_iter()
+                .map(|d| MessageSignature {
+                    signature: d.signature_b64,
+                    public_key: d.public_key_b64url,
+                    signing_scheme: d.signing_scheme,
+                })
+                .collect();
+            (None, protos)
+        } else {
+            let fees_auth_data = self.signer.sign_fee_consent(&authorization, &consent)?;
+            (
+                Some(MessageSignature {
+                    signature: fees_auth_data.signature_b64,
+                    public_key: fees_auth_data.public_key_b64url,
+                    signing_scheme: fees_auth_data.signing_scheme,
+                }),
+                Vec::new(),
+            )
+        };
 
         let req = ExecutePayFeeRequest {
             proposal_id: proposal_id.to_string(),
@@ -2027,11 +2114,8 @@ impl DAppProviderClient {
                 public_key: sig_data.public_key_b64url,
                 signing_scheme: sig_data.signing_scheme,
             }),
-            fees_authorization: Some(MessageSignature {
-                signature: fees_auth_data.signature_b64,
-                public_key: fees_auth_data.public_key_b64url,
-                signing_scheme: fees_auth_data.signing_scheme,
-            }),
+            fees_authorization,
+            fees_authorizations,
         };
         let client = self.client.clone();
         let response = with_deadline_retry(self.bounds.call, "ExecutePayFee", &self.signer, || {
@@ -2081,6 +2165,233 @@ impl DAppProviderClient {
             ));
         }
         Ok(debited_cc(&prep))
+    }
+
+    /// Query live synchronizer topology state (`DND` + `PartyToParticipant` + pending proposals).
+    pub async fn get_party_topology_state(&mut self) -> Result<GetPartyTopologyStateResponse> {
+        let canonical = message_signing::canonical_get_party_topology_state(&self.party_id);
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = GetPartyTopologyStateRequest {
+            party_id: self.party_id.clone(),
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "GetPartyTopologyState", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.get_party_topology_state(r).await }
+        })
+        .await
+    }
+
+    /// Prepare an operational (`PartyToParticipant`) or root (`NSD + DND`) key rotation.
+    pub async fn prepare_key_rotation(
+        &mut self,
+        target: orderbook_proto::ledger::RotationTarget,
+        new_keys: Vec<orderbook_proto::ledger::PublicKeyDescriptor>,
+        new_threshold: u32,
+    ) -> Result<PrepareKeyRotationResponse> {
+        let fps: Vec<String> = new_keys.iter().map(|k| k.fingerprint.clone()).collect();
+        let target_label = match target {
+            orderbook_proto::ledger::RotationTarget::Operational => "operational",
+            orderbook_proto::ledger::RotationTarget::Root => "root",
+            orderbook_proto::ledger::RotationTarget::Unspecified => "unspecified",
+        };
+        let canonical = message_signing::canonical_prepare_key_rotation(
+            &self.party_id,
+            target_label,
+            &fps,
+            new_threshold,
+        );
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = PrepareKeyRotationRequest {
+            party_id: self.party_id.clone(),
+            target: target as i32,
+            new_keys,
+            new_threshold,
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "PrepareKeyRotation", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.prepare_key_rotation(r).await }
+        })
+        .await
+    }
+
+    /// Submit signed topology transactions for operational or root key rotation.
+    pub async fn execute_key_rotation(
+        &mut self,
+        target: orderbook_proto::ledger::RotationTarget,
+        expected_serial: u32,
+        new_keys: Vec<orderbook_proto::ledger::PublicKeyDescriptor>,
+        new_threshold: u32,
+        signed_transactions: Vec<orderbook_proto::ledger::SignedTopologyTx>,
+    ) -> Result<ExecuteKeyRotationResponse> {
+        let fps: Vec<String> = new_keys.iter().map(|k| k.fingerprint.clone()).collect();
+        let target_label = match target {
+            orderbook_proto::ledger::RotationTarget::Operational => "operational",
+            orderbook_proto::ledger::RotationTarget::Root => "root",
+            orderbook_proto::ledger::RotationTarget::Unspecified => "unspecified",
+        };
+        let canonical = message_signing::canonical_execute_key_rotation(
+            &self.party_id,
+            target_label,
+            expected_serial,
+            &fps,
+            new_threshold,
+        );
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = ExecuteKeyRotationRequest {
+            party_id: self.party_id.clone(),
+            target: target as i32,
+            expected_serial,
+            new_keys,
+            new_threshold,
+            signed_transactions,
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "ExecuteKeyRotation", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.execute_key_rotation(r).await }
+        })
+        .await
+    }
+
+    /// Prepare a hosting update (`ADD_HOST`, `REMOVE_HOST`, or `SET_THRESHOLD`).
+    pub async fn prepare_hosting_update(
+        &mut self,
+        kind: orderbook_proto::ledger::HostingUpdateKind,
+        target_host: Option<orderbook_proto::ledger::HostingTarget>,
+        confirmation_threshold: u32,
+        onboarding_flag: bool,
+    ) -> Result<PrepareHostingUpdateResponse> {
+        let kind_label = match kind {
+            orderbook_proto::ledger::HostingUpdateKind::AddHost => "add_host",
+            orderbook_proto::ledger::HostingUpdateKind::RemoveHost => "remove_host",
+            orderbook_proto::ledger::HostingUpdateKind::SetThreshold => "set_threshold",
+            orderbook_proto::ledger::HostingUpdateKind::Unspecified => "unspecified",
+        };
+        let perm_label = target_host.as_ref().map(|h| {
+            match orderbook_proto::ledger::HostingPermission::try_from(h.permission) {
+                Ok(orderbook_proto::ledger::HostingPermission::Confirmation) => "confirmation",
+                Ok(orderbook_proto::ledger::HostingPermission::Observation) => "observation",
+                _ => "unspecified",
+            }
+        });
+        let canonical = message_signing::canonical_prepare_hosting_update(
+            &self.party_id,
+            kind_label,
+            target_host.as_ref().map(|h| h.participant_uid.as_str()),
+            perm_label,
+            confirmation_threshold,
+            onboarding_flag,
+        );
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = PrepareHostingUpdateRequest {
+            party_id: self.party_id.clone(),
+            kind: kind as i32,
+            target_host,
+            confirmation_threshold,
+            onboarding_flag,
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "PrepareHostingUpdate", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.prepare_hosting_update(r).await }
+        })
+        .await
+    }
+
+    /// Submit a root-signed hosting proposal (`ADD_HOST`) or unilateral commit (`REMOVE_HOST`/`SET_THRESHOLD`).
+    pub async fn submit_hosting_proposal(
+        &mut self,
+        is_proposal: bool,
+        expected_serial: u32,
+        signed_transaction: orderbook_proto::ledger::SignedTopologyTx,
+    ) -> Result<SubmitHostingProposalResponse> {
+        use sha2::{Digest, Sha256};
+        let tx_sha256_hex = hex::encode(Sha256::digest(&signed_transaction.serialized_tx));
+        let canonical = message_signing::canonical_submit_hosting_proposal(
+            &self.party_id,
+            is_proposal,
+            expected_serial,
+            &tx_sha256_hex,
+        );
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = SubmitHostingProposalRequest {
+            party_id: self.party_id.clone(),
+            is_proposal,
+            expected_serial,
+            signed_transaction: Some(signed_transaction),
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call, "SubmitHostingProposal", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.submit_hosting_proposal(r).await }
+        })
+        .await
+    }
+
+    /// Export gzipped ACS snapshot for post-onboarding `CONFIRMATION` catch-up on an external node.
+    pub async fn export_hosting_acs(
+        &mut self,
+        target_participant_uid: &str,
+        begin_offset_exclusive: i64,
+    ) -> Result<ExportHostingAcsResponse> {
+        let canonical = message_signing::canonical_export_hosting_acs(
+            &self.party_id,
+            target_participant_uid,
+            begin_offset_exclusive,
+        );
+        let sig_data = self.signer.sign_request(&canonical)?;
+        let req = ExportHostingAcsRequest {
+            party_id: self.party_id.clone(),
+            target_participant_uid: target_participant_uid.to_string(),
+            begin_offset_exclusive,
+            request_signature: Some(MessageSignature {
+                signature: sig_data.signature_b64,
+                public_key: sig_data.public_key_b64url,
+                signing_scheme: sig_data.signing_scheme,
+            }),
+        };
+        let client = self
+            .client
+            .clone()
+            .max_decoding_message_size(68 * 1024 * 1024);
+        with_deadline_retry(self.bounds.call, "ExportHostingAcs", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.export_hosting_acs(r).await }
+        })
+        .await
     }
 }
 
@@ -2949,7 +3260,7 @@ impl AtomicProviderClient {
         fees_json: &str,
     ) -> Result<AtomicExecuteResponse> {
         let authorization = self.signer.authorize(&[Spend::FeeConsent { key: transaction_id, fees_json }]).await?;
-        self.execute_atomic_authorized(&authorization, transaction_id, signature, fees_json).await
+        self.execute_atomic_authorized(&authorization, transaction_id, signature, Vec::new(), fees_json).await
     }
 
     /// [`Self::execute_atomic`] with the fee consent already authorized.
@@ -2958,30 +3269,53 @@ impl AtomicProviderClient {
         authorization: &Authorization,
         transaction_id: &str,
         signature: &str,
+        party_signatures: Vec<CantonSignature>,
         fees_json: &str,
     ) -> Result<AtomicExecuteResponse> {
-        let canonical = canonical_execute_request(transaction_id, signature);
+        let canonical = if party_signatures.is_empty() {
+            canonical_execute_request(transaction_id, signature)
+        } else {
+            let pairs: Vec<(String, String)> = party_signatures
+                .iter()
+                .map(|s| (s.signed_by.clone(), s.signature.clone()))
+                .collect();
+            message_signing::canonical_execute_request_v2(transaction_id, &pairs)
+        };
         let request_signature = Some(self.sign_as_atomic(&canonical)?);
 
         // Q1: Only omit TxFeesAuthorization on empty fees ("[]") when a 1-hour session
         // is active (0.4.4+ server); in legacy mode keep signing for 0.4.3 compatibility.
         let has_fees = fees_json.trim() != "[]";
         let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
-        let fees_authorization = if has_fees || !session_active {
-            Some(atomic_signature(self.signer.sign_fee_consent(
-                authorization,
-                &FeeConsent::Transaction { party_id: &self.party_id, transaction_id, fees_json },
-            )?))
+        let (fees_authorization, fees_authorizations) = if has_fees || !session_active {
+            let consent = FeeConsent::Transaction {
+                party_id: &self.party_id,
+                transaction_id,
+                fees_json,
+            };
+            if self.signer.is_composite() {
+                let multi = self.signer.sign_fee_consent_multi(authorization, &consent)?;
+                (None, multi.into_iter().map(atomic_signature).collect())
+            } else {
+                (
+                    Some(atomic_signature(
+                        self.signer.sign_fee_consent(authorization, &consent)?,
+                    )),
+                    Vec::new(),
+                )
+            }
         } else {
-            None
+            (None, Vec::new())
         };
 
         let req = ExecuteAtomicTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
+            party_signatures,
             request_signature,
             fees_authorization,
+            fees_authorizations,
         };
         let client = self.client.clone();
         let response = with_deadline_retry(
@@ -3310,13 +3644,29 @@ impl AtomicProviderClient {
                 self.signer.release(authorization).await;
                 bail!("the control state changed before signing; nothing was signed: retry");
             }
-            let signature = self.signer.sign_transaction(&authorization, &hash_to_sign)?;
+            let (signature, party_signatures) = if self.signer.is_composite() {
+                (
+                    String::new(),
+                    self.signer.sign_transaction_multi(&authorization, &hash_to_sign)?,
+                )
+            } else {
+                (
+                    self.signer.sign_transaction(&authorization, &hash_to_sign)?,
+                    Vec::new(),
+                )
+            };
             let request = crate::control::OwnRequest::Atomic(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
             // 4. Execute — echo fees_json verbatim
             let result = match self
-                .execute_atomic_authorized(&authorization, &prepared.transaction_id, &signature, &prepared.fees_json)
+                .execute_atomic_authorized(
+                    &authorization,
+                    &prepared.transaction_id,
+                    &signature,
+                    party_signatures,
+                    &prepared.fees_json,
+                )
                 .await
             {
                 Ok(r) => r,

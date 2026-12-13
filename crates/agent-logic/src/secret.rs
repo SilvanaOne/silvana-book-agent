@@ -139,7 +139,20 @@ impl<const N: usize> fmt::Debug for Exposed<N> {
     }
 }
 
-/// Sealed private key material for a Canton external party (Ed25519, NIST P-384, or ML-DSA-65).
+/// Sealed composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) party key material.
+/// Operational private keys are always present; root private keys are optional so they can be
+/// detached to cold storage (`cloud-agent key detach-root`) while root SPKIs stay pinned.
+#[derive(Clone, Debug)]
+pub struct CompositeSealedKey {
+    pub op_p384: Secret<48>,
+    pub op_mldsa65: Box<SealedPartyKey>,
+    pub root_p384_spki: [u8; message_signing::P384_SPKI_LEN],
+    pub root_mldsa65_spki: [u8; message_signing::ML_DSA_65_SPKI_LEN],
+    pub root_p384: Option<Secret<48>>,
+    pub root_mldsa65: Option<Box<SealedPartyKey>>,
+}
+
+/// Sealed private key material for a Canton external party (Ed25519, NIST P-384, ML-DSA-65, or Composite P-384+ML-DSA-65).
 #[derive(Clone, Debug)]
 pub enum SealedPartyKey {
     /// 32-byte Ed25519 signing seed.
@@ -150,6 +163,8 @@ pub enum SealedPartyKey {
     MlDsa65Seed(Secret<32>),
     /// 4032-byte FIPS 204 ML-DSA-65 expanded secret key (for expandedKey-only RFC 9881 PKCS#8 keys).
     MlDsa65Expanded(Secret<{ message_signing::ML_DSA_65_RAW_SK_LEN }>),
+    /// Composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) operational + optional root keys.
+    CompositeP384MlDsa65(Box<CompositeSealedKey>),
 }
 
 impl SealedPartyKey {
@@ -175,14 +190,36 @@ impl SealedPartyKey {
         Secret::seal(expanded).map(Self::MlDsa65Expanded)
     }
 
+    /// Wrap sealed composite 2-of-2 operational + optional root key material.
+    pub fn from_composite(composite: CompositeSealedKey) -> Self {
+        Self::CompositeP384MlDsa65(Box::new(composite))
+    }
+
+    /// True if this key is a composite 2-of-2 (`P-384 + ML-DSA-65`) party keyset.
+    pub fn is_composite(&self) -> bool {
+        matches!(self, Self::CompositeP384MlDsa65(_))
+    }
+
+    /// Agent key mode (single algorithm or composite 2-of-2).
+    pub fn key_mode(&self) -> message_signing::AgentKeyMode {
+        match self {
+            Self::Ed25519(_) => message_signing::AgentKeyMode::Single(message_signing::PartyKeySpec::Ed25519),
+            Self::EcP384(_) => message_signing::AgentKeyMode::Single(message_signing::PartyKeySpec::EcP384),
+            Self::MlDsa65Seed(_) | Self::MlDsa65Expanded(_) => {
+                message_signing::AgentKeyMode::Single(message_signing::PartyKeySpec::MlDsa65)
+            }
+            Self::CompositeP384MlDsa65(_) => message_signing::AgentKeyMode::CompositeP384MlDsa65,
+        }
+    }
+
     /// Key algorithm specification for this sealed key.
     pub fn key_spec(&self) -> message_signing::PartyKeySpec {
         match self {
             Self::Ed25519(_) => message_signing::PartyKeySpec::Ed25519,
             Self::EcP384(_) => message_signing::PartyKeySpec::EcP384,
-            Self::MlDsa65Seed(_) | Self::MlDsa65Expanded(_) => {
-                message_signing::PartyKeySpec::MlDsa65
-            }
+            Self::MlDsa65Seed(_)
+            | Self::MlDsa65Expanded(_)
+            | Self::CompositeP384MlDsa65(_) => message_signing::PartyKeySpec::MlDsa65,
         }
     }
 

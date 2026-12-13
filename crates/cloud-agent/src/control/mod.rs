@@ -314,10 +314,27 @@ pub(crate) enum Standing {
 /// `row` is this key's valid signature over an entry of the local log's network and party.
 fn signed_for(local: &VerifiedLog, row: &SignedEntry) -> bool {
     let entry = row.entry();
-    entry.network() == local.network()
-        && entry.agent_party() == local.agent_party()
-        && entry.agent_key() == local.agent_key()
-        && local.agent_key().verify(row.bytes(), row.signature()).is_ok()
+    let key = local.agent_key();
+    if entry.network() != local.network() || entry.agent_party() != local.agent_party() {
+        return false;
+    }
+    match entry.body() {
+        agent_control::EntryBody::RotateAgentKey(body) => {
+            (entry.agent_key() == key || &body.new_agent_key == key)
+                && entry
+                    .agent_key()
+                    .verify_rotation(&body.new_agent_key, row.bytes(), row.signature())
+                    .is_ok()
+        }
+        _ if entry.seq() == 1 && entry.agent_key().is_composite() => {
+            entry.agent_key() == key
+                && entry
+                    .agent_key()
+                    .verify_rotation(entry.agent_key(), row.bytes(), row.signature())
+                    .is_ok()
+        }
+        _ => entry.agent_key() == key && key.verify(row.bytes(), row.signature()).is_ok(),
+    }
 }
 
 /// Compares the rpc's rows with the local log: the verified prefix entry by entry, then
@@ -353,7 +370,10 @@ pub(crate) fn standing(local: &VerifiedLog, remote: &RemoteLog, view: &RemoteVie
             }
             Some(mine) => {
                 let evidence = ForkEvidence::new(mine.clone(), row);
-                if evidence.verify(local.network(), local.agent_party()).is_ok() {
+                if evidence
+                    .verify_with_key(local.network(), local.agent_party(), mine.entry().agent_key())
+                    .is_ok()
+                {
                     return Ok(Standing::Fork(Box::new(evidence)));
                 }
             }
@@ -619,9 +639,27 @@ impl ControlContext {
     ) -> Result<Self> {
         let (network, party, store) = Self::parts(&config, env)?;
         let signer = agent_logic::signer::resolve_with(&config.private_key, env)?;
+        if signer.is_composite() {
+            let op_cert_file = store.dir().join("op-cert.json");
+            if op_cert_file.is_file()
+                && agent_logic::signer::SessionManager::composite_op_cert(&signer.public_key()).is_none()
+            {
+                let bundle = agent_logic::signer::load_op_cert_bundle(&op_cert_file)?;
+                agent_logic::signer::SessionManager::set_composite_op_cert(
+                    &signer.public_key(),
+                    bundle,
+                );
+            }
+        }
         ensure!(Arc::ptr_eq(signer.guard(), &guard), "a different control guard is installed for this key");
+        let party_bound = verify_party_key(&party, signer.public_key().as_bytes())
+            || (signer.is_composite()
+                && (guard.party().as_ref() == Some(&party)
+                    || agent_logic::signer::SessionManager::composite_op_cert(&signer.public_key())
+                        .and_then(|b| b.to_parsed().ok())
+                        .is_some_and(|(op_cert, _, _, _)| op_cert.party_id == party.as_str())));
         ensure!(
-            verify_party_key(&party, signer.public_key().as_bytes()),
+            party_bound,
             "PARTY_AGENT={party} does not belong to this agent's key"
         );
         let marker = if env.marker_covers(signer.public_key().as_bytes()) { env.marker()? } else { None };

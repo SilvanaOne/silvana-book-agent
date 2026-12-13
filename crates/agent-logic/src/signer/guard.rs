@@ -146,12 +146,12 @@ impl ControlGuard {
         let stored = store
             .snapshot()?
             .ok_or_else(|| anyhow!("no control log in {}", store.dir().display()))?;
-        let view = view_from(&store, public_key, stored, marker)?;
+        let view = view_from(&store, public_key.clone(), stored, marker)?;
         Ok(Self::with_mode(public_key, Mode::Linked(Arc::new(view))))
     }
 
     pub fn public_key(&self) -> AgentKey {
-        self.public_key
+        self.public_key.clone()
     }
 
     pub fn is_linked(&self) -> bool {
@@ -230,7 +230,7 @@ impl ControlGuard {
             }
             return Ok(Reload::Unchanged);
         };
-        let next = view_from(store, self.public_key, stored, marker)?;
+        let next = view_from(store, self.public_key.clone(), stored, marker)?;
         let mut mode = crate::sync::write(&self.mode);
         let from = match &*mode {
             Mode::Linked(current) => {
@@ -327,14 +327,51 @@ impl ControlGuard {
         }
     }
 
-    /// Validates a 1-hour ML-DSA-65 session certificate before opening the party key.
+    /// Validates a 1-hour ML-DSA-65 session certificate (`v1` or `v2` composite) before opening the party key.
     fn check_session_cert(&self, canonical: &[u8]) -> Result<()> {
+        let now = super::jwt::now_secs()?;
+        if canonical.starts_with(b"scheme=silvana.agent-session.v2\n") {
+            let cert = message_signing::agent_session::CompositeSessionCert::parse_canonical(
+                canonical,
+            )
+            .map_err(|e| anyhow!("signing refused: invalid composite session certificate: {e}"))?;
+            let Some((_, _, op_p384, op_mldsa)) = self.public_key.composite_parts() else {
+                bail!("signing refused: v2 composite session certificate requires a composite party key");
+            };
+            let expected_op_p384 = message_signing::PartyPublicKey::from_bytes(op_p384)
+                .map_err(|e| anyhow!("signing refused: invalid composite P-384 key: {e}"))?;
+            let expected_op_mldsa = message_signing::PartyPublicKey::from_bytes(op_mldsa)
+                .map_err(|e| anyhow!("signing refused: invalid composite ML-DSA-65 key: {e}"))?;
+            ensure!(
+                cert.op_p384_public_key == expected_op_p384
+                    && cert.op_mldsa65_public_key == expected_op_mldsa,
+                "signing refused: composite session certificate operational keys do not match this agent"
+            );
+            if let Some(view) = self.view() {
+                ensure!(
+                    cert.network == view.state.network().as_str()
+                        && cert.party_id == view.state.agent_party().as_str(),
+                    "signing refused: session certificate is for another party or network"
+                );
+            }
+            ensure!(
+                cert.not_before
+                    >= now.saturating_sub(message_signing::agent_session::SESSION_CLOCK_SKEW_SECS)
+                    && cert.not_before <= now.saturating_add(60),
+                "signing refused: session certificate not_before is outside allowed clock skew"
+            );
+            return Ok(());
+        }
+
         let cert = message_signing::agent_session::SessionCert::parse_canonical(canonical)
             .map_err(|e| anyhow!("signing refused: invalid session certificate: {e}"))?;
         let expected_pk = match self.public_key {
             AgentKey::Ed25519(raw) => message_signing::PartyPublicKey::Ed25519(raw),
             AgentKey::EcP384(spki) => message_signing::PartyPublicKey::EcP384(spki),
             AgentKey::MlDsa65(spki) => message_signing::PartyPublicKey::MlDsa65(spki),
+            AgentKey::CompositeP384MlDsa65(_) => {
+                bail!("signing refused: composite party key requires silvana.agent-session.v2");
+            }
         };
         ensure!(
             cert.party_public_key == expected_pk,
@@ -347,7 +384,6 @@ impl ControlGuard {
                 "signing refused: session certificate is for another party or network"
             );
         }
-        let now = super::jwt::now_secs()?;
         ensure!(
             cert.not_before >= now.saturating_sub(message_signing::agent_session::SESSION_CLOCK_SKEW_SECS)
                 && cert.not_before <= now.saturating_add(60),
@@ -479,6 +515,10 @@ fn check_raw_cli(bytes: &[u8]) -> Result<()> {
     ensure!(
         !bytes.starts_with(message_signing::agent_session::AGENT_SESSION_SCHEME_PREFIX),
         "signing refused: an agent session document"
+    );
+    ensure!(
+        !bytes.starts_with(message_signing::agent_session::PARTY_DELEGATION_SCHEME_PREFIX),
+        "signing refused: a party delegation document"
     );
     ensure!(
         !bytes.starts_with(b"msg_type="),

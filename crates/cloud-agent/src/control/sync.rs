@@ -361,10 +361,26 @@ async fn upload_pending<W: Write + ?Sized>(
 fn signed_by_agent(ctx: &ControlContext, row: &SignedEntry) -> bool {
     let entry = row.entry();
     let key = ctx.signer.public_key();
-    entry.network() == ctx.network
-        && entry.agent_party() == &ctx.party
-        && *entry.agent_key() == key
-        && key.verify(row.bytes(), row.signature()).is_ok()
+    if entry.network() != ctx.network || entry.agent_party() != &ctx.party {
+        return false;
+    }
+    match entry.body() {
+        agent_control::EntryBody::RotateAgentKey(body) => {
+            (*entry.agent_key() == key || body.new_agent_key == key)
+                && entry
+                    .agent_key()
+                    .verify_rotation(&body.new_agent_key, row.bytes(), row.signature())
+                    .is_ok()
+        }
+        _ if entry.seq() == 1 && entry.agent_key().is_composite() => {
+            *entry.agent_key() == key
+                && entry
+                    .agent_key()
+                    .verify_rotation(entry.agent_key(), row.bytes(), row.signature())
+                    .is_ok()
+        }
+        _ => *entry.agent_key() == key && key.verify(row.bytes(), row.signature()).is_ok(),
+    }
 }
 
 /// What the rpc stores at the seq of `entry`.

@@ -81,7 +81,9 @@ use crate::sig::webauthn::{
     check_sign_count, verify_assertion,
 };
 use crate::signable::{
-    AgentSignable, sign_agent, sign_agent_ml_dsa_65_deterministic, sign_agent_p384,
+    AgentSignable, sign_agent, sign_agent_composite_p384_mldsa65_deterministic,
+    sign_agent_composite_rotation_deterministic, sign_agent_ml_dsa_65_deterministic,
+    sign_agent_p384,
 };
 use crate::state::{
     AcceptedPolicy, ControlState, ControllerChange, MAX_AGENT_CONTROLLERS, PendingChange,
@@ -835,18 +837,38 @@ fn run_document(c: &Value, ctx: &Ctx) -> Obj {
         "receipt" => {
             let receipt = AnyReceipt::decode(&bytes).unwrap();
             let party = receipt.receipt().agent_party.clone();
-            let verdict = AnyReceipt::verify(&bytes, &sig_at(c, "signatureHex"), &party);
+            let agent_key = &receipt.receipt().agent_key;
+            let verdict = if agent_key.is_composite() {
+                AnyReceipt::verify_with_key(
+                    &bytes,
+                    &sig_at(c, "signatureHex"),
+                    &party,
+                    agent_key,
+                )
+            } else {
+                AnyReceipt::verify(&bytes, &sig_at(c, "signatureHex"), &party)
+            };
             out.insert("signature".into(), plain(verdict));
             view(&ReceiptJson::from(&receipt))
         }
         "head_claim" => {
             let claim = HeadClaim::decode(&bytes).unwrap();
-            let verdict = HeadClaim::verify(
-                &bytes,
-                &sig_at(c, "signatureHex"),
-                claim.network,
-                &claim.agent_party,
-            );
+            let verdict = if claim.agent_key.is_composite() {
+                HeadClaim::verify_with_key(
+                    &bytes,
+                    &sig_at(c, "signatureHex"),
+                    claim.network,
+                    &claim.agent_party,
+                    &claim.agent_key,
+                )
+            } else {
+                HeadClaim::verify(
+                    &bytes,
+                    &sig_at(c, "signatureHex"),
+                    claim.network,
+                    &claim.agent_party,
+                )
+            };
             out.insert("signature".into(), plain(verdict));
             view(&HeadClaimJson::from(&claim))
         }
@@ -1191,11 +1213,23 @@ fn run_read_request(c: &Value, ctx: &Ctx) -> Obj {
 }
 
 fn run_receipt(c: &Value, _: &Ctx) -> Obj {
-    let verdict = AnyReceipt::verify(
-        &bytes_in(c, "canonical"),
-        &sig_at(c, "signatureHex"),
-        &party_at(c, "expectedParty"),
-    );
+    let expected_key = c
+        .get("expectedKey")
+        .and_then(Value::as_str)
+        .map(|s| AgentKey::parse_hex(s).unwrap());
+    let verdict = match expected_key.as_ref() {
+        Some(key) => AnyReceipt::verify_with_key(
+            &bytes_in(c, "canonical"),
+            &sig_at(c, "signatureHex"),
+            &party_at(c, "expectedParty"),
+            key,
+        ),
+        None => AnyReceipt::verify(
+            &bytes_in(c, "canonical"),
+            &sig_at(c, "signatureHex"),
+            &party_at(c, "expectedParty"),
+        ),
+    };
     expect(match verdict {
         Ok(receipt) => ok(json!({
             "scheme": receipt.scheme(),
@@ -1206,12 +1240,25 @@ fn run_receipt(c: &Value, _: &Ctx) -> Obj {
 }
 
 fn run_head_claim(c: &Value, _: &Ctx) -> Obj {
-    let verdict = HeadClaim::verify(
-        &bytes_in(c, "canonical"),
-        &sig_at(c, "signatureHex"),
-        network(c),
-        &party_at(c, "expectedParty"),
-    );
+    let expected_key = c
+        .get("expectedKey")
+        .and_then(Value::as_str)
+        .map(|s| AgentKey::parse_hex(s).unwrap());
+    let verdict = match expected_key.as_ref() {
+        Some(key) => HeadClaim::verify_with_key(
+            &bytes_in(c, "canonical"),
+            &sig_at(c, "signatureHex"),
+            network(c),
+            &party_at(c, "expectedParty"),
+            key,
+        ),
+        None => HeadClaim::verify(
+            &bytes_in(c, "canonical"),
+            &sig_at(c, "signatureHex"),
+            network(c),
+            &party_at(c, "expectedParty"),
+        ),
+    };
     expect(match verdict {
         Ok(claim) => ok(json!({"head": head_view(claim.head)})),
         Err(e) => refused(&e),
@@ -1696,7 +1743,7 @@ fn forge(
     let entry = LogEntry {
         network: state.network(),
         agent_party: state.agent_party().clone(),
-        agent_key: *state.agent_key(),
+        agent_key: state.agent_key().clone(),
         seq: state.next_seq().unwrap(),
         prev: state.head().map_or(Hash32([0; 32]), |h| h.hash),
         created_at,
@@ -2706,7 +2753,7 @@ fn p384_signed_documents(p384: &P384Agent) -> Vec<(&'static str, &'static str, V
     let receipt = |command: &Command, update: &str| Receipt {
         network: Network::Devnet,
         agent_party: p384.party.clone(),
-        agent_key: *p384.state.agent_key(),
+        agent_key: p384.state.agent_key().clone(),
         subject: ReceiptSubject::Command(command.command_id.clone()),
         subject_hash: command.hash().unwrap(),
         outcome: ReceiptOutcome::Executed,
@@ -2991,7 +3038,7 @@ fn ml_dsa_65_signed_documents(
     let receipt = |command: &Command, update: &str| Receipt {
         network: Network::Devnet,
         agent_party: mldsa.party.clone(),
-        agent_key: *mldsa.state.agent_key(),
+        agent_key: mldsa.state.agent_key().clone(),
         subject: ReceiptSubject::Command(command.command_id.clone()),
         subject_hash: command.hash().unwrap(),
         outcome: ReceiptOutcome::Executed,
@@ -3137,6 +3184,320 @@ fn ml_dsa_65_log_cases(pool: &mut Pool, mldsa: &MlDsa65Agent) -> Vec<Value> {
     ]
 }
 
+/// Linked from the invite at T0, rotated operational keys at D+10, then backup key added at D+20.
+struct CompositeAgent {
+    op_p384: P384SigningKey,
+    op_mldsa: fips204::ml_dsa_65::PrivateKey,
+    party: PartyId,
+    entries: Vec<SignedEntry>,
+    state: ControlState,
+}
+
+fn composite_agent() -> CompositeAgent {
+    let bundle = testkit::composite_agent_keys();
+    let empty = ControlState::empty(Network::Devnet, bundle.party.clone(), bundle.agent_key.clone());
+    let invite = testkit::invite_descriptor();
+    let link = EntryBuilder::new(&empty)
+        .link(
+            &invite.encode().unwrap(),
+            &invite.commitment().unwrap(),
+            &testkit::rp(),
+            true,
+            at(0),
+        )
+        .unwrap();
+    let linked = link
+        .finish(sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &bundle.op_p384_sk,
+            &bundle.op_mldsa_sk,
+            link.signable(),
+        ))
+        .unwrap();
+    let op2_p384 = testkit::p384_key_from(0x95);
+    let (_, op2_mldsa, op2_mldsa_spki) = testkit::ml_dsa_65_keypair_from(0x96);
+    let (r_p384, r_mldsa, _, _) = bundle.agent_key.composite_parts().unwrap();
+    let rotated_key = AgentKey::composite_p384_mldsa65(
+        r_p384.try_into().unwrap(),
+        r_mldsa.try_into().unwrap(),
+        &testkit::p384_spki(&op2_p384),
+        &op2_mldsa_spki,
+    )
+    .unwrap();
+    let rotate = EntryBuilder::new(link.state_after())
+        .rotate_agent_key(rotated_key, 2, at(DEVNET_DELAY + 10))
+        .unwrap();
+    let rotated = rotate
+        .finish(sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &op2_p384,
+            &op2_mldsa,
+            rotate.signable(),
+        ))
+        .unwrap();
+    let add = EntryBuilder::new(rotate.state_after())
+        .add_ed25519(
+            ed_public(0x81),
+            label("Backup key"),
+            caps(&[Capability::Read]),
+            at(DEVNET_DELAY + 20),
+        )
+        .unwrap();
+    let added = add
+        .finish(sign_agent_composite_p384_mldsa65_deterministic(
+            &op2_p384,
+            &op2_mldsa,
+            add.signable(),
+        ))
+        .unwrap();
+    CompositeAgent {
+        op_p384: op2_p384,
+        op_mldsa: op2_mldsa,
+        party: bundle.party,
+        entries: vec![linked, rotated, added],
+        state: add.state_after().clone(),
+    }
+}
+
+fn composite_signed_documents(
+    comp: &CompositeAgent,
+) -> Vec<(&'static str, &'static str, Vec<u8>, Vec<u8>)> {
+    let head = comp.state.head().unwrap();
+    let pay = command_at(
+        head,
+        &comp.party,
+        CMD_ID,
+        main_command_time(),
+        600,
+        pay_alice("10"),
+        "Pay alice 10 CC",
+    );
+    let executed = Receipt {
+        network: Network::Devnet,
+        agent_party: comp.party.clone(),
+        agent_key: comp.state.agent_key().clone(),
+        subject: ReceiptSubject::Command(pay.command_id.clone()),
+        subject_hash: pay.hash().unwrap(),
+        outcome: ReceiptOutcome::Executed,
+        update_id: Some(Token::parse("update-0001").unwrap()),
+        reason_code: None,
+        code_source: None,
+        log_seq: head.seq,
+        issued_at: main_receipt_time(),
+    };
+    let claim = HeadClaim::for_state(&comp.state, main_receipt_time());
+    let signed = |name, kind, signable: AgentSignable| {
+        let signature = sign_agent_composite_p384_mldsa65_deterministic(
+            &comp.op_p384,
+            &comp.op_mldsa,
+            &signable,
+        );
+        (name, kind, signable.bytes().to_vec(), signature)
+    };
+    vec![
+        signed(
+            "receipt.composite.executed",
+            "receipt",
+            executed.signable().unwrap(),
+        ),
+        signed(
+            "head_claim.composite.rotated",
+            "head_claim",
+            claim.signable().unwrap(),
+        ),
+    ]
+}
+
+fn composite_document_cases(comp: &CompositeAgent) -> Vec<Value> {
+    let entries = comp.entries.iter().enumerate().map(|(i, entry)| {
+        let name = format!("log_entry.composite.{}", i + 1);
+        (
+            name,
+            "log_entry",
+            entry.bytes().to_vec(),
+            entry.signature().to_vec(),
+        )
+    });
+    let others = composite_signed_documents(comp)
+        .into_iter()
+        .map(|(name, kind, bytes, signature)| (name.to_owned(), kind, bytes, signature));
+    entries
+        .chain(others)
+        .map(|(name, kind, bytes, signature)| {
+            let mut d = doc(&name, kind, &bytes);
+            put(&mut d, "signatureHex", hex::encode(signature));
+            d
+        })
+        .collect()
+}
+
+fn composite_receipt_cases(comp: &CompositeAgent) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (name, kind, bytes, signature) in composite_signed_documents(comp) {
+        if kind != "receipt" {
+            continue;
+        }
+        let with_key = json!({
+            "name": name,
+            "signatureHex": hex::encode(&signature),
+            "expectedParty": comp.party.to_string(),
+            "expectedKey": comp.state.agent_key().to_hex(),
+        });
+        out.push(with_bytes(with_key, "canonical", &bytes));
+        let without_key = json!({
+            "name": format!("{name}.without_expected_key"),
+            "signatureHex": hex::encode(&signature),
+            "expectedParty": comp.party.to_string(),
+        });
+        out.push(with_bytes(without_key, "canonical", &bytes));
+    }
+    out
+}
+
+fn composite_head_claim_cases(comp: &CompositeAgent) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (_, kind, bytes, signature) in composite_signed_documents(comp) {
+        if kind != "head_claim" {
+            continue;
+        }
+        let with_key = json!({
+            "name": "the head of the composite P-384+ML-DSA-65 agent's rotated log",
+            "signatureHex": hex::encode(&signature),
+            "network": "devnet",
+            "expectedParty": comp.party.to_string(),
+            "expectedKey": comp.state.agent_key().to_hex(),
+        });
+        out.push(with_bytes(with_key, "canonical", &bytes));
+        let without_key = json!({
+            "name": "the head of the composite P-384+ML-DSA-65 agent's rotated log without expected key",
+            "signatureHex": hex::encode(&signature),
+            "network": "devnet",
+            "expectedParty": comp.party.to_string(),
+        });
+        out.push(with_bytes(without_key, "canonical", &bytes));
+    }
+    out
+}
+
+fn composite_log_cases(pool: &mut Pool, comp: &CompositeAgent) -> Vec<Value> {
+    let d = DEVNET_DELAY;
+    let rows: Vec<String> = comp
+        .entries
+        .iter()
+        .enumerate()
+        .map(|(i, entry)| pool.entry(&format!("composite.{}", i + 1), entry))
+        .collect();
+    let added = &comp.entries[2];
+    let mut flipped = added.signature().to_vec();
+    let last_idx = flipped.len() - 1;
+    flipped[last_idx] ^= 0x01;
+    let party = comp.party.to_string();
+    let case = |name: &str, entries: &[String], probes: &[UtcTime]| {
+        let mut c = log_case(name, entries, &[], probes);
+        put(&mut c, "agentParty", party.as_str());
+        c
+    };
+    let flipped_row = pool.row("composite.flipped.3", added.bytes(), &flipped);
+
+    // Operational rotation twice (ptp_serial=2, then 3), followed by root rotation (dnd_serial=2)
+    // proving independent (dnd_serial, ptp_serial) tracking and new-root 2-of-2 PoP.
+    let bundle = testkit::composite_agent_keys();
+    let (r1_p384_spki, r1_mldsa_spki, _, _) = bundle.agent_key.composite_parts().unwrap();
+    let op3_p384 = testkit::p384_key_from(0x97);
+    let (_, op3_mldsa, op3_mldsa_spki) = testkit::ml_dsa_65_keypair_from(0x98);
+    let op3_key = AgentKey::composite_p384_mldsa65(
+        r1_p384_spki.try_into().unwrap(),
+        r1_mldsa_spki.try_into().unwrap(),
+        &testkit::p384_spki(&op3_p384),
+        &op3_mldsa_spki,
+    )
+    .unwrap();
+    let rotate_op3 = EntryBuilder::new(&comp.state)
+        .rotate_agent_key(op3_key.clone(), 3, at(DEVNET_DELAY + 30))
+        .unwrap();
+    let rotated_op3 = rotate_op3
+        .finish(sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &op3_p384,
+            &op3_mldsa,
+            rotate_op3.signable(),
+        ))
+        .unwrap();
+    let r2_p384 = testkit::p384_key_from(0x99);
+    let (_, r2_mldsa, r2_mldsa_spki) = testkit::ml_dsa_65_keypair_from(0x9a);
+    let r2_key = AgentKey::composite_p384_mldsa65(
+        &testkit::p384_spki(&r2_p384),
+        &r2_mldsa_spki,
+        &testkit::p384_spki(&op3_p384),
+        &op3_mldsa_spki,
+    )
+    .unwrap();
+    let rotate_root2 = EntryBuilder::new(rotate_op3.state_after())
+        .rotate_agent_key(r2_key.clone(), 2, at(DEVNET_DELAY + 40))
+        .unwrap();
+    let rotated_root2 = rotate_root2
+        .finish(sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &r2_p384,
+            &r2_mldsa,
+            rotate_root2.signable(),
+        ))
+        .unwrap();
+    let bad_root2_no_new_root_pop = sign_agent_composite_rotation_deterministic(
+        &bundle.root_p384_sk,
+        &bundle.root_mldsa_sk,
+        &op3_p384,
+        &op3_mldsa,
+        rotate_root2.signable(),
+    );
+    let row_op3 = pool.entry("composite.4.op3", &rotated_op3);
+    let row_root2 = pool.entry("composite.5.root2", &rotated_root2);
+    let row_root2_bad_pop = pool.row(
+        "composite.5.root2_bad_pop",
+        rotate_root2.signable().bytes(),
+        &bad_root2_no_new_root_pop,
+    );
+
+    vec![
+        case(
+            "a composite P-384+ML-DSA-65 agent: linked, operational key rotated, then backup key added",
+            &rows,
+            &[at(d + 20), at(2 * d + 20)],
+        ),
+        case(
+            "a composite P-384+ML-DSA-65 agent: operational rotated twice (ptp=2,3) then root rotated (dnd=2)",
+            &[
+                rows[0].clone(),
+                rows[1].clone(),
+                rows[2].clone(),
+                row_op3.clone(),
+                row_root2,
+            ],
+            &[at(2 * d + 40)],
+        ),
+        case(
+            "bad_signature: composite root rotation signed by operational key instead of new root PoP",
+            &[
+                rows[0].clone(),
+                rows[1].clone(),
+                rows[2].clone(),
+                row_op3,
+                row_root2_bad_pop,
+            ],
+            &[],
+        ),
+        case(
+            "bad_signature: composite P-384+ML-DSA-65 add with a flipped ML-DSA signature byte",
+            &[rows[0].clone(), rows[1].clone(), flipped_row],
+            &[],
+        ),
+    ]
+}
+
 // ---------------------------------------------------------------------------
 // Inputs
 
@@ -3147,6 +3508,7 @@ fn inputs() -> Value {
     let mut documents = documents(main);
     let p384 = p384_agent();
     let mldsa = ml_dsa_65_agent();
+    let comp = composite_agent();
     let mut root = Map::new();
     let mut set = |key: &str, value: Value| {
         root.insert(key.to_owned(), value);
@@ -3167,6 +3529,7 @@ fn inputs() -> Value {
     set("negative", negative_cases(&documents).into());
     documents.extend(p384_document_cases(&p384));
     documents.extend(ml_dsa_65_document_cases(&mldsa));
+    documents.extend(composite_document_cases(&comp));
     set("documents", documents.into());
     set("webauthn", webauthn_cases().into());
     set("signCount", sign_count_cases().into());
@@ -3199,10 +3562,12 @@ fn inputs() -> Value {
     let mut receipt_list = receipt_cases(main);
     receipt_list.extend(p384_receipt_cases(&p384));
     receipt_list.extend(ml_dsa_65_receipt_cases(&mldsa));
+    receipt_list.extend(composite_receipt_cases(&comp));
     set("receipts", receipt_list.into());
     let mut claims = head_claim_cases(main);
     claims.extend(p384_head_claim_cases(&p384));
     claims.extend(ml_dsa_65_head_claim_cases(&mldsa));
+    claims.extend(composite_head_claim_cases(&comp));
     set("headClaims", claims.into());
     set("kinds", kind_cases());
     set("decisionContext", decision_context());
@@ -3211,6 +3576,7 @@ fn inputs() -> Value {
     set("controllerChallenges", challenge_cases().into());
     logs.extend(p384_log_cases(&mut pool, &p384));
     logs.extend(ml_dsa_65_log_cases(&mut pool, &mldsa));
+    logs.extend(composite_log_cases(&mut pool, &comp));
     set("logs", logs.into());
     set(
         "logPool",

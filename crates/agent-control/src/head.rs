@@ -10,8 +10,8 @@ use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::state::ControlState;
 
-/// Largest head claim, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
-pub const MAX_HEAD_CLAIM_BYTES: usize = 8192;
+/// Largest head claim, in bytes (fits 8376-hex composite P-384+ML-DSA-65 `agent_key`).
+pub const MAX_HEAD_CLAIM_BYTES: usize = 16_384;
 
 /// The head of the agent's accepted log, as the agent states it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -30,7 +30,7 @@ impl HeadClaim {
         Self {
             network: state.network(),
             agent_party: state.agent_party().clone(),
-            agent_key: *state.agent_key(),
+            agent_key: state.agent_key().clone(),
             head: state.head(),
             issued_at,
         }
@@ -86,7 +86,37 @@ impl HeadClaim {
         if claim.agent_party != *expected_party {
             return Err(SignedDocError::WrongParty);
         }
-        if !verify_party_key(&claim.agent_party, claim.agent_key.as_bytes()) {
+        if claim.agent_key.is_composite()
+            || !verify_party_key(&claim.agent_party, claim.agent_key.as_bytes())
+        {
+            return Err(SignedDocError::KeyPartyMismatch);
+        }
+        claim
+            .agent_key
+            .verify(bytes, signature)
+            .map_err(SignedDocError::Signature)?;
+        Ok(claim)
+    }
+
+    /// Decodes and checks the network, the party, exact active key (supports post-root-rotation logs), and signature.
+    pub fn verify_with_key(
+        bytes: &[u8],
+        signature: &[u8],
+        network: Network,
+        expected_party: &PartyId,
+        expected_key: &AgentKey,
+    ) -> Result<Self, SignedDocError> {
+        let claim = Self::decode(bytes).map_err(SignedDocError::Canon)?;
+        if claim.network != network {
+            return Err(SignedDocError::WrongNetwork);
+        }
+        if claim.agent_party != *expected_party {
+            return Err(SignedDocError::WrongParty);
+        }
+        if claim.agent_key != *expected_key
+            || (!expected_key.is_composite()
+                && !verify_party_key(&claim.agent_party, claim.agent_key.as_bytes()))
+        {
             return Err(SignedDocError::KeyPartyMismatch);
         }
         claim

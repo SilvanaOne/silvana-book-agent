@@ -105,23 +105,66 @@ pub(crate) fn ml_dsa_65_seed() -> [u8; 32] {
     seed(0x81)
 }
 
-pub(crate) fn ml_dsa_65_keypair() -> (
+pub(crate) fn ml_dsa_65_keypair_from(
+    start: u8,
+) -> (
     fips204::ml_dsa_65::PublicKey,
     fips204::ml_dsa_65::PrivateKey,
     [u8; crate::sig::mldsa65::ML_DSA_65_SPKI_LEN],
 ) {
     use fips204::traits::{KeyGen as _, SerDes as _};
-    let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&ml_dsa_65_seed());
+    let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed(start));
     let mut spki = [0u8; crate::sig::mldsa65::ML_DSA_65_SPKI_LEN];
     spki[..crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX.len()]
         .copy_from_slice(&crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX);
-    spki[crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX.len()..].copy_from_slice(&pk.clone().into_bytes());
+    spki[crate::sig::mldsa65::ML_DSA_65_SPKI_PREFIX.len()..]
+        .copy_from_slice(&pk.clone().into_bytes());
     (pk, sk, spki)
+}
+
+pub(crate) fn ml_dsa_65_keypair() -> (
+    fips204::ml_dsa_65::PublicKey,
+    fips204::ml_dsa_65::PrivateKey,
+    [u8; crate::sig::mldsa65::ML_DSA_65_SPKI_LEN],
+) {
+    ml_dsa_65_keypair_from(0x81)
 }
 
 pub(crate) fn ml_dsa_65_agent_party() -> PartyId {
     let (_pk, _sk, spki) = ml_dsa_65_keypair();
     PartyId::parse(&format!("agent-mldsa65::{}", namespace_for_key(&spki))).unwrap()
+}
+
+pub(crate) struct CompositeKeyBundle {
+    pub(crate) root_p384_sk: P384SigningKey,
+    pub(crate) root_mldsa_sk: fips204::ml_dsa_65::PrivateKey,
+    pub(crate) op_p384_sk: P384SigningKey,
+    pub(crate) op_mldsa_sk: fips204::ml_dsa_65::PrivateKey,
+    pub(crate) agent_key: crate::party::AgentKey,
+    pub(crate) party: PartyId,
+}
+
+pub(crate) fn composite_agent_keys() -> CompositeKeyBundle {
+    let root_p384_sk = p384_key_from(0x91);
+    let (_, root_mldsa_sk, root_mldsa_spki) = ml_dsa_65_keypair_from(0x92);
+    let op_p384_sk = p384_key_from(0x93);
+    let (_, op_mldsa_sk, op_mldsa_spki) = ml_dsa_65_keypair_from(0x94);
+    let agent_key = crate::party::AgentKey::composite_p384_mldsa65(
+        &p384_spki(&root_p384_sk),
+        &root_mldsa_spki,
+        &p384_spki(&op_p384_sk),
+        &op_mldsa_spki,
+    )
+    .unwrap();
+    let party = PartyId::parse(&format!("agent-composite::{}", agent_key.namespace())).unwrap();
+    CompositeKeyBundle {
+        root_p384_sk,
+        root_mldsa_sk,
+        op_p384_sk,
+        op_mldsa_sk,
+        agent_key,
+        party,
+    }
 }
 
 /// The same P-384 signature with s replaced by n - s when s is low.

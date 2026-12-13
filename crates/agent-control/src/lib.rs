@@ -94,7 +94,7 @@ pub use controller::{
     BackupPolicy, Capability, CapabilitySet, ControllerDescriptor, ControllerId, ControllerKey,
     ControllerType, WebAuthnKey, controller_id_for, fingerprint,
 };
-pub use entry::{EntryBody, EntryKind, LogEntry, SignedEntry};
+pub use entry::{EntryBody, EntryKind, LogEntry, RotateAgentKeyBody, SignedEntry};
 pub use error::{
     CanonError, CanonErrorKind, ChallengeError, CodeError, CommandError, CommandFailure, LinkError,
     LogError, LogErrorKind, PolicyError, ProofError, ReadSessionError, ReplayError,
@@ -106,7 +106,11 @@ pub use log::{
     compare_logs, decode_entries, verify_extension, verify_log,
 };
 pub use party::{
-    AgentKey, MAX_AGENT_SIGNATURE_BYTES, PartyId, namespace_for_key, verify_party_key,
+    AgentKey, COMPOSITE_P384_MLDSA65_KEY_LEN, MAX_AGENT_SIGNATURE_BYTES,
+    MAX_COMPOSITE_ROTATION_SIGNATURE_BYTES, MAX_COMPOSITE_SIGNATURE_BYTES,
+    MIN_COMPOSITE_SIGNATURE_BYTES, PartyId, decentralized_namespace,
+    encode_composite_rotation_signature, encode_composite_signature, namespace_for_key,
+    verify_party_key,
 };
 pub use policy::eval::{
     Delivery, DirectedAuthorization, DirectedRefusal, Leg, SettleFee, SettleTerms,
@@ -137,7 +141,8 @@ pub use sig::webauthn::{
     AssertionInfo, WebAuthnAssertion, WebAuthnParams, check_sign_count, verify_assertion,
 };
 pub use signable::{
-    AgentSignable, SignablePurpose, sign_agent, sign_agent_ml_dsa_65, sign_agent_p384,
+    AgentSignable, SignablePurpose, sign_agent, sign_agent_composite_p384_mldsa65,
+    sign_agent_composite_rotation, sign_agent_ml_dsa_65, sign_agent_p384,
 };
 pub use state::{
     AcceptedPolicy, ControlState, ControllerChange, ControllerRecord, EffectiveRules,
@@ -178,12 +183,12 @@ pub const MIN_DOCUMENT_BYTES: usize = 64;
 pub const MAX_LINK_BYTES: usize = 3584;
 /// Largest invite link descriptor, in bytes: fixed at 3392 for backward compatibility
 /// (historically `4096` minus P-384 `link` entry overhead `449` and longest party id `255`);
-/// fits every supported key spec including ML-DSA-65 under `MAX_ENTRY_BYTES` (16384).
+/// fits every supported key spec including ML-DSA-65 and composite keys under `MAX_ENTRY_BYTES` (24576).
 pub const MAX_INVITE_DESCRIPTOR_BYTES: usize = 3392;
 /// Largest proof envelope, in bytes.
 pub const MAX_PROOF_BYTES: usize = 4096;
-/// Largest control log entry, in bytes (fits 3948-hex ML-DSA-65 `agent_key` + `MAX_PROOF_BYTES` or `MAX_LINK_BYTES`).
-pub const MAX_ENTRY_BYTES: usize = 16_384;
+/// Largest control log entry, in bytes (fits 8376-hex composite P-384+ML-DSA-65 `agent_key` + `new_agent_key` or `MAX_PROOF_BYTES`).
+pub const MAX_ENTRY_BYTES: usize = 24_576;
 
 /// Most log entries in one upload request.
 pub const MAX_APPEND_ENTRIES: usize = 64;

@@ -177,6 +177,10 @@ pub enum EntryBodyJson {
         signed_by: String,
         proof: ProofJson,
     },
+    RotateAgentKey {
+        new_agent_key: String,
+        topology_serial: String,
+    },
 }
 
 impl From<&EntryBody> for EntryBodyJson {
@@ -211,6 +215,10 @@ impl From<&EntryBody> for EntryBodyJson {
                 policy_version: b.policy_version.to_string(),
                 signed_by: b.signed_by.to_string(),
                 proof: (&b.proof).into(),
+            },
+            EntryBody::RotateAgentKey(b) => Self::RotateAgentKey {
+                new_agent_key: b.new_agent_key.to_hex(),
+                topology_serial: b.topology_serial.to_string(),
             },
         }
     }

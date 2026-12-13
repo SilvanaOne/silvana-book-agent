@@ -1,0 +1,83 @@
+crates/agent-logic/src/forecast.rs:            "Predicted coefficient {:.4} above overload threshold {:.2} — overload spread widening off",
+crates/agent-logic/src/forecast.rs:            "Predicted coefficient {:.4} below overload threshold {:.2} — widening RFQ spreads 3x",
+crates/agent-logic/src/liquidity.rs:                    "insufficient CC ({:.4} available after reserve, {:.4} needed for allocation)",
+crates/agent-logic/src/liquidity.rs:                "fee estimate out of range ({:.4} needed)",
+crates/agent-logic/src/liquidity.rs:                "insufficient CC ({:.4} CC of held fees need wallet CC for top-up, {:.4} covered)",
+crates/agent-logic/src/liquidity.rs:                "insufficient fee capacity ({:.4} CC available, {:.4} needed)",
+crates/agent-logic/src/liquidity.rs:                "insufficient {} ({:.4} available, {:.4} needed for allocation)",
+crates/agent-logic/src/liquidity.rs:            "[{}] Committed: {} {} + {:.4} CC fees + {:.4} CC traffic",
+crates/agent-logic/src/liquidity.rs:            "a ledger read {}s ago has {:.4} CC unlocked against a CC figure read {}s ago; waiting up to {}s for a CC refresh",
+crates/agent-logic/src/liquidity.rs:        debug!("[{}] Prepaid credit debited locally: {:.4} CC", proposal_id, shown(debit));
+crates/agent-logic/src/liquidity.rs:/// `amount` capped to what `{:.4}` can print; Decimal formatting panics near its maximum.
+crates/agent-logic/src/num.rs:                let want = format!("{:.*}", n as usize, x);
+crates/agent-logic/src/num.rs:            assert_eq!(Px(v, n).to_string(), format!("{v:.n$}"), "{v} {n}");
+crates/agent-logic/src/num.rs:        assert_eq!(Px(0.08, usize::MAX).to_string(), format!("{:.64}", 0.08));
+crates/agent-logic/src/num.rs:        assert_eq!(Px(1.6e-9, 20).to_string(), format!("{:.20}", 1.6e-9));
+crates/agent-logic/src/num.rs:        assert_eq!(Px(1e-30, 6).to_string(), format!("{:.24}", 1e-30));
+crates/agent-logic/src/num.rs:        write!(f, "{v:.places$}")
+crates/agent-logic/src/num.rs:    // `{:.4}` on these values panics inside rust_decimal
+crates/agent-logic/src/order_manager.rs:                        "Insufficient CC for fees: {:.4} < {:.2} reserve",
+crates/agent-logic/src/order_manager.rs:                    warn!("Grid {}: {} paused, {} {:.8} < {:.8}", market_id, side, token, avail, need);
+crates/agent-logic/src/order_manager.rs:                "Grid impact {}: offers x{:.3}, delta +{:.3}% max, {} rung(s) dropped (desk_net={:.0}, R={:.0})",
+crates/agent-logic/src/order_manager.rs:                "SHADOW pool impact (grid) {}: would scale offers x{:.3} and raise deltas up to {:.3}% (desk_net={:.0}, R={:.0}) — NOT applied",
+crates/agent-logic/src/order_manager.rs:            quantity: format!("{scaled:.10}"),
+crates/agent-logic/src/order_manager.rs:    format!("{price:.10}")
+crates/agent-logic/src/pool_impact.rs:        assert!(avg < 0.02, "ordinary trade would widen by {avg:.4}%");
+crates/agent-logic/src/settlement.rs:                "[{}] Reserved {} {} + {:.4} CC fees (counterparty committed)",
+crates/agent-logic/src/strategy/report.rs:            " (start {:.dp$}, {:+.dp$} {:+.2}%, vs hold {:+.dp$})",
+crates/agent-logic/src/strategy/report.rs:        out.push_str(&format!(" ({:+.dp$})", r.quote - s.quote));
+crates/agent-logic/src/strategy/report.rs:    out.push_str(&format!(" quote {:.dp$}", r.quote));
+crates/agent-logic/src/strategy/report.rs:    out.push_str(&format!(" value {value:.dp$}"));
+crates/cloud-agent/src/dvp_gc_worker.rs:                "DvpProposal GC gate open: coefficient {:.4} >= {:.2}, backpressure clear — \
+crates/cloud-agent/src/dvp_gc_worker.rs:                "DvpProposal GC gate shut: coefficient {:.4} < {:.2} — pausing drain \
+crates/cloud-agent/src/dvp_gc_worker.rs:            "DvpProposal GC cycle: scanned={}, eligible={} (cancel={}, reject={}), coefficient={:.4}",
+crates/cloud-agent/src/dvp_gc_worker.rs:            "DvpProposal GC: issuance forecast is stale ({}s old, coefficient {:.4}) — the gate \
+crates/cloud-agent/src/fill_loop.rs:                        "[round {}] Atomic settle committed: update={} — accepted={:.6}/{:.6} ({:.1}%)",
+crates/cloud-agent/src/fill_loop.rs:                    "[round {}] No acceptable atomic quotes even at adapted amount {:.6}",
+crates/cloud-agent/src/fill_loop.rs:                    "[round {}] No acceptable quotes even at adapted amount {:.6}",
+crates/cloud-agent/src/fill_loop.rs:                    &format!("{:.10}", request_amount),
+crates/cloud-agent/src/fill_loop.rs:                "Ctrl-C received. Filled {:.6} / {:.6} ({:.1}%). Exiting fill loop.",
+crates/cloud-agent/src/fill_loop.rs:                "Remaining {:.6} < min settlement {:.6} — fill complete ({:.6} filled)",
+crates/cloud-agent/src/fill_loop.rs:                "Restoring fill state: filled={:.6} remaining={:.6} round={}",
+crates/cloud-agent/src/fill_loop.rs:                "[round {}] No quotes at limit {}. LP max={:.6}, retrying with adapted amount",
+crates/cloud-agent/src/fill_loop.rs:                &format!("{:.10}", request_amount),
+crates/cloud-agent/src/fill_loop.rs:                &format!("{:.10}", request_amount),
+crates/cloud-agent/src/fill_loop.rs:             fill_state.remaining, then rerun this command, or rerun with --amount {rest:.6}"
+crates/cloud-agent/src/fill_loop.rs:            "New order (was {} {:.6} {}, now {} {:.6} {}), starting fresh",
+crates/cloud-agent/src/fill_loop.rs:            "[round {}] Accepted+Allocated {} {} — accepted={:.6}/{:.6} ({:.1}%)",
+crates/cloud-agent/src/fill_loop.rs:            "[round {}] No atomic quotes at limit {}. LP max={:.6}, retrying with adapted amount",
+crates/cloud-agent/src/fill_loop.rs:            "[round {}] Requesting quotes: {} {:.6} @ limit {} (remaining={:.6})",
+crates/cloud-agent/src/fill_loop.rs:            "{} aborted (filled {:.6}/{:.6}): {}",
+crates/cloud-agent/src/fill_loop.rs:            &format!("{:.10}", request_amount),
+crates/cloud-agent/src/fill_loop.rs:            info!("All {} settlement(s) completed. Total filled: {:.6} in {} round(s)",
+crates/cloud-agent/src/fill_loop.rs:            warn!("Exiting with {} pending settlement(s). Accepted: {:.6} in {} round(s)",
+crates/cloud-agent/src/fill_loop.rs:        "Fill loop started: {} {:.6} on market {} (min={:.6}, max={:.6}, interval={}s)",
+crates/cloud-agent/src/fill_loop.rs:        "Restoring fill state: filled={:.6} remaining={:.6} round={}",
+crates/cloud-agent/src/fill_loop.rs:        "The order had filled {filled:.6} of {total:.6} with {remaining:.6} remaining. If the round did not \
+crates/cloud-agent/src/fill_loop.rs:        assert_eq!(wire_amount(cc), format!("{:.10}", cc), "same bytes as before");
+crates/cloud-agent/src/fill_loop.rs:        info!("Total accepted: {:.6} in {} round(s) (no settlements to monitor)", filled_total, round);
+crates/cloud-agent/src/lib.rs:                         cover only {:.4} ({:.4} unlocked in total) — consolidate holdings or \
+crates/cloud-agent/src/lib.rs:                        "Insufficient CC: payments total {:.4} but the {} largest of {} amulet(s) \
+crates/cloud-agent/src/lib.rs:                        "Note: selection covers the payments ({:.4} CC) but not the {:.4} CC fee \
+crates/cloud-agent/src/lib.rs:                    "Auto-selected {} amulet(s) ({:.4} CC, target {:.4} incl. fee margin):",
+crates/cloud-agent/src/lib.rs:                    println!("  {} ({:.4} CC)", short, a.amount);
+crates/cloud-agent/src/lib.rs:                "Batch pay: {} recipients, total {:.4} CC",
+crates/cloud-agent/src/payment_queue.rs:    // `{:.4}` panics on a total this large when WARN is enabled
+crates/cloud-agent/src/rfq_handler.rs:                assert_eq!(priced.price_str, format!("{MID:.10}"));
+crates/cloud-agent/src/rfq_handler.rs:                assert_eq!(priced.quantity_str, format!("{q:.10}"), "{req}");
+crates/cloud-agent/src/rfq_handler.rs:                assert_eq!(priced.quantity_str, format!("{want:.10}"), "{req} dir {dir}");
+crates/cloud-agent/src/rfq_handler.rs:                assert_eq!(priced.quote_quantity_str, format!("{:.10}", q * MID), "{req}");
+crates/cloud-agent/src/rfq_handler.rs:                format!(" impact={applied_impact_pct:.3}% (net={signed_net:.0})")
+crates/cloud-agent/src/rfq_handler.rs:            warn!("RFQ {}: computed invalid price {} or quantity {:.6}", rfq_id, Px(price, 6), quote_quantity);
+crates/cloud-agent/src/rfq_handler.rs:        // {:.10} wire-string rounding of the price (~4e-9 relative here).
+crates/cloud-agent/src/rfq_handler.rs:        assert_eq!(priced.quantity_str, format!("{:.10}", 50.0 / MID));
+crates/cloud-agent/src/rfq_handler.rs:        assert_eq!(priced.quote_quantity_str, format!("{:.10}", f(base) * mid));
+crates/cloud-agent/src/rfq_handler.rs:        assert_ne!(format!("{:.10}", f("12345678.1234567891")), "12345678.1234567891");
+crates/cloud-agent/src/rfq_handler.rs:        let price_str = format!("{price:.10}");
+crates/cloud-agent/src/rfq_handler.rs:        let quantity_dec_str = exact_base.map_or_else(|| format!("{quantity:.10}"), render_10dp);
+crates/cloud-agent/src/rfq_handler.rs:        let quote_quantity_str = exact_quote.map_or_else(|| format!("{quote_quantity:.10}"), render_10dp);
+crates/cloud-agent/src/rfq_handler.rs:/// `d` with 10 decimals like the f64 `{:.10}` strings, fewer only past the
+crates/cloud-agent/src/rfq_handler.rs:/// mantissa (`{:.10}` on a Decimal can overflow its fixed buffer).
+crates/cloud-agent/src/rfq_v2.rs:                             impact now={:.3}% was={:.3}%) — rejecting stale quote",
+crates/cloud-agent/src/rfq_v2.rs:            quantity_str: format!("{:.10}", lp_pays_usdcx as f64 * 100.0),
+crates/cloud-agent/src/rfq_v2.rs:            quote_quantity_str: format!("{:.10}", lp_pays_usdcx as f64),

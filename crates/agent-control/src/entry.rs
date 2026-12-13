@@ -22,15 +22,17 @@ pub enum EntryKind {
     RemoveController,
     SetCapabilities,
     AcceptPolicy,
+    RotateAgentKey,
 }
 
 impl EntryKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Link,
         Self::AddController,
         Self::RemoveController,
         Self::SetCapabilities,
         Self::AcceptPolicy,
+        Self::RotateAgentKey,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -40,6 +42,7 @@ impl EntryKind {
             Self::RemoveController => "remove_controller",
             Self::SetCapabilities => "set_capabilities",
             Self::AcceptPolicy => "accept_policy",
+            Self::RotateAgentKey => "rotate_agent_key",
         }
     }
 
@@ -50,6 +53,7 @@ impl EntryKind {
             "remove_controller" => Ok(Self::RemoveController),
             "set_capabilities" => Ok(Self::SetCapabilities),
             "accept_policy" => Ok(Self::AcceptPolicy),
+            "rotate_agent_key" => Ok(Self::RotateAgentKey),
             _ => Err(ValueError(ValueKind::EntryKind)),
         }
     }
@@ -104,6 +108,15 @@ pub struct AcceptPolicyBody {
     pub proof: ControllerProof,
 }
 
+/// `rotate_agent_key`: rotates a composite agent's operational and/or root keys in lockstep
+/// with Canton topology (`topology_serial >= 2`), co-signed by the current root 2-of-2 quorum
+/// and the new operational 2-of-2 quorum.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RotateAgentKeyBody {
+    pub new_agent_key: AgentKey,
+    pub topology_serial: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryBody {
     Link(LinkBody),
@@ -111,6 +124,7 @@ pub enum EntryBody {
     RemoveController(RemoveControllerBody),
     SetCapabilities(SetCapabilitiesBody),
     AcceptPolicy(AcceptPolicyBody),
+    RotateAgentKey(Box<RotateAgentKeyBody>),
 }
 
 impl EntryBody {
@@ -121,6 +135,7 @@ impl EntryBody {
             Self::RemoveController(_) => EntryKind::RemoveController,
             Self::SetCapabilities(_) => EntryKind::SetCapabilities,
             Self::AcceptPolicy(_) => EntryKind::AcceptPolicy,
+            Self::RotateAgentKey(_) => EntryKind::RotateAgentKey,
         }
     }
 }
@@ -219,6 +234,13 @@ impl LogEntry {
                 w.line("signed_by", &body.signed_by.to_string());
                 body.proof.write(&mut w, "proof");
             }
+            EntryBody::RotateAgentKey(body) => {
+                w.line("new_agent_key", &body.new_agent_key.to_hex());
+                w.line("topology_serial", &body.topology_serial.to_string());
+                if body.topology_serial < 2 {
+                    w.fail(CanonErrorKind::InvalidVersion);
+                }
+            }
         }
         w.finish()
     }
@@ -295,6 +317,17 @@ impl LogEntry {
                     signed_by,
                     proof,
                 })
+            }
+            EntryKind::RotateAgentKey => {
+                let new_agent_key = r.value("new_agent_key", AgentKey::parse_hex)?;
+                let topology_serial = r.value("topology_serial", parse_u64)?;
+                if topology_serial < 2 {
+                    return Err(r.err(CanonErrorKind::InvalidVersion));
+                }
+                EntryBody::RotateAgentKey(Box::new(RotateAgentKeyBody {
+                    new_agent_key,
+                    topology_serial,
+                }))
             }
         };
         Ok(Self {
@@ -510,6 +543,13 @@ mod tests {
                     proof: ControllerProof::WebAuthn(testkit::assertion_over(b"policy bytes")),
                 }),
             ),
+            header(
+                7,
+                EntryBody::RotateAgentKey(Box::new(RotateAgentKeyBody {
+                    new_agent_key: AgentKey::Ed25519(testkit::ed_key(0x21).verifying_key().to_bytes()),
+                    topology_serial: 2,
+                })),
+            ),
         ]
     }
 
@@ -563,7 +603,7 @@ mod tests {
             "effective_at",
         ];
         let entries = samples();
-        let bodies: [&[&str]; 6] = [
+        let bodies: [&[&str]; 7] = [
             &[
                 "owner_account",
                 "invite",
@@ -576,6 +616,7 @@ mod tests {
             &["controller_id", "forced"],
             &["controller_id", "capabilities", "forced"],
             &["policy_hash", "policy_version", "signed_by"],
+            &["new_agent_key", "topology_serial"],
         ];
         for (entry, body) in entries.iter().zip(bodies) {
             let expected: Vec<String> = header

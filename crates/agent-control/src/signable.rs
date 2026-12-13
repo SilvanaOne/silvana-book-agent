@@ -80,6 +80,32 @@ pub fn sign_agent_ml_dsa_65(
     key.try_sign(&signable.bytes, &[]).map(|s| s.to_vec())
 }
 
+/// Composite 2-of-2 (ECDSA P-384 DER + FIPS 204 ML-DSA-65) signature over the full bytes.
+pub fn sign_agent_composite_p384_mldsa65(
+    p384_key: &::p384::ecdsa::SigningKey,
+    ml_dsa_65_key: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Result<Vec<u8>, &'static str> {
+    let p384_der = sign_agent_p384(p384_key, signable);
+    let mldsa_sig = sign_agent_ml_dsa_65(ml_dsa_65_key, signable)?;
+    crate::party::encode_composite_signature(&p384_der, &mldsa_sig)
+        .map_err(|_| "composite signature encoding failed")
+}
+
+/// Dual-quorum signature for `rotate_agent_key`: current root 2-of-2 + new operational 2-of-2.
+pub fn sign_agent_composite_rotation(
+    current_root_p384: &::p384::ecdsa::SigningKey,
+    current_root_ml_dsa_65: &fips204::ml_dsa_65::PrivateKey,
+    new_op_p384: &::p384::ecdsa::SigningKey,
+    new_op_ml_dsa_65: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Result<Vec<u8>, &'static str> {
+    let root_sig = sign_agent_composite_p384_mldsa65(current_root_p384, current_root_ml_dsa_65, signable)?;
+    let new_op_sig = sign_agent_composite_p384_mldsa65(new_op_p384, new_op_ml_dsa_65, signable)?;
+    crate::party::encode_composite_rotation_signature(&root_sig, &new_op_sig)
+        .map_err(|_| "composite rotation signature encoding failed")
+}
+
 /// Deterministic FIPS 204 ML-DSA-65 (`ctx = ""`, `rnd = [0; 32]`) over the full bytes (for golden vectors).
 #[cfg(test)]
 pub(crate) fn sign_agent_ml_dsa_65_deterministic(
@@ -90,6 +116,39 @@ pub(crate) fn sign_agent_ml_dsa_65_deterministic(
     key.try_sign_with_seed(&[0u8; 32], &signable.bytes, &[])
         .expect("deterministic ML-DSA-65 signing")
         .to_vec()
+}
+
+/// Deterministic composite 2-of-2 signature (for golden vectors).
+#[cfg(test)]
+pub(crate) fn sign_agent_composite_p384_mldsa65_deterministic(
+    p384_key: &::p384::ecdsa::SigningKey,
+    ml_dsa_65_key: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Vec<u8> {
+    let p384_der = sign_agent_p384(p384_key, signable);
+    let mldsa_sig = sign_agent_ml_dsa_65_deterministic(ml_dsa_65_key, signable);
+    crate::party::encode_composite_signature(&p384_der, &mldsa_sig)
+        .expect("composite signature encoding")
+}
+
+/// Deterministic dual-quorum rotation signature (for golden vectors).
+#[cfg(test)]
+pub(crate) fn sign_agent_composite_rotation_deterministic(
+    current_root_p384: &::p384::ecdsa::SigningKey,
+    current_root_ml_dsa_65: &fips204::ml_dsa_65::PrivateKey,
+    new_op_p384: &::p384::ecdsa::SigningKey,
+    new_op_ml_dsa_65: &fips204::ml_dsa_65::PrivateKey,
+    signable: &AgentSignable,
+) -> Vec<u8> {
+    let root_sig = sign_agent_composite_p384_mldsa65_deterministic(
+        current_root_p384,
+        current_root_ml_dsa_65,
+        signable,
+    );
+    let new_op_sig =
+        sign_agent_composite_p384_mldsa65_deterministic(new_op_p384, new_op_ml_dsa_65, signable);
+    crate::party::encode_composite_rotation_signature(&root_sig, &new_op_sig)
+        .expect("composite rotation signature encoding")
 }
 
 #[cfg(test)]

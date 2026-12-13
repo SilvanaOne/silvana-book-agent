@@ -32,6 +32,18 @@ use zeroize::Zeroizing;
 pub const SIGNING_SCHEME: &str = "ed25519-sha256-v1";
 pub const SIGNING_SCHEME_ECDSA_P384: &str = "ecdsa-p384-sha256-v1";
 pub const SIGNING_SCHEME_ML_DSA_65: &str = "ml-dsa-65-sha256-v1";
+pub const SIGNING_SCHEME_COMPOSITE_P384_MLDSA65: &str = "composite-p384-mldsa65-sha256-v1";
+
+/// Database / wire label for a composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) party.
+pub const COMPOSITE_KEY_SPEC_DB_LABEL: &str = "composite-p384-mldsa65";
+
+/// Minimum and maximum lengths of a deterministically framed 2-of-2 composite signature:
+/// `[u16_be(p384_der_len) || p384_der (8..=104 B) || mldsa65_sig (3309 B)]`.
+pub const MIN_COMPOSITE_SIGNATURE_LEN: usize = 2 + MIN_P384_DER_SIGNATURE + ML_DSA_65_SIGNATURE_LEN;
+pub const MAX_COMPOSITE_SIGNATURE_LEN: usize = 2 + MAX_P384_DER_SIGNATURE + ML_DSA_65_SIGNATURE_LEN;
+
+/// Canton `HashPurpose.DecentralizedNamespaceNamespace` (37 as 4-byte big-endian).
+const CANTON_DECENTRALIZED_NAMESPACE_PURPOSE: [u8; 4] = [0x00, 0x00, 0x00, 0x25];
 
 /// SPKI DER header for an uncompressed P-384 (secp384r1) point, ending with the 0x04 point tag.
 pub const P384_SPKI_PREFIX: [u8; 24] = [
@@ -118,6 +130,192 @@ impl PartyKeySpec {
             Self::MlDsa65 => SIGNING_SCHEME_ML_DSA_65,
         }
     }
+}
+
+/// High-level party key custody mode selected during `cloud-agent onboard` or keygen.
+///
+/// Preserves [`PartyKeySpec`] as the 3 individual primitive key specs while adding
+/// composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) over a Canton
+/// `DecentralizedNamespaceDefinition`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AgentKeyMode {
+    Single(PartyKeySpec),
+    CompositeP384MlDsa65,
+}
+
+impl AgentKeyMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single(spec) => spec.as_str(),
+            Self::CompositeP384MlDsa65 => "composite",
+        }
+    }
+
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Single(spec) => spec.as_str(),
+            Self::CompositeP384MlDsa65 => COMPOSITE_KEY_SPEC_DB_LABEL,
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let lower = s.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "composite"
+            | "p384+ml-dsa-65"
+            | "p384+mldsa65"
+            | "p-384+ml-dsa-65"
+            | "composite-p384-mldsa65"
+            | "composite_p384_mldsa65" => Ok(Self::CompositeP384MlDsa65),
+            _ => PartyKeySpec::parse(s).map(Self::Single).map_err(|_| {
+                anyhow!(
+                    "Unsupported key spec '{s}'; expected ed25519, p384, ml-dsa-65, or composite (p384+ml-dsa-65)"
+                )
+            }),
+        }
+    }
+}
+
+/// Compute Canton's exact `DecentralizedNamespaceDefinition.computeNamespace(owners)`
+/// (`HashPurpose.DecentralizedNamespaceNamespace = 37`, SHA-256 over lexicographically
+/// sorted deduplicated length-prefixed UTF-8 `1220<64-hex>` owner namespaces).
+pub fn compute_decentralized_namespace(owners: &[&str]) -> Result<String> {
+    if owners.is_empty() {
+        return Err(anyhow!(
+            "DecentralizedNamespaceDefinition requires at least one owner namespace"
+        ));
+    }
+    let mut sorted = std::collections::BTreeSet::new();
+    for &owner in owners {
+        let Some(hex_part) = owner.strip_prefix(MULTIHASH_SHA256_PREFIX) else {
+            return Err(anyhow!(
+                "Invalid owner namespace '{owner}': must start with '{MULTIHASH_SHA256_PREFIX}'"
+            ));
+        };
+        if hex_part.len() != 64
+            || !hex_part
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(anyhow!(
+                "Invalid owner namespace '{owner}': expected 64 lowercase hex chars after '{MULTIHASH_SHA256_PREFIX}'"
+            ));
+        }
+        sorted.insert(owner);
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(CANTON_DECENTRALIZED_NAMESPACE_PURPOSE);
+    for owner in sorted {
+        let bytes = owner.as_bytes();
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| anyhow!("Owner namespace exceeds u32 length"))?;
+        hasher.update(len.to_be_bytes());
+        hasher.update(bytes);
+    }
+    Ok(format!(
+        "{MULTIHASH_SHA256_PREFIX}{}",
+        hex::encode(hasher.finalize())
+    ))
+}
+
+/// Deterministically frame a 2-of-2 composite signature:
+/// `[u16_be(p384_der.len()) || p384_der || mldsa65_sig]`.
+pub fn encode_composite_p384_mldsa65_signature(
+    p384_der: &[u8],
+    mldsa65_sig: &[u8],
+) -> Result<Vec<u8>> {
+    if !(MIN_P384_DER_SIGNATURE..=MAX_P384_DER_SIGNATURE).contains(&p384_der.len()) {
+        return Err(anyhow!(
+            "Invalid P-384 DER signature length: expected {MIN_P384_DER_SIGNATURE}..={MAX_P384_DER_SIGNATURE}, got {}",
+            p384_der.len()
+        ));
+    }
+    if mldsa65_sig.len() != ML_DSA_65_SIGNATURE_LEN {
+        return Err(anyhow!(
+            "Invalid ML-DSA-65 signature length: expected {ML_DSA_65_SIGNATURE_LEN}, got {}",
+            mldsa65_sig.len()
+        ));
+    }
+    let p384_len = u16::try_from(p384_der.len())
+        .map_err(|_| anyhow!("P-384 DER signature length exceeds u16"))?;
+    let total = 2usize
+        .checked_add(p384_der.len())
+        .and_then(|n| n.checked_add(mldsa65_sig.len()))
+        .ok_or_else(|| anyhow!("Composite signature length overflow"))?;
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&p384_len.to_be_bytes());
+    out.extend_from_slice(p384_der);
+    out.extend_from_slice(mldsa65_sig);
+    Ok(out)
+}
+
+/// Unpack a deterministically framed 2-of-2 composite signature into `(p384_der, mldsa65_sig)`.
+pub fn decode_composite_p384_mldsa65_signature(framed: &[u8]) -> Result<(&[u8], &[u8])> {
+    if framed.len() < MIN_COMPOSITE_SIGNATURE_LEN || framed.len() > MAX_COMPOSITE_SIGNATURE_LEN {
+        return Err(anyhow!(
+            "Invalid composite signature length: expected {MIN_COMPOSITE_SIGNATURE_LEN}..={MAX_COMPOSITE_SIGNATURE_LEN}, got {}",
+            framed.len()
+        ));
+    }
+    let len_bytes: [u8; 2] = framed
+        .get(0..2)
+        .ok_or_else(|| anyhow!("Composite signature truncated at header"))?
+        .try_into()
+        .map_err(|_| anyhow!("Composite signature header error"))?;
+    let p384_len = usize::from(u16::from_be_bytes(len_bytes));
+    if !(MIN_P384_DER_SIGNATURE..=MAX_P384_DER_SIGNATURE).contains(&p384_len) {
+        return Err(anyhow!(
+            "Invalid P-384 DER signature length inside composite signature: {p384_len}"
+        ));
+    }
+    let split = 2usize
+        .checked_add(p384_len)
+        .ok_or_else(|| anyhow!("Composite signature offset overflow"))?;
+    let expected_total = split
+        .checked_add(ML_DSA_65_SIGNATURE_LEN)
+        .ok_or_else(|| anyhow!("Composite signature length overflow"))?;
+    if framed.len() != expected_total {
+        return Err(anyhow!(
+            "Composite signature length mismatch: expected {expected_total}, got {}",
+            framed.len()
+        ));
+    }
+    let p384_der = framed
+        .get(2..split)
+        .ok_or_else(|| anyhow!("Composite signature truncated in P-384 section"))?;
+    let mldsa65_sig = framed
+        .get(split..)
+        .ok_or_else(|| anyhow!("Composite signature truncated in ML-DSA-65 section"))?;
+    Ok((p384_der, mldsa65_sig))
+}
+
+/// Verify a framed 2-of-2 composite signature (`P-384` AND `ML-DSA-65`) over `SHA-256(canonical)`.
+pub fn verify_composite_p384_mldsa65_canonical(
+    p384_pk: &PartyPublicKey,
+    mldsa65_pk: &PartyPublicKey,
+    canonical: &[u8],
+    framed_sig: &[u8],
+) -> Result<()> {
+    if p384_pk.key_spec() != PartyKeySpec::EcP384 {
+        return Err(anyhow!("Composite verifier expected EcP384 first public key"));
+    }
+    if mldsa65_pk.key_spec() != PartyKeySpec::MlDsa65 {
+        return Err(anyhow!(
+            "Composite verifier expected MlDsa65 second public key"
+        ));
+    }
+    let (p384_der, mldsa65_sig) = decode_composite_p384_mldsa65_signature(framed_sig)?;
+    let p384_b64 = BASE64.encode(p384_der);
+    let mldsa65_b64 = BASE64.encode(mldsa65_sig);
+    verify_canonical_key(p384_pk, canonical, &p384_b64, SIGNING_SCHEME_ECDSA_P384)?;
+    verify_canonical_key(
+        mldsa65_pk,
+        canonical,
+        &mldsa65_b64,
+        SIGNING_SCHEME_ML_DSA_65,
+    )?;
+    Ok(())
 }
 
 /// Validated external party public key (Ed25519, P-384, or ML-DSA-65).
@@ -1707,6 +1905,22 @@ pub fn verify_persisted_fee_authorization(row: &PersistedFeeAuthorization) -> Re
         other => return Err(anyhow!("Unknown msg_type '{}'", other)),
     };
 
+    if row.signing_scheme == SIGNING_SCHEME_COMPOSITE_P384_MLDSA65 {
+        let Some((p384_str, mldsa_str)) = row.public_key_b64url.split_once(',') else {
+            return Err(anyhow!(
+                "Invalid composite public_key: expected '<p384>,<ml_dsa_65>'"
+            ));
+        };
+        let p384_pk = parse_party_public_key(p384_str)
+            .map_err(|e| anyhow!("Invalid composite P-384 public_key: {}", e))?;
+        let mldsa_pk = parse_party_public_key(mldsa_str)
+            .map_err(|e| anyhow!("Invalid composite ML-DSA-65 public_key: {}", e))?;
+        let framed = BASE64
+            .decode(&row.signature_b64)
+            .map_err(|e| anyhow!("Invalid base64 composite signature: {}", e))?;
+        return verify_composite_p384_mldsa65_canonical(&p384_pk, &mldsa_pk, &canonical, &framed);
+    }
+
     let public_key = parse_party_public_key(&row.public_key_b64url)
         .map_err(|e| anyhow!("Invalid public_key: {}", e))?;
 
@@ -1901,6 +2115,183 @@ pub fn canonical_execute_request(transaction_id: &str, signature: &str) -> Vec<u
     format!(
         "msg_type=ExecuteTransactionRequest\ntransaction_id={}\nsignature={}\n",
         transaction_id, signature
+    )
+    .into_bytes()
+}
+
+/// Canonical payload for multi-signature / composite `ExecuteTransactionRequest` and
+/// `ExecuteAtomicTransactionRequest`. Signatures are sorted by `signed_by` fingerprint.
+pub fn canonical_execute_request_v2(
+    transaction_id: &str,
+    party_signatures: &[(String, String)],
+) -> Vec<u8> {
+    let mut sorted: Vec<(&str, &str)> = party_signatures
+        .iter()
+        .map(|(fp, sig)| (fp.as_str(), sig.as_str()))
+        .collect();
+    sorted.sort_unstable();
+    let mut s = format!(
+        "msg_type=ExecuteTransactionRequestV2\ntransaction_id={}\nsignature_count={}\n",
+        transaction_id,
+        sorted.len()
+    );
+    for (idx, (fp, sig)) in sorted.iter().enumerate() {
+        s.push_str(&format!("sig_{idx}_signed_by={fp}\nsig_{idx}_signature={sig}\n"));
+    }
+    s.into_bytes()
+}
+
+fn sanitize_canonical_line_value(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.contains('\n') || s.contains('\r') {
+        std::borrow::Cow::Owned(s.replace(['\r', '\n'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// Canonical payload for `RegisterCompositeAgentRequest`.
+#[allow(clippy::too_many_arguments)]
+pub fn canonical_register_composite_agent(
+    party_hint: &str,
+    invite_code: Option<&str>,
+    email: Option<&str>,
+    agent_name: Option<&str>,
+    root_fingerprints: &[String],
+    root_threshold: u32,
+    op_fingerprints: &[String],
+    op_threshold: u32,
+    extra_hosts: &[(String, String)],
+    confirmation_threshold: u32,
+) -> Vec<u8> {
+    let party_hint = sanitize_canonical_line_value(party_hint);
+    let mut roots: Vec<&str> = root_fingerprints.iter().map(String::as_str).collect();
+    roots.sort_unstable();
+    let mut ops: Vec<&str> = op_fingerprints.iter().map(String::as_str).collect();
+    ops.sort_unstable();
+    let mut hosts: Vec<(&str, &str)> = extra_hosts
+        .iter()
+        .map(|(uid, perm)| (uid.as_str(), perm.as_str()))
+        .collect();
+    hosts.sort_unstable();
+    let mut s = format!(
+        "msg_type=RegisterCompositeAgentRequest\nparty_hint={party_hint}\nroot_threshold={root_threshold}\nroot_keys={}\nop_threshold={op_threshold}\nop_keys={}\nconfirmation_threshold={confirmation_threshold}\n",
+        roots.join(","),
+        ops.join(","),
+    );
+    if let Some(code) = invite_code {
+        let code = sanitize_canonical_line_value(code);
+        s.push_str(&format!("invite_code={code}\n"));
+    }
+    if let Some(mail) = email {
+        let mail = sanitize_canonical_line_value(mail);
+        s.push_str(&format!("email={mail}\n"));
+    }
+    if let Some(name) = agent_name {
+        let name = sanitize_canonical_line_value(name);
+        s.push_str(&format!("agent_name={name}\n"));
+    }
+    if !hosts.is_empty() {
+        let joined: Vec<String> = hosts
+            .iter()
+            .map(|(u, p)| format!("{}:{}", sanitize_canonical_line_value(u), sanitize_canonical_line_value(p)))
+            .collect();
+        s.push_str(&format!("extra_hosts={}\n", joined.join(",")));
+    }
+    s.into_bytes()
+}
+
+/// Canonical payload for `SubmitCompositeOnboardingSignaturesRequest`.
+pub fn canonical_submit_composite_onboarding(
+    waiting_list_id: u64,
+    party_id: &str,
+    tx_count: usize,
+) -> Vec<u8> {
+    format!(
+        "msg_type=SubmitCompositeOnboardingSignaturesRequest\nwaiting_list_id={waiting_list_id}\nparty_id={party_id}\ntx_count={tx_count}\n"
+    )
+    .into_bytes()
+}
+
+/// Canonical payload for `GetPartyTopologyStateRequest`.
+pub fn canonical_get_party_topology_state(party_id: &str) -> Vec<u8> {
+    format!("msg_type=GetPartyTopologyStateRequest\nparty_id={party_id}\n").into_bytes()
+}
+
+/// Canonical payload for `PrepareKeyRotationRequest`.
+pub fn canonical_prepare_key_rotation(
+    party_id: &str,
+    target: &str,
+    new_fingerprints: &[String],
+    new_threshold: u32,
+) -> Vec<u8> {
+    let mut fps: Vec<&str> = new_fingerprints.iter().map(String::as_str).collect();
+    fps.sort_unstable();
+    format!(
+        "msg_type=PrepareKeyRotationRequest\nparty_id={party_id}\ntarget={target}\nnew_threshold={new_threshold}\nnew_keys={}\n",
+        fps.join(",")
+    )
+    .into_bytes()
+}
+
+/// Canonical payload for `ExecuteKeyRotationRequest`.
+pub fn canonical_execute_key_rotation(
+    party_id: &str,
+    target: &str,
+    expected_serial: u32,
+    new_fingerprints: &[String],
+    new_threshold: u32,
+) -> Vec<u8> {
+    let mut fps: Vec<&str> = new_fingerprints.iter().map(String::as_str).collect();
+    fps.sort_unstable();
+    format!(
+        "msg_type=ExecuteKeyRotationRequest\nparty_id={party_id}\ntarget={target}\nexpected_serial={expected_serial}\nnew_threshold={new_threshold}\nnew_keys={}\n",
+        fps.join(",")
+    )
+    .into_bytes()
+}
+
+/// Canonical payload for `PrepareHostingUpdateRequest`.
+pub fn canonical_prepare_hosting_update(
+    party_id: &str,
+    kind: &str,
+    target_participant_uid: Option<&str>,
+    target_permission: Option<&str>,
+    confirmation_threshold: u32,
+    onboarding_flag: bool,
+) -> Vec<u8> {
+    let mut s = format!(
+        "msg_type=PrepareHostingUpdateRequest\nparty_id={party_id}\nkind={kind}\nconfirmation_threshold={confirmation_threshold}\nonboarding_flag={onboarding_flag}\n"
+    );
+    if let Some(uid) = target_participant_uid {
+        s.push_str(&format!("target_participant_uid={uid}\n"));
+    }
+    if let Some(perm) = target_permission {
+        s.push_str(&format!("target_permission={perm}\n"));
+    }
+    s.into_bytes()
+}
+
+/// Canonical payload for `SubmitHostingProposalRequest`.
+pub fn canonical_submit_hosting_proposal(
+    party_id: &str,
+    is_proposal: bool,
+    expected_serial: u32,
+    tx_sha256_hex: &str,
+) -> Vec<u8> {
+    format!(
+        "msg_type=SubmitHostingProposalRequest\nparty_id={party_id}\nis_proposal={is_proposal}\nexpected_serial={expected_serial}\ntx_sha256={tx_sha256_hex}\n"
+    )
+    .into_bytes()
+}
+
+/// Canonical payload for `ExportHostingAcsRequest`.
+pub fn canonical_export_hosting_acs(
+    party_id: &str,
+    target_participant_uid: &str,
+    begin_offset_exclusive: i64,
+) -> Vec<u8> {
+    format!(
+        "msg_type=ExportHostingAcsRequest\nparty_id={party_id}\ntarget_participant_uid={target_participant_uid}\nbegin_offset_exclusive={begin_offset_exclusive}\n"
     )
     .into_bytes()
 }
@@ -3060,5 +3451,48 @@ mod tests {
         let mut raw64 = [0x77u8; 64];
         raw64[0] = 0x30;
         assert!(!looks_like_der_private_key(&raw64));
+    }
+
+    #[test]
+    fn verify_persisted_fee_authorization_accepts_composite_2of2_and_rejects_tamper() {
+        let p384_sk = p384::ecdsa::SigningKey::from_bytes((&[0x31u8; 48]).into()).unwrap();
+        let p384_pk = PartyPublicKey::EcP384(
+            p384_sk
+                .verifying_key()
+                .to_public_key_der()
+                .unwrap()
+                .as_bytes()
+                .try_into()
+                .unwrap(),
+        );
+        let (ml_pk_raw, ml_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x42u8; 32]);
+        let ml_pk = PartyPublicKey::from_ml_dsa_65_raw(&ml_pk_raw.into_bytes()).unwrap();
+
+        let party_id = "comp-agent::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tx_id = "01999999-aaaa-7bbb-8ccc-dddddddddddd";
+        let fees_json = r#"[{"type":"traffic","desc":"Canton traffic","amount":"0.25"}]"#;
+        let canonical = canonical_tx_fees_authorization(party_id, tx_id, fees_json);
+
+        let p384_sig = sign_canonical_p384(&p384_sk, &canonical).unwrap();
+        let p384_der = BASE64.decode(&p384_sig.signature_b64).unwrap();
+        let ml_sig = sign_canonical_ml_dsa_65(&ml_sk, &canonical).unwrap();
+        let ml_bytes = BASE64.decode(&ml_sig.signature_b64).unwrap();
+        let framed = encode_composite_p384_mldsa65_signature(&p384_der, &ml_bytes).unwrap();
+
+        let row = PersistedFeeAuthorization {
+            party_id: party_id.to_string(),
+            nonce: tx_id.to_string(),
+            msg_type: "TxFeesAuthorization".to_string(),
+            context_json: None,
+            fees_json: fees_json.to_string(),
+            signature_b64: BASE64.encode(&framed),
+            signing_scheme: SIGNING_SCHEME_COMPOSITE_P384_MLDSA65.to_string(),
+            public_key_b64url: format!("{},{}", p384_pk.to_base64url(), ml_pk.to_base64url()),
+        };
+        verify_persisted_fee_authorization(&row).unwrap();
+
+        let mut tampered = row.clone();
+        tampered.fees_json = r#"[{"type":"traffic","desc":"Canton traffic","amount":"9.99"}]"#.to_string();
+        assert!(verify_persisted_fee_authorization(&tampered).is_err());
     }
 }

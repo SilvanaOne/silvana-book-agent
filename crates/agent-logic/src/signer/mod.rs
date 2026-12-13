@@ -37,10 +37,11 @@ pub use guard::{ControlGuard, LinkedView, ONBOARDING_MULTIHASH_LEN, Reload};
 pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_ttl_secs};
 pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
 pub use session::{
-    AUTH_MODE_ENV, ActiveSession, AuthMode, SessionManager, UNKNOWN_AGENT_SESSION_CODE,
-    active_session_for, is_local_expired_session_error, is_local_expired_session_status,
-    is_unknown_agent_session_status, prune_archived_certs, prune_slot_archived_certs,
-    sessions_archive_dir, slot_network,
+    AUTH_MODE_ENV, ActiveSession, AuthMode, OpCertBundle, PersistedRootLink, SessionManager,
+    UNKNOWN_AGENT_SESSION_CODE, active_session_for, is_local_expired_session_error,
+    is_local_expired_session_status, is_unknown_agent_session_status, load_op_cert_bundle,
+    prune_archived_certs, prune_slot_archived_certs, save_op_cert_bundle, sessions_archive_dir,
+    slot_network,
 };
 pub use telemetry::{
     KeyTier, SigningAuditSnapshot, SigningIntentKind, TierSnapshot, log_signing_audit,
@@ -111,10 +112,18 @@ pub enum RequestKind {
     RegisterAgent,
     GetOnboardingStatus,
     SubmitOnboardingSignature,
+    RegisterCompositeAgent,
+    SubmitCompositeOnboardingSignatures,
+    GetPartyTopologyState,
+    PrepareKeyRotation,
+    ExecuteKeyRotation,
+    PrepareHostingUpdate,
+    SubmitHostingProposal,
+    ExportHostingAcs,
 }
 
 impl RequestKind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 16] = [
         Self::PrepareTransaction,
         Self::PrepareAtomicTransaction,
         Self::ExecuteTransaction,
@@ -123,6 +132,14 @@ impl RequestKind {
         Self::RegisterAgent,
         Self::GetOnboardingStatus,
         Self::SubmitOnboardingSignature,
+        Self::RegisterCompositeAgent,
+        Self::SubmitCompositeOnboardingSignatures,
+        Self::GetPartyTopologyState,
+        Self::PrepareKeyRotation,
+        Self::ExecuteKeyRotation,
+        Self::PrepareHostingUpdate,
+        Self::SubmitHostingProposal,
+        Self::ExportHostingAcs,
     ];
 
     pub fn msg_type(self) -> &'static str {
@@ -135,6 +152,14 @@ impl RequestKind {
             Self::RegisterAgent => "RegisterAgent",
             Self::GetOnboardingStatus => "GetOnboardingStatus",
             Self::SubmitOnboardingSignature => "SubmitOnboardingSignature",
+            Self::RegisterCompositeAgent => "RegisterCompositeAgentRequest",
+            Self::SubmitCompositeOnboardingSignatures => "SubmitCompositeOnboardingSignaturesRequest",
+            Self::GetPartyTopologyState => "GetPartyTopologyStateRequest",
+            Self::PrepareKeyRotation => "PrepareKeyRotationRequest",
+            Self::ExecuteKeyRotation => "ExecuteKeyRotationRequest",
+            Self::PrepareHostingUpdate => "PrepareHostingUpdateRequest",
+            Self::SubmitHostingProposal => "SubmitHostingProposalRequest",
+            Self::ExportHostingAcs => "ExportHostingAcsRequest",
         }
     }
 
@@ -146,11 +171,15 @@ impl RequestKind {
             .find(|k| k.msg_type().as_bytes() == kind)
     }
 
-    /// True for onboarding RPCs that must always be signed by the root party key.
+    /// True for onboarding RPCs that must always be signed by the party key (never a session key).
     pub fn is_onboarding(self) -> bool {
         matches!(
             self,
-            Self::RegisterAgent | Self::GetOnboardingStatus | Self::SubmitOnboardingSignature
+            Self::RegisterAgent
+                | Self::GetOnboardingStatus
+                | Self::SubmitOnboardingSignature
+                | Self::RegisterCompositeAgent
+                | Self::SubmitCompositeOnboardingSignatures
         )
     }
 }
@@ -443,6 +472,159 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
                 signature,
             })
         }
+        SealedPartyKey::CompositeP384MlDsa65(comp) => {
+            let (op_p384_spki, p384_sig) = sign_p384_secret(
+                &comp.op_p384,
+                sign.map(|(_, intent)| intent.message()),
+            )?;
+            let (op_mldsa_spki, mldsa_sig) = sign_mldsa65_sealed(
+                &comp.op_mldsa65,
+                sign.map(|(_, intent)| intent.message()),
+            )?;
+            let public_key = AgentKey::composite_p384_mldsa65(
+                &comp.root_p384_spki,
+                &comp.root_mldsa65_spki,
+                &op_p384_spki,
+                &op_mldsa_spki,
+            )
+            .map_err(|e| anyhow!("invalid composite agent public key: {}", e.code_name()))?;
+            let signature = match (p384_sig, mldsa_sig) {
+                (Some(p384_der), Some(mldsa_bytes)) => {
+                    if matches!(sign, Some((_, SigningIntent::Jwt(_)))) {
+                        bail!("composite P-384+ML-DSA-65 parties must use 1-hour ML-DSA-65 session JWTs");
+                    }
+                    let op_sig = message_signing::encode_composite_p384_mldsa65_signature(
+                        &p384_der,
+                        &mldsa_bytes,
+                    )?;
+                    // Composite control-log genesis (seq=1) requires dual-quorum
+                    // (root 2-of-2 + operational 2-of-2) to prevent a detached operational
+                    // key from forging a fresh control log binding.
+                    let needs_root_quorum = matches!(
+                        sign,
+                        Some((_, SigningIntent::ControlEntry(signable)))
+                            if std::str::from_utf8(signable.bytes())
+                                .is_ok_and(|s| s.contains("\nseq=1\n"))
+                    );
+                    if needs_root_quorum {
+                        let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+                            anyhow!(
+                                "composite control-log genesis (seq=1) requires root private keys \
+                                 (2-of-2 root + operational); load them via --root-keys-file or keep \
+                                 them in .env during initial linking"
+                            )
+                        })?;
+                        let root_mldsa65 = comp.root_mldsa65.as_deref().ok_or_else(|| {
+                            anyhow!(
+                                "composite control-log genesis (seq=1) requires root ML-DSA-65 private key"
+                            )
+                        })?;
+                        let msg = sign.map(|(_, intent)| intent.message());
+                        let (_, r_p384_sig) = sign_p384_secret(root_p384, msg.clone())?;
+                        let (_, r_mldsa_sig) = sign_mldsa65_sealed(root_mldsa65, msg)?;
+                        let (Some(r_p384_der), Some(r_mldsa_bytes)) = (r_p384_sig, r_mldsa_sig)
+                        else {
+                            bail!("composite root signing produced incomplete signature pair");
+                        };
+                        let root_sig = message_signing::encode_composite_p384_mldsa65_signature(
+                            &r_p384_der,
+                            &r_mldsa_bytes,
+                        )?;
+                        Some(
+                            agent_control::encode_composite_rotation_signature(&root_sig, &op_sig)
+                                .map_err(|e| {
+                                    anyhow!(
+                                        "invalid composite rotation signature: {}",
+                                        e.code_name()
+                                    )
+                                })?,
+                        )
+                    } else {
+                        Some(op_sig)
+                    }
+                }
+                (None, None) => None,
+                _ => bail!("composite signing produced incomplete signature pair"),
+            };
+            Ok(Opened {
+                public_key,
+                signature,
+            })
+        }
+    }
+}
+
+fn sign_p384_secret(
+    secret: &crate::secret::Secret<48>,
+    msg: Option<Cow<'_, [u8]>>,
+) -> Result<([u8; message_signing::P384_SPKI_LEN], Option<Vec<u8>>)> {
+    use p384::ecdsa::signature::Signer as P384Signer;
+    use p384::pkcs8::EncodePublicKey;
+
+    let scalar = secret.expose()?;
+    let signing_key = p384::ecdsa::SigningKey::from_slice(scalar.as_slice())
+        .map_err(|e| anyhow!("invalid sealed P-384 signing key: {e}"))?;
+    let spki = signing_key
+        .verifying_key()
+        .to_public_key_der()
+        .map_err(|e| anyhow!("failed to encode P-384 SPKI public key: {e}"))?;
+    let spki_bytes: [u8; message_signing::P384_SPKI_LEN] = spki
+        .as_bytes()
+        .try_into()
+        .map_err(|_| anyhow!("unexpected P-384 SPKI length: {}", spki.as_bytes().len()))?;
+    let sig = msg.map(|m| {
+        let s: p384::ecdsa::Signature = signing_key.sign(&m);
+        s.to_der().as_bytes().to_vec()
+    });
+    Ok((spki_bytes, sig))
+}
+
+fn sign_mldsa65_sealed(
+    key: &SealedPartyKey,
+    msg: Option<Cow<'_, [u8]>>,
+) -> Result<([u8; message_signing::ML_DSA_65_SPKI_LEN], Option<Vec<u8>>)> {
+    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+
+    match key {
+        SealedPartyKey::MlDsa65Seed(secret) => {
+            let seed = secret.expose()?;
+            let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
+            let party_pk = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
+            let PartyPublicKey::MlDsa65(spki_bytes) = party_pk else {
+                bail!("unexpected non-ML-DSA-65 public key");
+            };
+            let sig = match msg {
+                Some(m) => {
+                    let s = sk
+                        .try_sign(&m, &[])
+                        .map_err(|e| anyhow!("ML-DSA-65 signing failed: {e}"))?;
+                    Some(s.to_vec())
+                }
+                None => None,
+            };
+            Ok((spki_bytes, sig))
+        }
+        SealedPartyKey::MlDsa65Expanded(secret) => {
+            let expanded = secret.expose()?;
+            let sk = fips204::ml_dsa_65::PrivateKey::try_from_bytes(*expanded)
+                .map_err(|e| anyhow!("invalid sealed ML-DSA-65 expanded key: {e}"))?;
+            let party_pk =
+                PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())?;
+            let PartyPublicKey::MlDsa65(spki_bytes) = party_pk else {
+                bail!("unexpected non-ML-DSA-65 public key");
+            };
+            let sig = match msg {
+                Some(m) => {
+                    let s = sk
+                        .try_sign(&m, &[])
+                        .map_err(|e| anyhow!("ML-DSA-65 signing failed: {e}"))?;
+                    Some(s.to_vec())
+                }
+                None => None,
+            };
+            Ok((spki_bytes, sig))
+        }
+        _ => bail!("expected sealed ML-DSA-65 key inside composite keypair"),
     }
 }
 
@@ -684,7 +866,7 @@ impl AgentSigner {
         let public_key = use_key(&key, None)?.public_key;
         Ok(Self {
             backend: SignerBackend::Local(key),
-            public_key,
+            public_key: public_key.clone(),
             guard: Arc::new(ControlGuard::unlinked(public_key)),
         })
     }
@@ -695,20 +877,52 @@ impl AgentSigner {
         let public_key = AgentKey::Ed25519(ed25519_dalek::VerifyingKey::default().to_bytes());
         Self {
             backend: SignerBackend::Local(SealedPartyKey::corrupt_for_tests()),
-            public_key,
+            public_key: public_key.clone(),
             guard: Arc::new(ControlGuard::unlinked(public_key)),
         }
     }
 
     pub fn public_key(&self) -> AgentKey {
-        self.public_key
+        self.public_key.clone()
+    }
+
+    pub fn is_composite(&self) -> bool {
+        self.public_key.is_composite()
+    }
+
+    pub fn has_root_private_keys(&self) -> bool {
+        matches!(
+            &self.backend,
+            SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp))
+                if comp.root_p384.is_some() && comp.root_mldsa65.is_some()
+        )
+    }
+
+    /// Operational `(P-384, ML-DSA-65)` public keys when this signer is composite.
+    pub fn operational_public_keys(&self) -> Option<(PartyPublicKey, PartyPublicKey)> {
+        let (_, _, op_p384, op_mldsa) = self.public_key.composite_parts()?;
+        let p384 = PartyPublicKey::from_bytes(op_p384).ok()?;
+        let mldsa = PartyPublicKey::from_bytes(op_mldsa).ok()?;
+        Some((p384, mldsa))
+    }
+
+    /// Root `(P-384, ML-DSA-65)` public keys when this signer is composite.
+    pub fn root_public_keys(&self) -> Option<(PartyPublicKey, PartyPublicKey)> {
+        let (root_p384, root_mldsa, _, _) = self.public_key.composite_parts()?;
+        let p384 = PartyPublicKey::from_bytes(root_p384).ok()?;
+        let mldsa = PartyPublicKey::from_bytes(root_mldsa).ok()?;
+        Some((p384, mldsa))
     }
 
     pub fn party_public_key(&self) -> PartyPublicKey {
-        match self.public_key {
-            AgentKey::Ed25519(raw) => PartyPublicKey::Ed25519(raw),
-            AgentKey::EcP384(spki) => PartyPublicKey::EcP384(spki),
-            AgentKey::MlDsa65(spki) => PartyPublicKey::MlDsa65(spki),
+        match &self.public_key {
+            AgentKey::Ed25519(raw) => PartyPublicKey::Ed25519(*raw),
+            AgentKey::EcP384(spki) => PartyPublicKey::EcP384(*spki),
+            AgentKey::MlDsa65(spki) => PartyPublicKey::MlDsa65(*spki),
+            AgentKey::CompositeP384MlDsa65(_) => self
+                .operational_public_keys()
+                .map(|(_, mldsa)| mldsa)
+                .unwrap_or(PartyPublicKey::Ed25519([0u8; 32])),
         }
     }
 
@@ -716,11 +930,23 @@ impl AgentSigner {
         self.backend.key_spec()
     }
 
+    pub fn key_mode(&self) -> message_signing::AgentKeyMode {
+        match self.public_key {
+            AgentKey::Ed25519(_) => message_signing::AgentKeyMode::Single(PartyKeySpec::Ed25519),
+            AgentKey::EcP384(_) => message_signing::AgentKeyMode::Single(PartyKeySpec::EcP384),
+            AgentKey::MlDsa65(_) => message_signing::AgentKeyMode::Single(PartyKeySpec::MlDsa65),
+            AgentKey::CompositeP384MlDsa65(_) => message_signing::AgentKeyMode::CompositeP384MlDsa65,
+        }
+    }
+
     pub fn signing_scheme(&self) -> &'static str {
         match self.public_key {
             AgentKey::Ed25519(_) => message_signing::SIGNING_SCHEME,
             AgentKey::EcP384(_) => message_signing::SIGNING_SCHEME_ECDSA_P384,
             AgentKey::MlDsa65(_) => message_signing::SIGNING_SCHEME_ML_DSA_65,
+            AgentKey::CompositeP384MlDsa65(_) => {
+                message_signing::SIGNING_SCHEME_COMPOSITE_P384_MLDSA65
+            }
         }
     }
 
@@ -847,8 +1073,13 @@ impl AgentSigner {
         lock: &ControlLock,
         head: &HeadRef,
     ) -> Result<HeldHead> {
+        let stored = store.load(lock)?;
+        let party_bound = verify_party_key(store.party(), self.public_key.as_bytes())
+            || stored
+                .as_ref()
+                .is_some_and(|s| *s.log.agent_key() == self.public_key);
         ensure!(
-            verify_party_key(store.party(), self.public_key.as_bytes()),
+            party_bound,
             "signing refused: the control store is for another key"
         );
         if let Some(view) = self.guard.view() {
@@ -857,7 +1088,6 @@ impl AgentSigner {
                 "signing refused: the control store is not the one in force"
             );
         }
-        let stored = store.load(lock)?;
         let pending = match &stored {
             Some(stored) => stored.pending.clone(),
             None => store.pending(lock)?,
@@ -1092,13 +1322,292 @@ impl AgentSigner {
         Ok(self.message_signature(&signature))
     }
 
-    /// The base64 signature of a prepared-transaction hash — ALWAYS signed by the root party key.
+    /// The base64 signature of a prepared-transaction hash — ALWAYS signed by the party key.
     pub fn sign_transaction(&self, authorization: &Authorization, hash: &TxHash) -> Result<String> {
         let signature = self.sign(&SigningIntent::Transaction {
             hash,
             authorization,
         })?;
         Ok(STANDARD.encode(&signature))
+    }
+
+    /// Multi-signature interactive transaction authorization:
+    /// - Single-key agents return 1 `CantonSignature`.
+    /// - Composite 2-of-2 agents return 2 `CantonSignature`s (`op_p384` DER + `op_mldsa65` raw),
+    ///   each carrying its own `signed_by` Canton fingerprint and `key_spec`.
+    pub fn sign_transaction_multi(
+        &self,
+        authorization: &Authorization,
+        hash: &TxHash,
+    ) -> Result<Vec<orderbook_proto::ledger::CantonSignature>> {
+        let signature = self.sign(&SigningIntent::Transaction {
+            hash,
+            authorization,
+        })?;
+        if self.is_composite() {
+            let (op_p384_pk, op_mldsa_pk) = self
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
+            let (p384_der, mldsa_sig) =
+                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
+            Ok(vec![
+                orderbook_proto::ledger::CantonSignature {
+                    signature: STANDARD.encode(p384_der),
+                    signed_by: op_p384_pk.canton_fingerprint(),
+                    key_spec: orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+                },
+                orderbook_proto::ledger::CantonSignature {
+                    signature: STANDARD.encode(mldsa_sig),
+                    signed_by: op_mldsa_pk.canton_fingerprint(),
+                    key_spec: orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+                },
+            ])
+        } else {
+            let pk = self.party_public_key();
+            let proto_spec = match pk.key_spec() {
+                PartyKeySpec::Ed25519 => orderbook_proto::ledger::PartyKeySpec::Ed25519 as i32,
+                PartyKeySpec::EcP384 => orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+                PartyKeySpec::MlDsa65 => orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+            };
+            Ok(vec![orderbook_proto::ledger::CantonSignature {
+                signature: STANDARD.encode(&signature),
+                signed_by: pk.canton_fingerprint(),
+                key_spec: proto_spec,
+            }])
+        }
+    }
+
+    /// Multi-signature fee authorization (`TxFeesAuthorization` / `PayFeeAuthorization`):
+    /// - Single-key agents return 1 `MessageSignatureData`.
+    /// - Composite 2-of-2 agents return 2 `MessageSignatureData`s (`ecdsa-p384-sha256-v1` +
+    ///   `ml-dsa-65-sha256-v1`) over the same canonical bytes.
+    pub fn sign_fee_consent_multi(
+        &self,
+        authorization: &Authorization,
+        consent: &FeeConsent<'_>,
+    ) -> Result<Vec<MessageSignatureData>> {
+        let canonical = consent.canonical();
+        let signature = self.sign(&SigningIntent::FeeConsent {
+            canonical: &canonical,
+            authorization,
+        })?;
+        if self.is_composite() {
+            let (op_p384_pk, op_mldsa_pk) = self
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
+            let (p384_der, mldsa_sig) =
+                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
+            Ok(vec![
+                MessageSignatureData {
+                    signature_b64: STANDARD.encode(p384_der),
+                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_p384_pk.as_bytes()),
+                    signing_scheme: message_signing::SIGNING_SCHEME_ECDSA_P384.to_string(),
+                },
+                MessageSignatureData {
+                    signature_b64: STANDARD.encode(mldsa_sig),
+                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_mldsa_pk.as_bytes()),
+                    signing_scheme: message_signing::SIGNING_SCHEME_ML_DSA_65.to_string(),
+                },
+            ])
+        } else {
+            Ok(vec![self.message_signature(&signature)])
+        }
+    }
+
+    /// Sign an onboarding/topology request canonical with operational keys, returning 2 individual
+    /// `MessageSignatureData` entries (`ecdsa-p384-sha256-v1` + `ml-dsa-65-sha256-v1`) for composite
+    /// agents (or 1 entry for single-key agents).
+    pub fn sign_operational_message_signatures(
+        &self,
+        canonical: &[u8],
+    ) -> Result<Vec<MessageSignatureData>> {
+        let signature = self.sign(&SigningIntent::Request(canonical))?;
+        if self.is_composite() {
+            let (op_p384_pk, op_mldsa_pk) = self
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
+            let (p384_der, mldsa_sig) =
+                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
+            Ok(vec![
+                MessageSignatureData {
+                    signature_b64: STANDARD.encode(p384_der),
+                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_p384_pk.as_bytes()),
+                    signing_scheme: message_signing::SIGNING_SCHEME_ECDSA_P384.to_string(),
+                },
+                MessageSignatureData {
+                    signature_b64: STANDARD.encode(mldsa_sig),
+                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_mldsa_pk.as_bytes()),
+                    signing_scheme: message_signing::SIGNING_SCHEME_ML_DSA_65.to_string(),
+                },
+            ])
+        } else {
+            Ok(vec![self.message_signature(&signature)])
+        }
+    }
+
+    /// Sign a 34-byte Canton topology transaction hash with the composite root 2-of-2 quorum
+    /// and/or operational 2-of-2 quorum.
+    pub fn sign_topology_tx_hash(
+        &self,
+        tx_hash: &[u8],
+        with_root: bool,
+        with_op: bool,
+    ) -> Result<Vec<orderbook_proto::ledger::CantonSignature>> {
+        ensure!(
+            tx_hash.len() == ONBOARDING_MULTIHASH_LEN,
+            "topology transaction hash must be {ONBOARDING_MULTIHASH_LEN} bytes, got {}",
+            tx_hash.len()
+        );
+        let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
+            bail!("sign_topology_tx_hash requires a composite P-384+ML-DSA-65 signer");
+        };
+        let mut out = Vec::new();
+        if with_root {
+            let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+                anyhow!("root P-384 private key is detached; pass --root-keys-file <PATH>")
+            })?;
+            let root_mldsa = comp.root_mldsa65.as_ref().ok_or_else(|| {
+                anyhow!("root ML-DSA-65 private key is detached; pass --root-keys-file <PATH>")
+            })?;
+            let (r_p384_spki, r_p384_sig) = sign_p384_secret(root_p384, Some(Cow::Borrowed(tx_hash)))?;
+            let (r_mldsa_spki, r_mldsa_sig) =
+                sign_mldsa65_sealed(root_mldsa, Some(Cow::Borrowed(tx_hash)))?;
+            ensure!(
+                r_p384_spki == comp.root_p384_spki && r_mldsa_spki == comp.root_mldsa65_spki,
+                "root private keys do not match pinned root SPKIs"
+            );
+            let p384_sig = r_p384_sig.ok_or_else(|| anyhow!("missing root P-384 signature"))?;
+            let mldsa_sig = r_mldsa_sig.ok_or_else(|| anyhow!("missing root ML-DSA-65 signature"))?;
+            out.push(orderbook_proto::ledger::CantonSignature {
+                signature: STANDARD.encode(&p384_sig),
+                signed_by: PartyPublicKey::EcP384(r_p384_spki).canton_fingerprint(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+            });
+            out.push(orderbook_proto::ledger::CantonSignature {
+                signature: STANDARD.encode(&mldsa_sig),
+                signed_by: PartyPublicKey::MlDsa65(r_mldsa_spki).canton_fingerprint(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+            });
+        }
+        if with_op {
+            let (op_p384_spki, op_p384_sig) =
+                sign_p384_secret(&comp.op_p384, Some(Cow::Borrowed(tx_hash)))?;
+            let (op_mldsa_spki, op_mldsa_sig) =
+                sign_mldsa65_sealed(&comp.op_mldsa65, Some(Cow::Borrowed(tx_hash)))?;
+            let p384_sig = op_p384_sig.ok_or_else(|| anyhow!("missing op P-384 signature"))?;
+            let mldsa_sig = op_mldsa_sig.ok_or_else(|| anyhow!("missing op ML-DSA-65 signature"))?;
+            out.push(orderbook_proto::ledger::CantonSignature {
+                signature: STANDARD.encode(&p384_sig),
+                signed_by: PartyPublicKey::EcP384(op_p384_spki).canton_fingerprint(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+            });
+            out.push(orderbook_proto::ledger::CantonSignature {
+                signature: STANDARD.encode(&mldsa_sig),
+                signed_by: PartyPublicKey::MlDsa65(op_mldsa_spki).canton_fingerprint(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+            });
+        }
+        telemetry::record_signing(KeyTier::Party, SigningIntentKind::Onboarding);
+        Ok(out)
+    }
+
+    /// Sign a root delegation document (`silvana.party-op-cert.v1` or `silvana.party-root-link.v1`)
+    /// with the composite 2-of-2 root quorum (`SHA-256(canonical)`), returning framed composite bytes.
+    pub fn sign_root_delegation_canonical(&self, canonical: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            canonical.starts_with(message_signing::agent_session::PARTY_DELEGATION_SCHEME_PREFIX),
+            "signing refused: not a party delegation document"
+        );
+        let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
+            bail!("sign_root_delegation_canonical requires a composite P-384+ML-DSA-65 signer");
+        };
+        let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+            anyhow!("root P-384 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let root_mldsa = comp.root_mldsa65.as_ref().ok_or_else(|| {
+            anyhow!("root ML-DSA-65 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let digest = Sha256::digest(canonical).to_vec();
+        let (r_p384_spki, r_p384_sig) =
+            sign_p384_secret(root_p384, Some(Cow::Borrowed(digest.as_slice())))?;
+        let (r_mldsa_spki, r_mldsa_sig) =
+            sign_mldsa65_sealed(root_mldsa, Some(Cow::Borrowed(digest.as_slice())))?;
+        ensure!(
+            r_p384_spki == comp.root_p384_spki && r_mldsa_spki == comp.root_mldsa65_spki,
+            "root private keys do not match pinned root SPKIs"
+        );
+        let p384_der = r_p384_sig.ok_or_else(|| anyhow!("missing root P-384 signature"))?;
+        let mldsa_sig = r_mldsa_sig.ok_or_else(|| anyhow!("missing root ML-DSA-65 signature"))?;
+        telemetry::record_signing(KeyTier::Party, SigningIntentKind::SessionCert);
+        message_signing::encode_composite_p384_mldsa65_signature(&p384_der, &mldsa_sig)
+    }
+
+    /// Sign a `rotate_agent_key` control-log entry with:
+    /// - Operational rotation (`old_root == new_root`): current root 2-of-2 + `new_signer` operational 2-of-2.
+    /// - Root rotation (`old_root != new_root`): current root 2-of-2 + `new_signer` new root 2-of-2 (PoP).
+    pub fn sign_control_rotation_entry(
+        &self,
+        pending: &PendingEntry,
+        new_signer: &AgentSigner,
+    ) -> Result<SignedEntry> {
+        let entry = pending.entry();
+        let agent_control::EntryBody::RotateAgentKey(body) = entry.body() else {
+            bail!("sign_control_rotation_entry requires a rotate_agent_key entry");
+        };
+        ensure!(
+            *entry.agent_key() == self.public_key(),
+            "signing refused: rotate_agent_key entry is for another current key"
+        );
+        ensure!(
+            body.new_agent_key == new_signer.public_key(),
+            "signing refused: rotate_agent_key new_agent_key does not match new signer"
+        );
+        let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
+            bail!("sign_control_rotation_entry requires a composite signer");
+        };
+        let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+            anyhow!("root P-384 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let root_mldsa = comp.root_mldsa65.as_ref().ok_or_else(|| {
+            anyhow!("root ML-DSA-65 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let msg = pending.signable().bytes();
+        let (_, r_p384_sig) = sign_p384_secret(root_p384, Some(Cow::Borrowed(msg)))?;
+        let (_, r_mldsa_sig) = sign_mldsa65_sealed(root_mldsa, Some(Cow::Borrowed(msg)))?;
+        let sig1 = message_signing::encode_composite_p384_mldsa65_signature(
+            &r_p384_sig.ok_or_else(|| anyhow!("missing root P-384 signature"))?,
+            &r_mldsa_sig.ok_or_else(|| anyhow!("missing root ML-DSA-65 signature"))?,
+        )?;
+        let self_pk = self.public_key();
+        let new_pk = new_signer.public_key();
+        let old_root = self_pk.root_spki_bytes();
+        let new_root = new_pk.root_spki_bytes();
+        let sig2 = if old_root == new_root {
+            new_signer.sign(&SigningIntent::ControlEntry(pending.signable()))?
+        } else {
+            let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(new_comp)) =
+                &new_signer.backend
+            else {
+                bail!("root rotation requires a composite new signer");
+            };
+            let new_root_p384 = new_comp.root_p384.as_ref().ok_or_else(|| {
+                anyhow!("new root P-384 private key is required to prove possession on root rotation")
+            })?;
+            let new_root_mldsa = new_comp.root_mldsa65.as_ref().ok_or_else(|| {
+                anyhow!("new root ML-DSA-65 private key is required to prove possession on root rotation")
+            })?;
+            let (_, nr_p384_sig) = sign_p384_secret(new_root_p384, Some(Cow::Borrowed(msg)))?;
+            let (_, nr_mldsa_sig) = sign_mldsa65_sealed(new_root_mldsa, Some(Cow::Borrowed(msg)))?;
+            message_signing::encode_composite_p384_mldsa65_signature(
+                &nr_p384_sig.ok_or_else(|| anyhow!("missing new root P-384 signature"))?,
+                &nr_mldsa_sig.ok_or_else(|| anyhow!("missing new root ML-DSA-65 signature"))?,
+            )?
+        };
+        let dual_sig = agent_control::encode_composite_rotation_signature(&sig1, &sig2)
+            .map_err(|e| anyhow!("rotation signature encoding failed: {}", e.code_name()))?;
+        pending
+            .finish(dual_sig)
+            .map_err(|e| anyhow!("rotation entry verification failed: {}", e.code_name()))
     }
 
     /// Signs an order's canonical JSON (sorted keys, placed by the agent).
@@ -1146,9 +1655,7 @@ impl AgentSigner {
     /// (when `signed_data` contains `"sid"`) or directly by the party key (legacy orders).
     pub fn verify_order_signature(&self, signed_data: &[u8], signature_b64: &str) -> bool {
         if let Some(sid) = message_signing::agent_session::extract_order_session_id(signed_data) {
-            let party_pk = self.party_public_key();
-            let Some(cert) = session::find_public_cert_for(&self.public_key, &party_pk, &sid)
-            else {
+            let Some(cert) = session::find_public_cert_for(&self.public_key, &sid) else {
                 return false;
             };
             return cert.scopes().has_order()
@@ -1364,11 +1871,12 @@ fn find_store(
     public_key: &[u8],
     env: &ControlEnv,
 ) -> Result<Option<ControlStore>> {
+    let is_composite = public_key.len() == agent_control::COMPOSITE_P384_MLDSA65_KEY_LEN;
     let party = env
         .party
         .as_deref()
         .and_then(|p| PartyId::parse(p.trim()).ok())
-        .filter(|p| verify_party_key(p, public_key));
+        .filter(|p| is_composite || verify_party_key(p, public_key));
     match party {
         Some(party) => {
             let store = ControlStore::locate(env, network, &party)?;
@@ -1388,10 +1896,11 @@ fn refuse_with_control_store(public_key: &[u8], env: &ControlEnv) -> Result<()> 
             dir.display()
         )
     };
+    let is_composite = public_key.len() == agent_control::COMPOSITE_P384_MLDSA65_KEY_LEN;
     if let Ok(base) = env.base() {
         let party = ControlStore::stored_party_in(&base)
             .context("signing refused: the control directory cannot be checked")?;
-        if party.is_some_and(|party| verify_party_key(&party, public_key)) {
+        if party.is_some_and(|party| is_composite || verify_party_key(&party, public_key)) {
             return Err(refuse(&base.join(crate::control_store::CONTROL_DIR)));
         }
     }
@@ -1462,9 +1971,9 @@ pub fn resolve(key: impl IntoSealedPartyKey) -> Result<AgentSigner> {
 pub fn resolve_with(key: impl IntoSealedPartyKey, env: &ControlEnv) -> Result<AgentSigner> {
     let key = key.to_sealed_party_key();
     let public_key = use_key(&key, None)?.public_key;
-    let guard = match installed(public_key) {
+    let guard = match installed(&public_key) {
         Some(guard) => guard,
-        None => install_or_existing(Arc::new(discover(public_key, env)?))?,
+        None => install_or_existing(Arc::new(discover(public_key.clone(), env)?))?,
     };
     Ok(AgentSigner {
         backend: SignerBackend::Local(key),
@@ -1481,9 +1990,9 @@ pub fn resolve_remote_p384_with(
     let validated = Arc::new(ValidatedRemoteP384::new(remote)?);
     let public_key = AgentKey::EcP384(validated.spki);
     let backend = SignerBackend::RemoteP384(validated);
-    let guard = match installed(public_key) {
+    let guard = match installed(&public_key) {
         Some(guard) => guard,
-        None => install_or_existing(Arc::new(discover(public_key, env)?))?,
+        None => install_or_existing(Arc::new(discover(public_key.clone(), env)?))?,
     };
     Ok(AgentSigner {
         backend,

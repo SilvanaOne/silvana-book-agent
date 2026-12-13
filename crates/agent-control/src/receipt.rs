@@ -11,12 +11,12 @@ use crate::party::{AgentKey, PartyId, verify_party_key};
 use crate::signable::AgentSignable;
 use crate::{SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3};
 
-/// Largest receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
-pub const MAX_RECEIPT_BYTES: usize = 8192;
-/// Largest v2 receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
-pub const MAX_RECEIPT_V2_BYTES: usize = 8192;
-/// Largest v3 receipt, in bytes (fits 3948-hex ML-DSA-65 `agent_key`).
-pub const MAX_RECEIPT_V3_BYTES: usize = 8192;
+/// Largest receipt, in bytes (fits 8376-hex composite P-384+ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_BYTES: usize = 16_384;
+/// Largest v2 receipt, in bytes (fits 8376-hex composite P-384+ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_V2_BYTES: usize = 16_384;
+/// Largest v3 receipt, in bytes (fits 8376-hex composite P-384+ML-DSA-65 `agent_key`).
+pub const MAX_RECEIPT_V3_BYTES: usize = 16_384;
 
 /// What a receipt is about: a command by id, or a policy document by hash.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -144,7 +144,33 @@ fn check_signed(
     if receipt.agent_party != *expected_party {
         return Err(SignedDocError::WrongParty);
     }
-    if !verify_party_key(&receipt.agent_party, receipt.agent_key.as_bytes()) {
+    if receipt.agent_key.is_composite()
+        || !verify_party_key(&receipt.agent_party, receipt.agent_key.as_bytes())
+    {
+        return Err(SignedDocError::KeyPartyMismatch);
+    }
+    receipt
+        .agent_key
+        .verify(bytes, signature)
+        .map_err(SignedDocError::Signature)
+}
+
+/// Checks the party, exact active `expected_key` (e.g. from replayed `ControlState` after root
+/// key rotation), and the agent's signature over `bytes`.
+fn check_signed_with_key(
+    receipt: &Receipt,
+    bytes: &[u8],
+    signature: &[u8],
+    expected_party: &PartyId,
+    expected_key: &AgentKey,
+) -> Result<(), SignedDocError> {
+    if receipt.agent_party != *expected_party {
+        return Err(SignedDocError::WrongParty);
+    }
+    if receipt.agent_key != *expected_key
+        || (!expected_key.is_composite()
+            && !verify_party_key(&receipt.agent_party, receipt.agent_key.as_bytes()))
+    {
         return Err(SignedDocError::KeyPartyMismatch);
     }
     receipt
@@ -215,6 +241,18 @@ impl Receipt {
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
         check_signed(&receipt, bytes, signature, expected_party)?;
+        Ok(receipt)
+    }
+
+    /// Decodes and checks the party, exact active key (supports post-root-rotation logs), and signature.
+    pub fn verify_with_key(
+        bytes: &[u8],
+        signature: &[u8],
+        expected_party: &PartyId,
+        expected_key: &AgentKey,
+    ) -> Result<Self, SignedDocError> {
+        let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
+        check_signed_with_key(&receipt, bytes, signature, expected_party, expected_key)?;
         Ok(receipt)
     }
 
@@ -488,6 +526,24 @@ impl AnyReceipt {
     ) -> Result<Self, SignedDocError> {
         let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
         check_signed(receipt.receipt(), bytes, signature, expected_party)?;
+        Ok(receipt)
+    }
+
+    /// Decodes any version and checks the party, exact active key, and signature.
+    pub fn verify_with_key(
+        bytes: &[u8],
+        signature: &[u8],
+        expected_party: &PartyId,
+        expected_key: &AgentKey,
+    ) -> Result<Self, SignedDocError> {
+        let receipt = Self::decode(bytes).map_err(SignedDocError::Canon)?;
+        check_signed_with_key(
+            receipt.receipt(),
+            bytes,
+            signature,
+            expected_party,
+            expected_key,
+        )?;
         Ok(receipt)
     }
 

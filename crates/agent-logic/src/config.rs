@@ -706,8 +706,51 @@ impl BaseConfig {
         ledger_service_public_key_base58: &str,
     ) -> Result<Self> {
         let private_key = decode_party_private_key(private_key_base58)?;
-        let public_key = derive_party_public_key(&private_key)?;
-        let public_key_hex = hex::encode(public_key.as_bytes());
+        Self::for_sealed_party(
+            party_id,
+            private_key,
+            orderbook_grpc_url,
+            synchronizer_id,
+            settlement_operator,
+            dso_party,
+            node_name,
+            ledger_service_public_key_base58,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_sealed_party(
+        party_id: &str,
+        private_key: SealedPartyKey,
+        orderbook_grpc_url: &str,
+        synchronizer_id: &str,
+        settlement_operator: &str,
+        dso_party: &str,
+        node_name: &str,
+        ledger_service_public_key_base58: &str,
+    ) -> Result<Self> {
+        let public_key_hex = match &private_key {
+            SealedPartyKey::CompositeP384MlDsa65(comp) => {
+                let op_p384 = derive_party_public_key(&SealedPartyKey::EcP384(comp.op_p384.clone()))?;
+                let op_mldsa = derive_party_public_key(&comp.op_mldsa65)?;
+                let (
+                    message_signing::PartyPublicKey::EcP384(op_p384_spki),
+                    message_signing::PartyPublicKey::MlDsa65(op_mldsa_spki),
+                ) = (op_p384, op_mldsa)
+                else {
+                    bail!("composite operational key derivation returned unexpected key type");
+                };
+                let agent_key = agent_control::AgentKey::composite_p384_mldsa65(
+                    &comp.root_p384_spki,
+                    &comp.root_mldsa65_spki,
+                    &op_p384_spki,
+                    &op_mldsa_spki,
+                )
+                .map_err(|e| anyhow!("invalid composite key: {e:?}"))?;
+                agent_key.to_hex()
+            }
+            other => hex::encode(derive_party_public_key(other)?.as_bytes()),
+        };
         let ledger_service_public_key = decode_public_key(ledger_service_public_key_base58)?;
         Ok(Self {
             orderbook_grpc_url: orderbook_grpc_url.to_string(),
@@ -951,28 +994,41 @@ impl BaseConfig {
             bail!("[controller] names this agent's own party: a controller key never controls the agent it runs beside");
         }
 
-        let private_key_b58: Zeroizing<String> = match overrides
+        let private_key = match overrides
             .private_key
             .filter(|s| !s.trim().is_empty())
         {
-            Some(k) => k,
-            None => Zeroizing::new(std::env::var("PARTY_AGENT_PRIVATE_KEY").map_err(|_| {
-                anyhow!("PARTY_AGENT_PRIVATE_KEY env var (or --private-key) is required")
-            })?),
+            Some(k) => decode_party_private_key(&k)?,
+            None => match load_composite_party_key_from_env()? {
+                Some(composite) => composite,
+                None => {
+                    let private_key_b58 = Zeroizing::new(
+                        std::env::var("PARTY_AGENT_PRIVATE_KEY").map_err(|_| {
+                            anyhow!("PARTY_AGENT_PRIVATE_KEY env var (or --private-key) is required")
+                        })?,
+                    );
+                    decode_party_private_key(&private_key_b58)?
+                }
+            },
         };
-
-        let private_key = decode_party_private_key(&private_key_b58)?;
-        let public_key = derive_party_public_key(&private_key)?;
-        let public_key_hex = hex::encode(public_key.as_bytes());
+        let agent_key = derive_agent_key(&private_key)?;
+        let public_key_hex = hex::encode(agent_key.as_bytes());
         // A mismatched pair is only rejected once the server sees the token, so
-        // check it here where the error can name both sides.
-        if party_matches_public_key(&party_id, public_key.as_bytes()) == Some(false) {
+        // check it here where the error can name both sides. For composite parties
+        // whose root keys rotated (DND serial >= 2), PARTY_AGENT_GENESIS_NAMESPACE
+        // or root_links in control/op-cert.json anchors the permanent PartyId.
+        let is_rotated_composite = agent_key.is_composite()
+            && std::env::var("PARTY_AGENT_ROOT_ROTATED")
+                .ok()
+                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+        if !is_rotated_composite
+            && party_matches_public_key(&party_id, agent_key.as_bytes()) == Some(false)
+        {
             return Err(anyhow!(
                 "the private key does not belong to party {party_id} \
                  (its public key is {public_key_hex}); check --party and --private-key"
             ));
         }
-        drop(private_key_b58);
 
         let orderbook_grpc_url = std::env::var("ORDERBOOK_GRPC_URL")
             .map_err(|_| anyhow!("ORDERBOOK_GRPC_URL env var is required"))?;
@@ -1809,16 +1865,13 @@ where
 /// Whether the party's namespace is `1220` + hex of SHA-256(0x0000000C || key), the key raw Ed25519
 /// or P-384 SPKI bytes; `None` when the party id carries no namespace in that form.
 pub fn party_matches_public_key(party_id: &str, public_key: &[u8]) -> Option<bool> {
-    use sha2::{Digest, Sha256};
     let namespace = party_id.split("::").nth(1)?;
     let expected = namespace.strip_prefix("1220")?;
     if expected.len() != 64 {
         return None;
     }
-    let mut hasher = Sha256::new();
-    hasher.update([0x00, 0x00, 0x00, 0x0C]);
-    hasher.update(public_key);
-    Some(hex::encode(hasher.finalize()).eq_ignore_ascii_case(expected))
+    let derived = agent_control::namespace_for_key(public_key);
+    Some(derived.eq_ignore_ascii_case(namespace))
 }
 
 /// The Canton namespace of `public_key`: `1220` + hex of `SHA256(0x0000000C || key)`.
@@ -2100,7 +2153,187 @@ pub fn derive_party_public_key(key: &SealedPartyKey) -> Result<message_signing::
                 .map_err(|e| anyhow!("invalid sealed ML-DSA-65 expanded key: {e}"))?;
             message_signing::PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())
         }
+        SealedPartyKey::CompositeP384MlDsa65(comp) => derive_party_public_key(&comp.op_mldsa65),
     }
+}
+
+/// Derive the [`agent_control::AgentKey`] of a sealed agent key (single or 4188-byte composite).
+pub fn derive_agent_key(key: &SealedPartyKey) -> Result<agent_control::AgentKey> {
+    match key {
+        SealedPartyKey::CompositeP384MlDsa65(comp) => {
+            let op_p384_pk = derive_party_public_key(&SealedPartyKey::EcP384(comp.op_p384.clone()))?;
+            let message_signing::PartyPublicKey::EcP384(op_p384_spki) = op_p384_pk else {
+                bail!("composite operational P-384 key did not derive an EC P-384 SPKI");
+            };
+            let op_mldsa_pk = derive_party_public_key(&comp.op_mldsa65)?;
+            let message_signing::PartyPublicKey::MlDsa65(op_mldsa_spki) = op_mldsa_pk else {
+                bail!("composite operational ML-DSA-65 key did not derive an ML-DSA-65 SPKI");
+            };
+            agent_control::AgentKey::composite_p384_mldsa65(
+                &comp.root_p384_spki,
+                &comp.root_mldsa65_spki,
+                &op_p384_spki,
+                &op_mldsa_spki,
+            )
+            .map_err(|e| anyhow!("invalid composite agent key: {}", e.code_name()))
+        }
+        other => match derive_party_public_key(other)? {
+            message_signing::PartyPublicKey::Ed25519(raw) => {
+                Ok(agent_control::AgentKey::Ed25519(raw))
+            }
+            message_signing::PartyPublicKey::EcP384(spki) => {
+                Ok(agent_control::AgentKey::EcP384(spki))
+            }
+            message_signing::PartyPublicKey::MlDsa65(spki) => {
+                Ok(agent_control::AgentKey::MlDsa65(spki))
+            }
+        },
+    }
+}
+
+fn parse_party_public_key_env(raw: &str) -> Result<message_signing::PartyPublicKey> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    if let Ok(pk) = message_signing::PartyPublicKey::from_base58(trimmed) {
+        return Ok(pk);
+    }
+    if let Ok(pk) = message_signing::PartyPublicKey::from_base64url(trimmed) {
+        return Ok(pk);
+    }
+    if let Ok(pk) = message_signing::PartyPublicKey::from_hex(trimmed) {
+        return Ok(pk);
+    }
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        if let Ok(pk) = message_signing::PartyPublicKey::from_bytes(&bytes) {
+            return Ok(pk);
+        }
+    }
+    bail!("invalid party public key (expected Base58, Base64url, Base64, or hex SPKI)")
+}
+
+/// Decode a composite 2-of-2 (`ECDSA P-384 + ML-DSA-65`) party keyset from environment variables
+/// when `PARTY_AGENT_KEY_SPEC` is set to `composite` (or `p384+ml-dsa-65` / `composite-p384-mldsa65`).
+pub fn load_composite_party_key_from_env() -> Result<Option<SealedPartyKey>> {
+    load_composite_party_key_from_lookup(&|name| std::env::var(name).ok())
+}
+
+/// Decode a composite 2-of-2 (`ECDSA P-384 + ML-DSA-65`) party keyset via an explicit key lookup
+/// closure (e.g. `FileVars` without relying on process `std::env`).
+pub fn load_composite_party_key_from_lookup(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<SealedPartyKey>> {
+    let spec = match get("PARTY_AGENT_KEY_SPEC") {
+        Some(v) if !v.trim().is_empty() => v,
+        _ => return Ok(None),
+    };
+    let mode = message_signing::AgentKeyMode::parse(&spec)?;
+    if !matches!(mode, message_signing::AgentKeyMode::CompositeP384MlDsa65) {
+        return Ok(None);
+    }
+    let op_p384_raw = Zeroizing::new(get("PARTY_AGENT_OP_P384_PRIVATE_KEY").ok_or_else(|| {
+        anyhow!("PARTY_AGENT_OP_P384_PRIVATE_KEY env var is required for composite keys")
+    })?);
+    let op_mldsa_raw = Zeroizing::new(get("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY").ok_or_else(
+        || anyhow!("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY env var is required for composite keys"),
+    )?);
+    let op_p384 = match decode_party_private_key(&op_p384_raw)? {
+        SealedPartyKey::EcP384(s) => s,
+        _ => bail!("PARTY_AGENT_OP_P384_PRIVATE_KEY must be a NIST P-384 private key"),
+    };
+    let op_mldsa65 = match decode_party_private_key(&op_mldsa_raw)? {
+        k @ (SealedPartyKey::MlDsa65Seed(_) | SealedPartyKey::MlDsa65Expanded(_)) => k,
+        _ => bail!("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY must be an ML-DSA-65 private key"),
+    };
+
+    let root_p384_opt = match get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY") {
+        Some(v) if !v.trim().is_empty() => {
+            let v = Zeroizing::new(v);
+            match decode_party_private_key(&v)? {
+                SealedPartyKey::EcP384(s) => Some(s),
+                _ => bail!("PARTY_AGENT_ROOT_P384_PRIVATE_KEY must be a NIST P-384 private key"),
+            }
+        }
+        _ => None,
+    };
+    let root_mldsa_opt = match get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY") {
+        Some(v) if !v.trim().is_empty() => {
+            let v = Zeroizing::new(v);
+            match decode_party_private_key(&v)? {
+                k @ (SealedPartyKey::MlDsa65Seed(_) | SealedPartyKey::MlDsa65Expanded(_)) => Some(k),
+                _ => bail!("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY must be an ML-DSA-65 private key"),
+            }
+        }
+        _ => None,
+    };
+
+    let root_p384_spki = match get("PARTY_AGENT_ROOT_P384_PUBLIC_KEY") {
+        Some(v) if !v.trim().is_empty() => {
+            let parsed = parse_party_public_key_env(&v)?;
+            let message_signing::PartyPublicKey::EcP384(spki) = parsed else {
+                bail!("PARTY_AGENT_ROOT_P384_PUBLIC_KEY must be a P-384 SPKI public key");
+            };
+            spki
+        }
+        _ => {
+            let Some(ref r) = root_p384_opt else {
+                bail!(
+                    "PARTY_AGENT_ROOT_P384_PUBLIC_KEY (or PARTY_AGENT_ROOT_P384_PRIVATE_KEY) is required for composite keys"
+                );
+            };
+            let message_signing::PartyPublicKey::EcP384(spki) =
+                derive_party_public_key(&SealedPartyKey::EcP384(r.clone()))?
+            else {
+                bail!("failed to derive P-384 root SPKI");
+            };
+            spki
+        }
+    };
+    let root_mldsa65_spki = match get("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY") {
+        Some(v) if !v.trim().is_empty() => {
+            let parsed = parse_party_public_key_env(&v)?;
+            let message_signing::PartyPublicKey::MlDsa65(spki) = parsed else {
+                bail!("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY must be an ML-DSA-65 SPKI public key");
+            };
+            spki
+        }
+        _ => {
+            let Some(ref r) = root_mldsa_opt else {
+                bail!(
+                    "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY (or PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY) is required for composite keys"
+                );
+            };
+            let message_signing::PartyPublicKey::MlDsa65(spki) = derive_party_public_key(r)? else {
+                bail!("failed to derive ML-DSA-65 root SPKI");
+            };
+            spki
+        }
+    };
+
+    if let Some(ref r) = root_p384_opt {
+        let derived = derive_party_public_key(&SealedPartyKey::EcP384(r.clone()))?;
+        anyhow::ensure!(
+            derived == message_signing::PartyPublicKey::EcP384(root_p384_spki),
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY does not match PARTY_AGENT_ROOT_P384_PUBLIC_KEY"
+        );
+    }
+    if let Some(ref r) = root_mldsa_opt {
+        let derived = derive_party_public_key(r)?;
+        anyhow::ensure!(
+            derived == message_signing::PartyPublicKey::MlDsa65(root_mldsa65_spki),
+            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY does not match PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY"
+        );
+    }
+
+    Ok(Some(SealedPartyKey::from_composite(
+        crate::secret::CompositeSealedKey {
+            op_p384,
+            op_mldsa65: Box::new(op_mldsa65),
+            root_p384_spki,
+            root_mldsa65_spki,
+            root_p384: root_p384_opt,
+            root_mldsa65: root_mldsa_opt.map(Box::new),
+        },
+    )))
 }
 
 /// Check that `key` decodes to a usable private key (Ed25519 or P-384).
