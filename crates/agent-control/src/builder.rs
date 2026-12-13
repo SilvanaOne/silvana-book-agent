@@ -7,8 +7,9 @@ use crate::canon::values::{Commitment, Hash32, Label, sha256};
 use crate::controller::{CapabilitySet, ControllerDescriptor, ControllerId, ControllerKey};
 use crate::entry::{
     AcceptPolicyBody, AddControllerBody, DescriptorRef, EntryBody, LinkBody, LogEntry,
-    RemoveControllerBody, SetCapabilitiesBody, SignedEntry,
+    RemoveControllerBody, RotateAgentKeyBody, SetCapabilitiesBody, SignedEntry,
 };
+use crate::party::AgentKey;
 use crate::error::{
     CanonError, LinkError, PolicyError, ReplayError, ReplayErrorKind, SignatureError,
 };
@@ -102,13 +103,27 @@ impl PendingEntry {
         self.policy_document.as_deref()
     }
 
-    /// Accepts only a signature that verifies strictly under the entry's agent key.
+    /// Accepts only a signature that verifies strictly under the entry's agent key
+    /// (or, for `rotate_agent_key`, a dual-quorum current-root + new-operational signature).
     pub fn finish(&self, signature: impl AsRef<[u8]>) -> Result<SignedEntry, BuildError> {
         let signature = signature.as_ref();
-        self.entry
-            .agent_key()
-            .verify(self.signable.bytes(), signature)
-            .map_err(BuildError::Signature)?;
+        match self.entry.body() {
+            EntryBody::RotateAgentKey(body) => self
+                .entry
+                .agent_key()
+                .verify_rotation(&body.new_agent_key, self.signable.bytes(), signature)
+                .map_err(BuildError::Signature)?,
+            _ if self.entry.seq() == 1 && self.entry.agent_key().is_composite() => self
+                .entry
+                .agent_key()
+                .verify_rotation(self.entry.agent_key(), self.signable.bytes(), signature)
+                .map_err(BuildError::Signature)?,
+            _ => self
+                .entry
+                .agent_key()
+                .verify(self.signable.bytes(), signature)
+                .map_err(BuildError::Signature)?,
+        }
         Ok(SignedEntry::from_parts(
             self.entry.clone(),
             self.signable.bytes().to_vec(),
@@ -336,6 +351,21 @@ impl<'a> EntryBuilder<'a> {
         )
     }
 
+    /// `rotate_agent_key` for a linked composite agent; takes effect immediately at `created_at`.
+    pub fn rotate_agent_key(
+        &self,
+        new_agent_key: AgentKey,
+        topology_serial: u64,
+        created_at: UtcTime,
+    ) -> Result<PendingEntry, BuildError> {
+        let advanced = self.advanced(created_at);
+        let body = EntryBody::RotateAgentKey(Box::new(RotateAgentKeyBody {
+            new_agent_key,
+            topology_serial,
+        }));
+        self.build(advanced, created_at, created_at, body, None)
+    }
+
     fn build(
         &self,
         mut advanced: ControlState,
@@ -351,7 +381,7 @@ impl<'a> EntryBuilder<'a> {
         let entry = LogEntry {
             network: self.state.network(),
             agent_party: self.state.agent_party().clone(),
-            agent_key: *self.state.agent_key(),
+            agent_key: self.state.agent_key().clone(),
             seq,
             prev: self.state.head().map_or(Hash32([0; 32]), |head| head.hash),
             created_at,
@@ -632,7 +662,7 @@ mod tests {
         // tightest ceiling on invite descriptors so entry 1 always fits in MAX_ENTRY_BYTES.
         let p384_party = testkit::p384_agent_party();
         let p384_key = crate::party::AgentKey::EcP384(testkit::p384_spki(&testkit::p384_key()));
-        let p384_empty = ControlState::empty(Network::Devnet, p384_party.clone(), p384_key);
+        let p384_empty = ControlState::empty(Network::Devnet, p384_party.clone(), p384_key.clone());
         let invite_bytes = invite.encode().unwrap();
         let p384_invite_pending = EntryBuilder::new(&p384_empty)
             .link(

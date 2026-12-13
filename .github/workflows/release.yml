@@ -78,7 +78,7 @@ jobs:
       - name: Cargo.lock resolves cleanly
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Clippy no-panic gates
-        run: cargo clippy --locked -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto --lib --bins
+        run: cargo clippy --locked -p agent-control -p agent-controller -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto --lib --bins
       - name: Workspace tests
         run: cargo test --workspace --locked
 

@@ -11,16 +11,15 @@ use std::time::Duration;
 use agent_logic::config::{BaseConfig, ConfigOverrides};
 use agent_logic::secret::Zeroizing;
 use cloud_agent::{
-    InfoCommands, PreapprovalCommands, TransferCommands, SignCommands,
-    UserServiceCommands, SubscriptionCommands, LockCommands, FaucetCommands,
-    AtomicCommands, AtomicVenueCommands,
-    populate_instruments, run_cloud_agent, run_fill, run_info, run_preapproval,
-    run_subscription, run_transfer, run_sign, run_user_service, run_faucet,
-    run_lock, run_atomic, run_generate_private_key, run_onboard, read_env_value, read_env_secret,
-    run_atomic_keygen, run_info_network_anonymous, run_info_party_from_env,
-    run_sign_standalone, OnboardPolling, OnboardTarget, PartyKeySpec, UsdcxOnboarding, EMAIL_IGNORED,
-    fill_loop,
-    config,
+    AtomicCommands, AtomicVenueCommands, CompositeOnboardOptions, FaucetCommands, HostingCommands,
+    InfoCommands, KeyCommands, LockCommands, OnboardPolling, OnboardTarget, PartyKeySpec,
+    PreapprovalCommands, SignCommands, SubscriptionCommands, TransferCommands, UsdcxOnboarding,
+    UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments, read_env_secret,
+    read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet, run_fill,
+    run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
+    run_info_network_anonymous, run_info_party_from_env, run_key_command, run_lock, run_onboard,
+    run_onboard_composite, run_preapproval, run_sign, run_sign_standalone, run_subscription,
+    run_transfer, run_user_service,
     usdcx::{UsdcxCommands, UsdcxOptions},
 };
 use cloud_agent::control::{ControlCommands, ControllerCommands, ControllerOptions};
@@ -230,9 +229,19 @@ enum Commands {
         #[command(subcommand)]
         command: ControllerCommands,
     },
+    /// Composite 2-of-2 (P-384 + ML-DSA-65) key inspection, rotation, and cold-root detachment
+    Key {
+        #[command(subcommand)]
+        command: KeyCommands,
+    },
+    /// Multi-node Canton party hosting management and auditable `join-hosting.ts` script generation
+    Hosting {
+        #[command(subcommand)]
+        command: HostingCommands,
+    },
     /// Generate a new agent private key (no config needed; defaults to Ed25519)
     GeneratePrivateKey {
-        /// Signing key algorithm: ed25519 (default), p384, or ML-DSA-65
+        /// Signing key algorithm: ed25519 (default), p384, ML-DSA-65, or composite
         #[arg(long, value_enum, ignore_case = true, default_value_t = CliKeySpec::Ed25519)]
         key_spec: CliKeySpec,
     },
@@ -262,9 +271,21 @@ enum Commands {
         /// Private key (Base58 Ed25519, or Base64/PEM PKCS#8 P-384 / ML-DSA-65) — optional, used with --party
         #[arg(long)]
         private_key: Option<String>,
-        /// Signing key algorithm for a newly generated key: ed25519 (default), p384, or ML-DSA-65
+        /// Signing key algorithm for a newly generated key: ed25519 (default), p384, ML-DSA-65, or composite
         #[arg(long, value_enum, ignore_case = true)]
         key_spec: Option<CliKeySpec>,
+        /// Additional external confirming participant UID (`PAR::...`) to include at serial=1 (repeatable; requires --key-spec composite)
+        #[arg(long = "confirming-host")]
+        confirming_hosts: Vec<String>,
+        /// Additional external observing participant UID (`PAR::...`) to include at serial=1 (repeatable; requires --key-spec composite)
+        #[arg(long = "observing-host")]
+        observing_hosts: Vec<String>,
+        /// Initial confirmation threshold M across confirming hosts at serial=1 (default: 1)
+        #[arg(long)]
+        confirmation_threshold: Option<u32>,
+        /// Directory for auditable external hosting bundle (`join-hosting.ts`) when extra hosts are specified
+        #[arg(long)]
+        hosting_bundle_dir: Option<PathBuf>,
         /// Back up the current key and generate a fresh one only if the server confirms status REFUSED
         #[arg(long)]
         replace_refused_key: bool,
@@ -282,6 +303,9 @@ enum Commands {
         /// `usdcx mint` instead of being minted by Digital Asset
         #[arg(long, conflicts_with = "no_usdcx")]
         no_usdcx_pre_approval: bool,
+        /// Required vetted Daml package IDs checked by generated serial=1 multi-host bundles (repeatable, composite only)
+        #[arg(long = "require-package-id")]
+        require_package_ids: Vec<String>,
     },
 }
 
@@ -302,14 +326,22 @@ enum CliKeySpec {
     /// Post-quantum FIPS 204 ML-DSA-65
     #[value(name = "ml-dsa-65", alias = "mldsa65", alias = "ml_dsa_65", alias = "mldsa-65")]
     MlDsa65,
+    /// Hybrid composite 2-of-2 (ECDSA P-384 + FIPS 204 ML-DSA-65) with DecentralizedNamespaceDefinition
+    #[value(
+        name = "composite",
+        alias = "p384+ml-dsa-65",
+        alias = "composite-p384-mldsa65"
+    )]
+    Composite,
 }
 
-impl From<CliKeySpec> for PartyKeySpec {
-    fn from(spec: CliKeySpec) -> Self {
-        match spec {
-            CliKeySpec::P384 => Self::EcP384,
-            CliKeySpec::Ed25519 => Self::Ed25519,
-            CliKeySpec::MlDsa65 => Self::MlDsa65,
+impl CliKeySpec {
+    fn to_single_party_key_spec(self) -> Option<PartyKeySpec> {
+        match self {
+            Self::P384 => Some(PartyKeySpec::EcP384),
+            Self::Ed25519 => Some(PartyKeySpec::Ed25519),
+            Self::MlDsa65 => Some(PartyKeySpec::MlDsa65),
+            Self::Composite => None,
         }
     }
 }
@@ -514,9 +546,27 @@ struct Flags {
 /// Work that needs the async runtime, decided before the runtime starts.
 enum Job {
     Onboard(Box<OnboardArgs>),
+    OnboardComposite(Box<OnboardCompositeArgs>),
+    Key { base_dir: PathBuf, env_file: Option<PathBuf>, command: KeyCommands },
+    Hosting { base_dir: PathBuf, env_file: Option<PathBuf>, command: HostingCommands },
     NetworkInfo { grpc_url: String },
     Controller(Box<ControllerCommands>, ControllerOptions),
     Command(Box<ConfiguredCommand>),
+}
+
+struct OnboardCompositeArgs {
+    base_dir: PathBuf,
+    env_file: PathBuf,
+    agent_toml: PathBuf,
+    target: OnboardTarget,
+    party: Option<String>,
+    agent_name: String,
+    email: Option<String>,
+    invite_code: String,
+    poll_interval: u64,
+    timeout: u64,
+    usdcx: UsdcxOnboarding,
+    opts: CompositeOnboardOptions,
 }
 
 struct OnboardArgs {
@@ -586,6 +636,47 @@ impl Job {
                 ))
                 .await
             }
+            Job::OnboardComposite(args) => {
+                let OnboardCompositeArgs {
+                    base_dir,
+                    env_file,
+                    agent_toml,
+                    target,
+                    party,
+                    agent_name,
+                    email,
+                    invite_code,
+                    poll_interval,
+                    timeout,
+                    usdcx,
+                    opts,
+                } = *args;
+                let polling = OnboardPolling {
+                    interval: Duration::from_secs(poll_interval),
+                    limit: Duration::from_secs(timeout),
+                };
+                Box::pin(run_onboard_composite(
+                    &base_dir,
+                    &env_file,
+                    &agent_toml,
+                    &target,
+                    party.as_deref(),
+                    &agent_name,
+                    email.as_deref(),
+                    &invite_code,
+                    polling,
+                    usdcx,
+                    &opts,
+                ))
+                .await
+                .map(|_| ())
+            }
+            Job::Key { base_dir, env_file, command } => {
+                Box::pin(run_key_command(&base_dir, env_file.as_deref(), command)).await
+            }
+            Job::Hosting { base_dir, env_file, command } => {
+                Box::pin(run_hosting_command(&base_dir, env_file.as_deref(), command)).await
+            }
             Job::NetworkInfo { grpc_url } => {
                 Box::pin(network_info_within(&grpc_url, NETWORK_INFO_BUDGET)).await
             }
@@ -622,7 +713,20 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
 
     // Handle commands that don't need config first
     if let Commands::GeneratePrivateKey { key_spec } = &cli.command {
-        return run_generate_private_key((*key_spec).into()).map(|()| None);
+        return match key_spec.to_single_party_key_spec() {
+            Some(single) => run_generate_private_key(single).map(|()| None),
+            None => run_generate_composite_key().map(|()| None),
+        };
+    }
+    if let Commands::Key { command } = cli.command {
+        let base_dir = agent_logic::agent_dir::current().unwrap_or_else(|| PathBuf::from("."));
+        scrub_private_key_env();
+        return Ok(Some(Job::Key { base_dir, env_file: cli.env_file, command }));
+    }
+    if let Commands::Hosting { command } = cli.command {
+        let base_dir = agent_logic::agent_dir::current().unwrap_or_else(|| PathBuf::from("."));
+        scrub_private_key_env();
+        return Ok(Some(Job::Hosting { base_dir, env_file: cli.env_file, command }));
     }
     if let Commands::Controller { command } = cli.command {
         // Controller mode never loads an agent key or the agent's config.
@@ -653,6 +757,10 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         party,
         private_key,
         key_spec,
+        confirming_hosts,
+        observing_hosts,
+        confirmation_threshold,
+        hosting_bundle_dir,
         replace_refused_key,
         invite_code,
         agent_name,
@@ -661,6 +769,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         timeout,
         no_usdcx,
         no_usdcx_pre_approval,
+        require_package_ids,
     } = cli.command
     {
         // Before the key prompt: a refused network writes nothing.
@@ -670,6 +779,46 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         }
         let env_file = cli.env_file.unwrap_or_else(|| PathBuf::from(".env"));
         let agent_toml = onboard_agent_toml(&cli.config, &env_file, cli.config_dir.is_some());
+        if matches!(key_spec, Some(CliKeySpec::Composite)) {
+            if private_key.is_some() || top_key.is_some() {
+                bail!("--private-key cannot be used with --key-spec composite (composite generates 4 keys into .env)");
+            }
+            let base_dir = env_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            scrub_private_key_env();
+            return Ok(Some(Job::OnboardComposite(Box::new(OnboardCompositeArgs {
+                base_dir,
+                env_file,
+                agent_toml,
+                target,
+                party: party.or(top_party),
+                agent_name,
+                email: email.and_then(nonblank),
+                invite_code,
+                poll_interval,
+                timeout,
+                usdcx: usdcx_onboarding(no_usdcx, no_usdcx_pre_approval),
+                opts: CompositeOnboardOptions {
+                    confirming_hosts,
+                    observing_hosts,
+                    confirmation_threshold,
+                    hosting_bundle_dir,
+                    required_package_ids: require_package_ids,
+                },
+            }))));
+        }
+        if !confirming_hosts.is_empty()
+            || !observing_hosts.is_empty()
+            || confirmation_threshold.is_some()
+            || hosting_bundle_dir.is_some()
+        {
+            bail!(
+                "--confirming-host, --observing-host, --confirmation-threshold, and --hosting-bundle-dir require --key-spec composite"
+            );
+        }
         let party = party.or(top_party);
         if private_key.as_deref().is_some_and(|k| k.trim().is_empty()) {
             bail!("Private key is empty");
@@ -699,7 +848,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
             target,
             party,
             key,
-            key_spec: key_spec.map(Into::into),
+            key_spec: key_spec.and_then(CliKeySpec::to_single_party_key_spec),
             replace_refused_key,
             invite_code,
             agent_name,
@@ -865,7 +1014,13 @@ fn use_ethereum_rpc(url: &str) {
 fn scrub_private_key_env() {
     // The sealed copy inside the config is the only one needed from here on.
     // SAFETY: no other thread reads the environment at this point.
-    unsafe { std::env::remove_var("PARTY_AGENT_PRIVATE_KEY") };
+    unsafe {
+        std::env::remove_var("PARTY_AGENT_PRIVATE_KEY");
+        std::env::remove_var("PARTY_AGENT_OP_P384_PRIVATE_KEY");
+        std::env::remove_var("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY");
+        std::env::remove_var("PARTY_AGENT_ROOT_P384_PRIVATE_KEY");
+        std::env::remove_var("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY");
+    };
 }
 
 async fn run_configured(job: ConfiguredCommand) -> Result<()> {
@@ -981,6 +1136,8 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::Lock { .. }
         | Commands::Usdcx { .. }
         | Commands::Controller { .. }
+        | Commands::Key { .. }
+        | Commands::Hosting { .. }
         | Commands::GeneratePrivateKey { .. }
         | Commands::Onboard { .. } => RegistryNeed::BestEffort,
         // `control show --offline` must make no connection
@@ -1141,7 +1298,11 @@ async fn dispatch(
             let options = cloud_agent::control::ControlOptions { control_dir, env_file, dry_run };
             Box::pin(cloud_agent::control::run_control(base_config, options, command)).await
         }
-        Commands::GeneratePrivateKey { .. } | Commands::Onboard { .. } | Commands::Controller { .. } => {
+        Commands::GeneratePrivateKey { .. }
+        | Commands::Onboard { .. }
+        | Commands::Controller { .. }
+        | Commands::Key { .. }
+        | Commands::Hosting { .. } => {
             bail!("internal: command dispatched before config load")
         }
     }
@@ -1173,8 +1334,18 @@ fn resolve_key_overrides(
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false)
     };
+    let is_composite_env = std::env::var("PARTY_AGENT_KEY_SPEC")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "composite" | "p384+ml-dsa-65" | "composite-p384-mldsa65"
+            )
+        })
+        .unwrap_or(false)
+        || env_has("PARTY_AGENT_OP_P384_PRIVATE_KEY");
     let mut private_key = private_key;
     if private_key.is_none()
+        && !is_composite_env
         && (party.is_some() || env_has("PARTY_AGENT"))
         && !env_has("PARTY_AGENT_PRIVATE_KEY")
     {
@@ -1802,6 +1973,10 @@ mod tests {
             party: None,
             private_key: None,
             key_spec: None,
+            confirming_hosts: Vec::new(),
+            observing_hosts: Vec::new(),
+            confirmation_threshold: None,
+            hosting_bundle_dir: None,
             replace_refused_key: false,
             poll_interval: 10,
             timeout: 1800,
@@ -2299,7 +2474,33 @@ mod tests {
                 ),
                 "expected MlDsa65 for --key-spec {flag}"
             );
-            assert_eq!(PartyKeySpec::from(CliKeySpec::MlDsa65), PartyKeySpec::MlDsa65);
+            assert_eq!(CliKeySpec::MlDsa65.to_single_party_key_spec(), Some(PartyKeySpec::MlDsa65));
+        }
+
+        for flag in ["composite", "p384+ml-dsa-65", "composite-p384-mldsa65"] {
+            let cli = parse(&[
+                "onboard",
+                "--agent-name",
+                "comp-test",
+                "--invite-code",
+                "AGT-TEST",
+                "--network",
+                "devnet",
+                "--key-spec",
+                flag,
+            ])
+            .unwrap();
+            assert!(
+                matches!(
+                    cli.command,
+                    Commands::Onboard {
+                        key_spec: Some(CliKeySpec::Composite),
+                        ..
+                    }
+                ),
+                "expected Composite for --key-spec {flag}"
+            );
+            assert_eq!(CliKeySpec::Composite.to_single_party_key_spec(), None);
         }
 
         let default_onboard = parse(&[

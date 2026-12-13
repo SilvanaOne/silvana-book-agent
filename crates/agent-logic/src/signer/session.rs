@@ -18,8 +18,9 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
 use message_signing::agent_session::{
-    MAX_SESSION_TTL_SECS, SessionCert, SessionScopes, VerifiedSessionCert,
-    build_session_cert_canonical, canonical_order_v2, compute_session_id,
+    CompositeSessionCert, MAX_SESSION_TTL_SECS, OperationalKeyCert, RootRotationLink, SessionCert,
+    SessionScopes, SignedRootRotationLink, VerifiedSessionCert, build_session_cert_canonical,
+    canonical_order_v2, compute_session_id, encode_root_link_signatures,
     parse_and_verify_session_cert,
 };
 use message_signing::{MessageSignatureData, PartyPublicKey, sign_canonical_ml_dsa_65};
@@ -109,6 +110,75 @@ impl std::fmt::Debug for ActiveSession {
     }
 }
 
+/// Public, zero-secret root-signed operational delegation bundle persisted at `<control_dir>/op-cert.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct OpCertBundle {
+    pub op_cert_canonical_b64: String,
+    pub op_cert_sig_b64: String,
+    #[serde(default)]
+    pub root_links: Vec<PersistedRootLink>,
+}
+
+/// Public, zero-secret root rotation link (`dnd_serial -> dnd_serial + 1`) inside `op-cert.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedRootLink {
+    pub link_canonical_b64: String,
+    pub old_root_sig_b64: String,
+    pub new_root_sig_b64: String,
+}
+
+impl OpCertBundle {
+    pub fn to_parsed(
+        &self,
+    ) -> Result<(OperationalKeyCert, Vec<u8>, Vec<u8>, Vec<SignedRootRotationLink>)> {
+        let op_cert_canonical = STANDARD
+            .decode(&self.op_cert_canonical_b64)
+            .context("invalid base64 in op_cert_canonical_b64")?;
+        let op_cert = OperationalKeyCert::parse_canonical(&op_cert_canonical)?;
+        let op_cert_sig = STANDARD
+            .decode(&self.op_cert_sig_b64)
+            .context("invalid base64 in op_cert_sig_b64")?;
+        let mut root_links = Vec::with_capacity(self.root_links.len());
+        for rl in &self.root_links {
+            let link_canonical = STANDARD
+                .decode(&rl.link_canonical_b64)
+                .context("invalid base64 in root link canonical")?;
+            let _ = RootRotationLink::parse_canonical(&link_canonical)?;
+            let old_root_sig = STANDARD
+                .decode(&rl.old_root_sig_b64)
+                .context("invalid base64 in old_root_sig_b64")?;
+            let new_root_sig = STANDARD
+                .decode(&rl.new_root_sig_b64)
+                .context("invalid base64 in new_root_sig_b64")?;
+            let signatures_4of4 = encode_root_link_signatures(&old_root_sig, &new_root_sig)?;
+            root_links.push(SignedRootRotationLink {
+                link_canonical,
+                signatures_4of4,
+            });
+        }
+        Ok((op_cert, op_cert_canonical, op_cert_sig, root_links))
+    }
+}
+
+/// Persist an `OpCertBundle` (public delegation proof only, zero secrets) to `<dir>/op-cert.json`.
+pub fn save_op_cert_bundle(path: &Path, bundle: &OpCertBundle) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_vec_pretty(bundle).context("failed to serialize op-cert.json")?;
+    std::fs::write(path, json)
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+/// Load an `OpCertBundle` from `<dir>/op-cert.json`.
+pub fn load_op_cert_bundle(path: &Path) -> Result<OpCertBundle> {
+    let raw = std::fs::read(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_slice(&raw).with_context(|| format!("failed to parse {}", path.display()))
+}
+
 impl ActiveSession {
     pub fn session_id(&self) -> &str {
         &self.verified.session_id
@@ -186,19 +256,49 @@ impl ActiveSession {
             .map_err(|e| anyhow!("OS RNG failed generating session nonce: {e}"))?;
         let nonce = hex::encode(nonce_bytes);
 
-        let party_pk = signer.party_public_key();
-        let cert = SessionCert {
-            network: network.to_string(),
-            party_id: party_id.to_string(),
-            party_key_spec: party_pk.key_spec(),
-            party_public_key: party_pk,
-            session_public_key: session_pk,
-            scopes: SessionScopes::all(),
-            not_before: now_secs,
-            expires_at: now_secs.saturating_add(MAX_SESSION_TTL_SECS),
-            nonce,
+        let cert_canonical = if signer.is_composite() {
+            let slot = slot_for(&signer.public_key());
+            let bundle = crate::sync::read(&slot.composite_op_cert)
+                .clone()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "composite 2-of-2 session requires op-cert.json registered via SessionManager::set_composite_op_cert"
+                    )
+                })?;
+            let (op_cert, op_cert_canonical, op_cert_root_signature, root_links) =
+                bundle.to_parsed()?;
+            let comp_cert = CompositeSessionCert {
+                network: network.to_string(),
+                party_id: party_id.to_string(),
+                dnd_serial: op_cert.dnd_serial,
+                ptp_serial: op_cert.ptp_serial,
+                op_p384_public_key: op_cert.op_p384_public_key,
+                op_mldsa65_public_key: op_cert.op_mldsa65_public_key,
+                op_cert_canonical,
+                op_cert_root_signature,
+                root_links,
+                session_public_key: session_pk,
+                scopes: SessionScopes::all(),
+                not_before: now_secs,
+                expires_at: now_secs.saturating_add(MAX_SESSION_TTL_SECS),
+                nonce,
+            };
+            comp_cert.canonical_bytes()?
+        } else {
+            let party_pk = signer.party_public_key();
+            let cert = SessionCert {
+                network: network.to_string(),
+                party_id: party_id.to_string(),
+                party_key_spec: party_pk.key_spec(),
+                party_public_key: party_pk,
+                session_public_key: session_pk,
+                scopes: SessionScopes::all(),
+                not_before: now_secs,
+                expires_at: now_secs.saturating_add(MAX_SESSION_TTL_SECS),
+                nonce,
+            };
+            build_session_cert_canonical(&cert)?
         };
-        let cert_canonical = build_session_cert_canonical(&cert)?;
         let sig_data = signer.sign_session_cert(&cert_canonical)?;
         let party_signature = STANDARD
             .decode(&sig_data.signature_b64)
@@ -258,6 +358,7 @@ struct KeySessionSlot {
     test_minimal_legacy: AtomicBool,
     known_public_certs: RwLock<HashMap<String, VerifiedSessionCert>>,
     archive_dir: RwLock<Option<PathBuf>>,
+    composite_op_cert: RwLock<Option<OpCertBundle>>,
 }
 
 impl KeySessionSlot {
@@ -277,6 +378,7 @@ impl KeySessionSlot {
             test_minimal_legacy: AtomicBool::new(false),
             known_public_certs: RwLock::new(HashMap::new()),
             archive_dir: RwLock::new(None),
+            composite_op_cert: RwLock::new(None),
         }
     }
 
@@ -343,7 +445,7 @@ fn slot_for(key: &AgentKey) -> Arc<KeySessionSlot> {
         return slot;
     }
     let mut map = crate::sync::write(&SESSIONS);
-    Arc::clone(map.entry(*key).or_insert_with(|| Arc::new(KeySessionSlot::new())))
+    Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(KeySessionSlot::new())))
 }
 
 /// Active non-expired session for `key`, if any.
@@ -374,11 +476,10 @@ pub(crate) fn must_refuse_legacy_fallback(key: &AgentKey) -> bool {
     mode == AuthMode::Session || slot.ever_activated.load(Ordering::Acquire)
 }
 
-/// Look up a verified public session cert by `session_id` for `party_key` (active session,
+/// Look up a verified public session cert by `session_id` for `agent_key` (active session,
 /// in-memory archive of rotated sessions, or `<state_file>.sessions/<sid>.json`).
 pub(crate) fn find_public_cert_for(
     agent_key: &AgentKey,
-    party_pk: &PartyPublicKey,
     session_id: &str,
 ) -> Option<VerifiedSessionCert> {
     let slot = crate::sync::read(&SESSIONS).get(agent_key).cloned()?;
@@ -394,7 +495,7 @@ pub(crate) fn find_public_cert_for(
         return Some(found);
     }
     let dir = crate::sync::read(&slot.archive_dir).clone()?;
-    let cert = load_single_archived_cert(&dir, party_pk, session_id)?;
+    let cert = load_single_archived_cert(&dir, agent_key, session_id)?;
     crate::sync::write(&slot.known_public_certs).insert(session_id.to_string(), cert.clone());
     Some(cert)
 }
@@ -475,7 +576,7 @@ fn save_public_cert(dir: &Path, active: &ActiveSession) -> Result<()> {
 
 fn load_single_archived_cert(
     dir: &Path,
-    expected_party_pk: &PartyPublicKey,
+    expected_agent_key: &AgentKey,
     session_id: &str,
 ) -> Option<VerifiedSessionCert> {
     if !session_id
@@ -497,8 +598,31 @@ fn load_single_archived_cert(
     let party_sig = STANDARD.decode(&persisted.party_signature_b64).ok()?;
     // Verify cryptographically using the cert's own `not_before` timestamp so historical
     // resting orders remain verifiable even after the 1-hour session has expired.
+    if cert_canonical.starts_with(b"scheme=silvana.agent-session.v2\n") {
+        let parsed = CompositeSessionCert::parse_canonical(&cert_canonical).ok()?;
+        let verified = parse_and_verify_session_cert(
+            &cert_canonical,
+            &party_sig,
+            &persisted.signing_scheme,
+            None,
+            parsed.not_before,
+        )
+        .ok()?;
+        if !expected_agent_key.is_composite() {
+            return None;
+        }
+        // `parse_and_verify_session_cert` already verified the full cryptographic
+        // `genesis_root -> root_links -> op_cert -> session` delegation chain anchored to `party_id`.
+        return Some(verified);
+    }
+    let expected_party_pk = match expected_agent_key {
+        AgentKey::Ed25519(raw) => PartyPublicKey::Ed25519(*raw),
+        AgentKey::EcP384(spki) => PartyPublicKey::EcP384(*spki),
+        AgentKey::MlDsa65(spki) => PartyPublicKey::MlDsa65(*spki),
+        AgentKey::CompositeP384MlDsa65(_) => return None,
+    };
     let parsed = SessionCert::parse_canonical(&cert_canonical).ok()?;
-    if &parsed.party_public_key != expected_party_pk {
+    if parsed.party_public_key != expected_party_pk {
         return None;
     }
     parse_and_verify_session_cert(
@@ -511,7 +635,7 @@ fn load_single_archived_cert(
     .ok()
 }
 
-fn load_all_archived_certs(dir: &Path, expected_party_pk: &PartyPublicKey) -> HashMap<String, VerifiedSessionCert> {
+fn load_all_archived_certs(dir: &Path, expected_agent_key: &AgentKey) -> HashMap<String, VerifiedSessionCert> {
     let mut loaded = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return loaded;
@@ -524,7 +648,7 @@ fn load_all_archived_certs(dir: &Path, expected_party_pk: &PartyPublicKey) -> Ha
         let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Some(verified) = load_single_archived_cert(dir, expected_party_pk, stem) {
+        if let Some(verified) = load_single_archived_cert(dir, expected_agent_key, stem) {
             loaded.insert(stem.to_string(), verified);
         }
     }
@@ -568,6 +692,19 @@ pub fn prune_archived_certs(
 pub struct SessionManager;
 
 impl SessionManager {
+    /// Register the public root-signed operational key certificate bundle (`op-cert.json`) for a
+    /// composite P-384+ML-DSA-65 agent key so `OpenSession` can mint `silvana.agent-session.v2`.
+    pub fn set_composite_op_cert(agent_key: &AgentKey, bundle: OpCertBundle) {
+        let slot = slot_for(agent_key);
+        *crate::sync::write(&slot.composite_op_cert) = Some(bundle);
+    }
+
+    /// Return the currently registered composite operational key certificate bundle, if any.
+    pub fn composite_op_cert(agent_key: &AgentKey) -> Option<OpCertBundle> {
+        let slot = slot_for(agent_key);
+        crate::sync::read(&slot.composite_op_cert).clone()
+    }
+
     fn attach_state_archive(
         slot: &KeySessionSlot,
         signer: &AgentSigner,
@@ -583,7 +720,7 @@ impl SessionManager {
         if already_same {
             return;
         }
-        let loaded = load_all_archived_certs(&dir, &signer.party_public_key());
+        let loaded = load_all_archived_certs(&dir, &signer.public_key());
         if !loaded.is_empty() {
             debug!(
                 count = loaded.len(),
@@ -603,6 +740,31 @@ impl SessionManager {
         }
     }
 
+    /// Auto-load `op-cert.json` from `SILVANA_CONTROL_DIR` (if set) or `<agent_dir>/control/op-cert.json`.
+    fn maybe_autoload_composite_op_cert(signer: &AgentSigner, agent_key: &AgentKey) -> Result<()> {
+        if !signer.is_composite() || Self::composite_op_cert(agent_key).is_some() {
+            return Ok(());
+        }
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
+        let cenv = crate::control_store::ControlEnv::from_process();
+        if let Some(ref cdir) = cenv.control_dir {
+            let p = PathBuf::from(cdir);
+            candidates.push(p.join("op-cert.json"));
+            candidates.push(p.join("control").join("op-cert.json"));
+        }
+        if let Some(dir) = crate::agent_dir::current() {
+            candidates.push(dir.join("control").join("op-cert.json"));
+        }
+        for op_cert_file in candidates {
+            if op_cert_file.is_file() {
+                let bundle = load_op_cert_bundle(&op_cert_file)?;
+                Self::set_composite_op_cert(agent_key, bundle);
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Open and activate an initial 1-hour `ML-DSA-65` session against `grpc_url`.
     ///
     /// Returns `Ok(None)` only when `auth_mode == AuthMode::Legacy` or when `auth_mode == AuthMode::Auto`
@@ -616,6 +778,7 @@ impl SessionManager {
         auth_mode: AuthMode,
     ) -> Result<Option<Arc<ActiveSession>>> {
         let agent_key = signer.public_key();
+        Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
         *crate::sync::write(&slot.auth_mode) = auth_mode;
         if !grpc_url.trim().is_empty() {
@@ -949,6 +1112,7 @@ impl SessionManager {
         shutdown: Option<Shutdown>,
     ) -> Result<()> {
         let agent_key = signer.public_key();
+        Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
         let auth_mode = if std::env::var_os(AUTH_MODE_ENV).is_none()
             && slot.test_minimal_legacy.load(Ordering::Acquire)
@@ -980,6 +1144,7 @@ impl SessionManager {
         auth_mode: AuthMode,
     ) -> Result<()> {
         let agent_key = signer.public_key();
+        Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
         *crate::sync::write(&slot.auth_mode) = auth_mode;
         if !grpc_url.trim().is_empty() {
@@ -1192,6 +1357,7 @@ impl SessionManager {
         now_secs: u64,
     ) -> Result<Arc<ActiveSession>> {
         let agent_key = signer.public_key();
+        Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
         *crate::sync::write(&slot.auth_mode) = AuthMode::Session;
         let active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);

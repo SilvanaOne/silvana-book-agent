@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{Result, bail, ensure};
 use message_signing::PartyPublicKey;
-use prost::Message;
+use prost::{Message, Oneof};
 use sha2::{Digest, Sha256};
 
 /// Maximum topology transactions accepted in one onboarding response.
@@ -34,8 +34,10 @@ const PARTICIPANT_PERMISSION_CONFIRMATION: i32 = 2;
 /// Canton `ParticipantPermission.PARTICIPANT_PERMISSION_OBSERVATION` = 3.
 const PARTICIPANT_PERMISSION_OBSERVATION: i32 = 3;
 /// Canton `v31.PartyToParticipant.HostingParticipant.HostingState.HOSTING_STATE_NOMINATED` = 1.
+#[cfg(test)]
 const HOSTING_STATE_NOMINATED: i32 = 1;
 /// Canton `v31.PartyToParticipant.HostingParticipant.HostingState.HOSTING_STATE_FREEZING` = 2.
+#[cfg(test)]
 const HOSTING_STATE_FREEZING: i32 = 2;
 /// Canton `com.digitalasset.canton.crypto.v30.CryptoKeyFormat.CRYPTO_KEY_FORMAT_DER` = 2.
 const CRYPTO_KEY_FORMAT_DER: i32 = 2;
@@ -57,6 +59,12 @@ const SIGNING_KEY_SCHEME_EC_DSA_P384: i32 = 3;
 const SIGNING_KEY_USAGE_NAMESPACE: i32 = 1;
 /// Canton `com.digitalasset.canton.crypto.v30.SigningKeyUsage.SIGNING_KEY_USAGE_PROTOCOL` = 4.
 const SIGNING_KEY_USAGE_PROTOCOL: i32 = 4;
+/// Canton `com.digitalasset.canton.crypto.v30.SigningKeyUsage.SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP` = 5.
+const SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP: i32 = 5;
+/// Canton `v31.PartyToParticipant.HostingParticipant.HostingState.HOSTING_STATE_ONBOARDING` = 3.
+const HOSTING_STATE_ONBOARDING: i32 = 3;
+/// Canton `v31.PartyToParticipant.HostingParticipant.HostingState.HOSTING_STATE_ACTIVE` = 4.
+const HOSTING_STATE_ACTIVE: i32 = 4;
 
 /// 12-byte ASN.1 DER SubjectPublicKeyInfo prefix for Ed25519 (RFC 8410).
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -94,11 +102,38 @@ struct SigningKeysWithThresholdProto {
 }
 
 #[derive(Clone, PartialEq, Message)]
+struct EmptyProto {}
+
+#[derive(Clone, PartialEq, Oneof)]
+enum NamespaceDelegationRestrictionProto {
+    #[prost(message, tag = "4")]
+    CanSignAllMappings(EmptyProto),
+    #[prost(bytes, tag = "5")]
+    CanSignAllButNamespaceDelegations(Vec<u8>),
+    #[prost(bytes, tag = "6")]
+    CanSignSpecificMappings(Vec<u8>),
+}
+
+#[derive(Clone, PartialEq, Message)]
 struct NamespaceDelegationProto {
     #[prost(string, tag = "1")]
     namespace: String,
     #[prost(message, optional, tag = "2")]
     target_key: Option<SigningPublicKeyProto>,
+    #[prost(bool, tag = "3")]
+    is_root_delegation: bool,
+    #[prost(oneof = "NamespaceDelegationRestrictionProto", tags = "4, 5, 6")]
+    restriction: Option<NamespaceDelegationRestrictionProto>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct DecentralizedNamespaceDefinitionProto {
+    #[prost(string, tag = "1")]
+    namespace: String,
+    #[prost(uint32, tag = "2")]
+    threshold: u32,
+    #[prost(string, repeated, tag = "3")]
+    owners: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -162,8 +197,8 @@ struct PartyToParticipantV31Proto {
 enum TopologyMappingKindV30 {
     #[prost(message, tag = "1")]
     NamespaceDelegation(NamespaceDelegationProto),
-    #[prost(bytes, tag = "3")]
-    DecentralizedNamespace(Vec<u8>),
+    #[prost(message, tag = "3")]
+    DecentralizedNamespace(DecentralizedNamespaceDefinitionProto),
     #[prost(bytes, tag = "4")]
     OwnerToKeyMapping(Vec<u8>),
     #[prost(bytes, tag = "5")]
@@ -212,8 +247,8 @@ struct TopologyTransactionV30Proto {
 enum TopologyMappingKindV31 {
     #[prost(message, tag = "1")]
     NamespaceDelegation(NamespaceDelegationProto),
-    #[prost(bytes, tag = "3")]
-    DecentralizedNamespace(Vec<u8>),
+    #[prost(message, tag = "3")]
+    DecentralizedNamespace(DecentralizedNamespaceDefinitionProto),
     #[prost(bytes, tag = "4")]
     OwnerToKeyMapping(Vec<u8>),
     #[prost(bytes, tag = "5")]
@@ -259,8 +294,10 @@ struct TopologyTransactionV31Proto {
 }
 
 struct DecodedParticipant {
+    participant_uid: String,
     permission: i32,
     state: Option<i32>,
+    onboarding: bool,
 }
 
 struct DecodedPartyToParticipant {
@@ -272,6 +309,7 @@ struct DecodedPartyToParticipant {
 
 enum DecodedMapping {
     NamespaceDelegation(NamespaceDelegationProto),
+    DecentralizedNamespace(DecentralizedNamespaceDefinitionProto),
     PartyToKeyMapping(PartyToKeyMappingProto),
     PartyToParticipant(DecodedPartyToParticipant),
     Other,
@@ -446,6 +484,9 @@ fn decode_topology_tx(version: i32, inner: &[u8]) -> Result<DecodedTopologyTx> {
                 TopologyMappingKindV30::NamespaceDelegation(nsd) => {
                     DecodedMapping::NamespaceDelegation(nsd)
                 }
+                TopologyMappingKindV30::DecentralizedNamespace(dnd) => {
+                    DecodedMapping::DecentralizedNamespace(dnd)
+                }
                 TopologyMappingKindV30::PartyToKeyMapping(p2k) => {
                     DecodedMapping::PartyToKeyMapping(p2k)
                 }
@@ -457,8 +498,10 @@ fn decode_topology_tx(version: i32, inner: &[u8]) -> Result<DecodedTopologyTx> {
                             .participants
                             .into_iter()
                             .map(|p| DecodedParticipant {
+                                participant_uid: p.participant_uid,
                                 permission: p.permission,
                                 state: None,
+                                onboarding: p.onboarding.is_some(),
                             })
                             .collect(),
                         party_signing_keys: p2p.party_signing_keys,
@@ -486,6 +529,9 @@ fn decode_topology_tx(version: i32, inner: &[u8]) -> Result<DecodedTopologyTx> {
                 TopologyMappingKindV31::NamespaceDelegation(nsd) => {
                     DecodedMapping::NamespaceDelegation(nsd)
                 }
+                TopologyMappingKindV31::DecentralizedNamespace(dnd) => {
+                    DecodedMapping::DecentralizedNamespace(dnd)
+                }
                 TopologyMappingKindV31::PartyToKeyMapping(p2k) => {
                     DecodedMapping::PartyToKeyMapping(p2k)
                 }
@@ -497,8 +543,10 @@ fn decode_topology_tx(version: i32, inner: &[u8]) -> Result<DecodedTopologyTx> {
                             .participants
                             .into_iter()
                             .map(|p| DecodedParticipant {
+                                participant_uid: p.participant_uid,
                                 permission: p.permission,
                                 state: Some(p.state),
+                                onboarding: p.state == HOSTING_STATE_ONBOARDING,
                             })
                             .collect(),
                         party_signing_keys: p2p.party_signing_keys,
@@ -761,7 +809,7 @@ pub fn verify_onboarding_topology(
                     );
                     if let Some(state) = host.state {
                         ensure!(
-                            state != HOSTING_STATE_NOMINATED && state != HOSTING_STATE_FREEZING,
+                            state == HOSTING_STATE_ONBOARDING || state == HOSTING_STATE_ACTIVE,
                             "refusing to sign: PartyToParticipant participant is in non-hosting state {state}"
                         );
                     }
@@ -800,7 +848,7 @@ pub fn verify_onboarding_topology(
                     saw_our_key = true;
                 }
             }
-            DecodedMapping::Other => {
+            DecodedMapping::DecentralizedNamespace(_) | DecodedMapping::Other => {
                 bail!("refusing to sign: unexpected non-onboarding topology mapping")
             }
         }
@@ -813,12 +861,381 @@ pub fn verify_onboarding_topology(
     Ok(())
 }
 
+/// Expected hosting participant entry for strict client-side topology verification.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExpectedHost {
+    pub participant_uid: String,
+    /// Canton `ParticipantPermission`: `2` = CONFIRMATION, `3` = OBSERVATION.
+    pub permission: i32,
+    pub onboarding: bool,
+}
+
+fn decode_single_tx_with_hash(tx_bytes: &[u8], expected_tx_hash: &[u8]) -> Result<DecodedTopologyTx> {
+    ensure!(
+        !tx_bytes.is_empty() && tx_bytes.len() <= MAX_TOPOLOGY_TX_BYTES,
+        "refusing to sign: topology transaction size {} out of bounds",
+        tx_bytes.len()
+    );
+    ensure!(
+        expected_tx_hash.len() == MULTIHASH_LEN,
+        "refusing to sign: expected transaction hash length must be {MULTIHASH_LEN}, got {}",
+        expected_tx_hash.len()
+    );
+    let computed = topology_transaction_hash(tx_bytes);
+    ensure!(
+        computed.as_slice() == expected_tx_hash,
+        "refusing to sign: server topology transaction hash mismatch"
+    );
+    validate_untyped_versioned_wire(tx_bytes)?;
+    let outer = UntypedVersionedMessage::decode(tx_bytes)
+        .map_err(|e| anyhow::anyhow!("refusing to sign: invalid versioned topology tx: {e}"))?;
+    let inner = outer.data.as_deref().ok_or_else(|| {
+        anyhow::anyhow!("refusing to sign: topology transaction has empty data payload")
+    })?;
+    decode_topology_tx(outer.version, inner)
+}
+
+fn verify_composite_operational_keys(
+    skwt: &SigningKeysWithThresholdProto,
+    expected_op_keys: &[PartyPublicKey; 2],
+) -> Result<()> {
+    ensure!(
+        skwt.threshold == 2,
+        "refusing to sign: composite PartyToParticipant signing threshold {} != 2",
+        skwt.threshold
+    );
+    ensure!(
+        skwt.keys.len() == 2,
+        "refusing to sign: composite PartyToParticipant lists {} signing keys (expected 2)",
+        skwt.keys.len()
+    );
+    let mut matched = [false, false];
+    for proto_key in &skwt.keys {
+        ensure!(
+            usage_allows(proto_key, SIGNING_KEY_USAGE_PROTOCOL)
+                && usage_allows(proto_key, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP),
+            "refusing to sign: operational signing key must carry PROTOCOL and PROOF_OF_OWNERSHIP usage"
+        );
+        let mut found = false;
+        for (idx, exp) in expected_op_keys.iter().enumerate() {
+            if signing_key_matches(proto_key, exp) {
+                if let Some(slot) = matched.get_mut(idx) {
+                    ensure!(!*slot, "refusing to sign: duplicate operational signing key");
+                    *slot = true;
+                }
+                found = true;
+                break;
+            }
+        }
+        ensure!(
+            found,
+            "refusing to sign: PartyToParticipant authorizes an unexpected operational signing key"
+        );
+    }
+    ensure!(
+        matched.iter().all(|m| *m),
+        "refusing to sign: PartyToParticipant missing one of the composite operational keys"
+    );
+    Ok(())
+}
+
+fn verify_expected_hosts(
+    p2p: &DecodedPartyToParticipant,
+    expected_hosts: &[ExpectedHost],
+    expected_confirmation_threshold: u32,
+) -> Result<()> {
+    ensure!(
+        p2p.threshold == expected_confirmation_threshold,
+        "refusing to sign: confirmation threshold {} != expected {}",
+        p2p.threshold,
+        expected_confirmation_threshold
+    );
+    ensure!(
+        p2p.participants.len() == expected_hosts.len(),
+        "refusing to sign: hosting participant count {} != expected {}",
+        p2p.participants.len(),
+        expected_hosts.len()
+    );
+    let mut actual: Vec<ExpectedHost> = Vec::with_capacity(p2p.participants.len());
+    for host in &p2p.participants {
+        if let Some(state) = host.state {
+            ensure!(
+                state == HOSTING_STATE_ONBOARDING || state == HOSTING_STATE_ACTIVE,
+                "refusing to sign: participant {} has unexpected hosting state {state}",
+                host.participant_uid
+            );
+        }
+        actual.push(ExpectedHost {
+            participant_uid: host.participant_uid.clone(),
+            permission: host.permission,
+            onboarding: host.onboarding,
+        });
+    }
+    let mut expected_sorted = expected_hosts.to_vec();
+    actual.sort();
+    expected_sorted.sort();
+    ensure!(
+        actual == expected_sorted,
+        "refusing to sign: PartyToParticipant hosting participants do not match expected hosts"
+    );
+    Ok(())
+}
+
+fn verify_nsd_and_dnd_for_roots(
+    decoded_txs: &[DecodedTopologyTx],
+    expected_dnd_namespace: &str,
+    expected_dnd_serial: u32,
+    root_keys: &[PartyPublicKey; 2],
+) -> Result<()> {
+    let [rk0, rk1] = root_keys;
+    let fp0 = rk0.canton_fingerprint();
+    let fp1 = rk1.canton_fingerprint();
+    let mut expected_owners = vec![fp0.clone(), fp1.clone()];
+    expected_owners.sort();
+    let mut saw_nsd = [false, false];
+    let mut saw_dnd = false;
+
+    for tx in decoded_txs {
+        match &tx.mapping {
+            DecodedMapping::NamespaceDelegation(nsd) => {
+                ensure!(
+                    tx.operation == TOPOLOGY_OP_ADD_REPLACE && tx.serial == 1,
+                    "refusing to sign: root NamespaceDelegation must be ADD_REPLACE serial 1"
+                );
+                let is_full_root_delegation = (nsd.is_root_delegation && nsd.restriction.is_none())
+                    || (!nsd.is_root_delegation
+                        && matches!(
+                            nsd.restriction,
+                            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(_))
+                        ));
+                ensure!(
+                    is_full_root_delegation,
+                    "refusing to sign: root NamespaceDelegation must grant CanSignAllMappings without conflicting is_root_delegation"
+                );
+                let target = nsd.target_key.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("refusing to sign: NamespaceDelegation missing target_key")
+                })?;
+                ensure!(
+                    target.usage.as_slice() == [SIGNING_KEY_USAGE_NAMESPACE],
+                    "refusing to sign: root NamespaceDelegation target_key usage must be strictly [NAMESPACE]"
+                );
+                let mut matched_idx = None;
+                for (idx, rk) in root_keys.iter().enumerate() {
+                    if nsd.namespace == rk.canton_fingerprint() && signing_key_matches(target, rk) {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                }
+                let idx = matched_idx.ok_or_else(|| {
+                    anyhow::anyhow!("refusing to sign: NamespaceDelegation authorizes an unknown root key")
+                })?;
+                if let Some(slot) = saw_nsd.get_mut(idx) {
+                    ensure!(!*slot, "refusing to sign: duplicate root NamespaceDelegation");
+                    *slot = true;
+                }
+            }
+            DecodedMapping::DecentralizedNamespace(dnd) => {
+                ensure!(
+                    tx.operation == TOPOLOGY_OP_ADD_REPLACE && tx.serial == expected_dnd_serial,
+                    "refusing to sign: DecentralizedNamespaceDefinition serial {} != expected {}",
+                    tx.serial,
+                    expected_dnd_serial
+                );
+                ensure!(
+                    !saw_dnd,
+                    "refusing to sign: duplicate DecentralizedNamespaceDefinition"
+                );
+                ensure!(
+                    dnd.namespace == expected_dnd_namespace,
+                    "refusing to sign: DecentralizedNamespaceDefinition namespace mismatch"
+                );
+                ensure!(
+                    dnd.threshold == 2,
+                    "refusing to sign: DecentralizedNamespaceDefinition threshold {} != 2",
+                    dnd.threshold
+                );
+                let mut actual_owners = dnd.owners.clone();
+                actual_owners.sort();
+                ensure!(
+                    actual_owners == expected_owners,
+                    "refusing to sign: DecentralizedNamespaceDefinition owners do not match 2-of-2 root keys"
+                );
+                saw_dnd = true;
+            }
+            _ => {}
+        }
+    }
+    ensure!(
+        saw_nsd.iter().all(|m| *m),
+        "refusing to sign: missing one or more root NamespaceDelegation transactions"
+    );
+    ensure!(
+        saw_dnd,
+        "refusing to sign: missing DecentralizedNamespaceDefinition transaction"
+    );
+    Ok(())
+}
+
+/// Verifies all 4 composite onboarding topology transactions (`2 × NSD + 1 × DND + 1 × PTP`,
+/// `serial = 1`) before the agent signs them with its root/operational keys.
+pub fn verify_composite_onboarding_txs(
+    txs: &[(Vec<u8>, Vec<u8>)],
+    expected_party_id: &str,
+    root_keys: &[PartyPublicKey; 2],
+    op_keys: &[PartyPublicKey; 2],
+    expected_hosts: &[ExpectedHost],
+    expected_confirmation_threshold: u32,
+) -> Result<()> {
+    ensure!(
+        txs.len() == 4,
+        "refusing to sign: composite onboarding requires exactly 4 topology transactions, got {}",
+        txs.len()
+    );
+    let (_, party_ns) = expected_party_id
+        .split_once("::")
+        .ok_or_else(|| anyhow::anyhow!("invalid expected_party_id"))?;
+    let [rk0, rk1] = root_keys;
+    let fp0 = rk0.canton_fingerprint();
+    let fp1 = rk1.canton_fingerprint();
+    let computed_ns = message_signing::compute_decentralized_namespace(&[&fp0, &fp1])?;
+    ensure!(
+        party_ns == computed_ns,
+        "refusing to sign: party_id namespace does not match HashPurpose=37 of root keys"
+    );
+    let mut decoded = Vec::with_capacity(4);
+    for (tx_bytes, tx_hash) in txs {
+        decoded.push(decode_single_tx_with_hash(tx_bytes, tx_hash)?);
+    }
+    verify_nsd_and_dnd_for_roots(&decoded, &computed_ns, 1, root_keys)?;
+    let mut saw_p2p = false;
+    for tx in &decoded {
+        match &tx.mapping {
+            DecodedMapping::NamespaceDelegation(_) | DecodedMapping::DecentralizedNamespace(_) => {}
+            DecodedMapping::PartyToParticipant(p2p) => {
+                ensure!(!saw_p2p, "refusing to sign: duplicate PartyToParticipant");
+                ensure!(
+                    tx.operation == TOPOLOGY_OP_ADD_REPLACE && tx.serial == 1,
+                    "refusing to sign: onboarding PartyToParticipant must be ADD_REPLACE serial 1"
+                );
+                ensure!(
+                    p2p.party == expected_party_id,
+                    "refusing to sign: PartyToParticipant party mismatch"
+                );
+                let skwt = p2p.party_signing_keys.as_ref().ok_or_else(|| {
+                    anyhow::anyhow!("refusing to sign: PartyToParticipant missing party_signing_keys")
+                })?;
+                verify_composite_operational_keys(skwt, op_keys)?;
+                verify_expected_hosts(p2p, expected_hosts, expected_confirmation_threshold)?;
+                saw_p2p = true;
+            }
+            _ => bail!("refusing to sign: unexpected topology mapping in composite onboarding"),
+        }
+    }
+    ensure!(saw_p2p, "refusing to sign: missing PartyToParticipant transaction");
+    Ok(())
+}
+
+/// Verifies a `PartyToParticipant` operational key rotation (`serial == expected_serial >= 2`)
+/// while enforcing strict host and confirmation-threshold invariance.
+pub fn verify_operational_rotation_tx(
+    tx_bytes: &[u8],
+    expected_tx_hash: &[u8],
+    expected_party_id: &str,
+    expected_serial: u32,
+    new_op_keys: &[PartyPublicKey; 2],
+    expected_hosts: &[ExpectedHost],
+    expected_confirmation_threshold: u32,
+) -> Result<()> {
+    ensure!(
+        expected_serial >= 2,
+        "refusing to sign: operational rotation serial must be >= 2"
+    );
+    let tx = decode_single_tx_with_hash(tx_bytes, expected_tx_hash)?;
+    ensure!(
+        tx.operation == TOPOLOGY_OP_ADD_REPLACE && tx.serial == expected_serial,
+        "refusing to sign: operational rotation tx serial {} != expected {}",
+        tx.serial,
+        expected_serial
+    );
+    let DecodedMapping::PartyToParticipant(p2p) = &tx.mapping else {
+        bail!("refusing to sign: operational rotation tx is not PartyToParticipant");
+    };
+    ensure!(
+        p2p.party == expected_party_id,
+        "refusing to sign: PartyToParticipant party mismatch"
+    );
+    let skwt = p2p.party_signing_keys.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("refusing to sign: PartyToParticipant missing party_signing_keys")
+    })?;
+    verify_composite_operational_keys(skwt, new_op_keys)?;
+    verify_expected_hosts(p2p, expected_hosts, expected_confirmation_threshold)?;
+    Ok(())
+}
+
+/// Verifies a composite root key rotation (`2 × NSD` + `1 × DND` with `serial == expected_dnd_serial >= 2`)
+/// targeting the permanent `second_part(expected_party_id)` namespace.
+pub fn verify_root_rotation_txs(
+    txs: &[(Vec<u8>, Vec<u8>)],
+    expected_party_id: &str,
+    expected_dnd_serial: u32,
+    new_root_keys: &[PartyPublicKey; 2],
+) -> Result<()> {
+    ensure!(
+        expected_dnd_serial >= 2,
+        "refusing to sign: root rotation DND serial must be >= 2"
+    );
+    ensure!(
+        txs.len() == 3,
+        "refusing to sign: root rotation requires exactly 3 topology transactions, got {}",
+        txs.len()
+    );
+    let (_, party_ns) = expected_party_id
+        .split_once("::")
+        .ok_or_else(|| anyhow::anyhow!("invalid expected_party_id"))?;
+    let mut decoded = Vec::with_capacity(3);
+    for (tx_bytes, tx_hash) in txs {
+        decoded.push(decode_single_tx_with_hash(tx_bytes, tx_hash)?);
+    }
+    for tx in &decoded {
+        ensure!(
+            matches!(
+                tx.mapping,
+                DecodedMapping::NamespaceDelegation(_) | DecodedMapping::DecentralizedNamespace(_)
+            ),
+            "refusing to sign: unexpected topology mapping in root rotation"
+        );
+    }
+    verify_nsd_and_dnd_for_roots(&decoded, party_ns, expected_dnd_serial, new_root_keys)?;
+    Ok(())
+}
+
+/// Verifies a `PartyToParticipant` hosting update (`ADD_HOST`, `REMOVE_HOST`, or `SET_THRESHOLD`,
+/// `serial == expected_serial >= 2`) while enforcing strict operational signing-key invariance.
+pub fn verify_hosting_update_tx(
+    tx_bytes: &[u8],
+    expected_tx_hash: &[u8],
+    expected_party_id: &str,
+    expected_serial: u32,
+    unchanged_op_keys: &[PartyPublicKey; 2],
+    expected_hosts: &[ExpectedHost],
+    expected_confirmation_threshold: u32,
+) -> Result<()> {
+    verify_operational_rotation_tx(
+        tx_bytes,
+        expected_tx_hash,
+        expected_party_id,
+        expected_serial,
+        unchanged_op_keys,
+        expected_hosts,
+        expected_confirmation_threshold,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const PARTICIPANT_PERMISSION_SUBMISSION: i32 = 1;
-    const HOSTING_STATE_ACTIVE: i32 = 4;
 
     fn wrap_tx_v30(tx: TopologyTransactionV30Proto) -> Vec<u8> {
         UntypedVersionedMessage {
@@ -1006,6 +1423,10 @@ mod tests {
                     NamespaceDelegationProto {
                         namespace: fp,
                         target_key: Some(pk.clone()),
+                        is_root_delegation: false,
+                        restriction: Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(
+                            EmptyProto {},
+                        )),
                     },
                 )),
             }),
@@ -1264,8 +1685,8 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("participant permission 1"), "{err}");
 
-        // Reject Nominated / Freezing hosting state and missing PROTOCOL key usage.
-        for bad_state in [HOSTING_STATE_NOMINATED, HOSTING_STATE_FREEZING] {
+        // Reject Unspecified / Nominated / Freezing hosting state and missing PROTOCOL key usage.
+        for bad_state in [0, HOSTING_STATE_NOMINATED, HOSTING_STATE_FREEZING, 99] {
             let frozen_v31 = vec![wrap_tx_v31(TopologyTransactionV31Proto {
                 operation: TOPOLOGY_OP_ADD_REPLACE,
                 serial: 1,
@@ -1399,6 +1820,10 @@ mod tests {
                     NamespaceDelegationProto {
                         namespace: our_key.canton_fingerprint(),
                         target_key: Some(proto_only),
+                        is_root_delegation: false,
+                        restriction: Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(
+                            EmptyProto {},
+                        )),
                     },
                 )),
             }),
@@ -1436,6 +1861,10 @@ mod tests {
                 NamespaceDelegationProto {
                     namespace: our_key.canton_fingerprint(),
                     target_key: Some(spki_for(&our_key)),
+                    is_root_delegation: false,
+                    restriction: Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(
+                        EmptyProto {},
+                    )),
                 },
             )),
         }
@@ -1545,5 +1974,292 @@ mod tests {
             verify_onboarding_topology(&txs, &mh, &our_key, Some(&party_id)).unwrap();
             assert!(verify_onboarding_topology(&txs, &mh, &other_key, Some(&party_id)).is_err());
         }
+    }
+
+    fn spki_with_usage(key: &PartyPublicKey, usage: Vec<i32>) -> SigningPublicKeyProto {
+        let mut s = spki_for(key);
+        s.usage = usage;
+        s
+    }
+
+    fn make_composite_nsd(
+        key: &PartyPublicKey,
+        is_root_delegation: bool,
+        restriction: Option<NamespaceDelegationRestrictionProto>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial: 1,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::NamespaceDelegation(
+                    NamespaceDelegationProto {
+                        namespace: key.canton_fingerprint(),
+                        target_key: Some(spki_with_usage(key, vec![SIGNING_KEY_USAGE_NAMESPACE])),
+                        is_root_delegation,
+                        restriction,
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    fn make_composite_dnd(ns: &str, serial: u32, roots: &[PartyPublicKey; 2]) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::DecentralizedNamespace(
+                    DecentralizedNamespaceDefinitionProto {
+                        namespace: ns.to_string(),
+                        threshold: 2,
+                        owners: vec![roots[0].canton_fingerprint(), roots[1].canton_fingerprint()],
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    fn make_composite_p2p(
+        party_id: &str,
+        serial: u32,
+        ops: &[PartyPublicKey; 2],
+        hosts: &[(String, i32, i32)],
+        confirmation_threshold: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::PartyToParticipant(
+                    PartyToParticipantV31Proto {
+                        party: party_id.to_string(),
+                        threshold: confirmation_threshold,
+                        participants: hosts
+                            .iter()
+                            .map(|(uid, perm, state)| HostingParticipantV31Proto {
+                                participant_uid: uid.clone(),
+                                permission: *perm,
+                                state: *state,
+                            })
+                            .collect(),
+                        party_signing_keys: Some(SigningKeysWithThresholdProto {
+                            keys: vec![
+                                spki_with_usage(
+                                    &ops[0],
+                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
+                                ),
+                                spki_with_usage(
+                                    &ops[1],
+                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
+                                ),
+                            ],
+                            threshold: 2,
+                        }),
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    #[test]
+    fn composite_v31_onboarding_rotation_and_hosting_verifiers_enforce_states_and_restrictions() {
+        assert_eq!(HOSTING_STATE_ONBOARDING, 3);
+        assert_eq!(HOSTING_STATE_ACTIVE, 4);
+
+        let r1_p384 = sample_p384_key();
+        let r1_mldsa = sample_ml_dsa_65_key(0x11);
+        let op1_p384 = {
+            use p384::pkcs8::EncodePublicKey;
+            let sk = p384::SecretKey::from_slice(&[0x33; 48]).unwrap();
+            PartyPublicKey::EcP384(
+                sk.public_key()
+                    .to_public_key_der()
+                    .unwrap()
+                    .as_bytes()
+                    .try_into()
+                    .unwrap(),
+            )
+        };
+        let op1_mldsa = sample_ml_dsa_65_key(0x22);
+        let roots = [r1_p384.clone(), r1_mldsa.clone()];
+        let ops = [op1_p384.clone(), op1_mldsa.clone()];
+        let fp0 = roots[0].canton_fingerprint();
+        let fp1 = roots[1].canton_fingerprint();
+        let ns = message_signing::compute_decentralized_namespace(&[&fp0, &fp1]).unwrap();
+        let party_id = format!("comp-agent::{ns}");
+
+        let nsd0 = make_composite_nsd(
+            &roots[0],
+            false,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {})),
+        );
+        let nsd1 = make_composite_nsd(
+            &roots[1],
+            false,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {})),
+        );
+        let dnd1 = make_composite_dnd(&ns, 1, &roots);
+        let p2p1 = make_composite_p2p(
+            &party_id,
+            1,
+            &ops,
+            &[
+                ("PAR::silvana::1220aaaa".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ACTIVE),
+                ("PAR::ext::1220bbbb".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ONBOARDING),
+            ],
+            2,
+        );
+        let expected_hosts = vec![
+            ExpectedHost {
+                participant_uid: "PAR::silvana::1220aaaa".to_string(),
+                permission: PARTICIPANT_PERMISSION_CONFIRMATION,
+                onboarding: false,
+            },
+            ExpectedHost {
+                participant_uid: "PAR::ext::1220bbbb".to_string(),
+                permission: PARTICIPANT_PERMISSION_CONFIRMATION,
+                onboarding: true,
+            },
+        ];
+
+        // Valid composite v31 onboarding with ACTIVE (4) and ONBOARDING (3) verifies.
+        verify_composite_onboarding_txs(
+            &[nsd0.clone(), nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            &party_id,
+            &roots,
+            &ops,
+            &expected_hosts,
+            2,
+        )
+        .unwrap();
+
+        // Conflicting (is_root_delegation=true + CanSignAllMappings) is rejected.
+        let bad_nsd_conflict = make_composite_nsd(
+            &roots[0],
+            true,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {})),
+        );
+        assert!(verify_composite_onboarding_txs(
+            &[bad_nsd_conflict, nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            &party_id,
+            &roots,
+            &ops,
+            &expected_hosts,
+            2,
+        )
+        .is_err());
+
+        // Restricted NamespaceDelegation (CanSignAllButNamespaceDelegations) is rejected.
+        let bad_nsd_restricted = make_composite_nsd(
+            &roots[0],
+            false,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllButNamespaceDelegations(vec![])),
+        );
+        assert!(verify_composite_onboarding_txs(
+            &[bad_nsd_restricted, nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            &party_id,
+            &roots,
+            &ops,
+            &expected_hosts,
+            2,
+        )
+        .is_err());
+
+        // Unspecified (0) state on v31 participant is rejected.
+        let bad_p2p_state0 = make_composite_p2p(
+            &party_id,
+            1,
+            &ops,
+            &[
+                ("PAR::silvana::1220aaaa".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, 0),
+                ("PAR::ext::1220bbbb".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ONBOARDING),
+            ],
+            2,
+        );
+        assert!(verify_composite_onboarding_txs(
+            &[nsd0, nsd1, dnd1, bad_p2p_state0],
+            &party_id,
+            &roots,
+            &ops,
+            &expected_hosts,
+            2,
+        )
+        .is_err());
+
+        // Operational rotation (serial=2) and hosting update (serial=3) verify.
+        let op2_mldsa = sample_ml_dsa_65_key(0x44);
+        let new_ops = [op1_p384, op2_mldsa];
+        let (op_rot_bytes, op_rot_hash) = make_composite_p2p(
+            &party_id,
+            2,
+            &new_ops,
+            &[("PAR::silvana::1220aaaa".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ACTIVE)],
+            1,
+        );
+        let single_host = vec![ExpectedHost {
+            participant_uid: "PAR::silvana::1220aaaa".to_string(),
+            permission: PARTICIPANT_PERMISSION_CONFIRMATION,
+            onboarding: false,
+        }];
+        verify_operational_rotation_tx(
+            &op_rot_bytes,
+            &op_rot_hash,
+            &party_id,
+            2,
+            &new_ops,
+            &single_host,
+            1,
+        )
+        .unwrap();
+
+        let (host_upd_bytes, host_upd_hash) = make_composite_p2p(
+            &party_id,
+            3,
+            &new_ops,
+            &[
+                ("PAR::silvana::1220aaaa".to_string(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ACTIVE),
+                ("PAR::obs::1220cccc".to_string(), PARTICIPANT_PERMISSION_OBSERVATION, HOSTING_STATE_ACTIVE),
+            ],
+            1,
+        );
+        verify_hosting_update_tx(
+            &host_upd_bytes,
+            &host_upd_hash,
+            &party_id,
+            3,
+            &new_ops,
+            &[
+                single_host[0].clone(),
+                ExpectedHost {
+                    participant_uid: "PAR::obs::1220cccc".to_string(),
+                    permission: PARTICIPANT_PERMISSION_OBSERVATION,
+                    onboarding: false,
+                },
+            ],
+            1,
+        )
+        .unwrap();
+
+        // Root rotation (serial=2) targeting permanent genesis namespace verifies.
+        let r2_mldsa = sample_ml_dsa_65_key(0x77);
+        let new_roots = [r1_p384, r2_mldsa];
+        let r2_nsd0 = make_composite_nsd(
+            &new_roots[0],
+            false,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {})),
+        );
+        let r2_nsd1 = make_composite_nsd(
+            &new_roots[1],
+            false,
+            Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {})),
+        );
+        let r2_dnd2 = make_composite_dnd(&ns, 2, &new_roots);
+        verify_root_rotation_txs(&[r2_nsd0, r2_nsd1, r2_dnd2], &party_id, 2, &new_roots).unwrap();
     }
 }

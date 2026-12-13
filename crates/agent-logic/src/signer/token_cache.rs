@@ -105,7 +105,7 @@ pub(crate) fn put(
     expires_at: u64,
 ) {
     let mut guard = crate::sync::lock(&TOKEN_CACHE);
-    let map = guard.entry(*agent_key).or_default();
+    let map = guard.entry(agent_key.clone()).or_default();
     if map.len() >= MAX_ENTRIES_PER_KEY {
         map.retain(|_, v| v.expires_at > issued_at);
         if map.len() >= MAX_ENTRIES_PER_KEY {

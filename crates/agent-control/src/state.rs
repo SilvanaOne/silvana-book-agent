@@ -9,7 +9,7 @@ use crate::controller::{
 };
 use crate::entry::{
     AcceptPolicyBody, AddControllerBody, EntryBody, EntryKind, LinkBody, LogEntry,
-    RemoveControllerBody, SetCapabilitiesBody,
+    RemoveControllerBody, RotateAgentKeyBody, SetCapabilitiesBody,
 };
 use crate::error::{CanonError, ReplayError, ReplayErrorKind};
 use crate::link::{LinkDescriptor, LinkPurpose};
@@ -308,6 +308,9 @@ pub struct ControlState {
     recorded: BTreeSet<ControllerId>,
     in_force: Option<AcceptedPolicy>,
     scheduled: Option<AcceptedPolicy>,
+    topology_serial: u64,
+    dnd_serial: u64,
+    ptp_serial: u64,
 }
 
 impl ControlState {
@@ -324,6 +327,9 @@ impl ControlState {
             recorded: BTreeSet::new(),
             in_force: None,
             scheduled: None,
+            topology_serial: 1,
+            dnd_serial: 1,
+            ptp_serial: 1,
         }
     }
 
@@ -423,14 +429,25 @@ impl ControlState {
         if *log.agent_party() != self.agent_party {
             return Err(ReplayError::new(0, K::WrongParty));
         }
-        if *log.agent_key() != self.agent_key {
-            return Err(ReplayError::new(0, K::WrongAgentKey));
-        }
         let start = match self.head {
-            None => 0,
+            None => {
+                if *log.initial_agent_key() != self.agent_key {
+                    return Err(ReplayError::new(0, K::WrongAgentKey));
+                }
+                0
+            }
             Some(head) => match log.entry(head.seq) {
-                Some(entry) if *entry.hash() == head.hash => usize::try_from(head.seq)
-                    .map_err(|_| ReplayError::new(head.seq, K::UnexpectedSeq))?,
+                Some(entry) if *entry.hash() == head.hash => {
+                    let expected_key = match entry.entry().body() {
+                        EntryBody::RotateAgentKey(body) => &body.new_agent_key,
+                        _ => entry.entry().agent_key(),
+                    };
+                    if *expected_key != self.agent_key {
+                        return Err(ReplayError::new(head.seq, K::WrongAgentKey));
+                    }
+                    usize::try_from(head.seq)
+                        .map_err(|_| ReplayError::new(head.seq, K::UnexpectedSeq))?
+                }
                 _ => return Err(ReplayError::new(head.seq, K::PrevMismatch)),
             },
         };
@@ -468,8 +485,12 @@ impl ControlState {
 
 /// Replays a verified log; every referenced policy document must be in `docs`.
 pub fn replay(log: &VerifiedLog, docs: &PolicyDocuments) -> Result<ControlState, ReplayError> {
-    ControlState::empty(log.network(), log.agent_party().clone(), *log.agent_key())
-        .extend(log, docs)
+    ControlState::empty(
+        log.network(),
+        log.agent_party().clone(),
+        log.initial_agent_key().clone(),
+    )
+    .extend(log, docs)
 }
 
 /// True when the change only withdraws grants that have not taken effect yet.
@@ -602,6 +623,7 @@ pub(crate) fn apply_entry(
         EntryBody::RemoveController(body) => apply_remove(state, entry, body)?,
         EntryBody::SetCapabilities(body) => apply_set_capabilities(state, entry, body)?,
         EntryBody::AcceptPolicy(body) => apply_accept(state, entry, body, docs)?,
+        EntryBody::RotateAgentKey(body) => apply_rotate_agent_key(state, entry, body)?,
     }
     state.head = Some(HeadRef { seq, hash: *hash });
     state.last_created_at = Some(at);
@@ -612,8 +634,8 @@ fn refuse_agent_key(
     state: &ControlState,
     controller: &ControllerDescriptor,
 ) -> Result<(), ReplayErrorKind> {
-    match (controller.key(), state.agent_key) {
-        (ControllerKey::Ed25519(key), AgentKey::Ed25519(agent_key)) if *key == agent_key => {
+    match (controller.key(), &state.agent_key) {
+        (ControllerKey::Ed25519(key), AgentKey::Ed25519(agent_key)) if key == agent_key => {
             Err(ReplayErrorKind::AgentKeyAsController)
         }
         _ => Ok(()),
@@ -878,6 +900,51 @@ fn apply_accept(
     Ok(())
 }
 
+fn apply_rotate_agent_key(
+    state: &mut ControlState,
+    entry: &LogEntry,
+    body: &RotateAgentKeyBody,
+) -> Result<(), ReplayErrorKind> {
+    use ReplayErrorKind as K;
+    let (Some(old_root), Some(old_op)) = (
+        state.agent_key.root_spki_bytes(),
+        state.agent_key.operational_spki_bytes(),
+    ) else {
+        return Err(K::WrongAgentKey);
+    };
+    let (Some(new_root), Some(new_op)) = (
+        body.new_agent_key.root_spki_bytes(),
+        body.new_agent_key.operational_spki_bytes(),
+    ) else {
+        return Err(K::WrongAgentKey);
+    };
+    let root_changed = old_root != new_root;
+    let op_changed = old_op != new_op;
+    if !root_changed && !op_changed {
+        return Err(K::NoChange);
+    }
+    if root_changed && op_changed {
+        return Err(K::WrongAgentKey);
+    }
+    if entry.effective_at() != entry.created_at() {
+        return Err(K::EffectiveAtMismatch);
+    }
+    if op_changed {
+        if body.topology_serial <= state.ptp_serial {
+            return Err(K::NoChange);
+        }
+        state.ptp_serial = body.topology_serial;
+    } else {
+        if body.topology_serial <= state.dnd_serial {
+            return Err(K::NoChange);
+        }
+        state.dnd_serial = body.topology_serial;
+    }
+    state.agent_key = body.new_agent_key.clone();
+    state.topology_serial = body.topology_serial;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -938,7 +1005,7 @@ mod tests {
         let entry = LogEntry {
             network: state.network(),
             agent_party: testkit::agent_party(),
-            agent_key: *state.agent_key(),
+            agent_key: state.agent_key().clone(),
             seq: state.next_seq().unwrap(),
             prev: state.head().map_or(Hash32([0; 32]), |head| head.hash),
             created_at,

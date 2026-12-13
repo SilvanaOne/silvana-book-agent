@@ -121,6 +121,11 @@ impl FileVars {
         }
     }
 
+    /// Returns the first value set for `name` inside this file (without consulting the process env).
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
     /// `name` as a load without overwrite would leave it, `process` being the
     /// environment: a set variable wins, then the first line that sets it.
     pub fn get_with(&self, name: &str, process: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {

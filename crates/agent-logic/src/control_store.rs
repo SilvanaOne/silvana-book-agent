@@ -232,7 +232,13 @@ impl ControlEnv {
     }
 
     /// Whether the marker covers `public_key`: always, unless `PARTY_AGENT` names another key.
+    /// Composite 2-of-2 party keys (`COMPOSITE_P384_MLDSA65_KEY_LEN`) are always covered so
+    /// post-root-rotation agents never bypass `AGENT_CONTROL_HEAD` anti-deletion checks
+    /// (secondary keys such as `ATOMIC_QUOTE_PRIVATE_KEY` are always 32-byte Ed25519).
     pub fn marker_covers(&self, public_key: &[u8]) -> bool {
+        if public_key.len() == agent_control::COMPOSITE_P384_MLDSA65_KEY_LEN {
+            return true;
+        }
         match self
             .party
             .as_deref()

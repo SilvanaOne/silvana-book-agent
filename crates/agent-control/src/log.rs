@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 use crate::canon::time::UtcTime;
 use crate::canon::values::{Hash32, Network};
-use crate::entry::SignedEntry;
+use crate::entry::{EntryBody, SignedEntry};
 use crate::error::{LogError, LogErrorKind};
 use crate::party::{AgentKey, PartyId, verify_party_key};
 
@@ -58,6 +58,13 @@ impl VerifiedLog {
         &self.agent_key
     }
 
+    /// The genesis agent key from seq 1 (matches `agent_key()` unless `rotate_agent_key` ran).
+    pub fn initial_agent_key(&self) -> &AgentKey {
+        self.entries
+            .first()
+            .map_or(&self.agent_key, |e| e.entry().agent_key())
+    }
+
     /// Ascending by seq, starting at 1.
     pub fn entries(&self) -> &[SignedEntry] {
         &self.entries
@@ -106,11 +113,11 @@ impl<'a> Chain<'a> {
         if entry.agent_party() != self.party {
             return fail(LogErrorKind::WrongParty);
         }
-        match self.key {
+        match &self.key {
             None if !verify_party_key(self.party, entry.agent_key().as_bytes()) => {
                 return fail(LogErrorKind::KeyPartyMismatch);
             }
-            Some(key) if key != *entry.agent_key() => return fail(LogErrorKind::KeyChanged),
+            Some(key) if key != entry.agent_key() => return fail(LogErrorKind::KeyChanged),
             _ => {}
         }
         if entry.seq() != expected_seq {
@@ -126,10 +133,37 @@ impl<'a> Chain<'a> {
         {
             return fail(LogErrorKind::TimeRegression);
         }
-        if let Err(e) = entry.agent_key().verify(signed.bytes(), signed.signature()) {
-            return fail(LogErrorKind::Signature(e));
-        }
-        self.key = Some(*entry.agent_key());
+        let next_key = match entry.body() {
+            EntryBody::RotateAgentKey(body) => {
+                if let Err(e) = entry.agent_key().verify_rotation(
+                    &body.new_agent_key,
+                    signed.bytes(),
+                    signed.signature(),
+                ) {
+                    return fail(LogErrorKind::Signature(e));
+                }
+                body.new_agent_key.clone()
+            }
+            _ if expected_seq == 1 && entry.agent_key().is_composite() => {
+                // Genesis Link entry for a composite party must carry dual-quorum
+                // (root 2-of-2 + operational 2-of-2) so operational keys are anchored to root.
+                if let Err(e) = entry.agent_key().verify_rotation(
+                    entry.agent_key(),
+                    signed.bytes(),
+                    signed.signature(),
+                ) {
+                    return fail(LogErrorKind::Signature(e));
+                }
+                entry.agent_key().clone()
+            }
+            _ => {
+                if let Err(e) = entry.agent_key().verify(signed.bytes(), signed.signature()) {
+                    return fail(LogErrorKind::Signature(e));
+                }
+                entry.agent_key().clone()
+            }
+        };
+        self.key = Some(next_key);
         self.head = Some(HeadRef {
             seq: expected_seq,
             hash: *signed.hash(),
@@ -197,7 +231,7 @@ pub fn verify_extension(
     let mut chain = Chain {
         network: base.network,
         party: &base.agent_party,
-        key: Some(base.agent_key),
+        key: Some(base.agent_key.clone()),
         head: Some(base.head),
         last_created_at: base.entries.last().map(SignedEntry::created_at),
     };
@@ -207,12 +241,13 @@ pub fn verify_extension(
     let Some(head) = chain.head else {
         return Err(LogError::new(0, LogErrorKind::Empty));
     };
+    let agent_key = chain.key.unwrap_or_else(|| base.agent_key.clone());
     let mut entries = base.entries.clone();
     entries.extend_from_slice(appended);
     Ok(VerifiedLog {
         network: base.network,
         agent_party: base.agent_party.clone(),
-        agent_key: base.agent_key,
+        agent_key,
         entries,
         head,
     })
@@ -265,7 +300,61 @@ impl ForkEvidence {
             if entry.seq() != self.seq {
                 return fail(LogErrorKind::UnexpectedSeq);
             }
-            if let Err(e) = entry.agent_key().verify(signed.bytes(), signed.signature()) {
+            let sig_res = match entry.body() {
+                EntryBody::RotateAgentKey(body) => entry.agent_key().verify_rotation(
+                    &body.new_agent_key,
+                    signed.bytes(),
+                    signed.signature(),
+                ),
+                _ if self.seq == 1 && entry.agent_key().is_composite() => entry
+                    .agent_key()
+                    .verify_rotation(entry.agent_key(), signed.bytes(), signed.signature()),
+                _ => entry.agent_key().verify(signed.bytes(), signed.signature()),
+            };
+            if let Err(e) = sig_res {
+                return fail(LogErrorKind::Signature(e));
+            }
+        }
+        if self.local.hash() == self.remote.hash() {
+            return fail(LogErrorKind::NotAFork);
+        }
+        Ok(())
+    }
+
+    /// Verifies fork evidence against an exact active `expected_key` (supports post-root-rotation logs).
+    pub fn verify_with_key(
+        &self,
+        network: Network,
+        party: &PartyId,
+        expected_key: &AgentKey,
+    ) -> Result<(), LogError> {
+        let fail = |kind| Err(LogError::new(self.seq, kind));
+        for signed in [&self.local, &self.remote] {
+            let entry = signed.entry();
+            if entry.network() != network {
+                return fail(LogErrorKind::WrongNetwork);
+            }
+            if entry.agent_party() != party {
+                return fail(LogErrorKind::WrongParty);
+            }
+            if entry.agent_key() != expected_key {
+                return fail(LogErrorKind::KeyPartyMismatch);
+            }
+            if entry.seq() != self.seq {
+                return fail(LogErrorKind::UnexpectedSeq);
+            }
+            let sig_res = match entry.body() {
+                EntryBody::RotateAgentKey(body) => entry.agent_key().verify_rotation(
+                    &body.new_agent_key,
+                    signed.bytes(),
+                    signed.signature(),
+                ),
+                _ if self.seq == 1 && entry.agent_key().is_composite() => entry
+                    .agent_key()
+                    .verify_rotation(entry.agent_key(), signed.bytes(), signed.signature()),
+                _ => entry.agent_key().verify(signed.bytes(), signed.signature()),
+            };
+            if let Err(e) = sig_res {
                 return fail(LogErrorKind::Signature(e));
             }
         }
@@ -301,7 +390,7 @@ pub fn compare_logs(local: &VerifiedLog, remote: &VerifiedLog) -> Result<LogComp
     if local.agent_party != remote.agent_party {
         return Err(LogError::new(0, LogErrorKind::WrongParty));
     }
-    if local.agent_key != remote.agent_key {
+    if local.initial_agent_key() != remote.initial_agent_key() {
         return Err(LogError::new(0, LogErrorKind::KeyChanged));
     }
     for (mine, theirs) in local.entries.iter().zip(remote.entries.iter()) {
@@ -679,9 +768,9 @@ mod tests {
         let agent_key = AgentKey::EcP384(spki);
         let party = testkit::p384_agent_party();
         assert!(verify_party_key(&party, agent_key.as_bytes()));
-        assert_eq!(AgentKey::parse_hex(&agent_key.to_hex()), Ok(agent_key));
+        assert_eq!(AgentKey::parse_hex(&agent_key.to_hex()), Ok(agent_key.clone()));
 
-        let empty = crate::state::ControlState::empty(Network::Devnet, party.clone(), agent_key);
+        let empty = crate::state::ControlState::empty(Network::Devnet, party.clone(), agent_key.clone());
         let invite = testkit::invite_descriptor();
         let pending = EntryBuilder::new(&empty)
             .link(
@@ -754,6 +843,189 @@ mod tests {
         let receipt_sig = sign_agent_p384(&p384_sk, &receipt_signable);
         assert_eq!(
             Receipt::verify(receipt_signable.bytes(), &receipt_sig, &party).unwrap(),
+            receipt
+        );
+    }
+
+    #[test]
+    fn composite_agent_log_rotation_and_1of2_rejection_end_to_end() {
+        use crate::head::HeadClaim;
+        use crate::receipt::{Receipt, ReceiptOutcome, ReceiptSubject};
+        use crate::signable::{
+            sign_agent_composite_p384_mldsa65_deterministic,
+            sign_agent_composite_rotation_deterministic, sign_agent_p384,
+        };
+
+        let bundle = testkit::composite_agent_keys();
+        assert!(verify_party_key(&bundle.party, bundle.agent_key.as_bytes()));
+        assert_eq!(
+            AgentKey::parse_hex(&bundle.agent_key.to_hex()),
+            Ok(bundle.agent_key.clone())
+        );
+
+        let empty = crate::state::ControlState::empty(
+            Network::Devnet,
+            bundle.party.clone(),
+            bundle.agent_key.clone(),
+        );
+        let invite = testkit::invite_descriptor();
+        let pending_link = EntryBuilder::new(&empty)
+            .link(
+                &invite.encode().unwrap(),
+                &invite.commitment().unwrap(),
+                &testkit::rp(),
+                true,
+                at(0),
+            )
+            .unwrap();
+        // 1-of-2 P-384 only signature must be rejected.
+        let p384_only = sign_agent_p384(&bundle.op_p384_sk, pending_link.signable());
+        assert!(pending_link.finish(&p384_only).is_err());
+
+        // Operational-only sig on seq=1 composite Link must be rejected (requires root + op dual quorum).
+        let op_only = sign_agent_composite_p384_mldsa65_deterministic(
+            &bundle.op_p384_sk,
+            &bundle.op_mldsa_sk,
+            pending_link.signable(),
+        );
+        assert!(pending_link.finish(&op_only).is_err());
+
+        let sig1 = sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &bundle.op_p384_sk,
+            &bundle.op_mldsa_sk,
+            pending_link.signable(),
+        );
+        let entry1 = pending_link.finish(&sig1).unwrap();
+
+        // Rotate operational keys at serial 2 (root unchanged).
+        let op2_p384 = testkit::p384_key_from(0x95);
+        let (_, op2_mldsa, op2_mldsa_spki) = testkit::ml_dsa_65_keypair_from(0x96);
+        let (r_p384, r_mldsa, _, _) = bundle.agent_key.composite_parts().unwrap();
+        let rotated_key = AgentKey::composite_p384_mldsa65(
+            r_p384.try_into().unwrap(),
+            r_mldsa.try_into().unwrap(),
+            &testkit::p384_spki(&op2_p384),
+            &op2_mldsa_spki,
+        )
+        .unwrap();
+        let pending_rot = EntryBuilder::new(pending_link.state_after())
+            .rotate_agent_key(rotated_key.clone(), 2, at(DAY))
+            .unwrap();
+        // Operational sig alone cannot authorize RotateAgentKey.
+        let bad_rot_sig = sign_agent_composite_p384_mldsa65_deterministic(
+            &op2_p384,
+            &op2_mldsa,
+            pending_rot.signable(),
+        );
+        assert!(pending_rot.finish(&bad_rot_sig).is_err());
+
+        let rot_sig = sign_agent_composite_rotation_deterministic(
+            &bundle.root_p384_sk,
+            &bundle.root_mldsa_sk,
+            &op2_p384,
+            &op2_mldsa,
+            pending_rot.signable(),
+        );
+        let entry2 = pending_rot.finish(&rot_sig).unwrap();
+
+        // Seq 3 must be signed by the NEW operational keys.
+        let pending_add = EntryBuilder::new(pending_rot.state_after())
+            .add_ed25519(
+                testkit::ed_key(0x81).verifying_key().to_bytes(),
+                Label::parse("Backup key").unwrap(),
+                read_only(),
+                at(DAY + 10),
+            )
+            .unwrap();
+        let old_op_sig = sign_agent_composite_p384_mldsa65_deterministic(
+            &bundle.op_p384_sk,
+            &bundle.op_mldsa_sk,
+            pending_add.signable(),
+        );
+        assert!(pending_add.finish(&old_op_sig).is_err());
+        let new_op_sig = sign_agent_composite_p384_mldsa65_deterministic(
+            &op2_p384,
+            &op2_mldsa,
+            pending_add.signable(),
+        );
+        let entry3 = pending_add.finish(&new_op_sig).unwrap();
+
+        let verified = verify_log(
+            Network::Devnet,
+            &bundle.party,
+            &[entry1.clone(), entry2.clone(), entry3.clone()],
+        )
+        .unwrap();
+        assert_eq!(verified.initial_agent_key(), &bundle.agent_key);
+        assert_eq!(verified.agent_key(), &rotated_key);
+        let replayed = replay(&verified, &crate::state::PolicyDocuments::new()).unwrap();
+        assert_eq!(replayed, *pending_add.state_after());
+
+        // Compare prefix (pre-rotation) vs full (post-rotation) must report RemoteAhead, not KeyChanged.
+        let prefix = verify_log(Network::Devnet, &bundle.party, &[entry1]).unwrap();
+        assert!(matches!(
+            compare_logs(&prefix, &verified).unwrap(),
+            LogComparison::RemoteAhead { .. }
+        ));
+
+        // HeadClaim & Receipt under rotated operational keys must fail stateless verify() without expected_key
+        // and pass verify_with_key() against replayed.agent_key().
+        let claim = HeadClaim::for_state(&replayed, at(DAY + 30));
+        let claim_signable = claim.signable().unwrap();
+        let claim_sig = sign_agent_composite_p384_mldsa65_deterministic(
+            &op2_p384,
+            &op2_mldsa,
+            &claim_signable,
+        );
+        assert_eq!(
+            HeadClaim::verify(claim_signable.bytes(), &claim_sig, Network::Devnet, &bundle.party)
+                .unwrap_err(),
+            crate::error::SignedDocError::KeyPartyMismatch
+        );
+        assert_eq!(
+            HeadClaim::verify_with_key(
+                claim_signable.bytes(),
+                &claim_sig,
+                Network::Devnet,
+                &bundle.party,
+                replayed.agent_key(),
+            )
+            .unwrap(),
+            claim
+        );
+        let receipt = Receipt {
+            network: Network::Devnet,
+            agent_party: bundle.party.clone(),
+            agent_key: rotated_key.clone(),
+            subject: ReceiptSubject::Policy(Hash32([5; 32])),
+            subject_hash: Hash32([5; 32]),
+            outcome: ReceiptOutcome::Refused,
+            update_id: None,
+            reason_code: Some(4111),
+            code_source: Some(crate::receipt::CodeSource::Ledger),
+            log_seq: verified.head().seq,
+            issued_at: at(DAY + 60),
+        };
+        let receipt_signable = receipt.signable().unwrap();
+        let receipt_sig = sign_agent_composite_p384_mldsa65_deterministic(
+            &op2_p384,
+            &op2_mldsa,
+            &receipt_signable,
+        );
+        assert_eq!(
+            Receipt::verify(receipt_signable.bytes(), &receipt_sig, &bundle.party).unwrap_err(),
+            crate::error::SignedDocError::KeyPartyMismatch
+        );
+        assert_eq!(
+            Receipt::verify_with_key(
+                receipt_signable.bytes(),
+                &receipt_sig,
+                &bundle.party,
+                replayed.agent_key(),
+            )
+            .unwrap(),
             receipt
         );
     }
