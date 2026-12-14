@@ -1,4 +1,4 @@
-.PHONY: help lint build-arm build-x86 build-mac build-all release-archives release-check release
+.PHONY: help lint build-arm build-x86 build-mac build-all release-check release delete
 
 .DEFAULT_GOAL := help
 
@@ -6,7 +6,7 @@
 .NOTPARALLEL:
 
 help: ## Show this help
-	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
 
 LINT_PACKAGES := -p agent-control -p agent-controller -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto
 
@@ -71,40 +71,26 @@ build-mac: ## Build cloud-agent for macOS Apple Silicon (M1/M2/M3) natively
 build-all: build-arm build-x86 build-mac ## Build cloud-agent for all platforms (Linux ARM64, x86_64, macOS Silicon)
 	@echo "Built cloud-agent for all platforms"
 
-release-archives: build-all ## Build and create release archives for all platforms
-	@echo "Creating release archives..."
-	@mkdir -p docker/release/github
-	@echo "Creating ARM64 Linux archive..."
-	@cd docker/release/arm && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-arm64-linux.tar.gz cloud-agent
-	@echo "Creating x86_64 Linux archive..."
-	@cd docker/release/x86 && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-x86_64-linux.tar.gz cloud-agent
-	@echo "Creating macOS Apple Silicon archive..."
-	@cd docker/release/mac && COPYFILE_DISABLE=1 tar --no-xattrs -czf ../github/cloud-agent-macos-silicon.tar.gz cloud-agent
-	@cp install.sh docker/release/github/install.sh && chmod 755 docker/release/github/install.sh
-	@echo "Calculating checksums..."
-	@cd docker/release/github && shasum -a 256 *.tar.gz install.sh > checksums.txt
-	@echo "Release archives created:"
-	@ls -lh docker/release/github/
-
-# Usage: make release-check, then make release (SIGN=1 signs the tag with git tag -s). The version
-# is [workspace.package] version in Cargo.toml; VERSION= on the command line is refused. The checks
-# and the tag push are in scripts/release.sh, next to this Makefile (so make -f path/to/Makefile
-# works too); .github/workflows/release.yml builds the archives and publishes the GitHub release.
+# make release-check, then make release (SIGN=1 signs the tag): scripts/release.sh, next to this
+# Makefile, checks and pushes v<Cargo.toml version>; .github/workflows/release.yml publishes it.
 RELEASE_MAKEFILE := $(lastword $(MAKEFILE_LIST))
 RELEASE_SH := $(dir $(RELEASE_MAKEFILE))scripts/release.sh
 # The commit that is checked, built, tagged and published: HEAD when make starts.
 RELEASE_COMMIT := $(shell git rev-parse --verify -q HEAD 2>/dev/null)
 
-# make -i (--ignore-errors, also MAKEFLAGS=i) would run the publish line after a failed check or build,
-# with archives left from an earlier build, so make release refuses it before anything runs.
+# With make -i (--ignore-errors, also MAKEFLAGS=i) a refused or failed release would still exit 0,
+# so make release refuses it before anything runs.
 ifneq ($(filter release,$(MAKECMDGOALS)),)
-ifneq ($(findstring i,$(filter-out --%,$(firstword -$(MAKEFLAGS)))),)
-$(error Refused: make release cannot run with -i (--ignore-errors), because a failed check or build would then not stop it from publishing. Run it without -i: make release)
+ifneq ($(findstring i,$(filter-out --% %=% -C% -E% -f% -I% -j% -l% -o% -O% -W%,$(firstword -$(MAKEFLAGS)) $(filter -%,$(MAKEFLAGS)))),)
+$(error Refused: make release cannot run with -i (--ignore-errors), because make would then exit 0 even when the release is refused or fails. Run it without -i: make release)
 endif
 endif
 
-release-check: ## Run every release check for the version in Cargo.toml; tags and publishes nothing
+release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests included; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
 
-release: ## Check, tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)
+release: ## Check (CI test job gates included), tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)
 	@sh "$(RELEASE_SH)" publish "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
+
+delete: ## Delete tag v<version in Cargo.toml> on origin and locally once you type it, when GitHub has not published its release and no release run is unfinished
+	@sh "$(RELEASE_SH)" delete "$(RELEASE_COMMIT)" "$(origin VERSION)"

@@ -24,6 +24,10 @@ fn fixture_sources_are_neutral_labels() {
     let mut labels = std::collections::HashSet::new();
     for entry in std::fs::read_dir(FIXTURES).expect("fixtures directory") {
         let path = entry.expect("fixture entry").path();
+        // A Finder .DS_Store is not a record
+        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == ".DS_Store") {
+            continue;
+        }
         let text = std::fs::read_to_string(&path).expect("fixture text");
         // A network host name appears only as a party id hint.
         let outside_party_ids = text.match_indices("-devnet-").filter(|(at, _)| {

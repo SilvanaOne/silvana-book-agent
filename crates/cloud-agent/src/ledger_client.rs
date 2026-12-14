@@ -469,6 +469,30 @@ pub(crate) fn stream_wait(request_timeout_secs: u64) -> Duration {
     bounds.call.saturating_add(bounds.stream_total).saturating_add(OUTER_WAIT_SLACK)
 }
 
+/// A call that ended with a gRPC status: its code, for callers that act on it, and the text
+/// these errors show.
+#[derive(Debug)]
+pub(crate) struct RpcStatus {
+    pub(crate) code: tonic::Code,
+    text: String,
+}
+
+impl std::fmt::Display for RpcStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for RpcStatus {}
+
+/// "<what> RPC failed (<code>): <message>", keeping the code.
+pub(crate) fn status_error(what: &str, status: &tonic::Status) -> anyhow::Error {
+    anyhow::Error::new(RpcStatus {
+        code: status.code(),
+        text: format!("{what} RPC failed ({}): {}", status.code(), status.message()),
+    })
+}
+
 /// Run one gRPC call under `d`, recovering once from `4185` (`UnknownAgentSession`) by
 /// idempotently re-registering the active session cert (0 party-key / KMS signatures).
 /// Heap-boxed so callers' async state machines stay compact in unoptimized debug builds.
@@ -501,26 +525,14 @@ where
                     retried = true;
                     match agent_logic::signer::SessionManager::reopen_for_signer(signer).await {
                         Ok(true) => continue,
-                        Ok(false) => {
-                            return Err(anyhow!(
-                                "{what} RPC failed ({}): {}",
-                                status.code(),
-                                status.message()
-                            ));
-                        }
+                        Ok(false) => return Err(status_error(what, &status)),
                         Err(e) => {
                             warn!("{what}: session recovery failed: {e}");
-                            return Err(anyhow!(
-                                "{what} RPC failed ({}): {}",
-                                status.code(),
-                                status.message()
-                            ));
+                            return Err(status_error(what, &status));
                         }
                     }
                 }
-                Ok(Err(s)) => {
-                    return Err(anyhow!("{what} RPC failed ({}): {}", s.code(), s.message()));
-                }
+                Ok(Err(s)) => return Err(status_error(what, &s)),
                 Err(_) => {
                     return Err(anyhow!(
                         "{what} RPC failed (Unavailable): client deadline {d:?} exceeded"
@@ -6241,5 +6253,35 @@ mod pay_fee_amount_tests {
             assert_eq!(debited_cc(&prep(unusable)), None, "{unusable:?}");
         }
         assert_eq!(debited_cc(&PreparePayFeeResponse::default()), None);
+    }
+}
+
+#[cfg(test)]
+mod rpc_status_tests {
+    use super::*;
+
+    async fn failed_call(status: tonic::Status) -> anyhow::Error {
+        let signer = AgentSigner::anonymous().unwrap();
+        let mut status = Some(status);
+        let result: Result<()> = with_deadline_retry(Duration::from_secs(5), "ExecuteKeyRotation", &signer, || {
+            let next = status.take().unwrap_or_else(|| tonic::Status::internal("called twice"));
+            async move { Err(next) }
+        })
+        .await;
+        result.unwrap_err()
+    }
+
+    // Callers act on the code, and the text stays what these errors always showed.
+    #[tokio::test]
+    async fn a_status_error_keeps_its_code_and_text() {
+        let err = failed_call(tonic::Status::invalid_argument("x")).await;
+        let status = err.downcast_ref::<RpcStatus>().unwrap();
+        assert_eq!(status.code, tonic::Code::InvalidArgument);
+        assert_eq!(
+            err.to_string(),
+            format!("ExecuteKeyRotation RPC failed ({}): x", tonic::Code::InvalidArgument)
+        );
+        let err = failed_call(tonic::Status::unauthenticated("unknown agent session (code 4185)")).await;
+        assert_eq!(err.downcast_ref::<RpcStatus>().unwrap().code, tonic::Code::Unauthenticated);
     }
 }

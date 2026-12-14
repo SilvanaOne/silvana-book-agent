@@ -28,7 +28,6 @@ mod progress;
 pub mod rpc;
 pub mod state;
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -195,28 +194,9 @@ pub struct UsdcxOptions {
     pub yes: bool,
 }
 
-/// Marks an error after which an operation was or may have been submitted or
-/// sent and is not finished: exit code 3.
-#[derive(Debug, Clone, Copy)]
-pub struct Pending;
-
-impl fmt::Display for Pending {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the operation may have been submitted and is not finished")
-    }
-}
-
-impl std::error::Error for Pending {}
-
-/// A [`Pending`] error with `message`.
-pub(crate) fn pending(message: impl fmt::Display) -> anyhow::Error {
-    anyhow::Error::new(Pending).context(message.to_string())
-}
-
-/// Whether `err` means "may have been submitted, not finished" (exit code 3).
-pub fn is_pending(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Pending>().is_some()
-}
+// The exit code 3 marker lives at the crate root, so commands outside this feature can use it
+pub(crate) use crate::pending;
+pub use crate::{Pending, is_pending};
 
 /// Error texts after which a submission may have committed: an earlier
 /// execute that may still land, the ledger service's unknown outcome or open

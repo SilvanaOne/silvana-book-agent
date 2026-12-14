@@ -78,6 +78,29 @@ pub use holdings_cache::HoldingsCache;
 pub use ledger_client::{AtomicProviderClient, DAppProviderClient};
 pub use lp_stream::{run_lp_atomic_stream, run_lp_settlement_stream};
 
+/// Marks an error after which an operation was or may have been submitted or
+/// sent and is not finished: exit code 3.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending;
+
+impl std::fmt::Display for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the operation may have been submitted and is not finished")
+    }
+}
+
+impl std::error::Error for Pending {}
+
+/// A [`Pending`] error with `message`.
+pub(crate) fn pending(message: impl std::fmt::Display) -> anyhow::Error {
+    anyhow::Error::new(Pending).context(message.to_string())
+}
+
+/// Whether `err` means "may have been submitted, not finished" (exit code 3).
+pub fn is_pending(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<Pending>().is_some()
+}
+
 /// Off-chain prepaid traffic balance + credit ceiling, parsed from the
 /// `GetPrepaidTrafficBalance` RPC response into typed Decimals.
 #[derive(Debug, Clone)]
@@ -3530,7 +3553,7 @@ fn struct_field_string(
 /// The raw value a .env line sets for `key`, if it sets it: the one key matcher of
 /// [`read_env_value`], [`upsert_env_value`] and [`add_env_default`] (trimmed, optionally
 /// exported; comments and longer keys set nothing).
-fn env_line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn env_line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let line = line.trim();
     if line.starts_with('#') || line.is_empty() {
         return None;
@@ -3608,6 +3631,16 @@ fn upserted_env(
         }
         Err(e) => return Err(e).context("Failed to read .env file"),
     };
+    Ok(upserted_env_text(&content, key, value))
+}
+
+/// `content` with `key` set to `value`: the first line setting it is replaced, later ones dropped.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+pub(crate) fn upserted_env_text(
+    content: &str,
+    key: &str,
+    value: &str,
+) -> agent_logic::secret::Zeroizing<String> {
     let cap = content
         .len()
         .saturating_add(key.len())
@@ -3635,7 +3668,7 @@ fn upserted_env(
         out.push_str(value);
         out.push('\n');
     }
-    Ok(out)
+    out
 }
 
 /// Comments out the lines that set any of `keys`, keeping them in the file, which ends up 0600.
@@ -5672,8 +5705,10 @@ pub async fn complete_ledger_onboarding(
         agent_logic::config::require_party_matches_key(&cfg.party_id, agent_public_key.as_bytes())
             .context("refusing to complete onboarding")?;
     } else {
-        if let Ok(base_dir) = agent_logic::agent_dir::of_env_file(Some(env_file)) {
-            let _ = crate::composite_ops::try_load_op_cert_into_session_manager(&base_dir, &signer);
+        if let Ok(op_cert) = agent_logic::agent_dir::of_env_file(Some(env_file))
+            .and_then(|dir| crate::composite_ops::process_op_cert_path(&dir))
+        {
+            let _ = crate::composite_ops::try_load_op_cert_into_session_manager(&op_cert, &signer);
         }
         let sync_id = file_vars
             .get_with("SYNCHRONIZER_ID", &process)

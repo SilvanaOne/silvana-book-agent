@@ -640,7 +640,8 @@ impl ControlContext {
         let (network, party, store) = Self::parts(&config, env)?;
         let signer = agent_logic::signer::resolve_with(&config.private_key, env)?;
         if signer.is_composite() {
-            let op_cert_file = store.dir().join("op-cert.json");
+            // The env that located the store, so --control-dir applies here too.
+            let op_cert_file = env.op_cert_file()?;
             if op_cert_file.is_file()
                 && agent_logic::signer::SessionManager::composite_op_cert(&signer.public_key()).is_none()
             {
