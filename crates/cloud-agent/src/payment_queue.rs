@@ -230,6 +230,7 @@ pub struct PaymentQueue {
 impl PaymentQueue {
     /// Create a new payment queue with parallel workers. Fails on invalid
     /// worker limits or when called outside a tokio runtime.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: BaseConfig,
         verbose: bool,
@@ -848,10 +849,10 @@ impl SharedChannel {
     /// The channel for new workers: created when there is none, and again
     /// once `CHANNEL_REBUILD_AFTER` workers in a row timed out on it.
     async fn get(&mut self, config: &BaseConfig) -> Result<Channel> {
-        if let Some(n) = self.timeouts.take_if_at_least(CHANNEL_REBUILD_AFTER) {
-            if self.channel.take().is_some() {
-                warn!("{} payment workers in a row timed out; rebuilding the shared gRPC channel", n);
-            }
+        if let Some(n) = self.timeouts.take_if_at_least(CHANNEL_REBUILD_AFTER)
+            && self.channel.take().is_some()
+        {
+            warn!("{} payment workers in a row timed out; rebuilding the shared gRPC channel", n);
         }
         if let Some(ch) = &self.channel {
             return Ok(ch.clone());

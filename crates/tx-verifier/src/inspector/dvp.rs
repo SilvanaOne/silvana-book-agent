@@ -563,18 +563,18 @@ fn check_propose_dvp(
     }
 
     // --- Template: UserService ---
-    if let Some(tid) = &parts.root_exercise.template_id {
-        if !template_matches(tid, "Utility.Settlement.App.V1.Service.User", "UserService") {
-            return Ok(InspectionResult {
-                accepted: false,
-                summary: format!("ProposeDvp: wrong template: {}.{}", tid.module_name, tid.entity_name),
-                warnings,
-                rejection_reason: Some(format!(
-                    "Expected UserService template, got {}.{}",
-                    tid.module_name, tid.entity_name
-                )),
-            });
-        }
+    if let Some(tid) = &parts.root_exercise.template_id
+        && !template_matches(tid, "Utility.Settlement.App.V1.Service.User", "UserService")
+    {
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: format!("ProposeDvp: wrong template: {}.{}", tid.module_name, tid.entity_name),
+            warnings,
+            rejection_reason: Some(format!(
+                "Expected UserService template, got {}.{}",
+                tid.module_name, tid.entity_name
+            )),
+        });
     }
 
     // --- acting_parties ---
@@ -591,61 +591,59 @@ fn check_propose_dvp(
     }
 
     // --- chosen_value: terms.id must match proposal_id ---
-    if let Some(chosen) = parts.root_exercise.chosen_value.as_ref() {
-        if let Some(cr) = as_record(chosen) {
-            let terms_id = get_record_field(cr, "terms")
-                .and_then(as_record)
-                .and_then(|t| get_record_field(t, "id"))
-                .and_then(get_text);
-            if let Some(tid) = terms_id {
-                if tid != proposal_id {
-                    return Ok(InspectionResult {
-                        accepted: false,
-                        summary: "ProposeDvp: wrong terms.id".to_string(),
-                        warnings,
-                        rejection_reason: Some(format!(
-                            "chosen_value.terms.id={}, expected={}",
-                            tid, proposal_id
-                        )),
-                    });
-                }
-            } else {
-                warnings.push("Could not extract chosen_value.terms.id".to_string());
+    if let Some(chosen) = parts.root_exercise.chosen_value.as_ref()
+        && let Some(cr) = as_record(chosen)
+    {
+        let terms_id = get_record_field(cr, "terms")
+            .and_then(as_record)
+            .and_then(|t| get_record_field(t, "id"))
+            .and_then(get_text);
+        if let Some(tid) = terms_id {
+            if tid != proposal_id {
+                return Ok(InspectionResult {
+                    accepted: false,
+                    summary: "ProposeDvp: wrong terms.id".to_string(),
+                    warnings,
+                    rejection_reason: Some(format!(
+                        "chosen_value.terms.id={}, expected={}",
+                        tid, proposal_id
+                    )),
+                });
             }
+        } else {
+            warnings.push("Could not extract chosen_value.terms.id".to_string());
         }
     }
 
     // --- Child Create node: DvpProposal template ---
     let mut dvp_proposal_created = false;
     for child_id in &parts.root_exercise.children {
-        if let Some(child_node) = parts.nodes_dict.get(child_id) {
-            if let Some(NodeType::Create(create)) = get_node_type(child_node) {
-                if let Some(tid) = &create.template_id {
-                    if template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "DvpProposal") {
-                        dvp_proposal_created = true;
-                        // Verify created DvpProposal terms.id
-                        if let Some(arg) = &create.argument {
-                            if let Some(rec) = as_record(arg) {
-                                let created_id = get_record_field(rec, "terms")
-                                    .and_then(as_record)
-                                    .and_then(|t| get_record_field(t, "id"))
-                                    .and_then(get_text);
-                                if let Some(cid) = created_id {
-                                    if cid != proposal_id {
-                                        return Ok(InspectionResult {
-                                            accepted: false,
-                                            summary: "ProposeDvp: created DvpProposal has wrong terms.id".to_string(),
-                                            warnings,
-                                            rejection_reason: Some(format!(
-                                                "DvpProposal.terms.id={}, expected={}",
-                                                cid, proposal_id
-                                            )),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+        if let Some(child_node) = parts.nodes_dict.get(child_id)
+            && let Some(NodeType::Create(create)) = get_node_type(child_node)
+            && let Some(tid) = &create.template_id
+            && template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "DvpProposal")
+        {
+            dvp_proposal_created = true;
+            // Verify created DvpProposal terms.id
+            if let Some(arg) = &create.argument
+                && let Some(rec) = as_record(arg)
+            {
+                let created_id = get_record_field(rec, "terms")
+                    .and_then(as_record)
+                    .and_then(|t| get_record_field(t, "id"))
+                    .and_then(get_text);
+                if let Some(cid) = created_id
+                    && cid != proposal_id
+                {
+                    return Ok(InspectionResult {
+                        accepted: false,
+                        summary: "ProposeDvp: created DvpProposal has wrong terms.id".to_string(),
+                        warnings,
+                        rejection_reason: Some(format!(
+                            "DvpProposal.terms.id={}, expected={}",
+                            cid, proposal_id
+                        )),
+                    });
                 }
             }
         }
@@ -742,18 +740,18 @@ fn check_dvp_proposal_gc(
     }
 
     // --- Template: DvpProposal ---
-    if let Some(tid) = &parts.root_exercise.template_id {
-        if !template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "DvpProposal") {
-            return Ok(InspectionResult {
-                accepted: false,
-                summary: format!("{}: wrong template: {}.{}", op_name, tid.module_name, tid.entity_name),
-                warnings,
-                rejection_reason: Some(format!(
-                    "Expected DvpProposal template, got {}.{}",
-                    tid.module_name, tid.entity_name
-                )),
-            });
-        }
+    if let Some(tid) = &parts.root_exercise.template_id
+        && !template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "DvpProposal")
+    {
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: format!("{}: wrong template: {}.{}", op_name, tid.module_name, tid.entity_name),
+            warnings,
+            rejection_reason: Some(format!(
+                "Expected DvpProposal template, got {}.{}",
+                tid.module_name, tid.entity_name
+            )),
+        });
     }
 
     // --- contract_id must match the expected DvpProposal ---
@@ -784,26 +782,26 @@ fn check_dvp_proposal_gc(
 
     // --- Children: Cancel creates nothing; Reject only a RejectedDvpProposal ---
     for child_id in &parts.root_exercise.children {
-        if let Some(child_node) = parts.nodes_dict.get(child_id) {
-            if let Some(NodeType::Create(create)) = get_node_type(child_node) {
-                let allowed = choice == "DvpProposal_Reject"
-                    && create.template_id.as_ref().is_some_and(|tid| {
-                        template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "RejectedDvpProposal")
-                    });
-                if !allowed {
-                    let tname = create.template_id.as_ref()
-                        .map(|t| format!("{}.{}", t.module_name, t.entity_name))
-                        .unwrap_or_else(|| "unknown".to_string());
-                    return Ok(InspectionResult {
-                        accepted: false,
-                        summary: format!("{}: unexpected Create of {}", op_name, tname),
-                        warnings,
-                        rejection_reason: Some(format!(
-                            "{} must not create {} — only DvpProposal_Reject may create RejectedDvpProposal",
-                            op_name, tname
-                        )),
-                    });
-                }
+        if let Some(child_node) = parts.nodes_dict.get(child_id)
+            && let Some(NodeType::Create(create)) = get_node_type(child_node)
+        {
+            let allowed = choice == "DvpProposal_Reject"
+                && create.template_id.as_ref().is_some_and(|tid| {
+                    template_matches(tid, "Utility.Settlement.App.V1.Model.Dvp", "RejectedDvpProposal")
+                });
+            if !allowed {
+                let tname = create.template_id.as_ref()
+                    .map(|t| format!("{}.{}", t.module_name, t.entity_name))
+                    .unwrap_or_else(|| "unknown".to_string());
+                return Ok(InspectionResult {
+                    accepted: false,
+                    summary: format!("{}: unexpected Create of {}", op_name, tname),
+                    warnings,
+                    rejection_reason: Some(format!(
+                        "{} must not create {} — only DvpProposal_Reject may create RejectedDvpProposal",
+                        op_name, tname
+                    )),
+                });
             }
         }
     }
@@ -1329,15 +1327,14 @@ fn check_allocate(
     }
 
     // --- Template: ExternalPartyAmuletRules (implements AllocationFactory) ---
-    if let Some(tid) = &parts.root_exercise.template_id {
-        if !template_matches(tid, "Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules")
-            && !template_matches(tid, "Utility.Registry.App.V0.Service.AllocationFactory", "AllocationFactory")
-        {
-            warnings.push(format!(
-                "Unexpected template: {}.{} (expected ExternalPartyAmuletRules or AllocationFactory)",
-                tid.module_name, tid.entity_name
-            ));
-        }
+    if let Some(tid) = &parts.root_exercise.template_id
+        && !template_matches(tid, "Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules")
+        && !template_matches(tid, "Utility.Registry.App.V0.Service.AllocationFactory", "AllocationFactory")
+    {
+        warnings.push(format!(
+            "Unexpected template: {}.{} (expected ExternalPartyAmuletRules or AllocationFactory)",
+            tid.module_name, tid.entity_name
+        ));
     }
 
     // --- acting_parties ---

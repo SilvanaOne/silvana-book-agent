@@ -85,7 +85,7 @@ pub(crate) fn as_list(value: &Value) -> Option<&[Value]> {
 }
 
 /// Extract (instrument_id, instrument_admin, amount) from an InstrumentQuantity record
-fn extract_instrument_quantity<'a>(iq: &'a Record) -> (Option<&'a str>, Option<&'a str>, Option<&'a str>) {
+fn extract_instrument_quantity(iq: &Record) -> (Option<&str>, Option<&str>, Option<&str>) {
     let instrument = get_record_field(iq, "instrument").and_then(as_record);
     let id = instrument.and_then(|r| get_record_field(r, "id")).and_then(get_text);
     let admin = instrument.and_then(|r| get_record_field(r, "admin")).and_then(get_party);
@@ -129,12 +129,11 @@ fn find_exercise_by_choice<'a>(
     nodes_dict: &'a NodesDict<'a>,
 ) -> Option<&'a Exercise> {
     for nid in node_ids {
-        if let Some(node) = nodes_dict.get(nid) {
-            if let Some(NodeType::Exercise(ex)) = get_node_type(node) {
-                if ex.choice_id == choice_id {
-                    return Some(ex);
-                }
-            }
+        if let Some(node) = nodes_dict.get(nid)
+            && let Some(NodeType::Exercise(ex)) = get_node_type(node)
+            && ex.choice_id == choice_id
+        {
+            return Some(ex);
         }
     }
     None
@@ -155,39 +154,39 @@ fn bytes_to_hex(bytes_arr: &[serde_json::Value]) -> String {
 
 /// Replace input_contracts[*].event_blob byte arrays with base58 strings.
 fn compact_event_blobs(json: &mut serde_json::Value) {
-    if let Some(meta) = json.pointer_mut("/metadata/input_contracts") {
-        if let Some(arr) = meta.as_array_mut() {
-            for contract in arr.iter_mut().filter_map(|c| c.as_object_mut()) {
-                let Some(bytes_arr) = contract.get("event_blob").and_then(|b| b.as_array()) else {
-                    continue;
-                };
-                let bytes: Vec<u8> = bytes_arr
-                    .iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as u8))
-                    .collect();
-                contract.insert(
-                    "event_blob".to_string(),
-                    serde_json::Value::String(format!(
-                        "base58:{}",
-                        bs58::encode(&bytes).into_string()
-                    )),
-                );
-            }
+    if let Some(meta) = json.pointer_mut("/metadata/input_contracts")
+        && let Some(arr) = meta.as_array_mut()
+    {
+        for contract in arr.iter_mut().filter_map(|c| c.as_object_mut()) {
+            let Some(bytes_arr) = contract.get("event_blob").and_then(|b| b.as_array()) else {
+                continue;
+            };
+            let bytes: Vec<u8> = bytes_arr
+                .iter()
+                .filter_map(|v| v.as_u64().map(|n| n as u8))
+                .collect();
+            contract.insert(
+                "event_blob".to_string(),
+                serde_json::Value::String(format!(
+                    "base58:{}",
+                    bs58::encode(&bytes).into_string()
+                )),
+            );
         }
     }
 }
 
 /// Replace node_seeds[*].seed byte arrays with hex strings.
 fn compact_seeds(json: &mut serde_json::Value) {
-    if let Some(seeds) = json.pointer_mut("/transaction/node_seeds") {
-        if let Some(arr) = seeds.as_array_mut() {
-            for entry in arr.iter_mut().filter_map(|e| e.as_object_mut()) {
-                let Some(bytes_arr) = entry.get("seed").and_then(|s| s.as_array()) else {
-                    continue;
-                };
-                let hex_seed = bytes_to_hex(bytes_arr);
-                entry.insert("seed".to_string(), serde_json::Value::String(hex_seed));
-            }
+    if let Some(seeds) = json.pointer_mut("/transaction/node_seeds")
+        && let Some(arr) = seeds.as_array_mut()
+    {
+        for entry in arr.iter_mut().filter_map(|e| e.as_object_mut()) {
+            let Some(bytes_arr) = entry.get("seed").and_then(|s| s.as_array()) else {
+                continue;
+            };
+            let hex_seed = bytes_to_hex(bytes_arr);
+            entry.insert("seed".to_string(), serde_json::Value::String(hex_seed));
         }
     }
 }
@@ -378,15 +377,13 @@ fn inspect_accept_cip56(
             if !visited.insert(child_id.as_str()) {
                 continue;
             }
-            if let Some(child_node) = nodes_dict.get(child_id) {
-                if let Some(NodeType::Exercise(ex)) = get_node_type(child_node) {
-                    if find_exercise_by_choice("TransferRule_Transfer", &ex.children, &nodes_dict)
-                        .is_some()
-                    {
-                        found = true;
-                        break;
-                    }
-                }
+            if let Some(child_node) = nodes_dict.get(child_id)
+                && let Some(NodeType::Exercise(ex)) = get_node_type(child_node)
+                && find_exercise_by_choice("TransferRule_Transfer", &ex.children, &nodes_dict)
+                    .is_some()
+            {
+                found = true;
+                break;
             }
         }
         if !found {
@@ -397,22 +394,18 @@ fn inspect_accept_cip56(
     // --- Check that a Holding Create exists with owner=receiver_party ---
     let mut receiver_holding_found = false;
     for node in &tx.nodes {
-        if let Some(NodeType::Create(create)) = get_node_type(node) {
-            if let Some(tid) = &create.template_id {
-                if tid.entity_name == "Holding" {
-                    // Check owner field
-                    if let Some(arg) = &create.argument {
-                        if let Some(rec) = as_record(arg) {
-                            if let Some(owner_val) = get_record_field(rec, "owner") {
-                                if let Some(owner) = get_party(owner_val) {
-                                    if owner == receiver_party {
-                                        receiver_holding_found = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if let Some(NodeType::Create(create)) = get_node_type(node)
+            && let Some(tid) = &create.template_id
+            && tid.entity_name == "Holding"
+        {
+            // Check owner field
+            if let Some(arg) = &create.argument
+                && let Some(rec) = as_record(arg)
+                && let Some(owner_val) = get_record_field(rec, "owner")
+                && let Some(owner) = get_party(owner_val)
+                && owner == receiver_party
+            {
+                receiver_holding_found = true;
             }
         }
     }
@@ -825,13 +818,13 @@ fn inspect_recurring_prepaid(
     }
 
     // --- Template: RecurringPaymentAppService ---
-    if let Some(tid) = &parts.root_exercise.template_id {
-        if !template_matches(tid, "RecurringPaymentAppService", "RecurringPaymentAppService") {
-            warnings.push(format!(
-                "Unexpected template: {}.{}",
-                tid.module_name, tid.entity_name
-            ));
-        }
+    if let Some(tid) = &parts.root_exercise.template_id
+        && !template_matches(tid, "RecurringPaymentAppService", "RecurringPaymentAppService")
+    {
+        warnings.push(format!(
+            "Unexpected template: {}.{}",
+            tid.module_name, tid.entity_name
+        ));
     }
 
     // --- acting_parties must contain party (user) ---
@@ -1085,13 +1078,13 @@ fn inspect_pay_fee(
     }
 
     // --- Template: ExternalPartyAmuletRules ---
-    if let Some(tid) = &parts.root_exercise.template_id {
-        if !template_matches(tid, "Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules") {
-            warnings.push(format!(
-                "Unexpected template: {}.{}",
-                tid.module_name, tid.entity_name
-            ));
-        }
+    if let Some(tid) = &parts.root_exercise.template_id
+        && !template_matches(tid, "Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules")
+    {
+        warnings.push(format!(
+            "Unexpected template: {}.{}",
+            tid.module_name, tid.entity_name
+        ));
     }
 
     // --- acting_parties ---
@@ -1116,18 +1109,18 @@ fn inspect_pay_fee(
         if let Some(transfer) = transfer_val.and_then(as_record) {
             // Check receiver
             if let Some(receiver_val) = get_record_field(transfer, "receiver") {
-                if let Some(receiver) = get_party(receiver_val) {
-                    if receiver != fee_party {
-                        return Ok(InspectionResult {
-                            accepted: false,
-                            summary: "PayFee: wrong receiver".to_string(),
-                            warnings,
-                            rejection_reason: Some(format!(
-                                "transfer.receiver={}, expected fee_party={}",
-                                receiver, fee_party
-                            )),
-                        });
-                    }
+                if let Some(receiver) = get_party(receiver_val)
+                    && receiver != fee_party
+                {
+                    return Ok(InspectionResult {
+                        accepted: false,
+                        summary: "PayFee: wrong receiver".to_string(),
+                        warnings,
+                        rejection_reason: Some(format!(
+                            "transfer.receiver={}, expected fee_party={}",
+                            receiver, fee_party
+                        )),
+                    });
                 }
             } else {
                 warnings.push("Could not extract transfer.receiver".to_string());

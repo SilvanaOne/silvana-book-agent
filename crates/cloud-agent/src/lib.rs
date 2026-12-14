@@ -4,6 +4,9 @@
 //! DAppProviderService (CIP-0103). The agent signs transaction hashes locally
 //! with its Canton party private key (P-384 or Ed25519) — the key never leaves the agent.
 
+// No-panic gate for the whole crate; the CLI prints, so the print lints stay off here.
+#![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
 use clap::Subcommand;
@@ -640,6 +643,7 @@ pub const AGENT_DRY_RUN_REFUSAL: &str =
     "--dry-run is not supported for the agent command: it places real orders and preconfirms real matches";
 
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+#[allow(clippy::too_many_arguments)]
 pub async fn run_cloud_agent(
     mut config: BaseConfig,
     settlement_only: bool,
@@ -803,15 +807,7 @@ pub async fn run_cloud_agent(
     // v1 deployments keep their exact selection behavior.
     let holdings_cache = holdings_cache::HoldingsCache::new(rfq_v2_active);
 
-    let mut atomic_v2_snapshot: Option<
-        Arc<
-            dyn Fn() -> (
-                    Vec<agent_logic::state::SavedTicket>,
-                    Vec<agent_logic::state::SavedPendingV2>,
-                ) + Send
-                + Sync,
-        >,
-    > = None;
+    let mut atomic_v2_snapshot: Option<agent_logic::runner::AtomicV2Snapshot> = None;
 
     // Captured from the RfqHandler (LP mode only) so the LIQUIDITY heartbeat can
     // bucket the holdings histogram by USD; None when not an LP.
@@ -862,7 +858,7 @@ pub async fn run_cloud_agent(
         let rfq_market_ids: Vec<String> = config
             .markets
             .iter()
-            .filter(|m| m.enabled && m.rfq.as_ref().map_or(false, |r| r.enabled))
+            .filter(|m| m.enabled && m.rfq.as_ref().is_some_and(|r| r.enabled))
             .map(|m| m.market_id.clone())
             .collect();
         spawn_mid_price_poller(
@@ -1178,11 +1174,8 @@ pub async fn setup_rfq_v2(
     let mut expected_venues = std::collections::HashMap::new();
     // Legacy per-market ladder candidates (instrument, market ladder,
     // default rung) — used only when the global per-instrument map is empty.
-    let mut legacy_split_candidates: Vec<(
-        split_worker::SplitInstrument,
-        Vec<String>,
-        Option<(rust_decimal::Decimal, u32)>,
-    )> = Vec::new();
+    type SplitCandidate = (split_worker::SplitInstrument, Vec<String>, Option<(rust_decimal::Decimal, u32)>);
+    let mut legacy_split_candidates: Vec<SplitCandidate> = Vec::new();
     let mut skipped_markets: usize = 0;
 
     for market in &config.markets {
@@ -1299,10 +1292,10 @@ pub async fn setup_rfq_v2(
     // rung-funded settles as extra inputs for consolidation.
     let mut dust_thresholds = std::collections::HashMap::new();
     for t in &split_targets {
-        if let Ok(rungs) = split_worker::parse_splits(&t.denominations) {
-            if let Some(min) = rungs.iter().map(|(d, _)| *d).min() {
-                dust_thresholds.insert(t.instrument.key.clone(), min);
-            }
+        if let Ok(rungs) = split_worker::parse_splits(&t.denominations)
+            && let Some(min) = rungs.iter().map(|(d, _)| *d).min()
+        {
+            dust_thresholds.insert(t.instrument.key.clone(), min);
         }
     }
     holdings_cache.set_dust_thresholds(dust_thresholds).await;
@@ -1370,15 +1363,14 @@ pub async fn setup_rfq_v2(
     // envelope is self-contained (the ledger verifies it), so the reservations
     // backing it must exist before the first ACS refresh could hand those
     // holdings to another selection.
-    if !no_restore {
-        if let Some(saved) = agent_logic::state::load_state(&PathBuf::from("agent-state.json"))
+    if !no_restore
+        && let Some(saved) = agent_logic::state::load_state(&PathBuf::from("agent-state.json"))
             .filter(|s| s.party_id == config.party_id)
-        {
-            if let Some(pool) = &ticket_pool {
-                pool.restore(saved.atomic_tickets, rfq_v2::RfqV2State::restore_ttl_cap());
-            }
-            state.restore_pending(saved.pending_v2_quotes).await;
+    {
+        if let Some(pool) = &ticket_pool {
+            pool.restore(saved.atomic_tickets, rfq_v2::RfqV2State::restore_ttl_cap());
         }
+        state.restore_pending(saved.pending_v2_quotes).await;
     }
 
     // Initial venue discovery + validation
@@ -1965,13 +1957,13 @@ pub fn print_json_value(value: &serde_json::Value, indent: usize) {
                 match val {
                     serde_json::Value::Object(_) => {
                         println!("{}{}:", prefix, key);
-                        print_json_value(val, indent + 1);
+                        print_json_value(val, indent.saturating_add(1));
                     }
-                    serde_json::Value::Array(arr) if !arr.is_empty() && arr[0].is_object() => {
+                    serde_json::Value::Array(arr) if arr.first().is_some_and(serde_json::Value::is_object) => {
                         println!("{}{}:", prefix, key);
                         for (i, item) in arr.iter().enumerate() {
                             println!("{}   [{}]:", prefix, i);
-                            print_json_value(item, indent + 2);
+                            print_json_value(item, indent.saturating_add(2));
                         }
                     }
                     serde_json::Value::Array(arr) => {
@@ -1991,7 +1983,7 @@ pub fn print_json_value(value: &serde_json::Value, indent: usize) {
         serde_json::Value::Array(arr) => {
             for (i, item) in arr.iter().enumerate() {
                 println!("{}[{}]:", prefix, i);
-                print_json_value(item, indent + 1);
+                print_json_value(item, indent.saturating_add(1));
             }
         }
         _ => println!("{}{}", prefix, format_value(value)),
@@ -2007,7 +1999,7 @@ pub fn print_info_list_table(contracts: &[orderbook_proto::ledger::ActiveContrac
     println!("Found {} contracts:\n", contracts.len());
 
     for (i, contract) in contracts.iter().enumerate() {
-        println!("Contract #{}:", i + 1);
+        println!("Contract #{}:", i.saturating_add(1));
         println!("   Contract ID: {}", contract.contract_id);
         println!("   Template ID: {}", contract.template_id);
         println!("   Payload:");
@@ -2023,12 +2015,11 @@ pub fn print_info_list_count(contracts: &[orderbook_proto::ledger::ActiveContrac
     let mut template_counts: std::collections::HashMap<String, usize> =
         std::collections::HashMap::new();
     for contract in contracts {
-        *template_counts
-            .entry(contract.template_id.clone())
-            .or_insert(0) += 1;
+        let count = template_counts.entry(contract.template_id.clone()).or_insert(0);
+        *count = count.saturating_add(1);
     }
 
-    println!("{:>6}  {}", "Count", "Template");
+    println!("{:>6}  Template", "Count");
     println!("{}", "-".repeat(120));
 
     let mut sorted: Vec<_> = template_counts.iter().collect();
@@ -2039,14 +2030,27 @@ pub fn print_info_list_count(contracts: &[orderbook_proto::ledger::ActiveContrac
     }
 
     println!("{}", "-".repeat(120));
-    println!("{:>6}  {}", contracts.len(), "Total");
+    println!("{:>6}  Total", contracts.len());
+}
+
+/// `id` cut to its first 12 and last 8 bytes when longer than 24; the whole id if it cannot be cut.
+fn short_id(id: &str) -> String {
+    let tail = id.len().checked_sub(8).and_then(|start| id.get(start..));
+    match (id.get(..12), tail) {
+        (Some(head), Some(tail)) if id.len() > 24 => format!("{head}...{tail}"),
+        _ => id.to_string(),
+    }
+}
+
+fn print_party_info(config: &BaseConfig) {
+    println!("Party ID: {}", config.party_id);
+    println!("Public key: {}", config.public_key_hex);
+    println!("Node name: {}", config.node_name);
 }
 
 pub async fn run_info(config: BaseConfig, command: InfoCommands) -> Result<()> {
     if let InfoCommands::Party = &command {
-        println!("Party ID: {}", config.party_id);
-        println!("Public key: {}", config.public_key_hex);
-        println!("Node name: {}", config.node_name);
+        print_party_info(&config);
         return Ok(());
     }
 
@@ -2073,7 +2077,7 @@ pub async fn run_info(config: BaseConfig, command: InfoCommands) -> Result<()> {
                 print_info_list_table(&contracts);
             }
         }
-        InfoCommands::Party => unreachable!(),
+        InfoCommands::Party => print_party_info(&config),
         InfoCommands::Balance => {
             let balances = client.get_balances().await?;
             if balances.is_empty() {
@@ -2588,7 +2592,7 @@ pub async fn run_transfer(
             memo_uuid,
         } => {
             let description = if memo_uuid {
-                Some(uuid::Uuid::now_v7().to_string())
+                Some(agent_logic::clock::uuid_v7()?.to_string())
             } else {
                 description
             };
@@ -2612,7 +2616,7 @@ pub async fn run_transfer(
                 )
                 .await?;
             }
-            let command_id = format!("cli-cc-{}", uuid::Uuid::now_v7());
+            let command_id = format!("cli-cc-{}", agent_logic::clock::uuid_v7()?);
             let expectation = OperationExpectation::TransferCc {
                 sender_party: config.party_id.clone(),
                 receiver_party: receiver.clone(),
@@ -2883,7 +2887,7 @@ pub async fn run_transfer(
                         amounts.len()
                     ));
                 }
-                receivers.into_iter().zip(amounts.into_iter()).collect()
+                receivers.into_iter().zip(amounts).collect()
             };
 
             if targets.is_empty() {
@@ -2894,7 +2898,10 @@ pub async fn run_transfer(
             // Parse strictly so the coverage check below sees real amounts.
             let mut total = rust_decimal::Decimal::ZERO;
             for (i, (party, amt)) in targets.iter().enumerate() {
-                total += parse_payment_amount(amt, party, i + 1)?;
+                let amount = parse_payment_amount(amt, party, i.saturating_add(1))?;
+                total = total
+                    .checked_add(amount)
+                    .ok_or_else(|| anyhow!("the batch payment total overflows"))?;
             }
             println!(
                 "Batch pay: {} recipients, total {:.4} CC",
@@ -2902,12 +2909,8 @@ pub async fn run_transfer(
                 total
             );
             for (i, (receiver, amount)) in targets.iter().enumerate() {
-                let short_party = if receiver.len() > 24 {
-                    format!("{}...{}", &receiver[..12], &receiver[receiver.len() - 8..])
-                } else {
-                    receiver.clone()
-                };
-                println!("  {:>3}. {} — {} CC", i + 1, short_party, amount);
+                let short_party = short_id(receiver);
+                println!("  {:>3}. {} — {} CC", i.saturating_add(1), short_party, amount);
             }
 
             // Auto-select amulets if not provided, with the payment queue's selector
@@ -2919,7 +2922,7 @@ pub async fn run_transfer(
                     Ok(a) => a,
                     Err(_) => client.get_amulets_via_acs().await?,
                 };
-                amulets.sort_by(|a, b| a.amount.cmp(&b.amount));
+                amulets.sort_by_key(|a| a.amount);
 
                 let amounts: Vec<rust_decimal::Decimal> =
                     amulets.iter().map(|a| a.amount).collect();
@@ -2928,13 +2931,12 @@ pub async fn run_transfer(
                 // covers the payments themselves is still allowed to try.
                 let target = payment_queue::with_fee_margin(total).unwrap_or(total);
                 let Some((indices, tight)) = select_batch_pay_coins(&amounts, target, total) else {
-                    let available: rust_decimal::Decimal =
-                        amounts.iter().copied().sum::<rust_decimal::Decimal>();
+                    let available = agent_logic::num::dec_sum_saturating(&amounts);
                     let considered = BATCH_PAY_MAX_COINS.min(amounts.len());
                     let best: rust_decimal::Decimal = {
                         let mut sorted = amounts.clone();
                         sorted.sort_by(|a, b| b.cmp(a));
-                        sorted.iter().take(considered).copied().sum()
+                        agent_logic::num::dec_sum_saturating(sorted.iter().take(considered))
                     };
                     return Err(anyhow::anyhow!(
                         "Insufficient CC: payments total {:.4} but the {} largest of {} amulet(s) \
@@ -2948,8 +2950,12 @@ pub async fn run_transfer(
                     ));
                 };
 
-                let selected_total: rust_decimal::Decimal =
-                    indices.iter().map(|&i| amulets[i].amount).sum();
+                let selected_total = indices
+                    .iter()
+                    .map(|&i| amulets.get(i).map(|a| a.amount))
+                    .collect::<Option<Vec<_>>>()
+                    .and_then(agent_logic::num::dec_sum)
+                    .ok_or_else(|| anyhow!("the selected CC holdings cannot be totalled"))?;
                 if tight {
                     println!(
                         "Note: selection covers the payments ({:.4} CC) but not the {:.4} CC fee \
@@ -2963,23 +2969,15 @@ pub async fn run_transfer(
                     selected_total,
                     target
                 );
-                for &i in &indices {
-                    let a = &amulets[i];
-                    let short = if a.contract_id.len() > 24 {
-                        format!(
-                            "{}...{}",
-                            &a.contract_id[..12],
-                            &a.contract_id[a.contract_id.len() - 8..]
-                        )
-                    } else {
-                        a.contract_id.clone()
-                    };
+                for a in indices.iter().filter_map(|&i| amulets.get(i)) {
+                    let short = short_id(&a.contract_id);
                     println!("  {} ({:.4} CC)", short, a.amount);
                 }
 
+                // Every index was checked above, so none is dropped here.
                 indices
                     .into_iter()
-                    .map(|i| amulets[i].contract_id.clone())
+                    .filter_map(|i| amulets.get(i).map(|a| a.contract_id.clone()))
                     .collect()
             };
 
@@ -3070,7 +3068,7 @@ pub async fn run_transfer(
                 )
                 .await?;
             }
-            let command_id = format!("cli-prepay-{}", uuid::Uuid::now_v7());
+            let command_id = format!("cli-prepay-{}", agent_logic::clock::uuid_v7()?);
             let expectation = OperationExpectation::PrepayTraffic {
                 sender_party: config.party_id.clone(),
                 amount: amount.clone(),
@@ -3320,15 +3318,13 @@ pub fn parse_batch_pay_csv(path: &std::path::Path) -> Result<Vec<(String, String
 
     let mut targets = Vec::new();
     for (i, record) in reader.records().enumerate() {
-        let record = record.with_context(|| format!("Failed to parse CSV row {}", i + 1))?;
-        if record.len() < 2 {
-            return Err(anyhow::anyhow!(
-                "CSV row {} has fewer than 2 columns",
-                i + 1
-            ));
-        }
-        let party = record[0].trim().to_string();
-        let amount = record[1].trim().to_string();
+        let row = i.saturating_add(1);
+        let record = record.with_context(|| format!("Failed to parse CSV row {}", row))?;
+        let (Some(party), Some(amount)) = (record.get(0), record.get(1)) else {
+            return Err(anyhow::anyhow!("CSV row {} has fewer than 2 columns", row));
+        };
+        let party = party.trim().to_string();
+        let amount = amount.trim().to_string();
 
         // Skip header row if present
         if i == 0
@@ -3337,7 +3333,7 @@ pub fn parse_batch_pay_csv(path: &std::path::Path) -> Result<Vec<(String, String
             continue;
         }
 
-        parse_payment_amount(&amount, &party, i + 1)
+        parse_payment_amount(&amount, &party, row)
             .with_context(|| format!("CSV file {}", path.display()))?;
 
         targets.push((party, amount));
@@ -3433,14 +3429,14 @@ fn preapproval_targets(
             ));
             continue;
         }
-        if let Some(&i) = index.get(&inst.registry) {
-            if targets[i].operator != inst.operator {
+        if let Some(target) = index.get(&inst.registry).and_then(|&i| targets.get_mut(i)) {
+            if target.operator != inst.operator {
                 warnings.push(format!(
                     "registry {} is advertised with two operators ({} and {}); using the first",
-                    inst.registry, targets[i].operator, inst.operator
+                    inst.registry, target.operator, inst.operator
                 ));
             }
-            targets[i].labels.push(inst.token_name.clone());
+            target.labels.push(inst.token_name.clone());
         } else {
             index.insert(inst.registry.clone(), targets.len());
             targets.push(PreapprovalTarget {
@@ -3524,7 +3520,8 @@ fn classify_cc_coverage(
 
 /// Renew a CC preapproval this far ahead of its on-chain expiry.
 fn cc_renewal_deadline(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    now + chrono::Duration::days(30)
+    now.checked_add_signed(chrono::Duration::days(30))
+        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
 }
 
 /// Daml timestamps arrive as RFC 3339 or as microseconds since the epoch.
@@ -4829,42 +4826,42 @@ pub async fn run_onboard(
     }
 
     // Check if already fully onboarded (either from --party or from .env)
-    if let Some(party_id) = read_env_value(&env_file, "PARTY_AGENT") {
-        if !party_id.is_empty() {
-            agent_logic::config::require_party_matches_key(&party_id, agent_public_key.as_bytes())
-                .with_context(|| format!("PARTY_AGENT in {}", env_file.display()))?;
-            // Still need server config — fetch it if not already in .env
-            if read_env_value(&env_file, "SYNCHRONIZER_ID").is_none() {
-                println!("\nFetching server configuration...");
-                let channel = create_raw_channel(&rpc).await?;
-                let mut client = DAppProviderServiceClient::new(channel)
-                    .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
-                let config_resp = fetch_agent_config(&mut client, &target).await?;
-                let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
-                println!("Server config written to {}", env_file.display());
-                print_pins(&pins);
-                maybe_write_agent_toml(&agent_toml, &config_resp, Some(&agent_name));
-            }
-            println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
-            complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
-            match complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), true).await {
-                Ok(resumed_link) => {
-                    if !resumed_link && link_commitment.is_some() {
-                        println!(
-                            "The invite's link part applies only when this run registers the agent; to link, ask \
-                             the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
-                        );
-                    }
-                }
-                Err(e) => {
+    if let Some(party_id) = read_env_value(&env_file, "PARTY_AGENT")
+        && !party_id.is_empty()
+    {
+        agent_logic::config::require_party_matches_key(&party_id, agent_public_key.as_bytes())
+            .with_context(|| format!("PARTY_AGENT in {}", env_file.display()))?;
+        // Still need server config — fetch it if not already in .env
+        if read_env_value(&env_file, "SYNCHRONIZER_ID").is_none() {
+            println!("\nFetching server configuration...");
+            let channel = create_raw_channel(&rpc).await?;
+            let mut client = DAppProviderServiceClient::new(channel)
+                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
+            let config_resp = fetch_agent_config(&mut client, &target).await?;
+            let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
+            println!("Server config written to {}", env_file.display());
+            print_pins(&pins);
+            maybe_write_agent_toml(&agent_toml, &config_resp, Some(&agent_name));
+        }
+        println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
+        complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
+        match complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), true).await {
+            Ok(resumed_link) => {
+                if !resumed_link && link_commitment.is_some() {
                     println!(
-                        "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
-                         and run `cloud-agent control link --code LNK-<code>`."
+                        "The invite's link part applies only when this run registers the agent; to link, ask \
+                         the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
                     );
                 }
             }
-            return finish_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx).await;
+            Err(e) => {
+                println!(
+                    "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
+                     and run `cloud-agent control link --code LNK-<code>`."
+                );
+            }
         }
+        return finish_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx).await;
     }
 
     // Step 2: Connect to RPC (raw channel, no JWT auth needed), reusing early connection if any
@@ -6730,7 +6727,10 @@ pub async fn run_lock(
             fee_amounts,
             amulet_cids,
         } => {
-            let context = context.unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+            let context = match context {
+                Some(context) => context,
+                None => agent_logic::clock::uuid_v7()?.to_string(),
+            };
 
             // Load allocations from file if provided
             let allocations: Vec<ProtoVotingAllocation> = match allocations_file {
@@ -7068,7 +7068,7 @@ pub async fn holdings_status_lines(
         let pairs: Vec<(rust_decimal::Decimal, bool)> =
             amounts.iter().map(|a| (*a, false)).collect();
         let h = backend::bucket_by_usd(amounts.len(), 0, &pairs, usd_price);
-        let total: rust_decimal::Decimal = amounts.iter().sum();
+        let total = agent_logic::num::dec_sum_saturating(amounts.iter());
         let histogram_str = if h.priced {
             format!(
                 "<10:{} 10-20:{} 20-50:{} 50-100:{} >100:{}",
@@ -7262,7 +7262,7 @@ async fn fetch_split_holdings(
             .into_iter()
             .filter(|h| h.instrument == instr_key)
             .collect();
-    holdings.sort_by(|a, b| b.amount.cmp(&a.amount)); // descending
+    holdings.sort_by_key(|h| std::cmp::Reverse(h.amount)); // descending
     Ok(holdings)
 }
 
@@ -7293,6 +7293,21 @@ async fn refetch_after_split(
     Ok((holdings, clean))
 }
 
+/// The sum of `counts`, or `None` when it would overflow.
+fn checked_count(counts: impl IntoIterator<Item = u32>) -> Option<u32> {
+    counts.into_iter().try_fold(0u32, u32::checked_add)
+}
+
+/// The sum of `denomination × count` over `rungs`, or `None` when it would overflow.
+fn rungs_total(rungs: &[(rust_decimal::Decimal, u32)]) -> Option<rust_decimal::Decimal> {
+    rungs.iter().try_fold(rust_decimal::Decimal::ZERO, |total, (denom, count)| {
+        denom
+            .checked_mul(rust_decimal::Decimal::from(*count))
+            .and_then(|value| total.checked_add(value))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn atomic_split_denominations(
     config: &BaseConfig,
     on_chain_id: &str,
@@ -7315,6 +7330,7 @@ pub async fn atomic_split_denominations(
     } else {
         holdings_cache::instrument_key(admin, on_chain_id)
     };
+    let overflow = || anyhow!("{instr_key}: the split amounts overflow");
 
     let mut v1_client = atomic_swap::create_v1_client(config).await?;
     let mut atomic_client: Option<AtomicProviderClient> = None;
@@ -7335,13 +7351,13 @@ pub async fn atomic_split_denominations(
     if initial_want.is_empty() {
         return Ok(None);
     }
-    let total_outputs: u32 = initial_want.iter().map(|(_, c)| *c).sum();
+    let total_outputs = checked_count(initial_want.iter().map(|(_, c)| *c)).ok_or_else(overflow)?;
     // Both split mechanisms are capped per transaction (Amulet rejects >100
     // outputs in one AmuletRules_Transfer with maximum-outputs-exceeded; the
     // CIP-56 SplitHoldings path is chunked identically), so an over-cap ladder
     // is filled across several sequential transactions: submit a capped chunk,
     // re-check, submit the next.
-    let max_iters = total_outputs.div_ceil(split_worker::MAX_SPLIT_OUTPUTS_PER_TX) + 2;
+    let max_iters = total_outputs.div_ceil(split_worker::MAX_SPLIT_OUTPUTS_PER_TX).saturating_add(2);
     let multi_tx = total_outputs > split_worker::MAX_SPLIT_OUTPUTS_PER_TX;
 
     let mut last_update: Option<String> = None;
@@ -7371,22 +7387,22 @@ pub async fn atomic_split_denominations(
         } else {
             remaining.clone()
         };
-        let outstanding: u32 = want.iter().map(|(_, c)| *c).sum();
+        let outstanding = checked_count(want.iter().map(|(_, c)| *c)).ok_or_else(overflow)?;
         if outstanding == 0 {
             ladder_covered = true;
             break;
         }
         if only_deficit {
-            if let Some(prev) = prev_outstanding {
-                if outstanding >= prev {
-                    tracing::warn!(
-                        "{}: split made no progress ({} output(s) outstanding, was {}) — stopping",
-                        instr_key,
-                        outstanding,
-                        prev
-                    );
-                    break;
-                }
+            if let Some(prev) = prev_outstanding
+                && outstanding >= prev
+            {
+                tracing::warn!(
+                    "{}: split made no progress ({} output(s) outstanding, was {}) — stopping",
+                    instr_key,
+                    outstanding,
+                    prev
+                );
+                break;
             }
             prev_outstanding = Some(outstanding);
         }
@@ -7399,23 +7415,35 @@ pub async fn atomic_split_denominations(
         // setup/maintenance pass once the party is funded.
         let affordable = {
             use rust_decimal::prelude::ToPrimitive;
-            let available: Decimal = holdings.iter().map(|h| h.amount).sum();
+            let available =
+                agent_logic::num::dec_sum(holdings.iter().map(|h| h.amount)).ok_or_else(overflow)?;
             let mut budget = if is_cc {
                 // Reciprocal of the CC fee margin applied below (×1.02 + 1).
-                ((available - Decimal::ONE) / Decimal::new(102, 2)).max(Decimal::ZERO)
+                available
+                    .checked_sub(Decimal::ONE)
+                    .and_then(|rest| rest.checked_div(Decimal::new(102, 2)))
+                    .ok_or_else(overflow)?
+                    .max(Decimal::ZERO)
             } else {
                 available
             };
-            let requested: Decimal = want.iter().map(|(d, c)| *d * Decimal::from(*c)).sum();
+            let requested = rungs_total(&want).ok_or_else(overflow)?;
             let mut capped: Vec<(Decimal, u32)> = Vec::new();
             for (denom, count) in &want {
                 if *denom <= Decimal::ZERO {
                     continue;
                 }
-                let fits = (budget / *denom).floor().to_u32().unwrap_or(0).min(*count);
+                let fits = budget
+                    .checked_div(*denom)
+                    .and_then(|quotient| quotient.floor().to_u32())
+                    .unwrap_or(0)
+                    .min(*count);
                 if fits > 0 {
                     capped.push((*denom, fits));
-                    budget -= *denom * Decimal::from(fits);
+                    budget = denom
+                        .checked_mul(Decimal::from(fits))
+                        .and_then(|spent| budget.checked_sub(spent))
+                        .ok_or_else(overflow)?;
                 }
             }
             if capped.is_empty() {
@@ -7435,7 +7463,7 @@ pub async fn atomic_split_denominations(
                 );
                 break;
             }
-            let capped_total: Decimal = capped.iter().map(|(d, c)| *d * Decimal::from(*c)).sum();
+            let capped_total = rungs_total(&capped).ok_or_else(overflow)?;
             if capped_total < requested {
                 tracing::warn!(
                     "{}: partial split — balance {} covers {} of the requested {} ladder total",
@@ -7452,12 +7480,15 @@ pub async fn atomic_split_denominations(
         // chunk once the change from this tx is back in the ACS.
         let chunk =
             split_worker::cap_split_outputs(&affordable, split_worker::MAX_SPLIT_OUTPUTS_PER_TX);
-        let chunk_outputs: u32 = chunk.iter().map(|(_, c)| *c).sum();
+        let chunk_outputs = checked_count(chunk.iter().map(|(_, c)| *c)).ok_or_else(overflow)?;
 
-        let mut total: Decimal = chunk.iter().map(|(d, c)| *d * Decimal::from(*c)).sum();
+        let mut total = rungs_total(&chunk).ok_or_else(overflow)?;
         if is_cc {
             // CC fee margin (holding-fee decay + transfer fees)
-            total = total * Decimal::new(102, 2) + Decimal::ONE;
+            total = total
+                .checked_mul(Decimal::new(102, 2))
+                .and_then(|with_margin| with_margin.checked_add(Decimal::ONE))
+                .ok_or_else(overflow)?;
         }
 
         // Largest-first input selection until the total is covered (cap 100).
@@ -7468,7 +7499,7 @@ pub async fn atomic_split_denominations(
                 break;
             }
             input_cids.push(h.contract_id.clone());
-            covered += h.amount;
+            covered = covered.checked_add(h.amount).ok_or_else(overflow)?;
         }
         if covered < total {
             if committed_txs == 0 {
@@ -7522,7 +7553,7 @@ pub async fn atomic_split_denominations(
                 .with_context(|| {
                     format!(
                         "split tx {} for {} ({} tx(s) already committed)",
-                        iter + 1,
+                        iter.saturating_add(1),
                         instr_key,
                         committed_txs
                     )
@@ -7547,7 +7578,7 @@ pub async fn atomic_split_denominations(
             };
             atomic_client
                 .as_mut()
-                .expect("atomic client initialized above")
+                .ok_or_else(|| anyhow!("the atomic client was not set up"))?
                 .submit_atomic_transaction(
                     PrepareAtomicTransactionRequest {
                         params: Some(AtomicParams::SplitHoldings(SplitHoldingsParams {
@@ -7568,7 +7599,7 @@ pub async fn atomic_split_denominations(
                 .with_context(|| {
                     format!(
                         "split tx {} for {} ({} tx(s) already committed)",
-                        iter + 1,
+                        iter.saturating_add(1),
                         instr_key,
                         committed_txs
                     )
@@ -7580,7 +7611,7 @@ pub async fn atomic_split_denominations(
             // Nothing executes in dry-run, so the loop would never converge —
             // show the first capped tx and report what would follow.
             if outstanding > chunk_outputs {
-                let rest = outstanding - chunk_outputs;
+                let rest = outstanding.saturating_sub(chunk_outputs);
                 println!(
                     "DRY RUN: showed the first {}-output split tx for {}; {} more output(s) would follow in ~{} further tx(s)",
                     chunk_outputs,
@@ -7592,7 +7623,7 @@ pub async fn atomic_split_denominations(
             return Ok(Some(update_id));
         }
 
-        committed_txs += 1;
+        committed_txs = committed_txs.saturating_add(1);
         last_update = Some(update_id.clone());
         spent_inputs = input_cids;
         if multi_tx {
@@ -7602,7 +7633,7 @@ pub async fn atomic_split_denominations(
                 instr_key,
                 chunk_outputs,
                 update_id,
-                outstanding - chunk_outputs
+                outstanding.saturating_sub(chunk_outputs)
             );
         }
         if !only_deficit {
@@ -7841,8 +7872,8 @@ pub async fn run_atomic(
                         return Err(anyhow!("--count must be > 0"));
                     }
                     let ticket_ids: Vec<String> = (0..count)
-                        .map(|_| uuid::Uuid::now_v7().to_string())
-                        .collect();
+                        .map(|_| agent_logic::clock::uuid_v7().map(|id| id.to_string()))
+                        .collect::<Result<_>>()?;
                     let expectation = OperationExpectation::IssueTickets {
                         lp_party: config.party_id.clone(),
                         ticket_count: ticket_ids.len(),
@@ -8127,7 +8158,7 @@ pub async fn atomic_setup_agent(
                         m.market_id
                     );
                 } else {
-                    warnings += 1;
+                    warnings = warnings.saturating_add(1);
                     tracing::warn!(
                         "[3/6] Venue for {} exists with a DIFFERENT key ({}) — \
                              run `atomic venue rotate-key --market {}`",
@@ -8138,7 +8169,7 @@ pub async fn atomic_setup_agent(
                 }
                 continue;
             }
-            match atomic_resolve_market_pair(&config, &m.market_id) {
+            match atomic_resolve_market_pair(config, &m.market_id) {
                 Ok(((base_id, base_admin), (quote_id, quote_admin))) => {
                     let expectation = OperationExpectation::CreateAtomicDvpVenue {
                         lp_party: config.party_id.clone(),
@@ -8173,7 +8204,7 @@ pub async fn atomic_setup_agent(
                             m.market_id, resp.update_id
                         ),
                         Err(e) => {
-                            warnings += 1;
+                            warnings = warnings.saturating_add(1);
                             tracing::warn!(
                                 "[3/6] Venue creation for {} failed: {:#}",
                                 m.market_id,
@@ -8183,7 +8214,7 @@ pub async fn atomic_setup_agent(
                     }
                 }
                 Err(e) => {
-                    warnings += 1;
+                    warnings = warnings.saturating_add(1);
                     tracing::warn!("[3/6] {} skipped: {:#}", m.market_id, e);
                 }
             }
@@ -8191,7 +8222,7 @@ pub async fn atomic_setup_agent(
 
         // 4. LP receiving preapprovals per non-CC instrument across those
         // markets (the LP can receive either leg depending on direction)
-        let mut v1_client = atomic_swap::create_v1_client(&config).await?;
+        let mut v1_client = atomic_swap::create_v1_client(config).await?;
         let mut instruments: Vec<String> = Vec::new();
         for m in &v2_markets {
             if let Some((base, quote)) = m.market_id.split_once('-') {
@@ -8204,7 +8235,7 @@ pub async fn atomic_setup_agent(
         }
         for instr in &instruments {
             match atomic_swap::ensure_receiver_preapproval(
-                &config,
+                config,
                 &mut v1_client,
                 instr,
                 verbose,
@@ -8219,7 +8250,7 @@ pub async fn atomic_setup_agent(
                     instr
                 ),
                 Err(e) => {
-                    warnings += 1;
+                    warnings = warnings.saturating_add(1);
                     tracing::warn!("[4/6] Preapproval for {} failed: {:#}", instr, e);
                 }
             }
@@ -8242,8 +8273,8 @@ pub async fn atomic_setup_agent(
                     );
                 } else {
                     let ticket_ids: Vec<String> = (0..v2.ticket_batch_size)
-                        .map(|_| uuid::Uuid::now_v7().to_string())
-                        .collect();
+                        .map(|_| agent_logic::clock::uuid_v7().map(|id| id.to_string()))
+                        .collect::<Result<_>>()?;
                     let expectation = OperationExpectation::IssueTickets {
                         lp_party: config.party_id.clone(),
                         ticket_count: ticket_ids.len(),
@@ -8269,7 +8300,7 @@ pub async fn atomic_setup_agent(
                             v2.ticket_batch_size, resp.update_id
                         ),
                         Err(e) => {
-                            warnings += 1;
+                            warnings = warnings.saturating_add(1);
                             tracing::warn!("[5/6] Ticket issue failed: {:#}", e);
                         }
                     }
@@ -8328,7 +8359,7 @@ pub async fn atomic_setup_agent(
             {
                 Ok(r) => r,
                 Err(e) => {
-                    warnings += 1;
+                    warnings = warnings.saturating_add(1);
                     tracing::warn!("[6/6] {}: bad denominations: {:#}", symbol, e);
                     continue;
                 }
@@ -8338,7 +8369,7 @@ pub async fn atomic_setup_agent(
             }
             let (on_chain_id, admin) = config.resolve_instrument(&symbol);
             match atomic_split_denominations(
-                &config,
+                config,
                 &on_chain_id,
                 &admin,
                 &rungs,
@@ -8355,7 +8386,7 @@ pub async fn atomic_setup_agent(
                 ),
                 Ok(None) => println!("[6/6] Denomination coverage OK for {}", symbol),
                 Err(e) => {
-                    warnings += 1;
+                    warnings = warnings.saturating_add(1);
                     tracing::warn!("[6/6] Split for {} failed: {:#}", symbol, e);
                 }
             }

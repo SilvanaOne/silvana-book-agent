@@ -48,10 +48,10 @@ async fn token_usd_price(
     }
     let mids = mid_prices.read().await;
     for stable in ["USDCx", "USDC"] {
-        if let Some(m) = mids.get(&format!("{token}-{stable}")) {
-            if m.mid > 0.0 {
-                return Some(m.mid);
-            }
+        if let Some(m) = mids.get(&format!("{token}-{stable}"))
+            && m.mid > 0.0
+        {
+            return Some(m.mid);
         }
     }
     None

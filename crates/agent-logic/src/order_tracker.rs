@@ -325,6 +325,7 @@ impl OrderTracker {
     }
 
     /// Track an order placed by the agent
+    #[allow(clippy::too_many_arguments)]
     pub fn track_order(
         &mut self,
         order_id: u64,
@@ -574,17 +575,17 @@ impl OrderTracker {
         if entry.reserved {
             return Ok(false);
         }
-        if entry.order_id != 0 {
-            if let Some(order) = self.orders.get(&entry.order_id) {
-                let remaining = remaining_capacity(order).ok_or_else(|| {
-                    format!("order {} capacity arithmetic overflow at reservation", entry.order_id)
-                })?;
-                if remaining < entry.quantity {
-                    return Err(format!(
-                        "order {} insufficient capacity at reservation: remaining={}, requested={}",
-                        entry.order_id, remaining, entry.quantity
-                    ));
-                }
+        if entry.order_id != 0
+            && let Some(order) = self.orders.get(&entry.order_id)
+        {
+            let remaining = remaining_capacity(order).ok_or_else(|| {
+                format!("order {} capacity arithmetic overflow at reservation", entry.order_id)
+            })?;
+            if remaining < entry.quantity {
+                return Err(format!(
+                    "order {} insufficient capacity at reservation: remaining={}, requested={}",
+                    entry.order_id, remaining, entry.quantity
+                ));
             }
         }
         entry.reserved = true;

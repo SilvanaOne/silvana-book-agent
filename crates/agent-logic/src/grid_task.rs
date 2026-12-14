@@ -39,6 +39,8 @@ const ABORT_JOIN_WAIT: Duration = Duration::from_secs(5);
 const BALANCE_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// Grid state driven by [`spawn_grid_task`].
+// async-trait already marks the futures it returns as #[must_use].
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait GridCycle: Send + 'static {
     /// Take a fresh, registry-filtered balance snapshot.
@@ -277,11 +279,11 @@ pub fn spawn_grid_task<G: GridCycle>(
                     .collect();
                 grid.apply_fee_capacity(capacity.and_then(|c| c.to_f64()), per_fill.to_f64().unwrap_or(0.0), by_market);
             }
-            if let Some(failure) = failure {
-                if balance_warned_at.is_none_or(|t| t.elapsed() >= BALANCE_WARN_EVERY) {
-                    balance_warned_at = Some(Instant::now());
-                    warn!("{}", failure);
-                }
+            if let Some(failure) = failure
+                && balance_warned_at.is_none_or(|t| t.elapsed() >= BALANCE_WARN_EVERY)
+            {
+                balance_warned_at = Some(Instant::now());
+                warn!("{}", failure);
             }
 
             let outcome = grid.run_cycle(&shutdown, deadline_after(timing.soft_deadline)).await;

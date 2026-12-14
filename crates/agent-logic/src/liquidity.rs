@@ -1380,16 +1380,16 @@ impl LiquidityManager {
                 token_state
                     .allocation_commitments
                     .keys()
-                    .filter(|pid| !keep(*pid)),
+                    .filter(|pid| !keep(pid)),
             );
         }
         orphaned.extend(
             s.fee_commitments
                 .entries
                 .keys()
-                .filter(|pid| !keep(*pid)),
+                .filter(|pid| !keep(pid)),
         );
-        orphaned.extend(s.traffic_holds.keys().filter(|pid| !keep(*pid)));
+        orphaned.extend(s.traffic_holds.keys().filter(|pid| !keep(pid)));
         let dropped = orphaned.len();
         for token_state in s.tokens.values_mut() {
             token_state

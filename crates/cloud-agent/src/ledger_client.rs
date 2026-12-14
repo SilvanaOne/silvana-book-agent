@@ -640,6 +640,7 @@ impl DAppProviderClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn new(
         grpc_url: &str,
         party_id: &str,
@@ -2450,38 +2451,38 @@ fn last_offset(updates: &[GetUpdatesResponse]) -> Option<i64> {
 /// Look for `command_id` in `updates`; a miss in an incomplete scan is `Unknown`.
 fn scan_updates(updates: &[GetUpdatesResponse], complete: bool, command_id: &str) -> UpdateScan {
     for update_resp in updates {
-        if let Some(get_updates_response::Update::Transaction(tx)) = &update_resp.update {
-            if tx.command_id == command_id {
-                // Found the transaction — extract contract_id from created events
-                let contract_id = tx.events.iter().find_map(|event| {
-                    if let Some(ledger_event::Event::Created(created)) = &event.event {
-                        Some(created.contract_id.clone())
-                    } else {
-                        None
-                    }
-                });
-
-                if contract_id.is_none() {
-                    warn!(
-                        "Found tx by command_id={} but no created events: update_id={}, events={:?}",
-                        command_id, tx.update_id, tx.events
-                    );
+        if let Some(get_updates_response::Update::Transaction(tx)) = &update_resp.update
+            && tx.command_id == command_id
+        {
+            // Found the transaction — extract contract_id from created events
+            let contract_id = tx.events.iter().find_map(|event| {
+                if let Some(ledger_event::Event::Created(created)) = &event.event {
+                    Some(created.contract_id.clone())
+                } else {
+                    None
                 }
+            });
 
-                return UpdateScan::Found(Box::new(ExecuteTransactionResponse {
-                    success: true,
-                    update_id: tx.update_id.clone(),
-                    contract_id,
-                    error_message: None,
-                    traffic: None,
-                    rewards_amount: None,
-                    rewards_round: None,
-                    response_signature: None,
-                    created_contracts: vec![],
-                    transaction_status: 0,
-                    provider_error: None,
-                }));
+            if contract_id.is_none() {
+                warn!(
+                    "Found tx by command_id={} but no created events: update_id={}, events={:?}",
+                    command_id, tx.update_id, tx.events
+                );
             }
+
+            return UpdateScan::Found(Box::new(ExecuteTransactionResponse {
+                success: true,
+                update_id: tx.update_id.clone(),
+                contract_id,
+                error_message: None,
+                traffic: None,
+                rewards_amount: None,
+                rewards_round: None,
+                response_signature: None,
+                created_contracts: vec![],
+                transaction_status: 0,
+                provider_error: None,
+            }));
         }
     }
 

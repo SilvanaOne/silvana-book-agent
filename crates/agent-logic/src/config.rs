@@ -1093,10 +1093,10 @@ impl BaseConfig {
         // Clamp any out-of-range [markets.rfq.pool_impact] knobs — warn and
         // run (the section is an additive protection, not a precondition).
         for market in &mut agent.markets {
-            if let Some(rfq) = &mut market.rfq {
-                if let Some(pi) = &mut rfq.pool_impact {
-                    pi.sanitize(&market.market_id);
-                }
+            if let Some(rfq) = &mut market.rfq
+                && let Some(pi) = &mut rfq.pool_impact
+            {
+                pi.sanitize(&market.market_id);
             }
         }
 
@@ -1105,19 +1105,18 @@ impl BaseConfig {
         // market would permanently fail every DVP propose on that pair, so
         // refuse to start instead.
         for market in &agent.markets {
-            if let Some(rfq) = &market.rfq {
-                if rfq.allocate_before_secs == 0
-                    || rfq.allocate_before_secs >= rfq.settle_before_secs
-                {
-                    return Err(anyhow!(
-                        "Market {}: invalid [markets.rfq] deadline windows: \
-                         allocate_before_secs={} settle_before_secs={} \
-                         (need 0 < allocate_before_secs < settle_before_secs)",
-                        market.market_id,
-                        rfq.allocate_before_secs,
-                        rfq.settle_before_secs
-                    ));
-                }
+            if let Some(rfq) = &market.rfq
+                && (rfq.allocate_before_secs == 0
+                    || rfq.allocate_before_secs >= rfq.settle_before_secs)
+            {
+                return Err(anyhow!(
+                    "Market {}: invalid [markets.rfq] deadline windows: \
+                     allocate_before_secs={} settle_before_secs={} \
+                     (need 0 < allocate_before_secs < settle_before_secs)",
+                    market.market_id,
+                    rfq.allocate_before_secs,
+                    rfq.settle_before_secs
+                ));
             }
         }
 
@@ -1216,13 +1215,12 @@ impl BaseConfig {
         // the load_or_defaults path in a directory without a
         // [liquidity_provider] section. A toml-sourced `rfq_v2_only = true`
         // without an LP section is still a hard error below.
-        if agent.liquidity_provider.is_some() {
-            if let Some(only) = std::env::var("RFQ_V2_ONLY")
+        if agent.liquidity_provider.is_some()
+            && let Some(only) = std::env::var("RFQ_V2_ONLY")
                 .ok()
                 .and_then(|v| v.parse::<bool>().ok())
-            {
-                agent.rfq_v2_only = only;
-            }
+        {
+            agent.rfq_v2_only = only;
         }
 
         // --- RFQ V2 validation + quote-key loading ---
@@ -1286,16 +1284,16 @@ impl BaseConfig {
                     ov.venue
                 ));
             }
-            if let Some(ref b) = ov.branch {
-                if !crate::auth::is_valid_venue_branch(b) {
-                    return Err(anyhow!(
-                        "[[venue_overrides]] #{} (venue '{}'): branch '{}' is not a \
-                         valid slug (^[a-z0-9][a-z0-9-]{{1,19}}$)",
-                        n,
-                        ov.venue,
-                        b
-                    ));
-                }
+            if let Some(ref b) = ov.branch
+                && !crate::auth::is_valid_venue_branch(b)
+            {
+                return Err(anyhow!(
+                    "[[venue_overrides]] #{} (venue '{}'): branch '{}' is not a \
+                     valid slug (^[a-z0-9][a-z0-9-]{{1,19}}$)",
+                    n,
+                    ov.venue,
+                    b
+                ));
             }
             if let Some(ref markets) = ov.markets {
                 if markets.is_empty() {
@@ -1382,17 +1380,17 @@ impl BaseConfig {
                 ),
                 None => None,
             };
-            if let (Some(min), Some(max)) = (min, max) {
-                if min > max {
-                    return Err(anyhow!(
-                        "[[venue_overrides]] #{} (venue '{}'): min_quantity {} > \
-                         max_quantity {}",
-                        n,
-                        ov.venue,
-                        min,
-                        max
-                    ));
-                }
+            if let (Some(min), Some(max)) = (min, max)
+                && min > max
+            {
+                return Err(anyhow!(
+                    "[[venue_overrides]] #{} (venue '{}'): min_quantity {} > \
+                     max_quantity {}",
+                    n,
+                    ov.venue,
+                    min,
+                    max
+                ));
             }
         }
 
@@ -2203,10 +2201,10 @@ fn parse_party_public_key_env(raw: &str) -> Result<message_signing::PartyPublicK
     if let Ok(pk) = message_signing::PartyPublicKey::from_hex(trimmed) {
         return Ok(pk);
     }
-    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
-        if let Ok(pk) = message_signing::PartyPublicKey::from_bytes(&bytes) {
-            return Ok(pk);
-        }
+    if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed)
+        && let Ok(pk) = message_signing::PartyPublicKey::from_bytes(&bytes)
+    {
+        return Ok(pk);
     }
     bail!("invalid party public key (expected Base58, Base64url, Base64, or hex SPKI)")
 }
@@ -2400,10 +2398,10 @@ pub fn load_shared_configuration(
                 .map(|i| (i.id, i.registry))
                 .collect();
             // Add CC → DSO automatically (DSO comes from env var at load time)
-            if let Some(ref id) = cc_id {
-                if let Ok(dso) = std::env::var("DSO") {
-                    instrument_registries.insert(id.clone(), dso);
-                }
+            if let Some(ref id) = cc_id
+                && let Ok(dso) = std::env::var("DSO")
+            {
+                instrument_registries.insert(id.clone(), dso);
             }
             if !instrument_registries.is_empty() {
                 tracing::info!(
@@ -2643,15 +2641,15 @@ impl VenueOverride {
         if self.venue != venue {
             return false;
         }
-        if let Some(ref b) = self.branch {
-            if branch != Some(b.as_str()) {
-                return false;
-            }
+        if let Some(ref b) = self.branch
+            && branch != Some(b.as_str())
+        {
+            return false;
         }
-        if let Some(ref markets) = self.markets {
-            if !markets.iter().any(|m| m == market_id) {
-                return false;
-            }
+        if let Some(ref markets) = self.markets
+            && !markets.iter().any(|m| m == market_id)
+        {
+            return false;
         }
         true
     }

@@ -91,7 +91,7 @@ fn generate_ml_dsa_65_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing
         .map_err(|e| anyhow!("random source failed: {e}"))?;
     let (pk, _sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&seed);
     let pkcs8_der = message_signing::encode_ml_dsa_65_pkcs8_seed(&seed);
-    let private_key_b64 = Zeroizing::new(BASE64.encode(&*pkcs8_der));
+    let private_key_b64 = Zeroizing::new(BASE64.encode(*pkcs8_der));
     let pub_key = message_signing::PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
     let public_key_b58 = pub_key.to_base58();
     Ok((private_key_b64, public_key_b58))

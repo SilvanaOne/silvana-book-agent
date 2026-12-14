@@ -39,6 +39,8 @@ pub mod pricing {
 // unit and prost emits relative super::…::rfqv2::v1 paths — hence this nested
 // module tree mirroring the proto package hierarchy. The public `ledger` /
 // `rfqv2` alias modules below preserve the crate's existing API.
+// prost's generated oneofs keep large variants unboxed.
+#[allow(clippy::large_enum_variant)]
 mod proto_gen {
     pub mod silvana {
         pub mod ledger {

@@ -261,6 +261,7 @@ impl OrderbookClient {
     }
 
     /// Submit a new order with pre-computed signature fields
+    #[allow(clippy::too_many_arguments)]
     pub async fn submit_order(
         &mut self,
         market_id: &str,
@@ -648,6 +649,7 @@ impl OrderbookClient {
     /// `Some(..)` with an empty `quantity`). Quote sizing pins the taker's
     /// PAY leg on a buy — the LP's spread then moves the base received, so a
     /// pool-capped buyer can never be pushed over its pool by the spread.
+    #[allow(clippy::too_many_arguments)]
     pub async fn request_quotes_atomic(
         &mut self,
         market_id: &str,

@@ -308,6 +308,8 @@ where
 }
 
 /// Party-wide order access used by the cancel sweep.
+// async-trait already marks the futures it returns as #[must_use].
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub(crate) trait PartyOrders: Send {
     async fn live_orders(&mut self) -> Result<Vec<Order>>;
@@ -678,10 +680,16 @@ pub struct QuotedTrade {
 /// Implementations:
 /// - `DirectBalanceProvider` (orderbook-agent) — calls Canton ledger gRPC directly
 /// - `CloudBalanceProvider` (orderbook-cloud-agent) — calls LedgerGatewayService
+// async-trait already marks the futures it returns as #[must_use].
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait BalanceProvider: Send + Sync {
     async fn fetch_balances(&self) -> Result<Vec<TokenBalance>>;
 }
+
+/// Reads the live tickets and pending v2 quotes for a checkpoint.
+pub type AtomicV2Snapshot =
+    Arc<dyn Fn() -> (Vec<crate::state::SavedTicket>, Vec<crate::state::SavedPendingV2>) + Send + Sync>;
 
 /// Options for the agent runner
 pub struct AgentOptions {
@@ -720,9 +728,7 @@ pub struct AgentOptions {
     /// supplies a closure snapshotting the ticket pool + Confirmed V2 quotes.
     /// RESTORE of these is NOT done here: it happens in `run_cloud_agent`
     /// when the caches are constructed, BEFORE any worker starts.
-    pub atomic_v2_snapshot: Option<
-        Arc<dyn Fn() -> (Vec<crate::state::SavedTicket>, Vec<crate::state::SavedPendingV2>) + Send + Sync>,
-    >,
+    pub atomic_v2_snapshot: Option<AtomicV2Snapshot>,
     /// LP: trailing net tracker, wired into the OrderManager for grid shaping
     /// and checkpointed from the heartbeat. Load/save is the caller's job.
     pub net_positions: Option<Arc<crate::net_position::NetPositionTracker>>,
@@ -999,41 +1005,41 @@ async fn snapshot_state<B: SettlementBackend + 'static>(
     saved.strategy_starts = saved_strategy_starts;
 
     // Save accepted RFQ trades
-    if let Some(ref accepted) = options.accepted_rfq_trades {
-        if let Some(map) = lock_within(accepted, lock_limit, "accepted RFQ trades").await {
-            saved.accepted_rfq_trades = map
-                .values()
-                .map(|t| SavedAcceptedRfqTrade {
-                    proposal_id: t.proposal_id.clone(),
-                    market_id: t.market_id.clone(),
-                    price: t.price.clone(),
-                    base_quantity: t.base_quantity.clone(),
-                    quote_quantity: t.quote_quantity.clone(),
-                })
-                .collect();
-        }
+    if let Some(ref accepted) = options.accepted_rfq_trades
+        && let Some(map) = lock_within(accepted, lock_limit, "accepted RFQ trades").await
+    {
+        saved.accepted_rfq_trades = map
+            .values()
+            .map(|t| SavedAcceptedRfqTrade {
+                proposal_id: t.proposal_id.clone(),
+                market_id: t.market_id.clone(),
+                price: t.price.clone(),
+                base_quantity: t.base_quantity.clone(),
+                quote_quantity: t.quote_quantity.clone(),
+            })
+            .collect();
     }
 
     // Save quoted RFQ trades
-    if let Some(ref quoted) = options.quoted_rfq_trades {
-        if let Some(trades) = lock_within(quoted, lock_limit, "quoted RFQ trades").await {
-            saved.quoted_rfq_trades = trades
-                .iter()
-                .map(|t| SavedQuotedTrade {
-                    market_id: t.market_id.clone(),
-                    price: t.price.clone(),
-                    base_quantity: t.base_quantity.clone(),
-                    quote_quantity: t.quote_quantity.clone(),
-                })
-                .collect();
-        }
+    if let Some(ref quoted) = options.quoted_rfq_trades
+        && let Some(trades) = lock_within(quoted, lock_limit, "quoted RFQ trades").await
+    {
+        saved.quoted_rfq_trades = trades
+            .iter()
+            .map(|t| SavedQuotedTrade {
+                market_id: t.market_id.clone(),
+                price: t.price.clone(),
+                base_quantity: t.base_quantity.clone(),
+                quote_quantity: t.quote_quantity.clone(),
+            })
+            .collect();
     }
 
     // Save fill loop state if present
-    if let Some(ref fill_state) = options.fill_state {
-        if let Some(state) = lock_within(fill_state, lock_limit, "fill loop state").await {
-            saved.fill_state = state.clone();
-        }
+    if let Some(ref fill_state) = options.fill_state
+        && let Some(state) = lock_within(fill_state, lock_limit, "fill loop state").await
+    {
+        saved.fill_state = state.clone();
     }
 
     // Save RFQ V2 ticket pool + Confirmed quote reservations
@@ -1199,23 +1205,23 @@ where
     // Inject RFQ verification state if provided
     if let Some(ref accepted) = options.accepted_rfq_trades {
         // Restore saved RFQ trades into the shared map
-        if let Some(ref saved) = restored_state {
-            if !saved.accepted_rfq_trades.is_empty() {
-                let mut map = accepted.lock().await;
-                for trade in &saved.accepted_rfq_trades {
-                    map.insert(
-                        trade.proposal_id.clone(),
-                        AcceptedRfqTrade {
-                            proposal_id: trade.proposal_id.clone(),
-                            market_id: trade.market_id.clone(),
-                            price: trade.price.clone(),
-                            base_quantity: trade.base_quantity.clone(),
-                            quote_quantity: trade.quote_quantity.clone(),
-                        },
-                    );
-                }
-                info!("Restored {} accepted RFQ trade(s)", saved.accepted_rfq_trades.len());
+        if let Some(ref saved) = restored_state
+            && !saved.accepted_rfq_trades.is_empty()
+        {
+            let mut map = accepted.lock().await;
+            for trade in &saved.accepted_rfq_trades {
+                map.insert(
+                    trade.proposal_id.clone(),
+                    AcceptedRfqTrade {
+                        proposal_id: trade.proposal_id.clone(),
+                        market_id: trade.market_id.clone(),
+                        price: trade.price.clone(),
+                        base_quantity: trade.base_quantity.clone(),
+                        quote_quantity: trade.quote_quantity.clone(),
+                    },
+                );
             }
+            info!("Restored {} accepted RFQ trade(s)", saved.accepted_rfq_trades.len());
         }
         settlement_executor.set_accepted_rfq_trades(accepted.clone());
     }
@@ -1224,19 +1230,19 @@ where
     }
     if let Some(ref quoted) = options.quoted_rfq_trades {
         // Restore saved quoted trades into the shared vec
-        if let Some(ref saved) = restored_state {
-            if !saved.quoted_rfq_trades.is_empty() {
-                let mut trades = quoted.lock().await;
-                for trade in &saved.quoted_rfq_trades {
-                    trades.push(QuotedTrade {
-                        market_id: trade.market_id.clone(),
-                        price: trade.price.clone(),
-                        base_quantity: trade.base_quantity.clone(),
-                        quote_quantity: trade.quote_quantity.clone(),
-                    });
-                }
-                info!("Restored {} quoted RFQ trade(s)", saved.quoted_rfq_trades.len());
+        if let Some(ref saved) = restored_state
+            && !saved.quoted_rfq_trades.is_empty()
+        {
+            let mut trades = quoted.lock().await;
+            for trade in &saved.quoted_rfq_trades {
+                trades.push(QuotedTrade {
+                    market_id: trade.market_id.clone(),
+                    price: trade.price.clone(),
+                    base_quantity: trade.base_quantity.clone(),
+                    quote_quantity: trade.quote_quantity.clone(),
+                });
             }
+            info!("Restored {} quoted RFQ trade(s)", saved.quoted_rfq_trades.len());
         }
         settlement_executor.set_quoted_rfq_trades(quoted.clone());
     }
@@ -1244,11 +1250,11 @@ where
     // Inject liquidity manager from backend (if available)
     if let Some(lm) = settlement_executor.backend_liquidity_manager() {
         // Restore flow tracker from saved state before injecting
-        if let Some(ref saved) = restored_state {
-            if !saved.flow_tracker.is_empty() {
-                info!("Restoring flow tracker ({} tokens) from saved state", saved.flow_tracker.len());
-                lm.restore_flows(saved.flow_tracker.clone()).await;
-            }
+        if let Some(ref saved) = restored_state
+            && !saved.flow_tracker.is_empty()
+        {
+            info!("Restoring flow tracker ({} tokens) from saved state", saved.flow_tracker.len());
+            lm.restore_flows(saved.flow_tracker.clone()).await;
         }
         settlement_executor.set_liquidity_manager(lm);
     }
@@ -1281,10 +1287,10 @@ where
     };
 
     // The restored state file is removed only once startup has succeeded
-    if restored_state.is_some() {
-        if let Some(ref state_file) = options.state_file {
-            delete_state(state_file);
-        }
+    if restored_state.is_some()
+        && let Some(ref state_file) = options.state_file
+    {
+        delete_state(state_file);
     }
 
     // Setup timers — use Skip so accumulated ticks don't starve ctrl_c
@@ -1629,7 +1635,7 @@ where
                             }
                         }
                         // Every 5 minutes, also list individual settlement IDs
-                        if heartbeat_count % 5 == 0 && !active_settlements.is_empty() {
+                        if heartbeat_count.is_multiple_of(5) && !active_settlements.is_empty() {
                             let ids: Vec<&str> = active_settlements.keys().map(|s| s.as_str()).collect();
                             info!("Active settlements: {}", ids.join(", "));
                         }

@@ -3252,7 +3252,6 @@ dependencies = [
  "rand 0.8.5",
  "serde_json",
  "sha2",
- "tracing",
  "zeroize",
 ]
 
@@ -3419,7 +3418,6 @@ dependencies = [
  "tonic-build",
  "tonic-prost",
  "tonic-prost-build",
- "tonic-reflection",
 ]
 
 [[package]]
@@ -5174,20 +5172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tonic-reflection"
-version = "0.14.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "758112f988818866f38face806ebf8c8961ad2c087e2ba89ad30010ba5fd80c1"
-dependencies = [
- "prost",
- "prost-types",
- "tokio",
- "tokio-stream",
- "tonic",
- "tonic-prost",
-]
-
-[[package]]
 name = "tower"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5338,7 +5322,6 @@ dependencies = [
  "hex",
  "prost",
  "prost-build",
- "prost-types",
  "rust_decimal",
  "serde",
  "serde_json",

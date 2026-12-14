@@ -869,8 +869,7 @@ pub async fn run_fill_loop(
                         };
                         if mid <= 0.0 {
                             warn!("[round {}] No mid price available, waiting", round);
-                            if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                            }
+                            interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                             continue;
                         }
                         match params.direction {
@@ -981,8 +980,7 @@ pub async fn run_fill_loop(
             Ok(resp) => resp,
             Err(e) => {
                 warn!("[round {}] RFQ request failed: {}, waiting", round, e);
-                if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                }
+                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                 continue;
             }
         };
@@ -1021,23 +1019,21 @@ pub async fn run_fill_loop(
             // Try adapted RFQ if LPs returned size hints
             let mut best_max: Option<f64> = None;
             for rejection in &rfq_response.rejections {
-                if let Some(ref max_str) = rejection.max_quantity {
-                    if let Ok(max_val) = max_str.parse::<f64>() {
-                        if max_val >= params.min_settlement {
-                            best_max = Some(match best_max {
-                                Some(current) => current.max(max_val),
-                                None => max_val,
-                            });
-                        }
-                    }
+                if let Some(ref max_str) = rejection.max_quantity
+                    && let Ok(max_val) = max_str.parse::<f64>()
+                    && max_val >= params.min_settlement
+                {
+                    best_max = Some(match best_max {
+                        Some(current) => current.max(max_val),
+                        None => max_val,
+                    });
                 }
             }
             let adapted_max = match best_max {
                 Some(v) if v < request_amount => v,
                 _ => {
                     warn!("[round {}] No acceptable quotes within limit {}", round, Px(price_limit, 6));
-                    if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                    }
+                    interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                     continue;
                 }
             };
@@ -1059,8 +1055,7 @@ pub async fn run_fill_loop(
                 Ok(r) => r,
                 Err(e) => {
                     warn!("[round {}] Adapted RFQ failed: {}", round, e);
-                    if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                    }
+                    interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                     continue;
                 }
             };
@@ -1088,8 +1083,7 @@ pub async fn run_fill_loop(
                     "[round {}] No acceptable quotes even at adapted amount {:.6}",
                     round, request_amount
                 );
-                if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                }
+                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                 continue;
             }
         };
@@ -1103,14 +1097,12 @@ pub async fn run_fill_loop(
             Ok(r) if r.success => r,
             Ok(r) => {
                 warn!("[round {}] Accept quote failed: {}", round, r.message);
-                if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                }
+                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                 continue;
             }
             Err(e) => {
                 warn!("[round {}] Accept quote error: {}", round, e);
-                if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                }
+                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                 continue;
             }
         };
@@ -1205,8 +1197,7 @@ pub async fn run_fill_loop(
                             "[round {}] Multicall settlement failed for {}: {:#}",
                             round, proposal_id, e
                         );
-                        if interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await {
-                        }
+                        interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                         continue;
                     }
                     V1End::Abort(reason) => {
@@ -1539,31 +1530,28 @@ async fn monitor_settlement_progress(
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
 
-        match rpc.get_settlement_status(&proposal_id).await {
-            Ok(status) => {
-                let buyer = action_name(status.buyer_next_action);
-                let seller = action_name(status.seller_next_action);
-                let (us, lp) = match direction {
-                    FillDirection::Buy => (buyer, seller),
-                    FillDirection::Sell => (seller, buyer),
-                };
-                let stage = format!("us={}, LP={}", us, lp);
-                if stage != last_stage {
-                    info!("[round {}] Settlement progress {}: {}", round, proposal_id, stage);
-                    last_stage = stage;
-                }
-                // stage == 11 is SETTLEMENT_STAGE_SETTLED
-                if status.stage == 11 {
-                    info!("[round {}] Settlement completed {}", round, proposal_id);
-                    break;
-                }
-                // Also stop on failed/cancelled
-                if status.stage >= 12 {
-                    warn!("[round {}] Settlement ended (stage={}) {}", round, status.stage, proposal_id);
-                    break;
-                }
+        if let Ok(status) = rpc.get_settlement_status(&proposal_id).await {
+            let buyer = action_name(status.buyer_next_action);
+            let seller = action_name(status.seller_next_action);
+            let (us, lp) = match direction {
+                FillDirection::Buy => (buyer, seller),
+                FillDirection::Sell => (seller, buyer),
+            };
+            let stage = format!("us={}, LP={}", us, lp);
+            if stage != last_stage {
+                info!("[round {}] Settlement progress {}: {}", round, proposal_id, stage);
+                last_stage = stage;
             }
-            Err(_) => {}
+            // stage == 11 is SETTLEMENT_STAGE_SETTLED
+            if status.stage == 11 {
+                info!("[round {}] Settlement completed {}", round, proposal_id);
+                break;
+            }
+            // Also stop on failed/cancelled
+            if status.stage >= 12 {
+                warn!("[round {}] Settlement ended (stage={}) {}", round, status.stage, proposal_id);
+                break;
+            }
         }
     }
 }
@@ -1869,13 +1857,13 @@ async fn atomic_round(
         // Adapted retry from LP size hints — mirror of the v1 flow.
         let mut best_max: Option<f64> = None;
         for rejection in &rfq_response.rejections {
-            if let Ok(max_val) = rejection.max_quantity.parse::<f64>() {
-                if max_val >= params.min_settlement {
-                    best_max = Some(match best_max {
-                        Some(current) => current.max(max_val),
-                        None => max_val,
-                    });
-                }
+            if let Ok(max_val) = rejection.max_quantity.parse::<f64>()
+                && max_val >= params.min_settlement
+            {
+                best_max = Some(match best_max {
+                    Some(current) => current.max(max_val),
+                    None => max_val,
+                });
             }
         }
         let adapted_max = match best_max {

@@ -198,10 +198,10 @@ pub fn pre_submit_check(
             bail!("H14: LP input holding {cid} is not in the disclosure package");
         }
     }
-    if let Some(t) = &envelope.ticket {
-        if !disclosed_cids.contains(t.contract_id.as_str()) {
-            bail!("H14: the ticket is not in the disclosure package");
-        }
+    if let Some(t) = &envelope.ticket
+        && !disclosed_cids.contains(t.contract_id.as_str())
+    {
+        bail!("H14: the ticket is not in the disclosure package");
     }
     if !disclosed_cids.contains(envelope.dvp.contract_id.as_str()) {
         bail!("H14: the AtomicDVP venue is not in the disclosure package");
