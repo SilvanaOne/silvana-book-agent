@@ -745,7 +745,7 @@ fn set_aside(ctx: &ControlContext, name: &str) -> Result<()> {
 }
 
 /// Writes `bytes` to `path` (0600), synced, without replacing an existing file.
-fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_new_private(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);

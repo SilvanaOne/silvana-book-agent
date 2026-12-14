@@ -870,6 +870,26 @@ pub struct ExpectedHost {
     pub onboarding: bool,
 }
 
+/// The PartyToParticipant mapping carried by a verified transaction, as decoded from its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartyToParticipantSummary {
+    pub party: String,
+    pub serial: u32,
+    pub confirmation_threshold: u32,
+    pub hosts: Vec<ExpectedHost>,
+}
+
+fn decoded_hosts(p2p: &DecodedPartyToParticipant) -> Vec<ExpectedHost> {
+    p2p.participants
+        .iter()
+        .map(|host| ExpectedHost {
+            participant_uid: host.participant_uid.clone(),
+            permission: host.permission,
+            onboarding: host.onboarding,
+        })
+        .collect()
+}
+
 fn decode_single_tx_with_hash(tx_bytes: &[u8], expected_tx_hash: &[u8]) -> Result<DecodedTopologyTx> {
     ensure!(
         !tx_bytes.is_empty() && tx_bytes.len() <= MAX_TOPOLOGY_TX_BYTES,
@@ -956,7 +976,6 @@ fn verify_expected_hosts(
         p2p.participants.len(),
         expected_hosts.len()
     );
-    let mut actual: Vec<ExpectedHost> = Vec::with_capacity(p2p.participants.len());
     for host in &p2p.participants {
         if let Some(state) = host.state {
             ensure!(
@@ -965,12 +984,8 @@ fn verify_expected_hosts(
                 host.participant_uid
             );
         }
-        actual.push(ExpectedHost {
-            participant_uid: host.participant_uid.clone(),
-            permission: host.permission,
-            onboarding: host.onboarding,
-        });
     }
+    let mut actual = decoded_hosts(p2p);
     let mut expected_sorted = expected_hosts.to_vec();
     actual.sort();
     expected_sorted.sort();
@@ -1076,16 +1091,17 @@ fn verify_nsd_and_dnd_for_roots(
     Ok(())
 }
 
-/// Verifies all 4 composite onboarding topology transactions (`2 × NSD + 1 × DND + 1 × PTP`,
-/// `serial = 1`) before the agent signs them with its root/operational keys.
+/// Verifies the 4 composite onboarding transactions (`2 × NSD + 1 × DND + 1 × PTP`, `serial = 1`)
+/// and returns the multihash computed over them when the server sent one, which must match it.
 pub fn verify_composite_onboarding_txs(
     txs: &[(Vec<u8>, Vec<u8>)],
+    expected_multihash: Option<&[u8]>,
     expected_party_id: &str,
     root_keys: &[PartyPublicKey; 2],
     op_keys: &[PartyPublicKey; 2],
     expected_hosts: &[ExpectedHost],
     expected_confirmation_threshold: u32,
-) -> Result<()> {
+) -> Result<Option<[u8; MULTIHASH_LEN]>> {
     ensure!(
         txs.len() == 4,
         "refusing to sign: composite onboarding requires exactly 4 topology transactions, got {}",
@@ -1132,11 +1148,25 @@ pub fn verify_composite_onboarding_txs(
         }
     }
     ensure!(saw_p2p, "refusing to sign: missing PartyToParticipant transaction");
-    Ok(())
+    let Some(server_multihash) = expected_multihash else {
+        return Ok(None);
+    };
+    ensure!(
+        server_multihash.len() == MULTIHASH_LEN,
+        "refusing to sign: expected 34-byte multihash, got {}",
+        server_multihash.len()
+    );
+    let tx_bytes: Vec<Vec<u8>> = txs.iter().map(|(bytes, _)| bytes.clone()).collect();
+    let computed = compute_multi_transaction_hash(&tx_bytes)?;
+    ensure!(
+        computed.as_slice() == server_multihash,
+        "refusing to sign: topology transactions do not match the server's multihash"
+    );
+    Ok(Some(computed))
 }
 
 /// Verifies a `PartyToParticipant` operational key rotation (`serial == expected_serial >= 2`)
-/// while enforcing strict host and confirmation-threshold invariance.
+/// against the expected hosts and threshold, and returns the mapping it carries.
 pub fn verify_operational_rotation_tx(
     tx_bytes: &[u8],
     expected_tx_hash: &[u8],
@@ -1145,7 +1175,7 @@ pub fn verify_operational_rotation_tx(
     new_op_keys: &[PartyPublicKey; 2],
     expected_hosts: &[ExpectedHost],
     expected_confirmation_threshold: u32,
-) -> Result<()> {
+) -> Result<PartyToParticipantSummary> {
     ensure!(
         expected_serial >= 2,
         "refusing to sign: operational rotation serial must be >= 2"
@@ -1169,7 +1199,12 @@ pub fn verify_operational_rotation_tx(
     })?;
     verify_composite_operational_keys(skwt, new_op_keys)?;
     verify_expected_hosts(p2p, expected_hosts, expected_confirmation_threshold)?;
-    Ok(())
+    Ok(PartyToParticipantSummary {
+        party: p2p.party.clone(),
+        serial: tx.serial,
+        confirmation_threshold: p2p.threshold,
+        hosts: decoded_hosts(p2p),
+    })
 }
 
 /// Verifies a composite root key rotation (`2 × NSD` + `1 × DND` with `serial == expected_dnd_serial >= 2`)
@@ -1219,7 +1254,7 @@ pub fn verify_hosting_update_tx(
     unchanged_op_keys: &[PartyPublicKey; 2],
     expected_hosts: &[ExpectedHost],
     expected_confirmation_threshold: u32,
-) -> Result<()> {
+) -> Result<PartyToParticipantSummary> {
     verify_operational_rotation_tx(
         tx_bytes,
         expected_tx_hash,
@@ -2131,6 +2166,7 @@ mod tests {
         // Valid composite v31 onboarding with ACTIVE (4) and ONBOARDING (3) verifies.
         verify_composite_onboarding_txs(
             &[nsd0.clone(), nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            None,
             &party_id,
             &roots,
             &ops,
@@ -2147,6 +2183,7 @@ mod tests {
         );
         assert!(verify_composite_onboarding_txs(
             &[bad_nsd_conflict, nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            None,
             &party_id,
             &roots,
             &ops,
@@ -2163,6 +2200,7 @@ mod tests {
         );
         assert!(verify_composite_onboarding_txs(
             &[bad_nsd_restricted, nsd1.clone(), dnd1.clone(), p2p1.clone()],
+            None,
             &party_id,
             &roots,
             &ops,
@@ -2184,6 +2222,7 @@ mod tests {
         );
         assert!(verify_composite_onboarding_txs(
             &[nsd0, nsd1, dnd1, bad_p2p_state0],
+            None,
             &party_id,
             &roots,
             &ops,
@@ -2207,7 +2246,7 @@ mod tests {
             permission: PARTICIPANT_PERMISSION_CONFIRMATION,
             onboarding: false,
         }];
-        verify_operational_rotation_tx(
+        let rotation = verify_operational_rotation_tx(
             &op_rot_bytes,
             &op_rot_hash,
             &party_id,
@@ -2217,6 +2256,15 @@ mod tests {
             1,
         )
         .unwrap();
+        assert_eq!(
+            rotation,
+            PartyToParticipantSummary {
+                party: party_id.clone(),
+                serial: 2,
+                confirmation_threshold: 1,
+                hosts: single_host.clone(),
+            }
+        );
 
         let (host_upd_bytes, host_upd_hash) = make_composite_p2p(
             &party_id,
@@ -2228,7 +2276,7 @@ mod tests {
             ],
             1,
         );
-        verify_hosting_update_tx(
+        let update = verify_hosting_update_tx(
             &host_upd_bytes,
             &host_upd_hash,
             &party_id,
@@ -2245,6 +2293,10 @@ mod tests {
             1,
         )
         .unwrap();
+        assert_eq!((update.serial, update.confirmation_threshold), (3, 1));
+        assert_eq!(update.hosts.len(), 2);
+        assert_eq!(update.hosts[1].participant_uid, "PAR::obs::1220cccc");
+        assert_eq!(update.hosts[1].permission, PARTICIPANT_PERMISSION_OBSERVATION);
 
         // Root rotation (serial=2) targeting permanent genesis namespace verifies.
         let r2_mldsa = sample_ml_dsa_65_key(0x77);
@@ -2261,5 +2313,63 @@ mod tests {
         );
         let r2_dnd2 = make_composite_dnd(&ns, 2, &new_roots);
         verify_root_rotation_txs(&[r2_nsd0, r2_nsd1, r2_dnd2], &party_id, 2, &new_roots).unwrap();
+    }
+
+    #[test]
+    fn composite_onboarding_returns_the_local_multihash_and_refuses_any_other() {
+        let roots = [sample_p384_key(), sample_ml_dsa_65_key(0x11)];
+        let op_p384 = {
+            use p384::pkcs8::EncodePublicKey;
+            let sk = p384::SecretKey::from_slice(&[0x33; 48]).unwrap();
+            PartyPublicKey::EcP384(
+                sk.public_key().to_public_key_der().unwrap().as_bytes().try_into().unwrap(),
+            )
+        };
+        let ops = [op_p384, sample_ml_dsa_65_key(0x22)];
+        let fp0 = roots[0].canton_fingerprint();
+        let fp1 = roots[1].canton_fingerprint();
+        let ns = message_signing::compute_decentralized_namespace(&[&fp0, &fp1]).unwrap();
+        let party_id = format!("comp-agent::{ns}");
+        let all_mappings = Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {}));
+        let uid = "PAR::silvana::1220aaaa".to_string();
+        let txs = vec![
+            make_composite_nsd(&roots[0], false, all_mappings.clone()),
+            make_composite_nsd(&roots[1], false, all_mappings),
+            make_composite_dnd(&ns, 1, &roots),
+            make_composite_p2p(
+                &party_id,
+                1,
+                &ops,
+                &[(uid.clone(), PARTICIPANT_PERMISSION_CONFIRMATION, HOSTING_STATE_ACTIVE)],
+                1,
+            ),
+        ];
+        let hosts = vec![ExpectedHost {
+            participant_uid: uid,
+            permission: PARTICIPANT_PERMISSION_CONFIRMATION,
+            onboarding: false,
+        }];
+        let verify = |multihash: Option<&[u8]>| {
+            verify_composite_onboarding_txs(&txs, multihash, &party_id, &roots, &ops, &hosts, 1)
+        };
+
+        let mut tx_bytes: Vec<Vec<u8>> = txs.iter().map(|(bytes, _)| bytes.clone()).collect();
+        let local = compute_multi_transaction_hash(&tx_bytes).unwrap();
+        assert_eq!(verify(Some(local.as_slice())).unwrap(), Some(local));
+        assert_eq!(verify(None).unwrap(), None);
+
+        let mut flipped = local;
+        flipped[33] ^= 0x01;
+        let err = verify(Some(flipped.as_slice())).unwrap_err();
+        assert!(err.to_string().contains("do not match the server's multihash"), "{err}");
+
+        let (extra_bytes, _) = make_composite_dnd(&ns, 2, &roots);
+        tx_bytes.push(extra_bytes);
+        let wider = compute_multi_transaction_hash(&tx_bytes).unwrap();
+        let err = verify(Some(wider.as_slice())).unwrap_err();
+        assert!(err.to_string().contains("do not match the server's multihash"), "{err}");
+
+        let err = verify(Some(&local[..33])).unwrap_err();
+        assert!(err.to_string().contains("expected 34-byte multihash"), "{err}");
     }
 }

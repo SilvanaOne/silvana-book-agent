@@ -23,6 +23,8 @@ use sha2::{Digest, Sha256};
 pub const CONTROL_DIR_ENV: &str = "SILVANA_CONTROL_DIR";
 /// The control store's folder inside the agent folder.
 pub const CONTROL_DIR: &str = "control";
+/// The public operational delegation bundle of a composite agent.
+pub const OP_CERT_FILE: &str = "op-cert.json";
 /// Where earlier versions kept every store: `$HOME/<this>/<network>/<party>/control`.
 pub const LEGACY_BASE_DIR: &str = ".silvana-agent";
 /// The linked marker in the agent's env file: `<network>:<seq>:<hash>`.
@@ -72,6 +74,24 @@ pub fn base_dir(control_dir: Option<&OsStr>, agent_dir: Option<&Path>) -> Result
         .filter(|d| !d.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow!("the agent folder is unknown: set {CONTROL_DIR_ENV}"))
+}
+
+/// The op-cert.json in use: the first that exists of `<control_dir>/op-cert.json`, then
+/// `control/op-cert.json` under `control_dir` and `agent_dir`; else the one beside the store.
+pub fn op_cert_file(control_dir: Option<&OsStr>, agent_dir: Option<&Path>) -> Result<PathBuf> {
+    let control_dir = control_dir.filter(|d| !d.is_empty()).map(Path::new);
+    let agent_dir = agent_dir.filter(|d| !d.as_os_str().is_empty());
+    let found = control_dir
+        .into_iter()
+        .flat_map(|dir| [dir.join(OP_CERT_FILE), dir.join(CONTROL_DIR).join(OP_CERT_FILE)])
+        .chain(agent_dir.map(|dir| dir.join(CONTROL_DIR).join(OP_CERT_FILE)))
+        .find(|path| path.is_file());
+    match found {
+        Some(path) => Ok(path),
+        None => Ok(base_dir(control_dir.map(Path::as_os_str), agent_dir)?
+            .join(CONTROL_DIR)
+            .join(OP_CERT_FILE)),
+    }
 }
 
 /// The base of the stores earlier versions kept: `$HOME/.silvana-agent`.
@@ -190,6 +210,11 @@ impl ControlEnv {
     /// The folder that holds `control/`.
     pub fn base(&self) -> Result<PathBuf> {
         base_dir(self.control_dir.as_deref(), self.agent_dir.as_deref())
+    }
+
+    /// The op-cert.json in use for these settings: see [`op_cert_file`].
+    pub fn op_cert_file(&self) -> Result<PathBuf> {
+        op_cert_file(self.control_dir.as_deref(), self.agent_dir.as_deref())
     }
 
     /// The base of the stores earlier versions kept, if `HOME` is set.
@@ -2613,6 +2638,33 @@ mod tests {
         assert_eq!(base_dir(None, Some(Path::new("/a"))).unwrap(), PathBuf::from("/a"));
         assert_eq!(legacy_base_dir(Some(OsStr::new("/h"))), Some(PathBuf::from("/h/.silvana-agent")));
         assert_eq!(legacy_base_dir(None), None);
+    }
+
+    #[test]
+    fn the_op_cert_in_use_is_the_first_that_exists_else_beside_the_store() {
+        let root = temp_dir("op-cert-file");
+        let (agent, cdir) = (root.join("agent"), root.join("cdir"));
+        let put = |path: &Path| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}").unwrap();
+        };
+        let cd = Some(cdir.as_os_str());
+        assert!(op_cert_file(None, None).is_err());
+        let agent_copy = agent.join("control").join("op-cert.json");
+        assert_eq!(op_cert_file(None, Some(&agent)).unwrap(), agent_copy);
+        assert_eq!(op_cert_file(cd, Some(&agent)).unwrap(), cdir.join("control").join("op-cert.json"));
+        assert_eq!(op_cert_file(Some(OsStr::new("")), Some(&agent)).unwrap(), agent_copy);
+        put(&agent_copy);
+        assert_eq!(op_cert_file(cd, Some(&agent)).unwrap(), agent_copy);
+        let store_copy = cdir.join("control").join("op-cert.json");
+        put(&store_copy);
+        assert_eq!(op_cert_file(cd, Some(&agent)).unwrap(), store_copy);
+        assert_eq!(op_cert_file(None, Some(&agent)).unwrap(), agent_copy);
+        put(&cdir.join("op-cert.json"));
+        assert_eq!(op_cert_file(cd, None).unwrap(), cdir.join("op-cert.json"));
+        let env = ControlEnv { control_dir: Some(cdir.clone().into_os_string()), agent_dir: Some(agent), ..ControlEnv::default() };
+        assert_eq!(env.op_cert_file().unwrap(), cdir.join("op-cert.json"));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     /// Every file under `dir` with its bytes, sorted.

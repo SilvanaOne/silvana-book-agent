@@ -1982,6 +1982,7 @@ mod tests {
             timeout: 1800,
             no_usdcx: false,
             no_usdcx_pre_approval: false,
+            require_package_ids: Vec::new(),
         };
         let controller = Commands::Controller { command: ControllerCommands::Keygen { dir: PathBuf::from("k") } };
         for command in [Commands::GeneratePrivateKey { key_spec: CliKeySpec::Ed25519 }, onboard, controller] {

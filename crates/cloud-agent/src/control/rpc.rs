@@ -860,7 +860,9 @@ mod tests {
             (104, true),
             (105, true),
             (3309, true),
-            (3310, false),
+            (3310, true),
+            (6832, true),
+            (6833, false),
             (8192, false),
         ] {
             assert_eq!(

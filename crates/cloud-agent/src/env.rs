@@ -121,9 +121,19 @@ impl FileVars {
         }
     }
 
+    /// The variables of an env file body already in memory.
+    pub fn from_body(body: &[u8]) -> Result<Self> {
+        checked_body(body).map(|(_, pairs)| Self(pairs))
+    }
+
     /// Returns the first value set for `name` inside this file (without consulting the process env).
     pub fn get(&self, name: &str) -> Option<&str> {
         self.0.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// Every value set for `name` inside this file, in file order.
+    pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.0.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
     /// `name` as a load without overwrite would leave it, `process` being the
@@ -337,6 +347,14 @@ mod tests {
             let not_unicode = |_: &str| Some(OsString::from_vec(vec![0xFF]));
             assert_eq!(vars.get_with("B", &not_unicode), None, "an unreadable set value is not replaced");
         }
+    }
+
+    #[test]
+    fn file_vars_all_lists_every_definition_in_order() {
+        let vars = FileVars::from_body(b"B=first\nA=a\nexport B=second\nB=\n").unwrap();
+        assert_eq!(vars.all("B").collect::<Vec<_>>(), ["first", "second", ""]);
+        assert_eq!(vars.all("A").collect::<Vec<_>>(), ["a"]);
+        assert_eq!(vars.all("C").count(), 0);
     }
 
     #[test]

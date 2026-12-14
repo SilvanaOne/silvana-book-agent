@@ -110,7 +110,8 @@ impl std::fmt::Debug for ActiveSession {
     }
 }
 
-/// Public, zero-secret root-signed operational delegation bundle persisted at `<control_dir>/op-cert.json`.
+/// Public, zero-secret root-signed operational delegation bundle, persisted as the op-cert.json
+/// that [`crate::control_store::op_cert_file`] finds.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OpCertBundle {
     pub op_cert_canonical_b64: String,
@@ -160,16 +161,16 @@ impl OpCertBundle {
     }
 }
 
-/// Persist an `OpCertBundle` (public delegation proof only, zero secrets) to `<dir>/op-cert.json`.
+/// Persist an `OpCertBundle` (public delegation proof only, zero secrets) to `<dir>/op-cert.json`,
+/// replacing it atomically and durably with a 0600 file.
 pub fn save_op_cert_bundle(path: &Path, bundle: &OpCertBundle) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
     let json = serde_json::to_vec_pretty(bundle).context("failed to serialize op-cert.json")?;
-    std::fs::write(path, json)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    Ok(())
+    crate::control_store::write_atomic_private(path, &json)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Load an `OpCertBundle` from `<dir>/op-cert.json`.
@@ -740,27 +741,19 @@ impl SessionManager {
         }
     }
 
-    /// Auto-load `op-cert.json` from `SILVANA_CONTROL_DIR` (if set) or `<agent_dir>/control/op-cert.json`.
+    /// Auto-load the op-cert.json that [`crate::control_store::op_cert_file`] finds, if any.
     fn maybe_autoload_composite_op_cert(signer: &AgentSigner, agent_key: &AgentKey) -> Result<()> {
         if !signer.is_composite() || Self::composite_op_cert(agent_key).is_some() {
             return Ok(());
         }
-        let mut candidates: Vec<PathBuf> = Vec::with_capacity(3);
-        let cenv = crate::control_store::ControlEnv::from_process();
-        if let Some(ref cdir) = cenv.control_dir {
-            let p = PathBuf::from(cdir);
-            candidates.push(p.join("op-cert.json"));
-            candidates.push(p.join("control").join("op-cert.json"));
-        }
-        if let Some(dir) = crate::agent_dir::current() {
-            candidates.push(dir.join("control").join("op-cert.json"));
-        }
-        for op_cert_file in candidates {
-            if op_cert_file.is_file() {
-                let bundle = load_op_cert_bundle(&op_cert_file)?;
-                Self::set_composite_op_cert(agent_key, bundle);
-                break;
-            }
+        // Without SILVANA_CONTROL_DIR and an agent folder there is nothing to look in.
+        let env = crate::control_store::ControlEnv::from_process();
+        let Ok(op_cert_file) = env.op_cert_file() else {
+            return Ok(());
+        };
+        if op_cert_file.is_file() {
+            let bundle = load_op_cert_bundle(&op_cert_file)?;
+            Self::set_composite_op_cert(agent_key, bundle);
         }
         Ok(())
     }

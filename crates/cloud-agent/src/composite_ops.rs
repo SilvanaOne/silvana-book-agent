@@ -3,6 +3,8 @@
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
+use std::ffi::OsStr;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -17,20 +19,25 @@ use agent_logic::config::{
     load_composite_party_key_from_lookup,
 };
 use agent_logic::secret::{CompositeSealedKey, SealedPartyKey, Zeroizing};
-use agent_logic::signer::{AgentSigner, OpCertBundle, PersistedRootLink, SessionManager};
+use agent_logic::signer::{
+    AgentSigner, OpCertBundle, PersistedRootLink, SessionManager, save_op_cert_bundle,
+};
 use agent_logic::topology_verify::{
-    ExpectedHost, verify_composite_onboarding_txs, verify_hosting_update_tx,
-    verify_operational_rotation_tx, verify_root_rotation_txs,
+    ExpectedHost, PartyToParticipantSummary, verify_composite_onboarding_txs,
+    verify_hosting_update_tx, verify_operational_rotation_tx, verify_root_rotation_txs,
 };
 use message_signing::agent_session::{OperationalKeyCert, RootRotationLink};
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use orderbook_proto::ledger::{
-    HostingParticipantState, HostingPermission, HostingTarget, HostingUpdateKind, MessageSignature,
+    ExecuteKeyRotationResponse, GetPartyTopologyStateResponse, HostingParticipantState,
+    HostingPermission, HostingTarget,
+    HostingUpdateKind, MessageSignature,
     PartyKeySpec as ProtoPartyKeySpec, PublicKeyDescriptor, RegisterCompositeAgentRequest,
     RotationTarget, SignedTopologyTx, SubmitCompositeOnboardingSignaturesRequest,
     d_app_provider_service_client::DAppProviderServiceClient,
 };
 
+use crate::control::prompt::{Prompter, Terminal, Yes, confirm_typed};
 use crate::hosting_script::{
     HostingBundleParams, PinnedHost, update_acs_snapshot_sha256, write_hosting_bundle,
 };
@@ -47,6 +54,7 @@ pub enum KeyCommands {
     /// Display root & operational key fingerprints, specs, DND/PTP serials, cold-root status, and session ID
     Status,
     /// Zero-downtime operational 2-of-2 (P-384 + ML-DSA-65) key rotation (serial + 1)
+    #[command(after_help = SIGN_SERIAL_HELP)]
     RotateOperational {
         /// Path to cold-storage root keys `.env` file when root private keys were detached
         #[arg(long)]
@@ -57,13 +65,13 @@ pub enum KeyCommands {
         /// Path to current cold-storage root keys `.env` file when root private keys were detached
         #[arg(long)]
         root_keys_file: Option<PathBuf>,
-        /// Immediately detach the newly generated root private keys into this `0600` file
+        /// New file (mode `0600`) for the new root private keys instead of `.env`; an existing file is never replaced
         #[arg(long)]
         detach_out: Option<PathBuf>,
     },
     /// Move PARTY_AGENT_ROOT_*_PRIVATE_KEY out of `.env` into a `0600` cold backup file
     DetachRoot {
-        /// Destination file for detached root private keys (mode `0600`)
+        /// New file for the detached root private keys (mode `0600`); an existing file is never replaced
         #[arg(long)]
         out: PathBuf,
     },
@@ -75,6 +83,7 @@ pub enum HostingCommands {
     /// Show live synchronizer PartyToParticipant hosts, permissions, states, threshold, and pending proposals
     Status,
     /// Propose adding an external confirming or observing participant and emit an auditable `join-hosting.ts` bundle
+    #[command(after_help = SIGN_SERIAL_HELP)]
     Add {
         /// External Canton participant UID (`PAR::...`)
         #[arg(long)]
@@ -105,6 +114,7 @@ pub enum HostingCommands {
         begin_offset_exclusive: Option<i64>,
     },
     /// Update PartyToParticipant confirmation threshold unilaterally (0 participant signatures required)
+    #[command(after_help = SIGN_SERIAL_HELP)]
     SetThreshold {
         /// New confirmation threshold M (1..=confirming hosts)
         #[arg(long)]
@@ -114,6 +124,7 @@ pub enum HostingCommands {
         root_keys_file: Option<PathBuf>,
     },
     /// Unilaterally remove a hosting participant (0 signatures required from the removed host)
+    #[command(after_help = SIGN_SERIAL_HELP)]
     Remove {
         /// Participant UID to remove (`PAR::...`)
         #[arg(long)]
@@ -165,23 +176,53 @@ fn pending_hosting_offset_path(base_dir: &Path) -> PathBuf {
     base_dir.join("control").join("pending-hosting-offset.json")
 }
 
-/// Default location of the public, zero-secret operational delegation bundle (`control/op-cert.json`).
-pub fn op_cert_path(base_dir: &Path) -> PathBuf {
-    base_dir.join("control").join("op-cert.json")
+/// The op-cert.json that commands read, copy and rotate for the agent in `agent_dir`, with
+/// `control_dir` as `SILVANA_CONTROL_DIR`: see [`agent_logic::control_store::op_cert_file`].
+pub fn op_cert_path(control_dir: Option<&OsStr>, agent_dir: &Path) -> Result<PathBuf> {
+    agent_logic::control_store::op_cert_file(control_dir, Some(agent_dir))
 }
 
-/// If `<base_dir>/control/op-cert.json` exists and `signer.is_composite()`, load and register it
-/// into `SessionManager` so 1-hour `silvana.agent-session.v2` minting works automatically.
-pub fn try_load_op_cert_into_session_manager(base_dir: &Path, signer: &AgentSigner) -> Result<()> {
+/// [`op_cert_path`] with `SILVANA_CONTROL_DIR` from the process, which holds the env file's values.
+pub(crate) fn process_op_cert_path(agent_dir: &Path) -> Result<PathBuf> {
+    op_cert_path(
+        std::env::var_os(agent_logic::control_store::CONTROL_DIR_ENV).as_deref(),
+        agent_dir,
+    )
+}
+
+/// Where onboarding writes op-cert.json: `control/` in the agent folder of `env_file`.
+fn onboarding_op_cert_path(env_file: &Path) -> Result<PathBuf> {
+    Ok(agent_logic::agent_dir::of_env_file(Some(env_file))?
+        .join(agent_logic::control_store::CONTROL_DIR)
+        .join(agent_logic::control_store::OP_CERT_FILE))
+}
+
+/// Refuses a new onboarding where op-cert.json already exists: it would replace that file.
+fn ensure_no_op_cert(op_cert: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(op_cert) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => bail!(
+            "{} already exists, from another agent or an earlier onboarding; move it away or give \
+             this agent its own folder; nothing was sent",
+            op_cert.display()
+        ),
+        Err(e) => {
+            Err(e).with_context(|| format!("cannot check {}; nothing was sent", op_cert.display()))
+        }
+    }
+}
+
+/// If `op_cert` exists and `signer.is_composite()`, load and register it into `SessionManager`
+/// so 1-hour `silvana.agent-session.v2` minting works automatically.
+pub fn try_load_op_cert_into_session_manager(op_cert: &Path, signer: &AgentSigner) -> Result<()> {
     if !signer.is_composite() {
         return Ok(());
     }
-    let path = op_cert_path(base_dir);
-    if path.is_file() {
-        let raw = std::fs::read(&path)
-            .with_context(|| format!("failed to read {}", path.display()))?;
+    if op_cert.is_file() {
+        let raw = std::fs::read(op_cert)
+            .with_context(|| format!("failed to read {}", op_cert.display()))?;
         let bundle: OpCertBundle = serde_json::from_slice(&raw)
-            .with_context(|| format!("failed to parse {}", path.display()))?;
+            .with_context(|| format!("failed to parse {}", op_cert.display()))?;
         SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
     }
     Ok(())
@@ -238,63 +279,1025 @@ fn canton_perm_i32(permission: i32) -> i32 {
     }
 }
 
+const ROOT_PRIVATE_KEY_VARS: [&str; 2] = [
+    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+];
+
+const LEFTOVER_SCAN_MAX_BYTES: u64 = 1 << 20;
+
+const COLD_KEY_FILE_HEADER: &str =
+    "# Detached composite root private keys (keep offline in cold storage)\n";
+
+const SIGN_SERIAL_HELP: &str = "Shows the resulting PartyToParticipant mapping and asks you to type \
+                                `sign serial <N>` in a terminal before signing.";
+
 fn write_file_mode_0600(path: &Path, content: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content)?;
+    agent_logic::control_store::write_atomic_private(path, content)
+}
+
+/// Creates `dir` and its missing parents; new folders get mode 0700.
+fn create_private_dir_all(dir: &Path) -> Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    std::fs::rename(&tmp, path)?;
+    builder
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))
+}
+
+/// Syncs the folder that holds `path`, so that a new file's entry survives a crash.
+fn sync_parent_dir(path: &Path) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
+    {
+        match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            // Some filesystems cannot sync a directory
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                return Err(e).with_context(|| format!("cannot sync {}", dir.display()));
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
     Ok(())
 }
 
-fn save_op_cert_bundle_file(path: &Path, bundle: &OpCertBundle) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// The bytes of `path` when it holds at most `max` of them, else `None`.
+fn read_bounded(path: &Path, max: u64) -> std::io::Result<Option<Zeroizing<Vec<u8>>>> {
+    let file = std::fs::File::open(path)?;
+    let limit = max.saturating_add(1);
+    let size = file.metadata().map_or(0, |meta| meta.len()).min(limit);
+    let mut bytes = Zeroizing::new(Vec::with_capacity(usize::try_from(size).unwrap_or(0)));
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok((u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= max).then_some(bytes))
+}
+
+/// Creates the file `path` (mode 0600) holding `body`, never replacing a file or following a
+/// symlink there, then reads it back and requires each `(key, value)` of `expected`.
+fn write_new_key_file(path: &Path, body: &[u8], expected: &[(&str, &str)]) -> Result<()> {
+    if let Err(e) = crate::control::sync::write_new_private(path, body) {
+        return Err(if is_already_exists(&e) {
+            anyhow!("{} already exists; choose a new file for the keys", path.display())
+        } else {
+            e.context(format!("cannot write {}", path.display()))
+        });
     }
-    let json = serde_json::to_vec_pretty(bundle)?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, path)?;
+    sync_parent_dir(path)?;
+    ensure_reads_back(path, expected)
+}
+
+fn is_already_exists(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
+}
+
+/// Requires the env file `path` to read back each `(key, value)` of `expected`.
+fn ensure_reads_back(path: &Path, expected: &[(&str, &str)]) -> Result<()> {
+    let back = read_bounded(path, LEFTOVER_SCAN_MAX_BYTES)
+        .with_context(|| format!("cannot read {} back", path.display()))?
+        .ok_or_else(|| anyhow!("{} is over {LEFTOVER_SCAN_MAX_BYTES} bytes", path.display()))?;
+    let vars = crate::env::FileVars::from_body(&back)
+        .with_context(|| format!("{} does not read back", path.display()))?;
+    for (key, value) in expected {
+        ensure!(
+            vars.get(key) == Some(*value),
+            "{} does not read back the value of {key}",
+            path.display()
+        );
+    }
     Ok(())
 }
 
-fn backup_env_file(env_file: &Path) -> Result<()> {
-    if !env_file.exists() {
-        return Ok(());
+/// The first key of `expected` that env file `body` does not set, or sets to another value on
+/// any line: a daemon started with `--env-file` takes the last line, other loads the first.
+fn first_unread_key<'a>(body: &[u8], expected: &[(&'a str, &str)]) -> Result<Option<&'a str>> {
+    let vars = crate::env::FileVars::from_body(body)?;
+    Ok(expected
+        .iter()
+        .find(|(key, value)| {
+            let mut found = vars.all(key).peekable();
+            found.peek().is_none() || !found.all(|v| v == *value)
+        })
+        .map(|(key, _)| *key))
+}
+
+/// Requires `env_file` to set each `(key, value)` of `expected`, on every line that sets the key.
+fn ensure_env_reads_back(env_file: &Path, expected: &[(&str, &str)]) -> Result<()> {
+    let back = read_bounded(env_file, LEFTOVER_SCAN_MAX_BYTES)
+        .with_context(|| format!("cannot read {} back", env_file.display()))?
+        .ok_or_else(|| anyhow!("{} is over {LEFTOVER_SCAN_MAX_BYTES} bytes", env_file.display()))?;
+    let unread = first_unread_key(&back, expected)
+        .with_context(|| format!("{} does not read back", env_file.display()))?;
+    match unread {
+        Some(key) => bail!(
+            "{} does not read back the value of {key} on every line that sets it",
+            env_file.display()
+        ),
+        None => Ok(()),
     }
-    let ts = SystemTime::now()
+}
+
+/// Env file `text` after `updates`, set in order as [`upsert_env_value`] sets them.
+fn env_after_updates(text: &str, updates: &[(&str, &str)]) -> Zeroizing<String> {
+    let mut after = Zeroizing::new(text.to_owned());
+    for (key, value) in updates {
+        after = crate::upserted_env_text(&after, key, value);
+    }
+    after
+}
+
+/// Refuses `updates` to `env_file` that would not read back on every line, judged on the text
+/// they leave; with `detached` (the old root private key values) the root key lines go too.
+fn ensure_env_update_reads_back(
+    env_file: &Path,
+    updates: &[(&str, &str)],
+    detached: Option<&[&str]>,
+) -> Result<()> {
+    let bytes = match read_bounded(env_file, LEFTOVER_SCAN_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => bail!(
+            "{} is over {LEFTOVER_SCAN_MAX_BYTES} bytes; nothing was signed",
+            env_file.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Zeroizing::new(Vec::new()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("cannot read {}; nothing was signed", env_file.display()));
+        }
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow!("{} is not UTF-8 text; nothing was signed", env_file.display()))?;
+    let mut after = env_after_updates(text, updates);
+    if let Some(values) = detached {
+        let split = split_env_keys(&after, &ROOT_PRIVATE_KEY_VARS, values);
+        ensure_root_keys_removed(&split).with_context(|| {
+            format!(
+                "cannot take the root private keys out of {}; nothing was signed",
+                env_file.display()
+            )
+        })?;
+        after = split.kept;
+    }
+    ensure!(
+        u64::try_from(after.len()).unwrap_or(u64::MAX) <= LEFTOVER_SCAN_MAX_BYTES,
+        "{} would be over {LEFTOVER_SCAN_MAX_BYTES} bytes after the update; nothing was signed",
+        env_file.display()
+    );
+    let unread = first_unread_key(after.as_bytes(), updates).with_context(|| {
+        format!("{} would not parse after the update; nothing was signed", env_file.display())
+    })?;
+    if let Some(key) = unread {
+        let numbers: Vec<String> =
+            unrewritten_lines(text, key).iter().map(usize::to_string).collect();
+        if numbers.is_empty() {
+            bail!(
+                "{} would not read back the new {key}: its line sits inside a quoted value, or is \
+                 in a form this command does not rewrite; fix that line, then run the command \
+                 again; nothing was signed",
+                env_file.display()
+            );
+        }
+        let (noun, verb, which) = if numbers.len() == 1 {
+            ("line", "sets", "that line")
+        } else {
+            ("lines", "set", "those lines")
+        };
+        bail!(
+            "{} would not read back the new {key}: {noun} {} {verb} it in a form this command does \
+             not rewrite (for example a byte order mark at the start of the file, or whitespace \
+             other than a plain space or tab after export, such as a non-breaking space); fix \
+             {which}, then run the command again; nothing was signed",
+            env_file.display(),
+            numbers.join(", ")
+        );
+    }
+    Ok(())
+}
+
+/// The lines of env file `text` (counted from 1), comments aside, that hold `key` in a form
+/// that [`crate::upserted_env_text`] does not rewrite; quotes are not tracked.
+fn unrewritten_lines(text: &str, key: &str) -> Vec<usize> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, line)| {
+            !line
+                .trim_start_matches(|c: char| c == '\u{feff}' || c.is_whitespace())
+                .starts_with('#')
+        })
+        .filter(|(_, line)| {
+            line_holds_env_key(line, &[key]) && crate::env_line_value(line, key).is_none()
+        })
+        .map(|(index, _)| index.saturating_add(1))
+        .collect()
+}
+
+/// The path a message shows for `env_file`: the resolved file (a symlink's target), else the
+/// path made absolute, so that a symlink made from the text reaches the same file.
+fn shown_env_path(env_file: &Path) -> PathBuf {
+    std::fs::canonicalize(env_file)
+        .or_else(|_| std::path::absolute(env_file))
+        .unwrap_or_else(|_| env_file.to_path_buf())
+}
+
+/// Refuses an env file with more than one hard link: a rewrite replaces only this name, so the
+/// other links would keep the old text.
+fn ensure_single_link(env_file: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let links = std::fs::metadata(env_file)
+            .with_context(|| format!("cannot check {}", env_file.display()))?
+            .nlink();
+        if links > 1 {
+            // Through a symlink the count is the target's, so the message names the target.
+            let file = shown_env_path(env_file);
+            bail!(
+                "{} has {links} hard links, and the others would keep the root private keys after \
+                 the rewrite; delete the other links or move them to cold storage (a copy keeps \
+                 the keys, and a move within the same file system keeps the link); a service that \
+                 reads one of them can use a symlink to {} instead",
+                file.display(),
+                file.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = env_file;
+    Ok(())
+}
+
+/// `KEY=VALUE` lines, built at their exact size inside [`Zeroizing`].
+fn env_lines(pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let size = pairs.iter().fold(0usize, |n, (key, value)| {
+        n.saturating_add(key.len()).saturating_add(value.len()).saturating_add(2)
+    });
+    let mut out = Zeroizing::new(String::with_capacity(size));
+    for (key, value) in pairs {
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether `line` sets one of `keys`, live or commented out: leading `#`, whitespace and a byte
+/// order mark are skipped, and `export` may be followed by any whitespace, as dotenvy reads it.
+fn line_holds_env_key(line: &str, keys: &[&str]) -> bool {
+    let bare = line.trim_start_matches(|c: char| c == '#' || c == '\u{feff}' || c.is_whitespace());
+    let bare = bare
+        .strip_prefix("export")
+        .filter(|rest| rest.starts_with(char::is_whitespace))
+        .map_or(bare, str::trim_start);
+    keys.iter()
+        .any(|key| crate::env_line_value(bare, key).is_some())
+}
+
+/// An env file's text, split by [`split_env_keys`].
+struct SplitEnv {
+    /// The lines that set none of the keys.
+    kept: Zeroizing<String>,
+    /// The lines that set one of them, live or commented out, without a byte order mark.
+    moved: Zeroizing<String>,
+    /// The kept lines (counted from 1) that still contain one of the values.
+    value_lines: Vec<usize>,
+}
+
+/// Splits env file `text` into the lines that set none of `keys` and the lines that set one.
+fn split_env_keys(text: &str, keys: &[&str], values: &[&str]) -> SplitEnv {
+    let capacity = text.len().saturating_add(1);
+    let mut split = SplitEnv {
+        kept: Zeroizing::new(String::with_capacity(capacity)),
+        moved: Zeroizing::new(String::with_capacity(capacity)),
+        value_lines: Vec::new(),
+    };
+    for (index, line) in text.lines().enumerate() {
+        if line_holds_env_key(line, keys) {
+            split.moved.push_str(line.trim_start_matches('\u{feff}'));
+            split.moved.push('\n');
+            continue;
+        }
+        if values
+            .iter()
+            .any(|value| !value.is_empty() && line.contains(value))
+        {
+            split.value_lines.push(index.saturating_add(1));
+        }
+        split.kept.push_str(line);
+        split.kept.push('\n');
+    }
+    split
+}
+
+/// `text` without the lines that set any of `keys`.
+fn strip_env_keys(text: &str, keys: &[&str]) -> Zeroizing<String> {
+    split_env_keys(text, keys, &[]).kept
+}
+
+/// Refuses the kept part of an env file when it would still hold a root private key, as the
+/// env loader reads it or as one of the values on a kept line.
+fn ensure_root_keys_removed(split: &SplitEnv) -> Result<()> {
+    let vars = crate::env::FileVars::from_body(split.kept.as_bytes())
+        .context("the file does not parse without its root private key lines")?;
+    if !split.value_lines.is_empty() {
+        let numbers: Vec<String> = split.value_lines.iter().map(usize::to_string).collect();
+        let (noun, verb) = if numbers.len() == 1 { ("line", "holds") } else { ("lines", "hold") };
+        bail!(
+            "{noun} {} still {verb} a root private key value; remove it by hand",
+            numbers.join(", ")
+        );
+    }
+    ensure!(
+        !ROOT_PRIVATE_KEY_VARS.iter().any(|key| vars.get(key).is_some()),
+        "a line still sets a root private key in a form this command does not rewrite; remove it by hand"
+    );
+    Ok(())
+}
+
+/// Reads `env_file` once and splits off its root private key lines; refuses, ending with
+/// `outcome`, when other hard links would keep them or the kept lines would still hold one.
+fn split_root_keys(env_file: &Path, values: &[&str], outcome: &str) -> Result<SplitEnv> {
+    let context =
+        || format!("cannot take the root private keys out of {}; {outcome}", env_file.display());
+    let env_text = Zeroizing::new(
+        std::fs::read_to_string(env_file)
+            .with_context(|| format!("cannot read {}; {outcome}", env_file.display()))?,
+    );
+    let split = split_env_keys(&env_text, &ROOT_PRIVATE_KEY_VARS, values);
+    if !split.moved.is_empty() {
+        ensure_single_link(env_file).with_context(context)?;
+    }
+    ensure_root_keys_removed(&split).with_context(context)?;
+    Ok(split)
+}
+
+/// Refuses env file text that still holds a root private key, by name or by one of `values`.
+fn ensure_no_root_private_key(text: &str, values: &[&str]) -> Result<()> {
+    let split = split_env_keys(text, &ROOT_PRIVATE_KEY_VARS, values);
+    ensure!(split.moved.is_empty(), "a line still sets a root private key");
+    ensure_root_keys_removed(&split)
+}
+
+/// `path` with its folder resolved (symlinks and `..`), when that folder exists.
+fn resolved_path(path: &Path) -> Option<PathBuf> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Some(std::fs::canonicalize(dir).ok()?.join(path.file_name()?))
+}
+
+/// Refuses a destination for new key files that names a folder, exists, is the env file itself
+/// or cannot be created; every refusal ends with `outcome`. See [`check_new_key_file`].
+fn ensure_new_key_file(out: &Path, env_file: &Path, outcome: &str) -> Result<()> {
+    check_new_key_file(out, env_file).map_err(|e| anyhow!("{e:#}; {outcome}"))
+}
+
+/// Whether `path`, as written, ends in a folder: a separator, `.` or `..`.
+fn names_a_folder(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    matches!(bytes.rsplit(|b| *b == b'/').next(), None | Some(b"" | b"." | b".."))
+}
+
+/// The checks of [`ensure_new_key_file`]. The folder is created (0700 when new) before the
+/// other checks, so a path through `..` resolves; a file is then created there and removed.
+fn check_new_key_file(out: &Path, env_file: &Path) -> Result<()> {
+    ensure!(
+        !names_a_folder(out),
+        "{} names a folder; choose a new file for the root private keys",
+        out.display()
+    );
+    if let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dir_all(dir)?;
+    }
+    let same_file = match (resolved_path(out), resolved_path(env_file)) {
+        (Some(out), Some(env)) => out == env,
+        _ => std::path::absolute(out)? == std::path::absolute(env_file)?,
+    };
+    ensure!(
+        !same_file,
+        "the root private keys cannot be detached into {} itself",
+        env_file.display()
+    );
+    match std::fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => bail!(
+            "{} already exists; choose a new file for the root private keys",
+            out.display()
+        ),
+        Err(e) => return Err(e).with_context(|| format!("cannot check {}", out.display())),
+    }
+    probe_new_file(out)
+}
+
+/// Creates `out` (0600), syncs it and removes it again: a folder or disk that cannot take the
+/// file fails here, not after the rotation.
+fn probe_new_file(out: &Path) -> Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(out).with_context(|| {
+        format!("cannot create {}; choose a new file in a folder you can write", out.display())
+    })?;
+    let synced = file.sync_all();
+    drop(file);
+    std::fs::remove_file(out).with_context(|| {
+        format!("cannot remove the test file {}; remove it or choose another file", out.display())
+    })?;
+    synced.with_context(|| format!("cannot sync {}; choose a file on another disk", out.display()))
+}
+
+/// A file beside the env file that still holds root private keys, or that could not be checked.
+#[derive(Debug, PartialEq, Eq)]
+enum Leftover {
+    Holds(PathBuf),
+    Unchecked(PathBuf),
+}
+
+impl Leftover {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Holds(path) | Self::Unchecked(path) => path,
+        }
+    }
+}
+
+/// What the file at `path` holds: `None` when it is not a regular file or sets none of `keys`,
+/// and [`Leftover::Unchecked`] when it cannot be read or is over the size cap.
+fn scan_leftover(path: PathBuf, keys: &[&str]) -> Option<Leftover> {
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(Leftover::Unchecked(path)),
+    }
+    let Ok(Some(bytes)) = read_bounded(&path, LEFTOVER_SCAN_MAX_BYTES) else {
+        return Some(Leftover::Unchecked(path));
+    };
+    let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
+    text.lines()
+        .any(|line| line_holds_env_key(line, keys))
+        .then_some(Leftover::Holds(path))
+}
+
+/// Files beside `env_file` named after it (backups, staged and temp files) that still hold a
+/// root private key or could not be checked; `env_file` itself and `keep` are left out.
+fn root_key_leftovers(env_file: &Path, keep: &[&Path]) -> Vec<Leftover> {
+    let Some(name) = env_file.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let dir = env_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let hidden_temp = format!(".{name}.");
+    let old_temp = env_file.with_extension("tmp");
+    let skip: Vec<PathBuf> = std::iter::once(env_file)
+        .chain(keep.iter().copied())
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<Leftover> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let file_name = path.file_name();
+            file_name
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(name) || n.starts_with(&hidden_temp))
+                || (file_name.is_some() && file_name == old_temp.file_name())
+        })
+        .filter(|path| std::fs::canonicalize(path).map_or(true, |c| !skip.contains(&c)))
+        .filter_map(|path| scan_leftover(path, &ROOT_PRIVATE_KEY_VARS))
+        .collect();
+    found.sort_by(|a, b| a.path().cmp(b.path()));
+    found
+}
+
+fn print_root_key_leftovers(w: &mut dyn Write, leftovers: &[Leftover]) {
+    for leftover in leftovers {
+        let _ = match leftover {
+            Leftover::Holds(path) => writeln!(
+                w,
+                "{} still holds root private keys; move it to cold storage.",
+                path.display()
+            ),
+            Leftover::Unchecked(path) => writeln!(
+                w,
+                "{} could not be checked for root private keys; check it by hand.",
+                path.display()
+            ),
+        };
+    }
+}
+
+/// Moves every line of `env_file` that sets a root private key into the new 0600 file `out`,
+/// and returns the files beside `env_file` that still hold root private keys.
+fn detach_root_keys(env_file: &Path, out: &Path) -> Result<Vec<Leftover>> {
+    let vars = crate::env::FileVars::load_if_exists(env_file)?;
+    let [p384_var, mldsa_var] = ROOT_PRIVATE_KEY_VARS;
+    let r_p384 = vars
+        .get(p384_var)
+        .ok_or_else(|| anyhow!("{p384_var} not found in {}", env_file.display()))?;
+    let r_mldsa = vars
+        .get(mldsa_var)
+        .ok_or_else(|| anyhow!("{mldsa_var} not found in {}", env_file.display()))?;
+    let split = split_root_keys(env_file, &[r_p384, r_mldsa], "nothing was changed")?;
+    ensure_new_key_file(out, env_file, "nothing was changed")?;
+    let mut cold = Zeroizing::new(String::with_capacity(
+        COLD_KEY_FILE_HEADER.len().saturating_add(split.moved.len()),
+    ));
+    cold.push_str(COLD_KEY_FILE_HEADER);
+    cold.push_str(&split.moved);
+    write_new_key_file(out, cold.as_bytes(), &[(p384_var, r_p384), (mldsa_var, r_mldsa)])
+        .with_context(|| format!("{} was not changed", env_file.display()))?;
+    write_file_mode_0600(env_file, split.kept.as_bytes())?;
+    let written = Zeroizing::new(
+        std::fs::read_to_string(env_file)
+            .with_context(|| format!("cannot read {} again", env_file.display()))?,
+    );
+    ensure_no_root_private_key(&written, &[r_p384, r_mldsa]).with_context(|| {
+        format!(
+            "{} still holds a root private key after the rewrite; the keys are also in {}",
+            env_file.display(),
+            out.display()
+        )
+    })?;
+    Ok(root_key_leftovers(env_file, &[out]))
+}
+
+/// `key detach-root`: moves the root private keys, then lists the files beside the env file
+/// that still hold any, also when the move fails.
+fn run_detach_root(env_file: &Path, out: &Path, w: &mut dyn Write) -> Result<()> {
+    match detach_root_keys(env_file, out) {
+        Ok(leftovers) => {
+            let _ = writeln!(
+                w,
+                "Root private keys written to {} (mode 0600) and removed from {}. Root public keys stay pinned.",
+                out.display(),
+                env_file.display()
+            );
+            print_root_key_leftovers(w, &leftovers);
+            Ok(())
+        }
+        Err(e) => {
+            print_root_key_leftovers(w, &root_key_leftovers(env_file, &[out]));
+            Err(e)
+        }
+    }
+}
+
+/// The server's hosts as Canton permissions; refused for a state other than ACTIVE or
+/// ONBOARDING, or a permission other than CONFIRMATION or OBSERVATION.
+fn hosts_from_state(hosts: &[HostingTarget]) -> Result<Vec<ExpectedHost>> {
+    hosts
+        .iter()
+        .map(|h| {
+            let permission = match h.permission {
+                p if p == HostingPermission::Confirmation as i32 => 2,
+                p if p == HostingPermission::Observation as i32 => 3,
+                p => bail!(
+                    "the server lists host {} with permission {p}, which this command does not handle; \
+                     nothing was signed (`cloud-agent hosting status` lists the hosts)",
+                    h.participant_uid
+                ),
+            };
+            let onboarding = match h.state {
+                s if s == HostingParticipantState::Active as i32 => false,
+                s if s == HostingParticipantState::Onboarding as i32 => true,
+                s => bail!(
+                    "the server lists host {} in state {s}, which this command does not handle; \
+                     nothing was signed (`cloud-agent hosting status` lists the hosts)",
+                    h.participant_uid
+                ),
+            };
+            Ok(ExpectedHost {
+                participant_uid: h.participant_uid.clone(),
+                permission,
+                onboarding,
+            })
+        })
+        .collect()
+}
+
+/// The server's current PartyToParticipant mapping.
+fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipantSummary> {
+    Ok(PartyToParticipantSummary {
+        party: state.party_id.clone(),
+        serial: state.ptp_serial,
+        confirmation_threshold: state.confirmation_threshold,
+        hosts: hosts_from_state(&state.hosts)?,
+    })
+}
+
+/// Refuses a prepared transaction whose serials are not the live serial and the one after it.
+fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()> {
+    let (current, next) = prepared;
+    ensure!(
+        current == live && live.checked_add(1) == Some(next),
+        "the server prepared {what} serial {current} -> {next}, but the live serial is {live}; \
+         nothing was signed; run the command again"
+    );
+    Ok(())
+}
+
+/// The hosts after adding `added`; refused when it already hosts the party.
+fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<ExpectedHost>> {
+    ensure!(
+        !current
+            .iter()
+            .any(|h| h.participant_uid == added.participant_uid),
+        "{} already hosts this party; `cloud-agent hosting status` lists the hosts",
+        added.participant_uid
+    );
+    let mut hosts = current.to_vec();
+    hosts.push(added);
+    Ok(hosts)
+}
+
+/// The hosts after removing `uid`; refused when it does not host the party.
+fn hosts_after_remove(current: &[ExpectedHost], uid: &str) -> Result<Vec<ExpectedHost>> {
+    ensure!(
+        current.iter().any(|h| h.participant_uid == uid),
+        "{uid} is not a host of this party; `cloud-agent hosting status` lists the hosts"
+    );
+    Ok(current
+        .iter()
+        .filter(|h| h.participant_uid != uid)
+        .cloned()
+        .collect())
+}
+
+fn describe_host(host: &ExpectedHost) -> String {
+    let permission = match host.permission {
+        2 => "CONFIRMATION".to_string(),
+        3 => "OBSERVATION".to_string(),
+        other => format!("permission {other}"),
+    };
+    if host.onboarding {
+        format!("{permission}, onboarding")
+    } else {
+        permission
+    }
+}
+
+/// The PartyToParticipant mapping `next` puts in place, and how it differs from the server's
+/// `current` mapping.
+fn format_ptp_change(
+    current: &PartyToParticipantSummary,
+    next: &PartyToParticipantSummary,
+    op_keys: &[PartyPublicKey; 2],
+    new_op_keys: bool,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "PartyToParticipant transaction to sign with the root keys:");
+    let _ = writeln!(s, "  Party:       {}", next.party);
+    let _ = writeln!(s, "  Serial:      {} -> {}", current.serial, next.serial);
+    let _ = writeln!(s, "  Hosts after this change ({}):", next.hosts.len());
+    for host in &next.hosts {
+        let _ = writeln!(s, "    {}  {}", host.participant_uid, describe_host(host));
+    }
+    let confirming = next.hosts.iter().filter(|h| h.permission == 2).count();
+    let _ = writeln!(
+        s,
+        "  Confirmation threshold: {} of {confirming} confirming hosts",
+        next.confirmation_threshold
+    );
+    let mut changes: Vec<String> = Vec::new();
+    for host in &next.hosts {
+        match current
+            .hosts
+            .iter()
+            .find(|c| c.participant_uid == host.participant_uid)
+        {
+            None => changes.push(format!("+ {} ({})", host.participant_uid, describe_host(host))),
+            Some(cur) if cur != host => changes.push(format!(
+                "~ {}: {} -> {}",
+                host.participant_uid,
+                describe_host(cur),
+                describe_host(host)
+            )),
+            Some(_) => {}
+        }
+    }
+    for cur in &current.hosts {
+        if !next.hosts.iter().any(|h| h.participant_uid == cur.participant_uid) {
+            changes.push(format!("- {} ({})", cur.participant_uid, describe_host(cur)));
+        }
+    }
+    if current.confirmation_threshold != next.confirmation_threshold {
+        changes.push(format!(
+            "threshold {} -> {}",
+            current.confirmation_threshold, next.confirmation_threshold
+        ));
+    }
+    if new_op_keys {
+        changes.push("new operational keys".to_string());
+    }
+    if changes.is_empty() {
+        changes.push("none".to_string());
+    }
+    let _ = writeln!(s, "  Changes from the server's current mapping:");
+    for change in &changes {
+        let _ = writeln!(s, "    {change}");
+    }
+    let [op_p384, op_mldsa] = op_keys;
+    let _ = writeln!(
+        s,
+        "  Operational keys ({}): P-384 {}, ML-DSA-65 {}",
+        if new_op_keys { "new" } else { "unchanged" },
+        op_p384.canton_fingerprint(),
+        op_mldsa.canton_fingerprint()
+    );
+    s
+}
+
+/// Shows the mapping a PartyToParticipant transaction puts in place, then requires
+/// `sign serial <N>` typed before anything is signed.
+async fn confirm_ptp_change(
+    prompter: &dyn Prompter,
+    out: &mut dyn Write,
+    current: &PartyToParticipantSummary,
+    next: &PartyToParticipantSummary,
+    op_keys: &[PartyPublicKey; 2],
+    new_op_keys: bool,
+) -> Result<()> {
+    let text = format_ptp_change(current, next, op_keys, new_op_keys);
+    let _ = out.write_all(text.as_bytes());
+    let phrase = format!("sign serial {}", next.serial);
+    confirm_typed(prompter, out, &phrase, Yes::Refused).await
+}
+
+/// Copies `path` byte for byte into a new 0600 file `<path>.bak.<suffix>`, or `.bak.<suffix>.<n>`
+/// for n below `tries` when taken; never replaces a file or follows a symlink. `None`: no `path`.
+fn backup_file(path: &Path, suffix: &str, tries: u8) -> Result<Option<PathBuf>> {
+    let body = match std::fs::read(path) {
+        Ok(body) => Zeroizing::new(body),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}", path.display())),
+    };
+    let mut base = path.as_os_str().to_owned();
+    base.push(".bak.");
+    base.push(suffix);
+    for n in 0..tries {
+        let mut name = base.clone();
+        if n > 0 {
+            name.push(format!(".{n}"));
+        }
+        let backup = PathBuf::from(name);
+        match crate::control::sync::write_new_private(&backup, &body) {
+            Ok(()) => {
+                sync_parent_dir(&backup).with_context(|| {
+                    format!("{} was written, but its folder could not be synced", backup.display())
+                })?;
+                return Ok(Some(backup));
+            }
+            Err(e) if is_already_exists(&e) => {}
+            Err(e) => return Err(e.context(format!("cannot write {}", backup.display()))),
+        }
+    }
+    let taken = PathBuf::from(base);
+    if tries > 1 {
+        bail!("{} and the names numbered after it already exist", taken.display());
+    }
+    bail!("{} already exists", taken.display())
+}
+
+/// Copies `env_file`, every line of it, into a new backup file beside it.
+fn backup_env_file(env_file: &Path) -> Result<Option<PathBuf>> {
+    let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let backup = PathBuf::from(format!("{}.bak.{ts}", env_file.display()));
-    let body = std::fs::read(env_file)?;
-    write_file_mode_0600(&backup, &body)?;
-    Ok(())
+    backup_file(env_file, &secs.to_string(), 10)
 }
 
-fn remove_env_keys(env_file: &Path, keys: &[&str]) -> Result<()> {
+/// Copies `op_cert`, the op-cert.json in use, when present, to `<op_cert>.bak.<stage_ts>`.
+fn backup_op_cert(op_cert: &Path, stage_ts: u64) -> Result<Option<PathBuf>> {
+    backup_file(op_cert, &stage_ts.to_string(), 1)
+}
+
+/// "; the previous <name> is in <copy>" when a copy was kept.
+fn previous_copy(name: &str, copy: Option<&Path>) -> String {
+    copy.map_or_else(String::new, |path| {
+        format!("; the previous {name} is in {}", path.display())
+    })
+}
+
+/// The key set a rotation replaces, and the topology serial that counts its changes.
+#[derive(Clone, Copy, Debug)]
+enum RotationKind {
+    Root,
+    Operational,
+}
+
+impl RotationKind {
+    /// The serial's label, as `cloud-agent key status` prints it before " Serial:".
+    fn serial(self) -> &'static str {
+        match self {
+            Self::Root => "DND",
+            Self::Operational => "PTP",
+        }
+    }
+
+    fn keys(self) -> &'static str {
+        match self {
+            Self::Root => "root",
+            Self::Operational => "operational",
+        }
+    }
+
+    /// This kind's serial in an ExecuteKeyRotation response.
+    fn reported(self, exec: &ExecuteKeyRotationResponse) -> u32 {
+        match self {
+            Self::Root => exec.active_dnd_serial,
+            Self::Operational => exec.active_ptp_serial,
+        }
+    }
+}
+
+/// The end of every rotation error with an unknown outcome.
+fn keep_both_keys(kind: RotationKind, staged: &Path) -> String {
+    format!(
+        "The new {} keys are only in {}: keep that file, and keep the current keys too until you \
+         know which keys are live",
+        kind.keys(),
+        staged.display()
+    )
+}
+
+/// A status the server gives before it submits anything: a request, key or session it refuses.
+fn refused_before_submission(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<crate::ledger_client::RpcStatus>().is_some_and(|status| {
+        matches!(
+            status.code,
+            tonic::Code::InvalidArgument
+                | tonic::Code::PermissionDenied
+                | tonic::Code::Unauthenticated
+        )
+    })
+}
+
+/// ExecuteKeyRotation's result: the response only for a success at serial `next`. A refusal
+/// before submission exits 1, any other outcome is unknown (exit 3); errors name the staged keys.
+fn execute_outcome(
+    result: Result<ExecuteKeyRotationResponse>,
+    kind: RotationKind,
+    next: u32,
+    staged: &Path,
+) -> Result<ExecuteKeyRotationResponse> {
+    let serial = kind.serial();
+    let failed = match result {
+        Ok(exec) if exec.success => {
+            let reported = kind.reported(&exec);
+            if reported == next {
+                return Ok(exec);
+            }
+            return Err(crate::pending(format!(
+                "ExecuteKeyRotation reported success at {serial} serial {reported}, not {next}: \
+                 another topology change landed after this rotation or in its place, and \
+                 `cloud-agent key status` cannot tell which, as it fails with \"bound to a \
+                 retired topology serial\" either way. {}",
+                keep_both_keys(kind, staged)
+            )));
+        }
+        Ok(exec) => exec.message,
+        Err(e) if refused_before_submission(&e) => {
+            return Err(anyhow!(
+                "ExecuteKeyRotation was refused before anything was submitted: {e:#}. The rotation \
+                 to {serial} serial {next} did not happen, so the new {} keys in {} never became \
+                 live; delete that file once `cloud-agent key status` shows a {serial} Serial \
+                 below {next}",
+                kind.keys(),
+                staged.display()
+            ));
+        }
+        Err(e) => format!("{e:#}"),
+    };
+    Err(crate::pending(format!(
+        "ExecuteKeyRotation failed: {failed}; the rotation to {serial} serial {next} took effect \
+         if `cloud-agent key status` shows {next} as its {serial} Serial or fails with \"bound to \
+         a retired topology serial\" (when no other key or hosting command ran for this party \
+         since), and it can still take effect later. {}",
+        keep_both_keys(kind, staged)
+    )))
+}
+
+/// Printed before execute: where the new keys wait until the rotation finishes.
+fn staged_note(kind: RotationKind, staged: &Path) -> String {
+    format!(
+        "New {} keys saved to {}. This command deletes that file once the rotation finishes; if \
+         it stops before that, keep the file, as it may hold the only copy of the live keys.",
+        kind.keys(),
+        staged.display()
+    )
+}
+
+/// The context of an error after the server reported the rotation as committed.
+fn committed_context(
+    kind: RotationKind,
+    next: u32,
+    staged: &Path,
+    op_cert: Option<&Path>,
+    env: Option<&Path>,
+) -> String {
+    format!(
+        "the server reported {keys} key rotation to {} serial {next} as committed; the new {keys} \
+         keys are in {}, which may be their only copy: keep it{}{}",
+        kind.serial(),
+        staged.display(),
+        previous_copy("op-cert.json", op_cert),
+        previous_copy(".env", env),
+        keys = kind.keys(),
+    )
+}
+
+/// An error after the commit with `context` in front: pending (exit code 3), with one suffix.
+fn committed_error(e: anyhow::Error, context: String) -> anyhow::Error {
+    if crate::is_pending(&e) {
+        e.context(context)
+    } else {
+        crate::pending(format!("{context}: {e:#}"))
+    }
+}
+
+/// The context of an error after the rotate_agent_key entry `seq` went into the local control
+/// log in `dir`; `definite` is the code of an upload refusal the rpc repeats.
+fn local_entry_context(seq: u64, dir: &Path, definite: Option<u16>) -> String {
+    let refused = definite.map_or_else(String::new, |code| {
+        format!("; the rpc refused this entry (code {code}) and refuses it again")
+    });
+    format!(
+        "the rotate_agent_key control entry (seq {seq}) is in the local control log {}: keep that \
+         folder. While the rpc lacks it, no command uploads it (`cloud-agent control sync` and \
+         `control restore` refuse, as the rpc's log ends under the previous key), and the agent \
+         does not start if AGENT_CONTROL_HEAD is set{refused}",
+        dir.display()
+    )
+}
+
+/// The lines printed after a finished rotation: the copies kept, and a staged file left behind.
+fn rotation_done_notes(
+    op_cert: Option<&Path>,
+    env: Option<&Path>,
+    staged: &Path,
+    removed: std::io::Result<()>,
+) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(copy) = op_cert {
+        notes.push(format!("The previous op-cert.json is kept in {}.", copy.display()));
+    }
+    if let Some(copy) = env {
+        notes.push(format!("The previous .env is kept in {}.", copy.display()));
+    }
+    match removed {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => notes.push(format!(
+            "Could not delete {}: {e}; the rotation has finished, so delete that file by hand.",
+            staged.display()
+        )),
+        _ => {}
+    }
+    notes
+}
+
+/// Removes the root private key lines from `env_file`, then reads it again and requires no
+/// root private key there, by name or by one of `values`.
+fn remove_root_private_keys(env_file: &Path, values: &[&str]) -> Result<()> {
     if !env_file.exists() {
         return Ok(());
     }
-    let env_text = std::fs::read_to_string(env_file)?;
-    let filtered: Vec<&str> = env_text
-        .lines()
-        .filter(|l| {
-            let trimmed = l.trim_start();
-            !keys.iter().any(|k| {
-                trimmed
-                    .strip_prefix(k)
-                    .is_some_and(|rest| rest.starts_with('='))
-            })
-        })
-        .collect();
-    write_file_mode_0600(env_file, format!("{}\n", filtered.join("\n")).as_bytes())
+    let env_text = Zeroizing::new(std::fs::read_to_string(env_file)?);
+    write_file_mode_0600(
+        env_file,
+        strip_env_keys(&env_text, &ROOT_PRIVATE_KEY_VARS).as_bytes(),
+    )?;
+    let written = Zeroizing::new(std::fs::read_to_string(env_file)?);
+    ensure_no_root_private_key(&written, values)
+        .with_context(|| format!("{} still holds a root private key", env_file.display()))
 }
 
 fn lookup_from_file_vars(vars: &crate::env::FileVars, name: &str) -> Option<String> {
@@ -356,8 +1359,9 @@ fn load_composite_signer_from_env_file(
     Ok((signer, vars))
 }
 
+/// Opens the topology client of the party in `vars`; `op_cert` is the op-cert.json to load.
 async fn connect_topology_client(
-    base_dir: &Path,
+    op_cert: &Path,
     vars: &crate::env::FileVars,
     signer: &AgentSigner,
 ) -> Result<(String, String, String, DAppProviderClient)> {
@@ -372,7 +1376,7 @@ async fn connect_topology_client(
             agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
         });
     let node_name = lookup_from_file_vars(vars, "NODE_NAME").filter(|s| !s.trim().is_empty());
-    try_load_op_cert_into_session_manager(base_dir, signer)?;
+    try_load_op_cert_into_session_manager(op_cert, signer)?;
     let ledger_pk_raw = lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
     let ledger_pk = if ledger_pk_raw.trim().is_empty() {
         [0u8; 32]
@@ -395,6 +1399,82 @@ async fn connect_topology_client(
     Ok((party_id, network, grpc_url, client))
 }
 
+/// A rotate_agent_key entry for `new_key` at `serial`, with its store and network, when this
+/// composite agent is linked in `agent-control`; `None` when it is not.
+fn control_rotation_entry(
+    base_dir: &Path,
+    vars: &crate::env::FileVars,
+    party_id_str: &str,
+    network_str: &str,
+    new_key: agent_control::AgentKey,
+    serial: u32,
+) -> Result<
+    Option<(
+        agent_logic::control_store::ControlStore,
+        agent_control::Network,
+        agent_control::PendingEntry,
+    )>,
+> {
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
+
+    let cenv = ControlEnv {
+        chain: Some(network_str.to_string()),
+        marker: lookup_from_file_vars(vars, agent_logic::control_store::MARKER_ENV),
+        party: Some(party_id_str.to_string()),
+        agent_dir: Some(base_dir.to_path_buf()),
+        ..ControlEnv::from_process()
+    };
+    let ChainNetwork::Mapped(ctrl_net) = cenv.network() else {
+        return Ok(None);
+    };
+    let Ok(party_id) = agent_control::PartyId::parse(party_id_str) else {
+        return Ok(None);
+    };
+    let store = ControlStore::locate(&cenv, ctrl_net, &party_id)?;
+    let has_marker = cenv.marker()?.is_some();
+    if !store.exists() && !has_marker {
+        return Ok(None);
+    }
+    let Some(snapshot) = store.snapshot()? else {
+        ensure!(
+            !has_marker,
+            "AGENT_CONTROL_HEAD is set but local control store {} is empty; restore control log before rotating keys",
+            store.dir().display()
+        );
+        return Ok(None);
+    };
+    let state = agent_control::replay(&snapshot.log, &snapshot.documents)
+        .map_err(|e| anyhow!("local control log replay failed: {}", e.code_name()))?;
+    let now_secs = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+    )
+    .unwrap_or(0);
+    let now = agent_control::UtcTime::from_unix_secs(now_secs)
+        .ok_or_else(|| anyhow!("invalid system clock for control rotation entry"))?;
+    let pending = agent_control::EntryBuilder::new(&state)
+        .rotate_agent_key(new_key, u64::from(serial), now)
+        .map_err(|e| anyhow!("failed building rotate_agent_key control entry: {}", e.code_name()))?;
+    Ok(Some((store, ctrl_net, pending)))
+}
+
+/// Before any signature: the control checks of the rotation to `serial`, so that a control state
+/// that refuses the entry fails before the rotation, not after it.
+fn control_rotation_preflight(
+    base_dir: &Path,
+    vars: &crate::env::FileVars,
+    party_id: &str,
+    network: &str,
+    new_signer: &AgentSigner,
+    serial: u32,
+) -> Result<()> {
+    control_rotation_entry(base_dir, vars, party_id, network, new_signer.public_key(), serial)
+        .map(|_| ())
+        .map_err(|e| anyhow!("{e:#}; nothing was signed"))
+}
+
 /// If this composite agent is linked in `agent-control`, append and upload a `RotateAgentKey`
 /// entry signed by `old_signer` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
 #[allow(clippy::too_many_arguments)]
@@ -411,48 +1491,17 @@ async fn maybe_append_control_rotation(
     new_bundle: OpCertBundle,
     active_serial: u32,
 ) -> Result<()> {
-    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
-
-    let cenv = ControlEnv {
-        chain: Some(network_str.to_string()),
-        marker: lookup_from_file_vars(vars, agent_logic::control_store::MARKER_ENV),
-        party: Some(party_id_str.to_string()),
-        agent_dir: Some(base_dir.to_path_buf()),
-        ..ControlEnv::from_process()
-    };
-    let ChainNetwork::Mapped(ctrl_net) = cenv.network() else {
+    let Some((store, ctrl_net, pending)) = control_rotation_entry(
+        base_dir,
+        vars,
+        party_id_str,
+        network_str,
+        new_signer.public_key(),
+        active_serial,
+    )?
+    else {
         return Ok(());
     };
-    let Ok(party_id) = agent_control::PartyId::parse(party_id_str) else {
-        return Ok(());
-    };
-    let store = ControlStore::locate(&cenv, ctrl_net, &party_id)?;
-    let has_marker = cenv.marker()?.is_some();
-    if !store.exists() && !has_marker {
-        return Ok(());
-    }
-    let Some(snapshot) = store.snapshot()? else {
-        ensure!(
-            !has_marker,
-            "AGENT_CONTROL_HEAD is set but local control store {} is empty; restore control log before rotating keys",
-            store.dir().display()
-        );
-        return Ok(());
-    };
-    let state = agent_control::replay(&snapshot.log, &snapshot.documents)
-        .map_err(|e| anyhow!("local control log replay failed: {}", e.code_name()))?;
-    let now_secs = i64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-    )
-    .unwrap_or(0);
-    let now = agent_control::UtcTime::from_unix_secs(now_secs)
-        .ok_or_else(|| anyhow!("invalid system clock for control rotation entry"))?;
-    let pending = agent_control::EntryBuilder::new(&state)
-        .rotate_agent_key(new_signer.public_key(), u64::from(active_serial), now)
-        .map_err(|e| anyhow!("failed building rotate_agent_key control entry: {}", e.code_name()))?;
     let signed_entry = old_signer.sign_control_rotation_entry(&pending, new_signer)?;
     let new_head = agent_control::HeadRef {
         seq: signed_entry.entry().seq(),
@@ -463,50 +1512,62 @@ async fn maybe_append_control_rotation(
         let lock = store.lock().await?;
         store.append(&lock, std::slice::from_ref(&signed_entry), &[])?;
     }
-    // Upgrade new_signer's installed ControlGuard from Unlinked -> Linked at new_head
-    // now that the on-disk control log tip matches new_signer.public_key().
-    new_signer
-        .guard()
-        .reload_from(&store, None)
-        .await
-        .context("failed advancing local ControlGuard to rotated composite key")?;
+    let mut definite = None;
+    let upload = async {
+        // Upgrade new_signer's installed ControlGuard from Unlinked -> Linked at new_head
+        // now that the on-disk control log tip matches new_signer.public_key().
+        new_signer
+            .guard()
+            .reload_from(&store, None)
+            .await
+            .context("failed advancing local ControlGuard to rotated composite key")?;
 
-    // Register the new operational cert and open a fresh v2 session under the rotated key so
-    // AppendControlEntries authenticates with the newly active key.
-    SessionManager::set_composite_op_cert(&new_signer.public_key(), new_bundle);
-    SessionManager::open_and_activate(
-        new_signer,
-        grpc_url,
-        network_str,
-        party_id_str,
-        None,
-        agent_logic::signer::AuthMode::from_env(),
-    )
-    .await
-    .context("failed opening v2 session with rotated composite key for control log upload")?;
+        // Register the new operational cert and open a fresh v2 session under the rotated key so
+        // AppendControlEntries authenticates with the newly active key.
+        SessionManager::set_composite_op_cert(&new_signer.public_key(), new_bundle);
+        SessionManager::open_and_activate(
+            new_signer,
+            grpc_url,
+            network_str,
+            party_id_str,
+            None,
+            agent_logic::signer::AuthMode::from_env(),
+        )
+        .await
+        .context("failed opening v2 session with rotated composite key for control log upload")?;
 
-    let node_name = lookup_from_file_vars(vars, "NODE_NAME").unwrap_or_default();
-    let ledger_pk = lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
-    let mut ctrl_cfg = BaseConfig::for_sealed_party(
-        party_id_str,
-        new_sealed_key,
-        grpc_url,
-        &lookup_from_file_vars(vars, "SYNCHRONIZER_ID").unwrap_or_default(),
-        "",
-        "",
-        &node_name,
-        &ledger_pk,
-    )?;
-    ctrl_cfg.canton_chain = Some(network_str.to_string());
-    let ctrl_rpc = crate::control::ControlRpc::connect(&ctrl_cfg)
-        .await
-        .map_err(|e| anyhow!("failed connecting ControlRpc after key rotation: {e}"))?;
-    let lock = store.lock().await?;
-    ctrl_rpc
-        .append_retrying(&store, &lock, std::slice::from_ref(&signed_entry), &[])
-        .await
-        .map_err(|e| anyhow!("failed uploading rotate_agent_key entry to orderbook-rpc: {e}"))?;
+        let node_name = lookup_from_file_vars(vars, "NODE_NAME").unwrap_or_default();
+        let ledger_pk =
+            lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
+        let mut ctrl_cfg = BaseConfig::for_sealed_party(
+            party_id_str,
+            new_sealed_key,
+            grpc_url,
+            &lookup_from_file_vars(vars, "SYNCHRONIZER_ID").unwrap_or_default(),
+            "",
+            "",
+            &node_name,
+            &ledger_pk,
+        )?;
+        ctrl_cfg.canton_chain = Some(network_str.to_string());
+        let ctrl_rpc = crate::control::ControlRpc::connect(&ctrl_cfg)
+            .await
+            .map_err(|e| anyhow!("failed connecting ControlRpc after key rotation: {e}"))?;
+        let lock = store.lock().await?;
+        ctrl_rpc
+            .append_retrying(&store, &lock, std::slice::from_ref(&signed_entry), &[])
+            .await
+            .map_err(|e| {
+                definite = e.definite_code();
+                anyhow!("failed uploading rotate_agent_key entry to orderbook-rpc: {e}")
+            })?;
+        Ok::<_, anyhow::Error>(lock)
+    };
+    let uploaded = upload.await;
+    let lock = uploaded
+        .map_err(|e| e.context(local_entry_context(new_head.seq, store.dir(), definite)))?;
     crate::control::record_marker(env_file, ctrl_net, new_head)?;
+    drop(lock);
     println!(
         "Control log updated with rotate_agent_key (seq={}, head={}).",
         new_head.seq, new_head.hash
@@ -561,8 +1622,11 @@ pub async fn run_onboard_composite(
             env_file.display()
         );
         let (signer, vars) = load_composite_signer_from_env_file(env_file, None)?;
-        try_load_op_cert_into_session_manager(base_dir, &signer)?;
-        let (_, _, _, mut topo_client) = connect_topology_client(base_dir, &vars, &signer).await?;
+        let op_cert_file =
+            process_op_cert_path(&agent_logic::agent_dir::of_env_file(Some(env_file))?)?;
+        try_load_op_cert_into_session_manager(&op_cert_file, &signer)?;
+        let (_, _, _, mut topo_client) =
+            connect_topology_client(&op_cert_file, &vars, &signer).await?;
         let started = tokio::time::Instant::now();
         loop {
             match topo_client.get_party_topology_state().await {
@@ -617,6 +1681,8 @@ pub async fn run_onboard_composite(
         env_file.display(),
         env_file.display()
     );
+    let op_cert_file = onboarding_op_cert_path(env_file)?;
+    ensure_no_op_cert(&op_cert_file)?;
 
     // 1. Reuse existing unallocated composite keys in .env (for crash-resumable retry after
     //    RegisterCompositeAgent or transient network failure), or generate 2 root + 2 operational keys.
@@ -856,8 +1922,9 @@ pub async fn run_onboard_composite(
         .iter()
         .map(|t| (t.serialized_tx.clone(), t.tx_hash.clone()))
         .collect();
-    verify_composite_onboarding_txs(
+    let local_multi_hash = verify_composite_onboarding_txs(
         &tx_pairs,
+        reg_resp.multi_hash.as_deref(),
         &reg_resp.party_id,
         &[root_p384_pk.clone(), root_mldsa_pk.clone()],
         &[op_p384_pk.clone(), op_mldsa_pk.clone()],
@@ -880,10 +1947,9 @@ pub async fn run_onboard_composite(
             signatures: sigs,
         });
     }
-    let multi_hash_signatures = if let Some(ref mh) = reg_resp.multi_hash {
-        signer.sign_topology_tx_hash(mh, true, true)?
-    } else {
-        Vec::new()
+    let multi_hash_signatures = match local_multi_hash {
+        Some(mh) => signer.sign_topology_tx_hash(&mh, true, true)?,
+        None => Vec::new(),
     };
 
     let submit_canonical = message_signing::canonical_submit_composite_onboarding(
@@ -918,7 +1984,7 @@ pub async fn run_onboard_composite(
         submit_resp.message
     );
 
-    // Record PARTY_AGENT & sign initial public zero-secret control/op-cert.json
+    // Record PARTY_AGENT & sign the initial public zero-secret op-cert.json in the agent folder
     upsert_env_value(env_file, "PARTY_AGENT", &submit_resp.party_id)?;
     let network = target
         .network
@@ -946,7 +2012,7 @@ pub async fn run_onboard_composite(
         op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
         root_links: Vec::new(),
     };
-    save_op_cert_bundle_file(&op_cert_path(base_dir), &bundle)?;
+    save_op_cert_bundle(&op_cert_file, &bundle)?;
     SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
 
     // If multi-host onboarding (`serial = 1`), emit auditable TypeScript bundle(s) for each external host
@@ -1022,7 +2088,7 @@ pub async fn run_onboard_composite(
     println!("Composite party created: {}", submit_resp.party_id);
     println!(
         "Operational delegation cert saved to {}",
-        op_cert_path(base_dir).display()
+        op_cert_file.display()
     );
 
     // If external hosts must authorize the serial=1 PartyToParticipant proposal, wait until it
@@ -1033,7 +2099,7 @@ pub async fn run_onboard_composite(
         );
         let fresh_vars = crate::env::FileVars::load_if_exists(env_file)?;
         let (_, _, _, mut topo_client) =
-            connect_topology_client(base_dir, &fresh_vars, &signer).await?;
+            connect_topology_client(&op_cert_file, &fresh_vars, &signer).await?;
         let started = tokio::time::Instant::now();
         loop {
             match topo_client.get_party_topology_state().await {
@@ -1082,6 +2148,8 @@ pub async fn run_key_command(
     let env_file = env_file
         .map(PathBuf::from)
         .unwrap_or_else(|| base_dir.join(".env"));
+    // One op-cert.json per command: the session loads, the copy and the rewrite use it.
+    let op_cert_file = process_op_cert_path(base_dir)?;
     match cmd {
         KeyCommands::Status => {
             let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
@@ -1092,7 +2160,7 @@ pub async fn run_key_command(
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
             let (party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
             println!("Party ID:             {party_id}");
             println!("Key Mode:             composite-p384-mldsa65 (2-of-2)");
@@ -1117,40 +2185,10 @@ pub async fn run_key_command(
                     active.expires_at()
                 );
             }
+            print_root_key_leftovers(&mut std::io::stdout(), &root_key_leftovers(&env_file, &[]));
             Ok(())
         }
-        KeyCommands::DetachRoot { out } => {
-            let vars = crate::env::FileVars::load_if_exists(&env_file)?;
-            let r_p384 = vars
-                .get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY")
-                .ok_or_else(|| anyhow!("PARTY_AGENT_ROOT_P384_PRIVATE_KEY not found in .env"))?;
-            let r_mldsa = vars
-                .get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY")
-                .ok_or_else(|| anyhow!("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY not found in .env"))?;
-            let backup_body = format!(
-                "# Detached composite root private keys (keep offline in cold storage)\n\
-                 PARTY_AGENT_ROOT_P384_PRIVATE_KEY={r_p384}\n\
-                 PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY={r_mldsa}\n"
-            );
-            write_file_mode_0600(&out, backup_body.as_bytes())?;
-            backup_env_file(&env_file)?;
-            let env_text = std::fs::read_to_string(&env_file)?;
-            let filtered: Vec<&str> = env_text
-                .lines()
-                .filter(|l| {
-                    let t = l.trim_start();
-                    !t.starts_with("PARTY_AGENT_ROOT_P384_PRIVATE_KEY=")
-                        && !t.starts_with("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=")
-                })
-                .collect();
-            write_file_mode_0600(&env_file, format!("{}\n", filtered.join("\n")).as_bytes())?;
-            println!(
-                "Root private keys detached to {} (mode 0600) and removed from {}. Root public keys remain pinned.",
-                out.display(),
-                env_file.display()
-            );
-            Ok(())
-        }
+        KeyCommands::DetachRoot { out } => run_detach_root(&env_file, &out, &mut std::io::stdout()),
         KeyCommands::RotateOperational { root_keys_file } => {
             let (signer, vars) =
                 load_composite_signer_from_env_file(&env_file, root_keys_file.as_deref())?;
@@ -1159,13 +2197,21 @@ pub async fn run_key_command(
                 "root private keys are required for key rotation; pass --root-keys-file <PATH>"
             );
             let (party_id, network, grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            let current = current_ptp(&state)?;
 
             let (new_op_p384_priv, new_op_p384_pub) =
                 agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
             let (new_op_mldsa_priv, new_op_mldsa_pub) =
                 agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65)?;
+            let new_op_pairs = [
+                ("PARTY_AGENT_OP_P384_PRIVATE_KEY", new_op_p384_priv.as_str()),
+                ("PARTY_AGENT_OP_P384_PUBLIC_KEY", new_op_p384_pub.as_str()),
+                ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", new_op_mldsa_priv.as_str()),
+                ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", new_op_mldsa_pub.as_str()),
+            ];
+            ensure_env_update_reads_back(&env_file, &new_op_pairs, None)?;
             let new_op_p384_sealed = match decode_party_private_key(new_op_p384_priv.as_str())? {
                 SealedPartyKey::EcP384(s) => s,
                 _ => bail!("failed decoding new operational P-384 key"),
@@ -1186,39 +2232,30 @@ pub async fn run_key_command(
                 .topology_transactions
                 .first()
                 .ok_or_else(|| anyhow!("PrepareKeyRotation returned no topology transaction"))?;
-            let expected_hosts: Vec<ExpectedHost> = state
-                .hosts
-                .iter()
-                .map(|h| ExpectedHost {
-                    participant_uid: h.participant_uid.clone(),
-                    permission: canton_perm_i32(h.permission),
-                    onboarding: h.state == HostingParticipantState::Onboarding as i32,
-                })
-                .collect();
-            verify_operational_rotation_tx(
+            ensure_next_serial(
+                "PartyToParticipant",
+                state.ptp_serial,
+                (prep.current_serial, prep.next_serial),
+            )?;
+            let new_op_keys = [new_op_p384_pk.clone(), new_op_mldsa_pk.clone()];
+            let summary = verify_operational_rotation_tx(
                 &tx.serialized_tx,
                 &tx.tx_hash,
                 &party_id,
                 prep.next_serial,
-                &[new_op_p384_pk.clone(), new_op_mldsa_pk.clone()],
-                &expected_hosts,
-                state.confirmation_threshold,
+                &new_op_keys,
+                &current.hosts,
+                current.confirmation_threshold,
             )?;
-
-            // Stage newly generated operational keys to a 0600 backup BEFORE Canton commit
-            let stage_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let staged_path =
-                PathBuf::from(format!("{}.staged-op.{stage_ts}", env_file.display()));
-            let staged_body = format!(
-                "PARTY_AGENT_OP_P384_PRIVATE_KEY={}\nPARTY_AGENT_OP_P384_PUBLIC_KEY={new_op_p384_pub}\n\
-                 PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY={}\nPARTY_AGENT_OP_MLDSA65_PUBLIC_KEY={new_op_mldsa_pub}\n",
-                new_op_p384_priv.as_str(),
-                new_op_mldsa_priv.as_str(),
-            );
-            write_file_mode_0600(&staged_path, staged_body.as_bytes())?;
+            confirm_ptp_change(
+                &Terminal,
+                &mut std::io::stdout(),
+                &current,
+                &summary,
+                &new_op_keys,
+                true,
+            )
+            .await?;
 
             // Sign with current root 2-of-2 + new operational 2-of-2
             let (r_p384_pk, r_mldsa_pk) = signer
@@ -1242,9 +2279,30 @@ pub async fn run_key_command(
                 &new_comp,
                 &agent_logic::control_store::ControlEnv::default(),
             )?;
+            control_rotation_preflight(
+                base_dir,
+                &vars,
+                &party_id,
+                &network,
+                &new_op_signer,
+                prep.next_serial,
+            )?;
             let mut sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
             sigs.extend(new_op_signer.sign_topology_tx_hash(&tx.tx_hash, false, true)?);
-            let exec = client
+
+            // The old op-cert.json is copied and the new keys staged (0600) right before the submit
+            let stage_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let op_cert_backup = backup_op_cert(&op_cert_file, stage_ts)?;
+            let staged_path =
+                PathBuf::from(format!("{}.staged-op.{stage_ts}", env_file.display()));
+            let staged_body = env_lines(&new_op_pairs);
+            write_new_key_file(&staged_path, staged_body.as_bytes(), &new_op_pairs)?;
+            let kind = RotationKind::Operational;
+            println!("{}", staged_note(kind, &staged_path));
+            let executed = client
                 .execute_key_rotation(
                     RotationTarget::Operational,
                     prep.next_serial,
@@ -1255,76 +2313,90 @@ pub async fn run_key_command(
                         signatures: sigs,
                     }],
                 )
+                .await;
+            let exec = execute_outcome(executed, kind, prep.next_serial, &staged_path)?;
+
+            let mut env_backup = None;
+            let finish = async {
+                // Update the op-cert.json in use (preserving existing root_links)
+                let prev_links = SessionManager::composite_op_cert(&signer.public_key())
+                    .map(|b| b.root_links)
+                    .unwrap_or_default();
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let op_cert = OperationalKeyCert {
+                    network: network.clone(),
+                    party_id: party_id.clone(),
+                    dnd_serial: exec.active_dnd_serial,
+                    ptp_serial: exec.active_ptp_serial,
+                    root_p384_public_key: r_p384_pk,
+                    root_mldsa65_public_key: r_mldsa_pk,
+                    op_p384_public_key: new_op_p384_pk,
+                    op_mldsa65_public_key: new_op_mldsa_pk,
+                    issued_at: now_secs,
+                };
+                let op_cert_canonical = op_cert.canonical_bytes()?;
+                let op_cert_sig = signer.sign_root_delegation_canonical(&op_cert_canonical)?;
+                let new_bundle = OpCertBundle {
+                    op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+                    op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+                    root_links: prev_links,
+                };
+                save_op_cert_bundle(&op_cert_file, &new_bundle)?;
+
+                // Rotate the operational keys in .env, after copying the old file
+                env_backup = backup_env_file(&env_file)?;
+                for (key, value) in &new_op_pairs {
+                    upsert_env_value(&env_file, key, value)?;
+                }
+
+                // If this agent is linked in agent-control, append + upload RotateAgentKey and advance marker
+                maybe_append_control_rotation(
+                    base_dir,
+                    &env_file,
+                    &vars,
+                    &party_id,
+                    &network,
+                    &grpc_url,
+                    &signer,
+                    &new_op_signer,
+                    new_comp,
+                    new_bundle,
+                    exec.active_ptp_serial,
+                )
                 .await?;
-            ensure!(exec.success, "ExecuteKeyRotation failed: {}", exec.message);
-
-            // Update control/op-cert.json (preserving existing root_links)
-            let prev_links = SessionManager::composite_op_cert(&signer.public_key())
-                .map(|b| b.root_links)
-                .unwrap_or_default();
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let op_cert = OperationalKeyCert {
-                network: network.clone(),
-                party_id: party_id.clone(),
-                dnd_serial: exec.active_dnd_serial,
-                ptp_serial: exec.active_ptp_serial,
-                root_p384_public_key: r_p384_pk,
-                root_mldsa65_public_key: r_mldsa_pk,
-                op_p384_public_key: new_op_p384_pk,
-                op_mldsa65_public_key: new_op_mldsa_pk,
-                issued_at: now_secs,
+                // The staged copy is deleted only once .env holds the new keys
+                ensure_env_reads_back(&env_file, &new_op_pairs)?;
+                Ok::<(), anyhow::Error>(())
             };
-            let op_cert_canonical = op_cert.canonical_bytes()?;
-            let op_cert_sig = signer.sign_root_delegation_canonical(&op_cert_canonical)?;
-            let new_bundle = OpCertBundle {
-                op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
-                op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
-                root_links: prev_links,
-            };
-            save_op_cert_bundle_file(&op_cert_path(base_dir), &new_bundle)?;
-
-            // Atomically rotate operational keys in .env (with timestamped backup)
-            backup_env_file(&env_file)?;
-            upsert_env_value(
-                &env_file,
-                "PARTY_AGENT_OP_P384_PRIVATE_KEY",
-                new_op_p384_priv.as_str(),
-            )?;
-            upsert_env_value(&env_file, "PARTY_AGENT_OP_P384_PUBLIC_KEY", &new_op_p384_pub)?;
-            upsert_env_value(
-                &env_file,
-                "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
-                new_op_mldsa_priv.as_str(),
-            )?;
-            upsert_env_value(
-                &env_file,
-                "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY",
-                &new_op_mldsa_pub,
-            )?;
-
-            // If this agent is linked in agent-control, append + upload RotateAgentKey and advance marker
-            maybe_append_control_rotation(
-                base_dir,
-                &env_file,
-                &vars,
-                &party_id,
-                &network,
-                &grpc_url,
-                &signer,
-                &new_op_signer,
-                new_comp,
-                new_bundle,
-                exec.active_ptp_serial,
-            )
-            .await?;
-            let _ = std::fs::remove_file(&staged_path);
+            let finished = finish.await;
+            finished.map_err(|e| {
+                committed_error(
+                    e,
+                    committed_context(
+                        kind,
+                        prep.next_serial,
+                        &staged_path,
+                        op_cert_backup.as_deref(),
+                        env_backup.as_deref(),
+                    ),
+                )
+            })?;
+            let removed = std::fs::remove_file(&staged_path);
             println!(
                 "Operational keys rotated to PTP serial {} (DND serial {}). Restart running agent daemon to load the new .env keys.",
                 exec.active_ptp_serial, exec.active_dnd_serial
             );
+            for note in rotation_done_notes(
+                op_cert_backup.as_deref(),
+                env_backup.as_deref(),
+                &staged_path,
+                removed,
+            ) {
+                println!("{note}");
+            }
             Ok(())
         }
         KeyCommands::RotateRoot {
@@ -1337,8 +2409,16 @@ pub async fn run_key_command(
                 signer.has_root_private_keys(),
                 "current root private keys are required; pass --root-keys-file <PATH>"
             );
+            let [p384_var, mldsa_var] = ROOT_PRIVATE_KEY_VARS;
+            let old_root_values: Vec<&str> = ROOT_PRIVATE_KEY_VARS
+                .iter()
+                .filter_map(|key| vars.get(key))
+                .collect();
+            if detach_out.is_some() && env_file.exists() {
+                split_root_keys(&env_file, &old_root_values, "nothing was signed")?;
+            }
             let (party_id, network, grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
             ensure!(
                 party_id.contains("::"),
@@ -1367,36 +2447,48 @@ pub async fn run_key_command(
                 descriptor_for(&new_r_p384_pk),
                 descriptor_for(&new_r_mldsa_pk),
             ];
+            let new_roots = [new_r_p384_pk.clone(), new_r_mldsa_pk.clone()];
+            let new_root_private = [
+                (p384_var, new_r_p384_priv.as_str()),
+                (mldsa_var, new_r_mldsa_priv.as_str()),
+            ];
+            let new_root_public = [
+                ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", new_r_p384_pub.as_str()),
+                ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", new_r_mldsa_pub.as_str()),
+            ];
+            let [p384_private, mldsa_private] = new_root_private;
+            let [p384_public, mldsa_public] = new_root_public;
+            let new_root_pairs = [p384_private, p384_public, mldsa_private, mldsa_public];
+            let rotated = ("PARTY_AGENT_ROOT_ROTATED", "1");
+            let env_updates: Vec<(&str, &str)> = if detach_out.is_some() {
+                vec![rotated, p384_public, mldsa_public]
+            } else {
+                vec![rotated, p384_public, mldsa_public, p384_private, mldsa_private]
+            };
+            ensure_env_update_reads_back(
+                &env_file,
+                &env_updates,
+                detach_out.is_some().then_some(old_root_values.as_slice()),
+            )?;
+            // This creates the --detach-out folder, so it runs after the .env checks above
+            if let Some(detach) = detach_out.as_deref() {
+                ensure_new_key_file(detach, &env_file, "nothing was signed")?;
+            }
 
             let prep = client
                 .prepare_key_rotation(RotationTarget::Root, new_descs.clone(), 2)
                 .await?;
+            ensure_next_serial(
+                "DecentralizedNamespaceDefinition",
+                state.dnd_serial,
+                (prep.current_serial, prep.next_serial),
+            )?;
             let tx_pairs: Vec<(Vec<u8>, Vec<u8>)> = prep
                 .topology_transactions
                 .iter()
                 .map(|t| (t.serialized_tx.clone(), t.tx_hash.clone()))
                 .collect();
-            verify_root_rotation_txs(
-                &tx_pairs,
-                &party_id,
-                prep.next_serial,
-                &[new_r_p384_pk.clone(), new_r_mldsa_pk.clone()],
-            )?;
-
-            // Stage newly generated root keys to a 0600 backup BEFORE Canton commit
-            let stage_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let staged_path =
-                PathBuf::from(format!("{}.staged-root.{stage_ts}", env_file.display()));
-            let staged_body = format!(
-                "PARTY_AGENT_ROOT_P384_PRIVATE_KEY={}\nPARTY_AGENT_ROOT_P384_PUBLIC_KEY={new_r_p384_pub}\n\
-                 PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY={}\nPARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY={new_r_mldsa_pub}\n",
-                new_r_p384_priv.as_str(),
-                new_r_mldsa_priv.as_str(),
-            );
-            write_file_mode_0600(&staged_path, staged_body.as_bytes())?;
+            verify_root_rotation_txs(&tx_pairs, &party_id, prep.next_serial, &new_roots)?;
 
             // Load existing operational private keys from FileVars (never std::env::var)
             let op_p384_env = Zeroizing::new(
@@ -1431,6 +2523,14 @@ pub async fn run_key_command(
                 &new_root_sealed,
                 &agent_logic::control_store::ControlEnv::default(),
             )?;
+            control_rotation_preflight(
+                base_dir,
+                &vars,
+                &party_id,
+                &network,
+                &new_root_signer,
+                prep.next_serial,
+            )?;
 
             // Sign each topology tx strictly with its required signer keys (each new root NSD
             // carries ONLY its own root key's signature per Canton isRootCertificate).
@@ -1449,7 +2549,19 @@ pub async fn run_key_command(
                 });
             }
 
-            let exec = client
+            // The old op-cert.json is copied and the new keys staged (0600) right before the submit
+            let stage_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let op_cert_backup = backup_op_cert(&op_cert_file, stage_ts)?;
+            let staged_path =
+                PathBuf::from(format!("{}.staged-root.{stage_ts}", env_file.display()));
+            let staged_body = env_lines(&new_root_pairs);
+            write_new_key_file(&staged_path, staged_body.as_bytes(), &new_root_pairs)?;
+            let kind = RotationKind::Root;
+            println!("{}", staged_note(kind, &staged_path));
+            let executed = client
                 .execute_key_rotation(
                     RotationTarget::Root,
                     prep.next_serial,
@@ -1457,123 +2569,135 @@ pub async fn run_key_command(
                     2,
                     signed_txs,
                 )
+                .await;
+            let exec = execute_outcome(executed, kind, prep.next_serial, &staged_path)?;
+
+            let mut env_backup = None;
+            let finish = async {
+                // Append RootRotationLink and re-sign op-cert.json under new root quorum
+                let (old_r_p384, old_r_mldsa) = signer
+                    .root_public_keys()
+                    .ok_or_else(|| anyhow!("missing old root keys"))?;
+                let (op_p384_pk, op_mldsa_pk) = signer
+                    .operational_public_keys()
+                    .ok_or_else(|| anyhow!("missing operational keys"))?;
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let link = RootRotationLink {
+                    network: network.clone(),
+                    party_id: party_id.clone(),
+                    from_dnd_serial: state.dnd_serial,
+                    to_dnd_serial: exec.active_dnd_serial,
+                    old_root_p384_public_key: old_r_p384,
+                    old_root_mldsa65_public_key: old_r_mldsa,
+                    new_root_p384_public_key: new_r_p384_pk.clone(),
+                    new_root_mldsa65_public_key: new_r_mldsa_pk.clone(),
+                    issued_at: now_secs,
+                };
+                let link_canonical = link.canonical_bytes()?;
+                let old_root_sig = signer.sign_root_delegation_canonical(&link_canonical)?;
+                let new_root_sig = new_root_signer.sign_root_delegation_canonical(&link_canonical)?;
+                let mut root_links = SessionManager::composite_op_cert(&signer.public_key())
+                    .map(|b| b.root_links)
+                    .unwrap_or_default();
+                root_links.push(PersistedRootLink {
+                    link_canonical_b64: STANDARD.encode(&link_canonical),
+                    old_root_sig_b64: STANDARD.encode(&old_root_sig),
+                    new_root_sig_b64: STANDARD.encode(&new_root_sig),
+                });
+                let op_cert = OperationalKeyCert {
+                    network: network.clone(),
+                    party_id: party_id.clone(),
+                    dnd_serial: exec.active_dnd_serial,
+                    ptp_serial: exec.active_ptp_serial,
+                    root_p384_public_key: new_r_p384_pk,
+                    root_mldsa65_public_key: new_r_mldsa_pk,
+                    op_p384_public_key: op_p384_pk,
+                    op_mldsa65_public_key: op_mldsa_pk,
+                    issued_at: now_secs,
+                };
+                let op_cert_canonical = op_cert.canonical_bytes()?;
+                let op_cert_sig =
+                    new_root_signer.sign_root_delegation_canonical(&op_cert_canonical)?;
+                let new_bundle = OpCertBundle {
+                    op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+                    op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+                    root_links,
+                };
+                save_op_cert_bundle(&op_cert_file, &new_bundle)?;
+
+                // The cold copy of the new root keys is written before .env changes
+                if let Some(detach) = detach_out.as_deref() {
+                    let body = env_lines(&new_root_private);
+                    write_new_key_file(detach, body.as_bytes(), &new_root_private)?;
+                }
+                // The backup keeps every line, the old root private keys included
+                env_backup = backup_env_file(&env_file)?;
+                for (key, value) in &env_updates {
+                    upsert_env_value(&env_file, key, value)?;
+                }
+                if detach_out.is_some() {
+                    // Remove any prior root private keys from .env so startup never hits pub/priv mismatch
+                    remove_root_private_keys(&env_file, &old_root_values)?;
+                }
+
+                // If this agent is linked in agent-control, append + upload RotateAgentKey (old_root + new_root PoP)
+                maybe_append_control_rotation(
+                    base_dir,
+                    &env_file,
+                    &vars,
+                    &party_id,
+                    &network,
+                    &grpc_url,
+                    &signer,
+                    &new_root_signer,
+                    new_root_sealed,
+                    new_bundle,
+                    exec.active_dnd_serial,
+                )
                 .await?;
-            ensure!(
-                exec.success,
-                "ExecuteKeyRotation (root) failed: {}",
-                exec.message
-            );
-
-            // Append RootRotationLink and re-sign op-cert.json under new root quorum
-            let (old_r_p384, old_r_mldsa) = signer
-                .root_public_keys()
-                .ok_or_else(|| anyhow!("missing old root keys"))?;
-            let (op_p384_pk, op_mldsa_pk) = signer
-                .operational_public_keys()
-                .ok_or_else(|| anyhow!("missing operational keys"))?;
-            let now_secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let link = RootRotationLink {
-                network: network.clone(),
-                party_id: party_id.clone(),
-                from_dnd_serial: state.dnd_serial,
-                to_dnd_serial: exec.active_dnd_serial,
-                old_root_p384_public_key: old_r_p384,
-                old_root_mldsa65_public_key: old_r_mldsa,
-                new_root_p384_public_key: new_r_p384_pk.clone(),
-                new_root_mldsa65_public_key: new_r_mldsa_pk.clone(),
-                issued_at: now_secs,
+                // The staged copy is deleted only once the new keys are where they belong
+                if let Some(detach) = detach_out.as_deref() {
+                    ensure_reads_back(detach, &new_root_private)?;
+                }
+                ensure_env_reads_back(&env_file, &env_updates)?;
+                Ok::<(), anyhow::Error>(())
             };
-            let link_canonical = link.canonical_bytes()?;
-            let old_root_sig = signer.sign_root_delegation_canonical(&link_canonical)?;
-            let new_root_sig = new_root_signer.sign_root_delegation_canonical(&link_canonical)?;
-            let mut root_links = SessionManager::composite_op_cert(&signer.public_key())
-                .map(|b| b.root_links)
-                .unwrap_or_default();
-            root_links.push(PersistedRootLink {
-                link_canonical_b64: STANDARD.encode(&link_canonical),
-                old_root_sig_b64: STANDARD.encode(&old_root_sig),
-                new_root_sig_b64: STANDARD.encode(&new_root_sig),
-            });
-            let op_cert = OperationalKeyCert {
-                network: network.clone(),
-                party_id: party_id.clone(),
-                dnd_serial: exec.active_dnd_serial,
-                ptp_serial: exec.active_ptp_serial,
-                root_p384_public_key: new_r_p384_pk,
-                root_mldsa65_public_key: new_r_mldsa_pk,
-                op_p384_public_key: op_p384_pk,
-                op_mldsa65_public_key: op_mldsa_pk,
-                issued_at: now_secs,
-            };
-            let op_cert_canonical = op_cert.canonical_bytes()?;
-            let op_cert_sig =
-                new_root_signer.sign_root_delegation_canonical(&op_cert_canonical)?;
-            let new_bundle = OpCertBundle {
-                op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
-                op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
-                root_links,
-            };
-            save_op_cert_bundle_file(&op_cert_path(base_dir), &new_bundle)?;
-
-            backup_env_file(&env_file)?;
-            upsert_env_value(&env_file, "PARTY_AGENT_ROOT_ROTATED", "1")?;
-            upsert_env_value(&env_file, "PARTY_AGENT_ROOT_P384_PUBLIC_KEY", &new_r_p384_pub)?;
-            upsert_env_value(
-                &env_file,
-                "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
-                &new_r_mldsa_pub,
-            )?;
-            if let Some(detach) = detach_out {
-                let body = format!(
-                    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY={}\nPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY={}\n",
-                    new_r_p384_priv.as_str(),
-                    new_r_mldsa_priv.as_str()
-                );
-                write_file_mode_0600(&detach, body.as_bytes())?;
-                // Remove any prior root private keys from .env so startup never hits pub/priv mismatch
-                remove_env_keys(
-                    &env_file,
-                    &[
-                        "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
-                        "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
-                    ],
-                )?;
-            } else {
-                upsert_env_value(
-                    &env_file,
-                    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
-                    new_r_p384_priv.as_str(),
-                )?;
-                upsert_env_value(
-                    &env_file,
-                    "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
-                    new_r_mldsa_priv.as_str(),
-                )?;
-            }
-
-            // If this agent is linked in agent-control, append + upload RotateAgentKey (old_root + new_root PoP)
-            maybe_append_control_rotation(
-                base_dir,
-                &env_file,
-                &vars,
-                &party_id,
-                &network,
-                &grpc_url,
-                &signer,
-                &new_root_signer,
-                new_root_sealed,
-                new_bundle,
-                exec.active_dnd_serial,
-            )
-            .await?;
-            let _ = std::fs::remove_file(&staged_path);
+            let finished = finish.await;
+            finished.map_err(|e| {
+                committed_error(
+                    e,
+                    committed_context(
+                        kind,
+                        prep.next_serial,
+                        &staged_path,
+                        op_cert_backup.as_deref(),
+                        env_backup.as_deref(),
+                    ),
+                )
+            })?;
+            let removed = std::fs::remove_file(&staged_path);
             println!(
                 "Root keys rotated to DND serial {} (permanent PartyId unchanged: {}).",
                 exec.active_dnd_serial, party_id
             );
+            for note in rotation_done_notes(
+                op_cert_backup.as_deref(),
+                env_backup.as_deref(),
+                &staged_path,
+                removed,
+            ) {
+                println!("{note}");
+            }
+            // The staged file is left out: a note above already names it when it is still there.
+            if let Some(detach) = detach_out.as_deref() {
+                print_root_key_leftovers(
+                    &mut std::io::stdout(),
+                    &root_key_leftovers(&env_file, &[detach, &staged_path]),
+                );
+            }
             Ok(())
         }
     }
@@ -1588,11 +2712,13 @@ pub async fn run_hosting_command(
     let env_file = env_file
         .map(PathBuf::from)
         .unwrap_or_else(|| base_dir.join(".env"));
+    // One op-cert.json per command: the session loads, the copy and the rewrite use it.
+    let op_cert_file = process_op_cert_path(base_dir)?;
     match cmd {
         HostingCommands::Status => {
             let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
             let (_party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
             println!("Party ID:               {}", state.party_id);
             println!("Synchronizer ID:        {}", state.synchronizer_id);
@@ -1636,14 +2762,23 @@ pub async fn run_hosting_command(
                 "root private keys are required for hosting add; pass --root-keys-file <PATH>"
             );
             let (party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            let current = current_ptp(&state)?;
             let is_confirm = permission == "confirm";
             let proto_perm = if is_confirm {
                 HostingPermission::Confirmation as i32
             } else {
                 HostingPermission::Observation as i32
             };
+            let expected_hosts = hosts_after_add(
+                &current.hosts,
+                ExpectedHost {
+                    participant_uid: participant_uid.clone(),
+                    permission: canton_perm_i32(proto_perm),
+                    onboarding: is_confirm,
+                },
+            )?;
             let target_host = HostingTarget {
                 participant_uid: participant_uid.clone(),
                 permission: proto_perm,
@@ -1667,29 +2802,30 @@ pub async fn run_hosting_command(
             let (op_p384, op_mldsa) = signer
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational keys"))?;
-            let mut expected_hosts: Vec<ExpectedHost> = state
-                .hosts
-                .iter()
-                .map(|h| ExpectedHost {
-                    participant_uid: h.participant_uid.clone(),
-                    permission: canton_perm_i32(h.permission),
-                    onboarding: h.state == HostingParticipantState::Onboarding as i32,
-                })
-                .collect();
-            expected_hosts.push(ExpectedHost {
-                participant_uid: participant_uid.clone(),
-                permission: canton_perm_i32(proto_perm),
-                onboarding: is_confirm,
-            });
-            verify_hosting_update_tx(
+            ensure_next_serial(
+                "PartyToParticipant",
+                state.ptp_serial,
+                (prep.current_serial, prep.next_serial),
+            )?;
+            let op_keys = [op_p384.clone(), op_mldsa.clone()];
+            let summary = verify_hosting_update_tx(
                 &tx.serialized_tx,
                 &tx.tx_hash,
                 &party_id,
                 prep.next_serial,
-                &[op_p384.clone(), op_mldsa.clone()],
+                &op_keys,
                 &expected_hosts,
-                state.confirmation_threshold,
+                current.confirmation_threshold,
             )?;
+            confirm_ptp_change(
+                &Terminal,
+                &mut std::io::stdout(),
+                &current,
+                &summary,
+                &op_keys,
+                false,
+            )
+            .await?;
 
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
             let resp = client
@@ -1763,7 +2899,7 @@ pub async fn run_hosting_command(
         } => {
             let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
             let (_party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let offset = match begin_offset_exclusive {
                 Some(o) => {
                     ensure!(
@@ -1831,8 +2967,9 @@ pub async fn run_hosting_command(
                 "root private keys are required; pass --root-keys-file <PATH>"
             );
             let (party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            let current = current_ptp(&state)?;
             let prep = client
                 .prepare_hosting_update(
                     HostingUpdateKind::SetThreshold,
@@ -1847,24 +2984,30 @@ pub async fn run_hosting_command(
             let (op_p384, op_mldsa) = signer
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational keys"))?;
-            let expected_hosts: Vec<ExpectedHost> = state
-                .hosts
-                .iter()
-                .map(|h| ExpectedHost {
-                    participant_uid: h.participant_uid.clone(),
-                    permission: canton_perm_i32(h.permission),
-                    onboarding: h.state == HostingParticipantState::Onboarding as i32,
-                })
-                .collect();
-            verify_hosting_update_tx(
+            ensure_next_serial(
+                "PartyToParticipant",
+                state.ptp_serial,
+                (prep.current_serial, prep.next_serial),
+            )?;
+            let op_keys = [op_p384, op_mldsa];
+            let summary = verify_hosting_update_tx(
                 &tx.serialized_tx,
                 &tx.tx_hash,
                 &party_id,
                 prep.next_serial,
-                &[op_p384, op_mldsa],
-                &expected_hosts,
+                &op_keys,
+                &current.hosts,
                 confirmation_threshold,
             )?;
+            confirm_ptp_change(
+                &Terminal,
+                &mut std::io::stdout(),
+                &current,
+                &summary,
+                &op_keys,
+                false,
+            )
+            .await?;
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
             let resp = client
                 .submit_hosting_proposal(
@@ -1895,18 +3038,10 @@ pub async fn run_hosting_command(
                 "root private keys are required; pass --root-keys-file <PATH>"
             );
             let (party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
-            let remaining: Vec<ExpectedHost> = state
-                .hosts
-                .iter()
-                .filter(|h| h.participant_uid != participant_uid)
-                .map(|h| ExpectedHost {
-                    participant_uid: h.participant_uid.clone(),
-                    permission: canton_perm_i32(h.permission),
-                    onboarding: h.state == HostingParticipantState::Onboarding as i32,
-                })
-                .collect();
+            let current = current_ptp(&state)?;
+            let remaining = hosts_after_remove(&current.hosts, &participant_uid)?;
             let remaining_confirmers = u32::try_from(
                 remaining.iter().filter(|h| h.permission == 2).count(),
             )
@@ -1932,15 +3067,30 @@ pub async fn run_hosting_command(
             let (op_p384, op_mldsa) = signer
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational keys"))?;
-            verify_hosting_update_tx(
+            ensure_next_serial(
+                "PartyToParticipant",
+                state.ptp_serial,
+                (prep.current_serial, prep.next_serial),
+            )?;
+            let op_keys = [op_p384, op_mldsa];
+            let summary = verify_hosting_update_tx(
                 &tx.serialized_tx,
                 &tx.tx_hash,
                 &party_id,
                 prep.next_serial,
-                &[op_p384, op_mldsa],
+                &op_keys,
                 &remaining,
                 new_threshold,
             )?;
+            confirm_ptp_change(
+                &Terminal,
+                &mut std::io::stdout(),
+                &current,
+                &summary,
+                &op_keys,
+                false,
+            )
+            .await?;
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
             let resp = client
                 .submit_hosting_proposal(
@@ -1970,7 +3120,7 @@ pub async fn run_hosting_command(
         } => {
             let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
             let (_party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(base_dir, &vars, &signer).await?;
+                connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
             let proposal = state
                 .pending_proposals
@@ -2024,5 +3174,1114 @@ pub async fn run_hosting_command(
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::prompt::Scripted;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "silvana-composite-{tag}-{}-{n}-{nanos}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn host(uid: &str, permission: i32, onboarding: bool) -> ExpectedHost {
+        ExpectedHost { participant_uid: uid.to_string(), permission, onboarding }
+    }
+
+    fn summary(serial: u32, threshold: u32, hosts: Vec<ExpectedHost>) -> PartyToParticipantSummary {
+        PartyToParticipantSummary {
+            party: "comp-agent::1220abcd".to_string(),
+            serial,
+            confirmation_threshold: threshold,
+            hosts,
+        }
+    }
+
+    fn op_keys() -> [PartyPublicKey; 2] {
+        [PartyPublicKey::Ed25519([1; 32]), PartyPublicKey::Ed25519([2; 32])]
+    }
+
+    #[test]
+    fn strip_env_keys_drops_every_form_of_the_keys_and_keeps_longer_names() {
+        let text = "\u{feff}PARTY_AGENT_ROOT_P384_PRIVATE_KEY=live-p384-secret\n\
+                    A=1\n\
+                    \x20 export PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY = live-mldsa-secret\n\
+                    # PARTY_AGENT_ROOT_P384_PRIVATE_KEY=old\n\
+                    # # PARTY_AGENT_ROOT_P384_PRIVATE_KEY=older\n\
+                    #\tPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=tabbed\n\
+                    export\u{a0}PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=nbsp\n\
+                    PARTY_AGENT_ROOT_P384_PRIVATE_KEY_NOTE=keep\n\
+                    PARTY_AGENT_ROOT_P384_PUBLIC_KEY=pub\n\
+                    exportPARTY_AGENT_ROOT_P384_PRIVATE_KEY=other\n\
+                    # a comment\n";
+        let out = strip_env_keys(text, &ROOT_PRIVATE_KEY_VARS);
+        assert_eq!(
+            out.as_str(),
+            "A=1\nPARTY_AGENT_ROOT_P384_PRIVATE_KEY_NOTE=keep\nPARTY_AGENT_ROOT_P384_PUBLIC_KEY=pub\n\
+             exportPARTY_AGENT_ROOT_P384_PRIVATE_KEY=other\n# a comment\n"
+        );
+        let values = ["live-p384-secret", "live-mldsa-secret"];
+        ensure_no_root_private_key(&out, &values).unwrap();
+        let err = ensure_no_root_private_key(text, &values).unwrap_err();
+        assert!(err.to_string().contains("a line still sets a root private key"), "{err}");
+        let err = ensure_no_root_private_key("A=1\nNOTE=live-p384-secret\n", &values).unwrap_err();
+        assert!(
+            err.to_string().contains("line 2 still holds a root private key value"),
+            "{err}"
+        );
+        let err = ensure_no_root_private_key("X=live-mldsa-secret\nY=live-p384-secret\n", &values)
+            .unwrap_err();
+        assert!(err.to_string().contains("lines 1, 2 still hold"), "{err}");
+    }
+
+    #[test]
+    fn detach_moves_root_keys_to_a_new_private_file_and_lists_old_copies() {
+        let dir = TempDir::new("detach");
+        let env = dir.0.join(".env");
+        std::fs::write(
+            &env,
+            "PARTY_AGENT_KEY_SPEC=composite\n\
+             PARTY_AGENT_ROOT_P384_PRIVATE_KEY=root-p384-secret\n\
+             export PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=root-mldsa-secret\n\
+             PARTY_AGENT_ROOT_P384_PUBLIC_KEY=pub1\n",
+        )
+        .unwrap();
+        let old_backup = dir.0.join(".env.bak.1");
+        let old_body = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=older\n";
+        std::fs::write(&old_backup, old_body).unwrap();
+        std::fs::write(dir.0.join(".env.bak.2"), "PARTY_AGENT_ROOT_P384_PUBLIC_KEY=pub0\n").unwrap();
+        let old_temp = dir.0.join("..env.77.0.tmp");
+        std::fs::write(&old_temp, "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=t\n").unwrap();
+        std::fs::write(dir.0.join("other.env"), "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=elsewhere\n").unwrap();
+        let out = dir.0.join("cold").join("root.env");
+
+        let leftovers = detach_root_keys(&env, &out).unwrap();
+
+        assert_eq!(
+            leftovers,
+            vec![Leftover::Holds(old_temp), Leftover::Holds(old_backup.clone())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!(
+                "{COLD_KEY_FILE_HEADER}PARTY_AGENT_ROOT_P384_PRIVATE_KEY=root-p384-secret\n\
+                 export PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=root-mldsa-secret\n"
+            )
+        );
+        let left = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(left, "PARTY_AGENT_KEY_SPEC=composite\nPARTY_AGENT_ROOT_P384_PUBLIC_KEY=pub1\n");
+        assert_eq!(std::fs::read_to_string(&old_backup).unwrap(), old_body);
+        assert_eq!(
+            dir.names(),
+            vec!["..env.77.0.tmp", ".env", ".env.bak.1", ".env.bak.2", "cold", "other.env"]
+        );
+        assert_eq!(std::fs::read_dir(dir.0.join("cold")).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&out), 0o600);
+            assert_eq!(mode(&env), 0o600);
+            assert_eq!(mode(&dir.0.join("cold")), 0o700);
+        }
+
+        let err = detach_root_keys(&env, &dir.0.join("cold").join("again.env")).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert!(!dir.0.join("cold").join("again.env").exists());
+        let refill = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=a\nPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=b\n";
+        std::fs::write(&env, refill).unwrap();
+        let err = detach_root_keys(&env, &out).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        let err = detach_root_keys(&env, &env).unwrap_err();
+        assert!(err.to_string().contains("itself"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), refill);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detach_refuses_a_hard_linked_env_file() {
+        let dir = TempDir::new("detach-hard-link");
+        let env = dir.0.join(".env");
+        let body = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=link-p384-secret\n\
+                    PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=link-mldsa-secret\n";
+        std::fs::write(&env, body).unwrap();
+        std::fs::hard_link(&env, dir.0.join("copy.env")).unwrap();
+        let out = dir.0.join("cold").join("root.env");
+        let err = format!("{:#}", detach_root_keys(&env, &out).unwrap_err());
+        assert!(err.contains("has 2 hard links"), "{err}");
+        assert!(err.contains("delete the other links or move them to cold storage"), "{err}");
+        assert!(err.contains("a copy keeps the keys"), "{err}");
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+        assert_eq!(dir.names(), vec![".env", "copy.env"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_key_checks_follow_a_symlinked_env_file() {
+        let dir = TempDir::new("detach-symlink");
+        let real = dir.0.join("agent.env");
+        let env = dir.0.join(".env");
+        let body = "A=1\n\
+                    PARTY_AGENT_ROOT_P384_PRIVATE_KEY=sym-p384-secret\n\
+                    PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=sym-mldsa-secret\n";
+        std::fs::write(&real, body).unwrap();
+        std::os::unix::fs::symlink(&real, &env).unwrap();
+        let values = ["sym-p384-secret", "sym-mldsa-secret"];
+
+        std::fs::hard_link(&real, dir.0.join("copy.env")).unwrap();
+        let err = format!(
+            "{:#}",
+            split_root_keys(&env, &values, "nothing was signed").err().unwrap()
+        );
+        let shown = std::fs::canonicalize(&real).unwrap();
+        assert!(err.contains(&format!("{} has 2 hard links", shown.display())), "{err}");
+        assert!(err.contains("nothing was signed"), "{err}");
+        assert_eq!(dir.names(), vec![".env", "agent.env", "copy.env"]);
+
+        std::fs::remove_file(dir.0.join("copy.env")).unwrap();
+        let split = split_root_keys(&env, &values, "nothing was signed").unwrap();
+        assert_eq!(split.kept.as_str(), "A=1\n");
+        let out = dir.0.join("cold").join("root.env");
+        detach_root_keys(&env, &out).unwrap();
+        assert!(std::fs::symlink_metadata(&env).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "A=1\n");
+        assert!(std::fs::read_to_string(&out).unwrap().contains("sym-p384-secret"));
+    }
+
+    #[test]
+    fn detach_changes_nothing_when_the_env_file_would_not_parse_without_the_keys() {
+        let dir = TempDir::new("detach-multiline");
+        let env = dir.0.join(".env");
+        let body = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=\"first\nsecond\"\n\
+                    PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=multiline-mldsa-secret\n";
+        std::fs::write(&env, body).unwrap();
+        let out = dir.0.join("cold.env");
+        let err = detach_root_keys(&env, &out).unwrap_err();
+        assert!(format!("{err:#}").contains("nothing was changed"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn detach_refuses_when_a_key_value_stays_behind() {
+        let dir = TempDir::new("detach-value");
+        let env = dir.0.join(".env");
+        let body = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=stay-p384-secret\n\
+                    PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=stay-mldsa-secret\n\
+                    OLD_ROOT=stay-p384-secret\n";
+        std::fs::write(&env, body).unwrap();
+        let out = dir.0.join("new").join("cold").join("cold.env");
+        let err = format!("{:#}", detach_root_keys(&env, &out).unwrap_err());
+        assert!(
+            err.contains("line 3 still holds a root private key value; remove it by hand"),
+            "{err}"
+        );
+        assert!(err.contains("nothing was changed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+        assert_eq!(dir.names(), vec![".env"]);
+    }
+
+    #[test]
+    fn detach_moves_every_definition_into_the_cold_file() {
+        let dir = TempDir::new("detach-all");
+        let env = dir.0.join(".env");
+        std::fs::write(
+            &env,
+            "\u{feff}PARTY_AGENT_ROOT_P384_PRIVATE_KEY=first-p384-secret\n\
+             A=1\n\
+             # PARTY_AGENT_ROOT_P384_PRIVATE_KEY=older-p384-secret\n\
+             export\u{a0}PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=first-mldsa-secret\n\
+             PARTY_AGENT_ROOT_P384_PRIVATE_KEY=second-p384-secret\n",
+        )
+        .unwrap();
+        let out = dir.0.join("cold.env");
+        assert_eq!(detach_root_keys(&env, &out).unwrap(), Vec::<Leftover>::new());
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "A=1\n");
+        assert_eq!(
+            std::fs::read_to_string(&out).unwrap(),
+            format!(
+                "{COLD_KEY_FILE_HEADER}PARTY_AGENT_ROOT_P384_PRIVATE_KEY=first-p384-secret\n\
+                 # PARTY_AGENT_ROOT_P384_PRIVATE_KEY=older-p384-secret\n\
+                 export\u{a0}PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=first-mldsa-secret\n\
+                 PARTY_AGENT_ROOT_P384_PRIVATE_KEY=second-p384-secret\n"
+            )
+        );
+        let vars = crate::env::FileVars::load_if_exists(&out).unwrap();
+        assert_eq!(vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY"), Some("first-p384-secret"));
+        assert_eq!(vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"), Some("first-mldsa-secret"));
+    }
+
+    #[test]
+    fn detach_refuses_a_path_that_leads_back_to_the_env_file() {
+        let dir = TempDir::new("detach-back");
+        let env = dir.0.join(".env");
+        let body = "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=back-p384-secret\n\
+                    PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=back-mldsa-secret\n";
+        std::fs::write(&env, body).unwrap();
+        let back = dir.0.join("cold").join("..").join(".env");
+        let err = detach_root_keys(&env, &back).unwrap_err();
+        assert!(err.to_string().contains("itself"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+        assert_eq!(dir.names(), vec![".env", "cold"]);
+
+        std::fs::remove_file(&env).unwrap();
+        let err = ensure_new_key_file(&back, &env, "nothing was changed").unwrap_err();
+        assert!(err.to_string().contains("itself"), "{err}");
+    }
+
+    #[test]
+    fn detach_lists_old_copies_when_the_keys_are_already_gone() {
+        let dir = TempDir::new("detach-gone");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "PARTY_AGENT_KEY_SPEC=composite\n").unwrap();
+        let backup = dir.0.join(".env.bak.1");
+        std::fs::write(&backup, "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=gone-p384-secret\n").unwrap();
+        let mut shown = Vec::new();
+        let err = run_detach_root(&env, &dir.0.join("cold.env"), &mut shown).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            format!(
+                "{} still holds root private keys; move it to cold storage.\n",
+                backup.display()
+            )
+        );
+    }
+
+    #[test]
+    fn scan_lists_files_it_cannot_check() {
+        let dir = TempDir::new("scan");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "A=1\n").unwrap();
+        let big = dir.0.join(".env.bak.big");
+        let mut body = vec![b'#'; usize::try_from(LEFTOVER_SCAN_MAX_BYTES).unwrap()];
+        body.extend_from_slice(b"\nPARTY_AGENT_ROOT_P384_PRIVATE_KEY=late\n");
+        std::fs::write(&big, body).unwrap();
+        let held = dir.0.join(".env.bak.held");
+        std::fs::write(&held, "# # PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=x\n").unwrap();
+        std::fs::write(dir.0.join(".env.bak.clean"), "A=1\n").unwrap();
+        std::fs::create_dir(dir.0.join(".env.d")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.0.join("absent"), dir.0.join(".env.link")).unwrap();
+
+        let leftovers = root_key_leftovers(&env, &[]);
+        assert_eq!(
+            leftovers,
+            vec![Leftover::Unchecked(big.clone()), Leftover::Holds(held.clone())]
+        );
+        let mut shown = Vec::new();
+        print_root_key_leftovers(&mut shown, &leftovers);
+        assert_eq!(
+            String::from_utf8(shown).unwrap(),
+            format!(
+                "{} could not be checked for root private keys; check it by hand.\n\
+                 {} still holds root private keys; move it to cold storage.\n",
+                big.display(),
+                held.display()
+            )
+        );
+    }
+
+    #[test]
+    fn writer_creates_a_private_file_and_leaves_no_temp_file() {
+        let dir = TempDir::new("writer");
+        let path = dir.0.join("sub").join("key.env");
+        write_file_mode_0600(&path, b"K=V\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "K=V\n");
+        let existing = dir.0.join("open.env");
+        std::fs::write(&existing, "old\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        write_file_mode_0600(&existing, b"new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "new\n");
+        assert_eq!(dir.names(), vec!["open.env", "sub"]);
+        assert_eq!(std::fs::read_dir(dir.0.join("sub")).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&path), 0o600);
+            assert_eq!(mode(&existing), 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writer_ignores_a_leftover_temp_symlink() {
+        let dir = TempDir::new("writer-link");
+        let victim = dir.0.join("victim.txt");
+        std::fs::write(&victim, "victim\n").unwrap();
+        std::os::unix::fs::symlink(&victim, dir.0.join("key.tmp")).unwrap();
+        let path = dir.0.join("key.env");
+        write_file_mode_0600(&path, b"K=V\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_file());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "K=V\n");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(dir.names(), vec!["key.env", "key.tmp", "victim.txt"]);
+    }
+
+    #[test]
+    fn new_key_files_never_replace_a_file_or_follow_a_symlink() {
+        let dir = TempDir::new("new-key-file");
+        let expected = [("K", "new-key-value")];
+        let body = b"K=new-key-value\n";
+        let existing = dir.0.join("existing.env");
+        std::fs::write(&existing, "K=old\n").unwrap();
+        let err = write_new_key_file(&existing, body, &expected).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "K=old\n");
+        #[cfg(unix)]
+        {
+            let victim = dir.0.join("victim.txt");
+            std::fs::write(&victim, "victim\n").unwrap();
+            let link = dir.0.join("link.env");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            let err = write_new_key_file(&link, body, &expected).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+            let dangling = dir.0.join("dangling.env");
+            std::os::unix::fs::symlink(dir.0.join("absent.txt"), &dangling).unwrap();
+            let err = write_new_key_file(&dangling, body, &expected).unwrap_err();
+            assert!(err.to_string().contains("already exists"), "{err}");
+            assert!(!dir.0.join("absent.txt").exists());
+        }
+        let fresh = dir.0.join("sub").join("fresh.env");
+        write_new_key_file(&fresh, body, &expected).unwrap();
+        assert_eq!(std::fs::read(&fresh).unwrap(), body);
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&fresh), 0o600);
+            assert_eq!(mode(&dir.0.join("sub")), 0o700);
+        }
+        let err = write_new_key_file(&dir.0.join("other.env"), b"K=other\n", &expected).unwrap_err();
+        assert!(err.to_string().contains("does not read back the value of K"), "{err}");
+    }
+
+    #[test]
+    fn a_backup_is_a_new_private_copy_of_every_line() {
+        let dir = TempDir::new("backup");
+        let env = dir.0.join(".env");
+        let body = "A=1\nPARTY_AGENT_ROOT_P384_PRIVATE_KEY=r\nPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=m\n";
+        std::fs::write(&env, body).unwrap();
+        let backup = backup_env_file(&env).unwrap().unwrap();
+        assert!(backup.to_string_lossy().starts_with(&format!("{}.bak.", env.display())));
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), body);
+        #[cfg(unix)]
+        assert_eq!(mode(&backup), 0o600);
+        assert_eq!(root_key_leftovers(&env, &[]), vec![Leftover::Holds(backup)]);
+        assert_eq!(backup_env_file(&dir.0.join("absent.env")).unwrap(), None);
+
+        #[cfg(unix)]
+        {
+            let victim = dir.0.join("victim.txt");
+            std::fs::write(&victim, "victim\n").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.0.join(".env.bak.7")).unwrap();
+            let next = backup_file(&env, "7", 10).unwrap().unwrap();
+            assert_eq!(next, dir.0.join(".env.bak.7.1"));
+            assert_eq!(std::fs::read_to_string(&next).unwrap(), body);
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "victim\n");
+        }
+        for n in 0..3 {
+            let name = if n == 0 { ".env.bak.8".to_string() } else { format!(".env.bak.8.{n}") };
+            std::fs::write(dir.0.join(name), "taken\n").unwrap();
+        }
+        let err = backup_file(&env, "8", 3).unwrap_err();
+        assert!(err.to_string().contains("numbered after it already exist"), "{err}");
+    }
+
+    #[test]
+    fn the_op_cert_copy_is_new_or_refused() {
+        let dir = TempDir::new("op-cert-copy");
+        let cert = op_cert_path(None, &dir.0).unwrap();
+        assert_eq!(cert, dir.0.join("control").join("op-cert.json"));
+        assert_eq!(backup_op_cert(&cert, 5).unwrap(), None);
+        std::fs::create_dir_all(cert.parent().unwrap()).unwrap();
+        std::fs::write(&cert, "{\"cert\":1}").unwrap();
+        let copy = backup_op_cert(&cert, 5).unwrap().unwrap();
+        assert_eq!(copy, dir.0.join("control").join("op-cert.json.bak.5"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "{\"cert\":1}");
+        std::fs::write(&cert, "{\"cert\":2}").unwrap();
+        let err = backup_op_cert(&cert, 5).unwrap_err();
+        assert!(err.to_string().contains("op-cert.json.bak.5 already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), "{\"cert\":1}");
+        assert_eq!(
+            previous_copy("op-cert.json", Some(&copy)),
+            format!("; the previous op-cert.json is in {}", copy.display())
+        );
+        assert_eq!(previous_copy("op-cert.json", None), "");
+    }
+
+    fn response(success: bool, dnd: u32, ptp: u32, message: &str) -> ExecuteKeyRotationResponse {
+        ExecuteKeyRotationResponse {
+            success,
+            active_dnd_serial: dnd,
+            active_ptp_serial: ptp,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn an_unknown_execute_outcome_exits_3_and_names_the_staged_keys() {
+        const PENDING: &str = ": the operation may have been submitted and is not finished";
+        let root = Path::new("/k/.env.staged-root.9");
+        let keep_root = "The new root keys are only in /k/.env.staged-root.9: keep that file, and \
+                         keep the current keys too until you know which keys are live";
+        let failed = |error: &str| {
+            format!(
+                "ExecuteKeyRotation failed: {error}; the rotation to DND serial 5 took effect if \
+                 `cloud-agent key status` shows 5 as its DND Serial or fails with \"bound to a \
+                 retired topology serial\" (when no other key or hosting command ran for this \
+                 party since), and it can still take effect later. {keep_root}{PENDING}"
+            )
+        };
+
+        let err = execute_outcome(Err(anyhow!("timeout")), RotationKind::Root, 5, root).unwrap_err();
+        assert!(crate::is_pending(&err));
+        assert_eq!(format!("{err:#}"), failed("timeout"));
+
+        let refused = Ok(response(false, 4, 3, "not committed"));
+        let err = execute_outcome(refused, RotationKind::Root, 5, root).unwrap_err();
+        assert!(crate::is_pending(&err));
+        assert_eq!(format!("{err:#}"), failed("not committed"));
+
+        let moved_on = Ok(response(true, 7, 3, ""));
+        let err = execute_outcome(moved_on, RotationKind::Root, 5, root).unwrap_err();
+        assert!(crate::is_pending(&err));
+        assert_eq!(
+            format!("{err:#}"),
+            format!(
+                "ExecuteKeyRotation reported success at DND serial 7, not 5: another topology \
+                 change landed after this rotation or in its place, and `cloud-agent key status` \
+                 cannot tell which, as it fails with \"bound to a retired topology serial\" \
+                 either way. {keep_root}{PENDING}"
+            )
+        );
+
+        let exec = execute_outcome(Ok(response(true, 5, 3, "")), RotationKind::Root, 5, root).unwrap();
+        assert_eq!((exec.active_dnd_serial, exec.active_ptp_serial), (5, 3));
+
+        let op = Path::new("/k/.env.staged-op.9");
+        let err = execute_outcome(Ok(response(true, 2, 8, "")), RotationKind::Operational, 6, op)
+            .unwrap_err();
+        assert!(crate::is_pending(&err));
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("ExecuteKeyRotation reported success at PTP serial 8, not 6: "),
+            "{text}"
+        );
+        assert!(text.contains("The new operational keys are only in /k/.env.staged-op.9"), "{text}");
+        let err = execute_outcome(Err(anyhow!("reset")), RotationKind::Operational, 6, op).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("shows 6 as its PTP Serial or fails with"), "{text}");
+        assert!(text.ends_with(&format!("which keys are live{PENDING}")), "{text}");
+        let exec = execute_outcome(Ok(response(true, 2, 6, "")), RotationKind::Operational, 6, op)
+            .unwrap();
+        assert_eq!(exec.active_ptp_serial, 6);
+    }
+
+    #[test]
+    fn rotation_messages_name_every_copy() {
+        let staged = Path::new("/k/.env.staged-root.9");
+        let cert = Path::new("/k/control/op-cert.json.bak.9");
+        let env = Path::new("/k/.env.bak.10");
+        assert_eq!(
+            staged_note(RotationKind::Root, staged),
+            "New root keys saved to /k/.env.staged-root.9. This command deletes that file once \
+             the rotation finishes; if it stops before that, keep the file, as it may hold the \
+             only copy of the live keys."
+        );
+        assert_eq!(
+            committed_context(RotationKind::Root, 5, staged, Some(cert), Some(env)),
+            "the server reported root key rotation to DND serial 5 as committed; the new root keys \
+             are in /k/.env.staged-root.9, which may be their only copy: keep it; the previous \
+             op-cert.json is in /k/control/op-cert.json.bak.9; the previous .env is in /k/.env.bak.10"
+        );
+        assert_eq!(
+            committed_context(RotationKind::Operational, 6, staged, None, None),
+            "the server reported operational key rotation to PTP serial 6 as committed; the new \
+             operational keys are in /k/.env.staged-root.9, which may be their only copy: keep it"
+        );
+
+        assert_eq!(
+            rotation_done_notes(Some(cert), Some(env), staged, Ok(())),
+            vec![
+                "The previous op-cert.json is kept in /k/control/op-cert.json.bak.9.".to_string(),
+                "The previous .env is kept in /k/.env.bak.10.".to_string(),
+            ]
+        );
+        let gone = Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert_eq!(rotation_done_notes(None, None, staged, gone), Vec::<String>::new());
+        let denied = Err(std::io::Error::other("denied"));
+        assert_eq!(
+            rotation_done_notes(None, Some(env), staged, denied),
+            vec![
+                "The previous .env is kept in /k/.env.bak.10.".to_string(),
+                "Could not delete /k/.env.staged-root.9: denied; the rotation has finished, so \
+                 delete that file by hand."
+                    .to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refusal_before_submission_exits_1_and_says_the_staged_keys_never_became_live() {
+        let rpc = |status: tonic::Status| -> Result<ExecuteKeyRotationResponse> {
+            Err(crate::ledger_client::status_error("ExecuteKeyRotation", &status))
+        };
+        let root = Path::new("/k/.env.staged-root.9");
+        for status in [
+            tonic::Status::invalid_argument("rotation transaction 0 does not match"),
+            tonic::Status::permission_denied("party_id does not match"),
+            tonic::Status::unauthenticated("token refused"),
+        ] {
+            let (code, message) = (status.code(), status.message().to_string());
+            let err = execute_outcome(rpc(status), RotationKind::Root, 5, root).unwrap_err();
+            assert!(!crate::is_pending(&err));
+            assert_eq!(
+                format!("{err:#}"),
+                format!(
+                    "ExecuteKeyRotation was refused before anything was submitted: \
+                     ExecuteKeyRotation RPC failed ({code}): {message}. The rotation to DND serial \
+                     5 did not happen, so the new root keys in /k/.env.staged-root.9 never became \
+                     live; delete that file once `cloud-agent key status` shows a DND Serial below 5"
+                )
+            );
+        }
+        let op = Path::new("/k/.env.staged-op.9");
+        let refused = rpc(tonic::Status::invalid_argument("x"));
+        let err = execute_outcome(refused, RotationKind::Operational, 6, op).unwrap_err();
+        assert!(!crate::is_pending(&err));
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("The rotation to PTP serial 6 did not happen, so the new operational keys"),
+            "{text}"
+        );
+        assert!(text.ends_with("shows a PTP Serial below 6"), "{text}");
+        // Canton's own refusal comes after the submission, so it stays unknown.
+        for status in [
+            tonic::Status::failed_precondition("Canton did not activate root rotation serial 5"),
+            tonic::Status::unavailable("no ledger bridge"),
+        ] {
+            let err = execute_outcome(rpc(status), RotationKind::Root, 5, root).unwrap_err();
+            assert!(crate::is_pending(&err));
+            let text = format!("{err:#}");
+            assert!(text.starts_with("ExecuteKeyRotation failed: ExecuteKeyRotation RPC failed ("), "{text}");
+        }
+    }
+
+    #[test]
+    fn errors_after_the_commit_exit_3_and_name_the_local_control_entry() {
+        const PENDING: &str = ": the operation may have been submitted and is not finished";
+        let plain = anyhow!("disk full").context("cannot write /k/.env");
+        let err = committed_error(plain, "the server reported X".to_string());
+        assert!(crate::is_pending(&err));
+        assert_eq!(format!("{err:#}"), format!("the server reported X: cannot write /k/.env: disk full{PENDING}"));
+        let err = committed_error(crate::pending("upload unclear"), "the server reported X".to_string());
+        assert!(crate::is_pending(&err));
+        assert_eq!(format!("{err:#}"), format!("the server reported X: upload unclear{PENDING}"));
+        assert_eq!(
+            local_entry_context(7, Path::new("/k/control"), None),
+            "the rotate_agent_key control entry (seq 7) is in the local control log /k/control: keep \
+             that folder. While the rpc lacks it, no command uploads it (`cloud-agent control sync` \
+             and `control restore` refuse, as the rpc's log ends under the previous key), and the \
+             agent does not start if AGENT_CONTROL_HEAD is set"
+        );
+        assert!(
+            local_entry_context(7, Path::new("/k/control"), Some(4091))
+                .ends_with("is set; the rpc refused this entry (code 4091) and refuses it again")
+        );
+    }
+
+    #[test]
+    fn a_new_key_file_must_be_a_file_that_can_be_created() {
+        let dir = TempDir::new("new-key-file");
+        let env = dir.0.join(".env");
+        for folder in ["new/", "gone/.", "sub/.."] {
+            let out = PathBuf::from(format!("{}/{folder}", dir.0.display()));
+            let err = format!("{:#}", ensure_new_key_file(&out, &env, "nothing was signed").unwrap_err());
+            assert!(
+                err.ends_with("names a folder; choose a new file for the root private keys; nothing was signed"),
+                "{err}"
+            );
+        }
+        assert_eq!(dir.names(), Vec::<String>::new());
+        for name in ["...", "keys.", ".keys", "./keys"] {
+            let out = PathBuf::from(format!("{}/{name}", dir.0.display()));
+            ensure_new_key_file(&out, &env, "nothing was signed").unwrap();
+            assert!(std::fs::symlink_metadata(&out).is_err(), "{name}");
+        }
+        assert_eq!(dir.names(), Vec::<String>::new());
+        let taken = dir.0.join("taken.env");
+        std::fs::write(&taken, "x").unwrap();
+        let err = format!("{:#}", ensure_new_key_file(&taken, &env, "nothing was changed").unwrap_err());
+        assert!(
+            err.ends_with("already exists; choose a new file for the root private keys; nothing was changed"),
+            "{err}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let locked = dir.0.join("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+            // As root every folder can be written, so the refusal is checked only where it holds.
+            if std::fs::File::create(locked.join("probe")).is_err() {
+                let out = locked.join("root.env");
+                let err = format!("{:#}", ensure_new_key_file(&out, &env, "nothing was signed").unwrap_err());
+                assert!(err.starts_with(&format!("cannot create {}", out.display())), "{err}");
+                assert!(err.contains("choose a new file in a folder you can write"), "{err}");
+                assert!(err.ends_with("; nothing was signed"), "{err}");
+            }
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_leftover_list_leaves_out_every_kept_file() {
+        let dir = TempDir::new("leftover-keep");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "A=1\n").unwrap();
+        let cold = dir.0.join(".env.cold");
+        let staged = dir.0.join(".env.staged-root.9");
+        let old = dir.0.join(".env.bak.1");
+        for path in [&cold, &staged, &old] {
+            std::fs::write(path, "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=kept-secret\n").unwrap();
+        }
+        assert_eq!(root_key_leftovers(&env, &[&cold, &staged]), vec![Leftover::Holds(old)]);
+        assert_eq!(root_key_leftovers(&env, &[]).len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_hard_link_advice_names_a_path_that_reaches_the_file() {
+        let shown = shown_env_path(Path::new("no-such-agent.env"));
+        assert!(shown.is_absolute() && shown.ends_with("no-such-agent.env"), "{}", shown.display());
+        let dir = TempDir::new("shown-path");
+        let real = dir.0.join("agent.env");
+        std::fs::write(&real, "A=1\n").unwrap();
+        let link = dir.0.join(".env");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(shown_env_path(&link), std::fs::canonicalize(&real).unwrap());
+    }
+
+    #[test]
+    fn rotations_use_the_op_cert_in_use_and_onboarding_its_own_folder() {
+        let dir = TempDir::new("op-cert-place");
+        let (agent, cdir) = (dir.0.join("agent"), dir.0.join("cdir"));
+        let agent_copy = agent.join("control").join("op-cert.json");
+        let moved = cdir.join("control").join("op-cert.json");
+        for path in [&agent_copy, &moved] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "{}").unwrap();
+        }
+        let cert = op_cert_path(Some(cdir.as_os_str()), &agent).unwrap();
+        assert_eq!(cert, moved);
+        let copy = backup_op_cert(&cert, 3).unwrap().unwrap();
+        assert_eq!(copy, cdir.join("control").join("op-cert.json.bak.3"));
+        assert_eq!(op_cert_path(None, &agent).unwrap(), agent_copy);
+
+        let env = agent.join(".env");
+        std::fs::write(&env, "A=1\n").unwrap();
+        let onboarding = onboarding_op_cert_path(&env).unwrap();
+        assert_eq!(onboarding, agent_copy);
+        let err = format!("{:#}", ensure_no_op_cert(&onboarding).unwrap_err());
+        assert!(err.contains("already exists, from another agent or an earlier onboarding"), "{err}");
+        assert!(err.ends_with("; nothing was sent"), "{err}");
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.0.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let link = elsewhere.join(".env");
+            std::os::unix::fs::symlink(&env, &link).unwrap();
+            let target = std::fs::canonicalize(&agent).unwrap();
+            assert_eq!(onboarding_op_cert_path(&link).unwrap(), target.join("control").join("op-cert.json"));
+        }
+        std::fs::remove_file(&agent_copy).unwrap();
+        ensure_no_op_cert(&onboarding).unwrap();
+    }
+
+    #[test]
+    fn the_op_cert_writer_is_atomic_and_private() {
+        let dir = TempDir::new("op-cert-write");
+        let cert = op_cert_path(None, &dir.0).unwrap();
+        let bundle = OpCertBundle {
+            op_cert_canonical_b64: "Y2VydA==".to_string(),
+            op_cert_sig_b64: "c2ln".to_string(),
+            root_links: Vec::new(),
+        };
+        save_op_cert_bundle(&cert, &bundle).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(&cert, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .unwrap();
+            let victim = dir.0.join("victim.txt");
+            std::fs::write(&victim, "victim\n").unwrap();
+            std::os::unix::fs::symlink(&victim, cert.with_extension("json.tmp")).unwrap();
+        }
+        save_op_cert_bundle(&cert, &bundle).unwrap();
+        let meta = std::fs::symlink_metadata(&cert).unwrap();
+        assert!(meta.file_type().is_file());
+        #[cfg(unix)]
+        {
+            assert_eq!(mode(&cert), 0o600);
+            assert_eq!(std::fs::read_to_string(dir.0.join("victim.txt")).unwrap(), "victim\n");
+        }
+        let read = agent_logic::signer::load_op_cert_bundle(&cert).unwrap();
+        assert_eq!(read.op_cert_canonical_b64, "Y2VydA==");
+        assert_eq!(read.op_cert_sig_b64, "c2ln");
+    }
+
+    const OP_UPDATES: [(&str, &str); 4] = [
+        ("PARTY_AGENT_OP_P384_PRIVATE_KEY", "new-op-p384"),
+        ("PARTY_AGENT_OP_P384_PUBLIC_KEY", "new-op-p384-pub"),
+        ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", "new-op-mldsa"),
+        ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", "new-op-mldsa-pub"),
+    ];
+
+    const ROOT_UPDATES: [(&str, &str); 3] = [
+        ("PARTY_AGENT_ROOT_ROTATED", "1"),
+        ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", "new-root-p384-pub"),
+        ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", "new-root-mldsa-pub"),
+    ];
+
+    #[test]
+    fn env_updates_that_would_not_read_back_are_refused_before_signing() {
+        let dir = TempDir::new("env-update");
+        let env = dir.0.join(".env");
+        const QUOTED: &str = "its line sits inside a quoted value, or is in a form this command \
+                              does not rewrite; fix that line";
+        let refused: [(&str, &[(&str, &str)], &str, &str); 10] = [
+            (
+                "\u{feff}PARTY_AGENT_OP_P384_PRIVATE_KEY=old\nA=1\n",
+                &OP_UPDATES,
+                "P384_PRIVATE_KEY",
+                "line 1 sets it in a form this command does not rewrite (for example a byte order \
+                 mark at the start of the file, or whitespace other than a plain space or tab after \
+                 export, such as a non-breaking space); fix that line,",
+            ),
+            (
+                "export\u{a0}PARTY_AGENT_OP_P384_PUBLIC_KEY=old\n",
+                &OP_UPDATES,
+                "P384_PUBLIC_KEY",
+                "line 1 sets it",
+            ),
+            (
+                "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY=old\nexport\u{a0}PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY=old2\n",
+                &OP_UPDATES,
+                "MLDSA65_PRIVATE_KEY",
+                "line 2 sets it",
+            ),
+            (
+                "NOTE=\"a\nPARTY_AGENT_OP_MLDSA65_PUBLIC_KEY=old\n\"\n",
+                &OP_UPDATES,
+                "MLDSA65_PUBLIC_KEY",
+                QUOTED,
+            ),
+            (
+                "export\u{a0}PARTY_AGENT_ROOT_ROTATED=0\n",
+                &ROOT_UPDATES,
+                "PARTY_AGENT_ROOT_ROTATED",
+                "line 1 sets it",
+            ),
+            (
+                "#PARTY_AGENT_OP_P384_PUBLIC_KEY=older\nexport\u{a0}PARTY_AGENT_OP_P384_PUBLIC_KEY=old\n",
+                &OP_UPDATES,
+                "P384_PUBLIC_KEY",
+                "line 2 sets it",
+            ),
+            (
+                "\u{feff}# PARTY_AGENT_ROOT_ROTATED=0\nexport\u{a0}PARTY_AGENT_ROOT_ROTATED=0\n",
+                &ROOT_UPDATES,
+                "PARTY_AGENT_ROOT_ROTATED",
+                "line 2 sets it",
+            ),
+            (
+                "\u{feff}PARTY_AGENT_OP_P384_PRIVATE_KEY=a\nexport\u{a0}PARTY_AGENT_OP_P384_PRIVATE_KEY=b\n",
+                &OP_UPDATES,
+                "P384_PRIVATE_KEY",
+                "lines 1, 2 set it in a form this command does not rewrite",
+            ),
+            (
+                "# PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY=older\nNOTE=\"a\nPARTY_AGENT_OP_MLDSA65_PUBLIC_KEY=old\n\"\n",
+                &OP_UPDATES,
+                "MLDSA65_PUBLIC_KEY",
+                QUOTED,
+            ),
+            (
+                "export\x0cPARTY_AGENT_ROOT_ROTATED=0\n",
+                &ROOT_UPDATES,
+                "PARTY_AGENT_ROOT_ROTATED",
+                "line 1 sets it",
+            ),
+        ];
+        for (body, updates, key, detail) in refused {
+            std::fs::write(&env, body).unwrap();
+            let err = format!("{:#}", ensure_env_update_reads_back(&env, updates, None).unwrap_err());
+            assert!(err.contains("would not read back the new PARTY_AGENT_"), "{body:?}: {err}");
+            assert!(err.contains(key) && err.contains("nothing was signed"), "{body:?}: {err}");
+            assert!(err.contains(detail), "{body:?}: {err}");
+            if detail.starts_with("lines") {
+                assert!(err.contains("fix those lines, then run"), "{body:?}: {err}");
+            }
+            if detail == QUOTED {
+                assert!(!err.contains("line 1") && !err.contains("line 2"), "{body:?}: {err}");
+            }
+            assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+        }
+
+        let body = "A=1\nPARTY_AGENT_ROOT_ROTATED=\"0\n\"\n";
+        std::fs::write(&env, body).unwrap();
+        let err = format!("{:#}", ensure_env_update_reads_back(&env, &ROOT_UPDATES, None).unwrap_err());
+        assert!(err.contains("would not parse after the update"), "{err}");
+        assert!(err.contains("nothing was signed"), "{err}");
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), body);
+
+        let old = ["old-root-p384-secret", "old-root-mldsa-secret"];
+        std::fs::write(
+            &env,
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=old-root-p384-secret\n\
+             PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=old-root-mldsa-secret\n\
+             COPY=old-root-p384-secret\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", ensure_env_update_reads_back(&env, &ROOT_UPDATES, Some(&old)).unwrap_err());
+        assert!(err.contains("line 3 still holds a root private key value"), "{err}");
+        assert!(err.contains("nothing was signed"), "{err}");
+
+        std::fs::write(&env, b"A=\xff\n").unwrap();
+        let err = ensure_env_update_reads_back(&env, &OP_UPDATES, None).unwrap_err();
+        assert!(err.to_string().contains("is not UTF-8 text; nothing was signed"), "{err}");
+
+        let mut near_cap = vec![b'#'; usize::try_from(LEFTOVER_SCAN_MAX_BYTES).unwrap() - 8];
+        near_cap.push(b'\n');
+        std::fs::write(&env, &near_cap).unwrap();
+        let err = ensure_env_update_reads_back(&env, &OP_UPDATES, None).unwrap_err();
+        assert!(err.to_string().contains("would be over"), "{err}");
+        near_cap.extend_from_slice(&[b'#'; 16]);
+        std::fs::write(&env, &near_cap).unwrap();
+        let err = ensure_env_update_reads_back(&env, &OP_UPDATES, None).unwrap_err();
+        assert!(err.to_string().contains("is over"), "{err}");
+
+        std::fs::remove_file(&env).unwrap();
+        ensure_env_update_reads_back(&env, &OP_UPDATES, None).unwrap();
+        ensure_env_update_reads_back(&env, &ROOT_UPDATES, Some(&old)).unwrap();
+        std::fs::write(
+            &env,
+            "PARTY_AGENT_ROOT_ROTATED=0\n\
+             PARTY_AGENT_ROOT_P384_PRIVATE_KEY=old-root-p384-secret\n\
+             export PARTY_AGENT_ROOT_P384_PUBLIC_KEY=old\n\
+             PARTY_AGENT_ROOT_ROTATED=0\n",
+        )
+        .unwrap();
+        ensure_env_update_reads_back(&env, &ROOT_UPDATES, None).unwrap();
+        ensure_env_update_reads_back(&env, &ROOT_UPDATES, Some(&old)).unwrap();
+    }
+
+    #[test]
+    fn the_checked_text_is_what_the_updates_write() {
+        let dir = TempDir::new("env-fold");
+        let env = dir.0.join(".env");
+        let body = "# keep\n\
+                    export PARTY_AGENT_OP_P384_PRIVATE_KEY = old\n\
+                    A=1\n\
+                    \x20 PARTY_AGENT_OP_P384_PRIVATE_KEY=dup\n\
+                    PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY=p\n\
+                    PARTY_AGENT_OP_P384_PUBLIC_KEY_NOTE=n";
+        std::fs::write(&env, body).unwrap();
+        for (key, value) in OP_UPDATES {
+            crate::upsert_env_value(&env, key, value).unwrap();
+        }
+        let written = std::fs::read_to_string(&env).unwrap();
+        assert_eq!(env_after_updates(body, &OP_UPDATES).as_str(), written);
+        ensure_env_reads_back(&env, &OP_UPDATES).unwrap();
+
+        std::fs::write(&env, format!("{written}export\u{a0}PARTY_AGENT_OP_P384_PUBLIC_KEY=stale\n")).unwrap();
+        let err = ensure_env_reads_back(&env, &OP_UPDATES).unwrap_err();
+        assert!(
+            err.to_string().contains("does not read back the value of PARTY_AGENT_OP_P384_PUBLIC_KEY"),
+            "{err}"
+        );
+        std::fs::write(&env, "A=1\n").unwrap();
+        let err = ensure_env_reads_back(&env, &OP_UPDATES).unwrap_err();
+        assert!(err.to_string().contains("PARTY_AGENT_OP_P384_PRIVATE_KEY"), "{err}");
+    }
+
+    fn target(uid: &str, permission: HostingPermission, state: HostingParticipantState) -> HostingTarget {
+        HostingTarget {
+            participant_uid: uid.to_string(),
+            permission: permission as i32,
+            state: state as i32,
+        }
+    }
+
+    #[test]
+    fn server_hosts_map_to_canton_permissions() {
+        let hosts = hosts_from_state(&[
+            target("PAR::a::1220aa", HostingPermission::Confirmation, HostingParticipantState::Onboarding),
+            target("PAR::b::1220bb", HostingPermission::Observation, HostingParticipantState::Active),
+        ])
+        .unwrap();
+        assert_eq!(hosts, vec![host("PAR::a::1220aa", 2, true), host("PAR::b::1220bb", 3, false)]);
+
+        for state in [
+            HostingParticipantState::Nominated,
+            HostingParticipantState::Freezing,
+            HostingParticipantState::Unspecified,
+        ] {
+            let err = hosts_from_state(&[target("PAR::c::1220cc", HostingPermission::Confirmation, state)])
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains(&format!("PAR::c::1220cc in state {}", state as i32)), "{msg}");
+            assert!(msg.contains("nothing was signed"), "{msg}");
+        }
+        let err = hosts_from_state(&[target(
+            "PAR::d::1220dd",
+            HostingPermission::Unspecified,
+            HostingParticipantState::Active,
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains("PAR::d::1220dd with permission 0"), "{err}");
+        let mut odd = target("PAR::e::1220ee", HostingPermission::Confirmation, HostingParticipantState::Active);
+        odd.permission = 99;
+        let err = hosts_from_state(&[odd]).unwrap_err();
+        assert!(err.to_string().contains("with permission 99"), "{err}");
+    }
+
+    #[test]
+    fn prepared_serial_must_follow_the_live_one() {
+        ensure_next_serial("PartyToParticipant", 5, (5, 6)).unwrap();
+        for prepared in [(4, 5), (5, 7), (6, 7), (5, 5)] {
+            let err = ensure_next_serial("PartyToParticipant", 5, prepared).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&format!(
+                    "prepared PartyToParticipant serial {} -> {}, but the live serial is 5",
+                    prepared.0, prepared.1
+                )),
+                "{msg}"
+            );
+            assert!(msg.contains("nothing was signed"), "{msg}");
+        }
+        assert!(ensure_next_serial("DecentralizedNamespaceDefinition", u32::MAX, (u32::MAX, 0)).is_err());
+    }
+
+    #[test]
+    fn adding_a_host_twice_or_removing_a_stranger_is_refused() {
+        let a = host("PAR::a::1220aa", 2, false);
+        let b = host("PAR::b::1220bb", 3, true);
+        let both = hosts_after_add(&[a.clone()], b.clone()).unwrap();
+        assert_eq!(both, vec![a.clone(), b.clone()]);
+        let err = hosts_after_add(&both, host("PAR::b::1220bb", 2, false)).unwrap_err();
+        assert!(err.to_string().contains("PAR::b::1220bb already hosts this party"), "{err}");
+
+        assert_eq!(hosts_after_remove(&both, "PAR::b::1220bb").unwrap(), vec![a.clone()]);
+        let err = hosts_after_remove(&[a], "PAR::c::1220cc").unwrap_err();
+        assert!(err.to_string().contains("PAR::c::1220cc is not a host of this party"), "{err}");
+    }
+
+    #[test]
+    fn the_change_lists_every_host_the_threshold_and_the_differences() {
+        let current = summary(3, 1, vec![host("PAR::silvana::1220aa", 2, false)]);
+        let next = summary(
+            4,
+            1,
+            vec![host("PAR::silvana::1220aa", 2, false), host("PAR::ext::1220bb", 2, true)],
+        );
+        let text = format_ptp_change(&current, &next, &op_keys(), false);
+        for expected in [
+            "Party:       comp-agent::1220abcd",
+            "Serial:      3 -> 4\n",
+            "Hosts after this change (2):",
+            "    PAR::silvana::1220aa  CONFIRMATION\n",
+            "    PAR::ext::1220bb  CONFIRMATION, onboarding\n",
+            "Confirmation threshold: 1 of 2 confirming hosts",
+            "    + PAR::ext::1220bb (CONFIRMATION, onboarding)\n",
+            "Operational keys (unchanged): P-384 ",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in\n{text}");
+        }
+        assert!(!text.contains("threshold 1 ->"), "{text}");
+
+        let current = summary(4, 2, vec![host("PAR::a::1220aa", 2, false), host("PAR::b::1220bb", 2, false)]);
+        let next = summary(5, 1, vec![host("PAR::a::1220aa", 2, false)]);
+        let text = format_ptp_change(&current, &next, &op_keys(), false);
+        assert!(text.contains("    - PAR::b::1220bb (CONFIRMATION)\n"), "{text}");
+        assert!(text.contains("    threshold 2 -> 1\n"), "{text}");
+
+        let current = summary(5, 1, vec![host("PAR::x::1220cc", 3, false)]);
+        let next = summary(6, 1, vec![host("PAR::x::1220cc", 2, false)]);
+        let text = format_ptp_change(&current, &next, &op_keys(), false);
+        assert!(text.contains("    ~ PAR::x::1220cc: OBSERVATION -> CONFIRMATION\n"), "{text}");
+
+        let next = summary(6, 1, current.hosts.clone());
+        let text = format_ptp_change(&current, &next, &op_keys(), false);
+        assert!(text.contains("Changes from the server's current mapping:\n    none\n"), "{text}");
+        let text = format_ptp_change(&current, &next, &op_keys(), true);
+        assert!(text.contains("    new operational keys\n"), "{text}");
+        assert!(text.contains("Operational keys (new): P-384 "), "{text}");
+        assert!(!text.contains("    none\n"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn signing_needs_the_serial_typed_and_a_terminal() {
+        let hosts = vec![host("PAR::a::1220aa", 2, false)];
+        let current = summary(8, 1, hosts.clone());
+        let next = summary(9, 1, hosts);
+        let mut out = Vec::new();
+        confirm_ptp_change(&Scripted::new(["sign serial 9"]), &mut out, &current, &next, &op_keys(), true)
+            .await
+            .unwrap();
+        let shown = String::from_utf8_lossy(&out);
+        assert!(shown.contains("Serial:      8 -> 9"), "{shown}");
+        assert!(shown.contains("Type 'sign serial 9' to continue"), "{shown}");
+
+        for typed in ["yes", "sign serial 8", "sign"] {
+            let err = confirm_ptp_change(&Scripted::new([typed]), &mut out, &current, &next, &op_keys(), true)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("nothing was signed"), "{err}");
+        }
+        let err = confirm_ptp_change(&Scripted::none(), &mut out, &current, &next, &op_keys(), true)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no terminal to confirm on"), "{err}");
+        assert!(!err.to_string().contains("--yes"), "{err}");
     }
 }

@@ -45,6 +45,8 @@ written.
   in `.env` and the store in `control/` belong together. An agent whose marker is ahead of its
   store refuses to start; `control restore` rebuilds the store from the rpc.
 - `SILVANA_CONTROL_DIR`, or `control --control-dir`, names another folder to hold `control/`.
+  Set it as an absolute path in the agent's `.env` only, not in a shell profile or a service
+  unit, so that the daemon, `control` and `key` commands all use the same folder.
   It no longer holds one folder per network and party: if you set it before, move
   `<dir>/<network>/<party>/control` to `<dir>/control` yourself.
 
