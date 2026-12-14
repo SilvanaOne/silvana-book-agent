@@ -303,7 +303,7 @@ release_runs() {
 		cannot "Cannot check the release runs: curl $runs_url failed (see above). Nothing was deleted; run make delete again later."
 	fi
 	runs_code=$(printf '%s\n' "$runs_out" | sed -n '$p')
-	if [ "$runs_code" != 200 ] || ! printf '%s\n' "$runs_out" | grep -q '"total_count"'; then
+	if [ "$runs_code" != 200 ] || ! printf '%s\n' "$runs_out" 2>/dev/null | grep -q '"total_count"'; then
 		cannot "Cannot check the release runs: $runs_url answered HTTP $runs_code$(rate_limit "$runs_code") without a list of runs. Nothing was deleted; run make delete again later."
 	fi
 	runs_fields=$(printf '%s\n' "$runs_out" | grep -Eo '"(run_number|head_branch|status)"[[:space:]]*:[[:space:]]*("[^"]*"|null|[0-9]+)')
@@ -315,7 +315,7 @@ release_runs() {
 	if [ "$run_count" != "$status_count" ] || [ -n "$odd_status" ]; then
 		cannot "Cannot check the release runs: $runs_url lists $run_count runs and $status_count statuses${odd_status:+, and a status that is not a word}. Nothing was deleted; run make delete again later."
 	fi
-	if [ "$run_count" = 0 ] && printf '%s\n' "$runs_out" | grep -q '"run_number"[[:space:]]*:'; then
+	if [ "$run_count" = 0 ] && printf '%s\n' "$runs_out" 2>/dev/null | grep -q '"run_number"[[:space:]]*:'; then
 		cannot "Cannot check the release runs: the answer of $runs_url has runs, but none could be read. Nothing was deleted; run make delete again later."
 	fi
 	# Each run lists its head_branch before its status.
