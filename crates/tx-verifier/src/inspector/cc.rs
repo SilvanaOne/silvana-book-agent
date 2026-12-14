@@ -895,36 +895,35 @@ fn check_transfer_cc(
     let transfer = as_record(transfer_val).context("'transfer' field is not a Record")?;
 
     // Check sender
-    if let Some(sender_val) = get_record_field(transfer, "sender") {
-        if let Some(sender) = get_party(sender_val) {
-            if sender != sender_party {
-                return Ok(InspectionResult {
-                    accepted: false,
-                    summary: "TransferCc: wrong sender in transfer".to_string(),
-                    warnings,
-                    rejection_reason: Some(format!(
-                        "transfer.sender={}, expected={}",
-                        sender, sender_party
-                    )),
-                });
-            }
-        }
+    if let Some(sender_val) = get_record_field(transfer, "sender")
+        && let Some(sender) = get_party(sender_val)
+        && sender != sender_party
+    {
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: "TransferCc: wrong sender in transfer".to_string(),
+            warnings,
+            rejection_reason: Some(format!(
+                "transfer.sender={}, expected={}",
+                sender, sender_party
+            )),
+        });
     }
 
     // Check receiver (direct Party field on the transfer record)
     if let Some(receiver_val) = get_record_field(transfer, "receiver") {
-        if let Some(receiver) = get_party(receiver_val) {
-            if receiver != receiver_party {
-                return Ok(InspectionResult {
-                    accepted: false,
-                    summary: "TransferCc: wrong receiver in transfer".to_string(),
-                    warnings,
-                    rejection_reason: Some(format!(
-                        "transfer.receiver={}, expected={}",
-                        receiver, receiver_party
-                    )),
-                });
-            }
+        if let Some(receiver) = get_party(receiver_val)
+            && receiver != receiver_party
+        {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: "TransferCc: wrong receiver in transfer".to_string(),
+                warnings,
+                rejection_reason: Some(format!(
+                    "transfer.receiver={}, expected={}",
+                    receiver, receiver_party
+                )),
+            });
         }
     } else {
         return Ok(InspectionResult {
@@ -938,18 +937,18 @@ fn check_transfer_cc(
     // Check amount (direct Numeric field on the transfer record)
     // Daml Numeric has 10 decimal places (e.g., "1.0000000000"), expected may be "1"
     if let Some(amount_val) = get_record_field(transfer, "amount") {
-        if let Some(amt) = get_numeric(amount_val) {
-            if !numeric_eq(amt, expected_amount) {
-                return Ok(InspectionResult {
-                    accepted: false,
-                    summary: "TransferCc: wrong amount".to_string(),
-                    warnings,
-                    rejection_reason: Some(format!(
-                        "transfer.amount={}, expected={}",
-                        amt, expected_amount
-                    )),
-                });
-            }
+        if let Some(amt) = get_numeric(amount_val)
+            && !numeric_eq(amt, expected_amount)
+        {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: "TransferCc: wrong amount".to_string(),
+                warnings,
+                rejection_reason: Some(format!(
+                    "transfer.amount={}, expected={}",
+                    amt, expected_amount
+                )),
+            });
         }
     } else {
         warnings.push("Could not extract transfer.amount".to_string());

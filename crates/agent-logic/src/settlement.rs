@@ -535,6 +535,8 @@ pub struct DiscoveredContract {
 /// Implementations provide the actual transaction execution:
 /// - `DirectSettlementBackend` — calls Canton ledger API directly
 /// - (future) `CloudSettlementBackend` — calls LedgerGatewayService via gRPC
+// async-trait already marks the futures it returns as #[must_use].
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait SettlementBackend: Send + Sync {
     /// Pay DVP or allocation processing fee
@@ -1776,7 +1778,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             self.failed_settlements.remove(pid);
         }
         // Within priority bucket, newest first.
-        priority_ids.sort_by(|a, b| uuid_v7_ms(b).cmp(&uuid_v7_ms(a)));
+        priority_ids.sort_by_key(|id| std::cmp::Reverse(uuid_v7_ms(id)));
 
         // Build spawn list: priority IDs first, then remaining active settlements
         // sorted newest-first by UUID-v7 timestamp. Fresh RFQ-driven proposals
@@ -1788,7 +1790,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             .cloned()
             .collect();
         drop(seen);
-        tail.sort_by(|a, b| uuid_v7_ms(b).cmp(&uuid_v7_ms(a)));
+        tail.sort_by_key(|id| std::cmp::Reverse(uuid_v7_ms(id)));
 
         let mut proposal_ids: Vec<String> = Vec::with_capacity(priority_ids.len().saturating_add(tail.len()));
         proposal_ids.extend(priority_ids);
@@ -1813,15 +1815,15 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             // after up to 10 min of Wait cooldown); cooldowns set AFTER expiry are
             // already capped at EXPIRED_RETRY_SECS in apply_result, bounding the
             // advance cadence rather than re-polling on every 2s tick.
-            if let Some(f) = self.failed_settlements.get(&proposal_id) {
-                if Instant::now() < f.next_retry {
-                    let cut_short = f.next_retry
-                        > crate::order_manager::deadline_after(Duration::from_secs(EXPIRED_RETRY_SECS))
-                        && self.past_deadline(&proposal_id);
-                    if !cut_short {
-                        skipped_backoff = skipped_backoff.saturating_add(1);
-                        continue;
-                    }
+            if let Some(f) = self.failed_settlements.get(&proposal_id)
+                && Instant::now() < f.next_retry
+            {
+                let cut_short = f.next_retry
+                    > crate::order_manager::deadline_after(Duration::from_secs(EXPIRED_RETRY_SECS))
+                    && self.past_deadline(&proposal_id);
+                if !cut_short {
+                    skipped_backoff = skipped_backoff.saturating_add(1);
+                    continue;
                 }
             }
 
@@ -2041,16 +2043,16 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                                 String::new()
                             }
                         };
-                        if !jwt.is_empty() {
-                            if let Ok(mut rpc_client) = OrderbookRpcClient::connect(
+                        if !jwt.is_empty()
+                            && let Ok(mut rpc_client) = OrderbookRpcClient::connect(
                                 &config.orderbook_grpc_url, Some(jwt),
-                            ).await.and_then(|c| c.with_config(&config)) {
-                                record_step_completed(
-                                    &mut rpc_client, proposal_id, &config.party_id,
-                                    is_buyer, event_type,
-                                    &step_result.update_id, &step_result.contract_id,
-                                ).await;
-                            }
+                            ).await.and_then(|c| c.with_config(&config))
+                        {
+                            record_step_completed(
+                                &mut rpc_client, proposal_id, &config.party_id,
+                                is_buyer, event_type,
+                                &step_result.update_id, &step_result.contract_id,
+                            ).await;
                         }
 
                         let final_result = AdvanceResult::StepCompleted {
@@ -2480,7 +2482,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
 
     /// Wait up to `limit`, or until `stop`, for in-progress tasks, then abort the ones still running.
     async fn drain_tasks_within(&mut self, limit: Duration, stop: impl std::future::Future<Output = ()>) -> usize {
-        let handles: Vec<_> = self.task_handles.drain(..).collect();
+        let handles: Vec<_> = std::mem::take(&mut self.task_handles);
         let count = handles.len();
         if count > 0 {
             info!("Waiting for {} in-progress settlement task(s)...", count);
@@ -3314,8 +3316,7 @@ async fn ensure_reserved(
     // and this is the restart lazy-recommit path). Idempotent.
     if let (Some(lm), Some((allocation_token, allocation_amount, _))) =
         (liquidity_manager, inputs.as_ref())
-    {
-        if !lm.has_commitment(proposal_id).await {
+        && !lm.has_commitment(proposal_id).await {
             let unpaid_usd = paid.unpaid_usd(&state.proposal, state.is_buyer);
             let fee_cc = lm
                 .try_commit_settlement(proposal_id, allocation_token, *allocation_amount, unpaid_usd)
@@ -3325,7 +3326,6 @@ async fn ensure_reserved(
                 proposal_id, allocation_amount, allocation_token, liquidity::shown(fee_cc)
             );
         }
-    }
 
     // Tracker latch LAST. `try_reserve_pending` is the idempotent
     // once-per-settlement latch (Ok(true) exactly once ever; Ok(false) for a
@@ -3339,13 +3339,12 @@ async fn ensure_reserved(
         t.try_reserve_pending(proposal_id)?
     };
 
-    if newly_reserved {
-        if let (Some(lm), Some((allocation_token, allocation_amount, _))) =
+    if newly_reserved
+        && let (Some(lm), Some((allocation_token, allocation_amount, _))) =
             (liquidity_manager, &inputs)
-        {
-            lm.record_outflow(allocation_token, allocation_amount.to_f64().unwrap_or(0.0))
-                .await;
-        }
+    {
+        lm.record_outflow(allocation_token, allocation_amount.to_f64().unwrap_or(0.0))
+            .await;
     }
 
     Ok(())
@@ -3475,6 +3474,7 @@ async fn await_step<T>(
 ///
 /// Terminal state tracker updates (mark_settled/mark_failed) happen here
 /// since we have Arc<Mutex<OrderTracker>>.
+#[allow(clippy::too_many_arguments)]
 async fn advance_single<B: SettlementBackend>(
     proposal_id: String,
     state: SettlementState,
@@ -3601,8 +3601,8 @@ async fn advance_single<B: SettlementBackend>(
     if !matches!(
         my_action,
         NextAction::Preconfirm | NextAction::Wait | NextAction::MulticallAccept | NextAction::None
-    ) {
-        if let Err(e) =
+    )
+        && let Err(e) =
             ensure_reserved(&state, &config, &liquidity_manager, &tracker, &proposal_id, paid).await
         {
             return AdvanceResult::Error {
@@ -3610,7 +3610,6 @@ async fn advance_single<B: SettlementBackend>(
                 error: format!("reservation failed: {}", e),
             };
         }
-    }
 
     match my_action {
         NextAction::Preconfirm => {

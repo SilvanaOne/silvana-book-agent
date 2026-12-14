@@ -58,7 +58,6 @@ prost = "0.14"
 prost-types = "0.14"
 prost-reflect = { version = "0.16", features = ["derive"] }
 once_cell = "1.21.3"
-tonic-reflection = "0.14"
 
 # Build dependencies
 tonic-build = "0.14"

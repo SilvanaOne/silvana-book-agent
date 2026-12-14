@@ -1,15 +1,15 @@
+// The build script prints cargo directives, so the print lints stay off.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::arithmetic_side_effects, clippy::dbg_macro, clippy::disallowed_methods)]
+
 use prost_build::Config;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let orderbook_descriptor_path =
-        PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("orderbook_descriptor.bin");
-    let settlement_descriptor_path =
-        PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("settlement_descriptor.bin");
-    let pricing_descriptor_path =
-        PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("pricing_descriptor.bin");
-    let ledger_descriptor_path =
-        PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("ledger_descriptor.bin");
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR")?);
+    let orderbook_descriptor_path = out_dir.join("orderbook_descriptor.bin");
+    let settlement_descriptor_path = out_dir.join("settlement_descriptor.bin");
+    let pricing_descriptor_path = out_dir.join("pricing_descriptor.bin");
+    let ledger_descriptor_path = out_dir.join("ledger_descriptor.bin");
 
     // Proto file paths
     let orderbook_proto = "../../proto/silvana/orderbook/v1/orderbook.proto";
@@ -83,7 +83,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ],
             &proto_includes
         )
-        .expect("Failed to configure reflection for orderbook proto");
+        .map_err(|e| format!("Failed to configure reflection for orderbook proto: {e}"))?;
 
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
@@ -115,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[settlement_proto],
             &proto_includes
         )
-        .expect("Failed to configure reflection for settlement proto");
+        .map_err(|e| format!("Failed to configure reflection for settlement proto: {e}"))?;
 
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
@@ -140,7 +140,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &[pricing_proto],
             &proto_includes
         )
-        .expect("Failed to configure reflection for pricing proto");
+        .map_err(|e| format!("Failed to configure reflection for pricing proto: {e}"))?;
 
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")
@@ -165,7 +165,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &ledger_protos,
             &ledger_proto_includes
         )
-        .expect("Failed to configure reflection for ledger proto");
+        .map_err(|e| format!("Failed to configure reflection for ledger proto: {e}"))?;
 
     tonic_prost_build::configure()
         .protoc_arg("--experimental_allow_proto3_optional")

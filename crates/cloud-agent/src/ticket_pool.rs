@@ -273,6 +273,12 @@ impl TicketPool {
     }
 }
 
+impl Default for TicketPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

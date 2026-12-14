@@ -104,6 +104,8 @@ struct SigningKeysWithThresholdProto {
 #[derive(Clone, PartialEq, Message)]
 struct EmptyProto {}
 
+// The names follow Canton's NamespaceDelegation proto.
+#[allow(clippy::enum_variant_names)]
 #[derive(Clone, PartialEq, Oneof)]
 enum NamespaceDelegationRestrictionProto {
     #[prost(message, tag = "4")]

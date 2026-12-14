@@ -184,18 +184,18 @@ async fn run(
                 }
             }
         }
-        if let Some(c) = client.as_mut() {
-            if cursor.is_none() {
-                match c.get_ledger_end().await {
-                    Ok(offset) => {
-                        info!("Updates watcher: cursor seeded at offset {}", offset);
-                        sync::lock(&resume).record(offset);
-                        cursor = Some(offset);
-                    }
-                    Err(e) => {
-                        warn!("Updates watcher: get_ledger_end failed: {:#}", e);
-                        client = None;
-                    }
+        if let Some(c) = client.as_mut()
+            && cursor.is_none()
+        {
+            match c.get_ledger_end().await {
+                Ok(offset) => {
+                    info!("Updates watcher: cursor seeded at offset {}", offset);
+                    sync::lock(&resume).record(offset);
+                    cursor = Some(offset);
+                }
+                Err(e) => {
+                    warn!("Updates watcher: get_ledger_end failed: {:#}", e);
+                    client = None;
                 }
             }
         }
@@ -382,22 +382,20 @@ async fn process_transaction(
                 )
                 .await;
             }
-            Some(ledger_event::Event::Exercised(exercised)) => {
-                if exercised.consuming {
-                    handle_consumed(
-                        &exercised.contract_id,
-                        &exercised.template_id,
-                        tx,
-                        cache,
-                        ticket_pool,
-                        settle_tx,
-                        &mut observed_quotes,
-                        &mut venue_changed,
-                    )
-                    .await;
-                }
+            Some(ledger_event::Event::Exercised(exercised)) if exercised.consuming => {
+                handle_consumed(
+                    &exercised.contract_id,
+                    &exercised.template_id,
+                    tx,
+                    cache,
+                    ticket_pool,
+                    settle_tx,
+                    &mut observed_quotes,
+                    &mut venue_changed,
+                )
+                .await;
             }
-            None => {}
+            Some(ledger_event::Event::Exercised(_)) | None => {}
         }
     }
 
@@ -422,13 +420,13 @@ async fn handle_consumed(
             cache
                 .mark_consumed(&[contract_id.to_string()], &tx.update_id)
                 .await;
-            if let Some(quote_id) = v2_quote {
-                if observed_quotes.insert(quote_id.clone()) {
-                    let _ = settle_tx.send(SettleObserved {
-                        quote_id,
-                        update_id: tx.update_id.clone(),
-                    });
-                }
+            if let Some(quote_id) = v2_quote
+                && observed_quotes.insert(quote_id.clone())
+            {
+                let _ = settle_tx.send(SettleObserved {
+                    quote_id,
+                    update_id: tx.update_id.clone(),
+                });
             }
         }
         TemplateKind::Ticket => {

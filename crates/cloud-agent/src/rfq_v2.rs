@@ -157,6 +157,8 @@ pub struct MarketInstruments {
     pub quote_is_cc: bool,
 }
 
+// One entry per pending RFQ, so the larger variant costs little.
+#[allow(clippy::large_enum_variant)]
 enum PendingV2 {
     Indicative {
         market_id: String,
@@ -563,10 +565,10 @@ impl RfqV2State {
         if !holding_cids.is_empty() {
             self.cache.release_reservations(holding_cids).await;
         }
-        if ticket_assigned {
-            if let Some(pool) = &self.ticket_pool {
-                pool.unassign(quote_id);
-            }
+        if ticket_assigned
+            && let Some(pool) = &self.ticket_pool
+        {
+            pool.unassign(quote_id);
         }
         sync::lock(&self.pending).remove(quote_id);
     }
@@ -588,6 +590,8 @@ impl RfqV2State {
     }
 
     /// Phase-2 confirm handler (design §5.5 steps 1-7).
+    // The reject is built once per confirm and returned right away.
+    #[allow(clippy::result_large_err)]
     pub async fn handle_confirm(
         &self,
         req: RfqConfirmRequest,
@@ -1029,7 +1033,7 @@ impl RfqV2State {
         let ticket = match self.v2.ticket_threshold_usd {
             None => None,
             Some(threshold) => {
-                let ticketed = notional_usd.map_or(true, |n| n >= threshold);
+                let ticketed = notional_usd.is_none_or(|n| n >= threshold);
                 if !ticketed {
                     None
                 } else {
@@ -1258,10 +1262,10 @@ impl RfqV2State {
                 tracker.release(&quote_id);
             }
             self.cache.release_reservations(&holding_cids).await;
-            if ticket.is_some() {
-                if let Some(pool) = &self.ticket_pool {
-                    pool.unassign(&quote_id);
-                }
+            if ticket.is_some()
+                && let Some(pool) = &self.ticket_pool
+            {
+                pool.unassign(&quote_id);
             }
             return Err(self.reject(
                 &req,
@@ -1352,10 +1356,10 @@ impl RfqV2State {
                     .record_outflow(&token, amount.to_f64().unwrap_or(0.0))
                     .await;
             }
-            if ticketed {
-                if let Some(pool) = &self.ticket_pool {
-                    pool.mark_spent(quote_id);
-                }
+            if ticketed
+                && let Some(pool) = &self.ticket_pool
+            {
+                pool.mark_spent(quote_id);
             }
             // Primary release of the Step-1.5 confirm-time commitment: the
             // settle landed, the funds have physically left.
@@ -1464,10 +1468,10 @@ impl RfqV2State {
             if !r.holding_cids.is_empty() {
                 self.cache.release_reservations(&r.holding_cids).await;
             }
-            if r.ticket {
-                if let Some(pool) = &self.ticket_pool {
-                    pool.unassign(&r.quote_id);
-                }
+            if r.ticket
+                && let Some(pool) = &self.ticket_pool
+            {
+                pool.unassign(&r.quote_id);
             }
         }
 

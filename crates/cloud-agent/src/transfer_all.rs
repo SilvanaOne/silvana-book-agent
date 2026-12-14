@@ -28,7 +28,7 @@ pub fn select_all(
             "--amount all: no unlocked {label} holdings to send"
         ));
     }
-    holdings.sort_by(|a, b| b.1.cmp(&a.1));
+    holdings.sort_by_key(|h| std::cmp::Reverse(h.1));
 
     let take = match count {
         Some(n) => n,

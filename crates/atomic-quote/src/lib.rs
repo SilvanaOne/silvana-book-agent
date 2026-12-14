@@ -139,6 +139,7 @@ pub fn render_decimal(v: Decimal) -> Result<String> {
 ///   replaced by `msg_type=silvana.atomic-dvp.quote.v4`, then `fee_count=N`
 ///   and 4 lines per fee (0-based, list order): fee_<i>_receiver / _admin /
 ///   _id / _amount.
+///
 /// Trailing `\n` on every line. Errors if any value contains a newline.
 pub fn build_canonical_message(f: &CanonicalQuoteFields) -> Result<String> {
     let base_amount = render_decimal(f.base_amount)?;
@@ -303,10 +304,10 @@ pub fn resolve_keyfile_path(flag: Option<&str>) -> PathBuf {
     if let Some(p) = flag {
         return PathBuf::from(p);
     }
-    if let Ok(p) = std::env::var("ATOMIC_QUOTE_KEY_FILE") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p.trim());
-        }
+    if let Ok(p) = std::env::var("ATOMIC_QUOTE_KEY_FILE")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p.trim());
     }
     PathBuf::from("atomic-quote-key.json")
 }

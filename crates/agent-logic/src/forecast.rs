@@ -348,7 +348,7 @@ async fn poll_loop(config: BaseConfig, shutdown: Shutdown, period: Duration) {
             Err(msg) => {
                 failures = failures.saturating_add(1);
                 note_poll_failure(failures, &mut warned, &msg);
-                if failures % POLL_FAILURES_BEFORE_RECONNECT == 0 {
+                if failures.is_multiple_of(POLL_FAILURES_BEFORE_RECONNECT) {
                     debug!("Issuance forecast poller: rebuilding client after {} failures", failures);
                     client = None;
                 }

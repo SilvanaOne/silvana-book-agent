@@ -1317,10 +1317,10 @@ impl OrderManager {
             resting.bid_partial, resting.offer_partial, visit.force_bid, visit.force_offer,
             visit.shape_changed
         );
-        if plan.1 == SideAction::Replace {
-            if let Some(shape) = &shape {
-                shape.log(market_id);
-            }
+        if plan.1 == SideAction::Replace
+            && let Some(shape) = &shape
+        {
+            shape.log(market_id);
         }
         self.last_resting.remove(market_id);
         let failed = self.execute_plan(market, current_price, &orders, &offer_levels, plan, stop, report).await;

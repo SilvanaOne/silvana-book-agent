@@ -697,8 +697,8 @@ impl AtomicSwapper {
         };
         let Staged { env, req, expectation, own_cids, mut client_slot, valid_until_micros, base_amount } = *staged;
 
-        if self.confirm && !self.dry_run {
-            if let Err(e) = agent_logic::confirm::confirm_transaction(
+        if self.confirm && !self.dry_run
+            && let Err(e) = agent_logic::confirm::confirm_transaction(
                 &self.confirm_lock,
                 "Atomic DVP settle",
                 &format!(
@@ -711,10 +711,9 @@ impl AtomicSwapper {
                 ),
             )
             .await
-            {
-                self.cache.release_reservations(&own_cids).await;
-                return Err(e);
-            }
+        {
+            self.cache.release_reservations(&own_cids).await;
+            return Err(e);
         }
 
         let filled_base = base_amount.try_into().unwrap_or(0.0_f64);

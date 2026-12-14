@@ -294,20 +294,17 @@ impl HoldingsCache {
                 if consumed.contains_key(&h.contract_id) {
                     return false;
                 }
-                if let Some(entry) = reserved.get(&h.contract_id) {
-                    if !entry.is_expired(now) {
-                        return false;
-                    }
-                }
-                if Some(&h.contract_id) == splitter_cid.as_ref() {
+                if let Some(entry) = reserved.get(&h.contract_id)
+                    && !entry.is_expired(now)
+                {
                     return false;
                 }
-                true
+                Some(&h.contract_id) != splitter_cid.as_ref()
             })
             .cloned()
             .collect();
 
-        selectable.sort_by(|a, b| a.amount.cmp(&b.amount));
+        selectable.sort_by_key(|a| a.amount);
         selectable
     }
 
@@ -555,6 +552,7 @@ impl HoldingsCache {
     /// momentarily reserved), not depletion. Shared by the taker pay/fee
     /// legs; the LP confirm path runs its own loop interleaved with the
     /// on-demand split kick.
+    #[allow(clippy::too_many_arguments)]
     pub async fn select_for_disclosure_until(
         &self,
         instrument: &InstrumentKey,
@@ -615,11 +613,11 @@ impl HoldingsCache {
                 debug!("Cannot reserve {}: already consumed", cid);
                 return false;
             }
-            if let Some(entry) = reserved.get(cid) {
-                if !entry.is_expired(now) {
-                    debug!("Cannot reserve {}: already reserved ({:?})", cid, entry.kind);
-                    return false;
-                }
+            if let Some(entry) = reserved.get(cid)
+                && !entry.is_expired(now)
+            {
+                debug!("Cannot reserve {}: already reserved ({:?})", cid, entry.kind);
+                return false;
             }
         }
 
@@ -826,7 +824,7 @@ impl HoldingsCache {
             .filter(|h| Some(&h.contract_id) != splitter_cid.as_ref())
             .filter(|h| h.created_event_blob.is_none())
             .collect();
-        pending.sort_unstable_by(|a, b| b.amount.cmp(&a.amount));
+        pending.sort_unstable_by_key(|h| std::cmp::Reverse(h.amount));
         pending.into_iter().take(100).map(|h| h.contract_id.clone()).collect()
     }
 
@@ -851,10 +849,10 @@ impl HoldingsCache {
                 if consumed.contains_key(&h.contract_id) {
                     return false;
                 }
-                if let Some(entry) = reserved.get(&h.contract_id) {
-                    if !entry.is_expired(now) {
-                        return false;
-                    }
+                if let Some(entry) = reserved.get(&h.contract_id)
+                    && !entry.is_expired(now)
+                {
+                    return false;
                 }
                 true
             })

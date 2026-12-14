@@ -1184,10 +1184,10 @@ async fn consume_settles(
         let task = supervise::try_spawn("settle observation", async move {
             state.handle_settle_observed(&obs.quote_id, &obs.update_id).await;
         });
-        if let Some(task) = task {
-            if let Err(e) = task.await {
-                error!("Settle observation for quote {} failed: {}", quote_id, e);
-            }
+        if let Some(task) = task
+            && let Err(e) = task.await
+        {
+            error!("Settle observation for quote {} failed: {}", quote_id, e);
         }
     }
 }

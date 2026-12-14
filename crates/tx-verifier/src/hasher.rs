@@ -507,9 +507,7 @@ fn hash_node<'a>(
         .as_ref()
         .context("Node missing versioned_node")?;
 
-    let v1_node = match versioned {
-        daml_transaction::node::VersionedNode::V1(n) => n,
-    };
+    let daml_transaction::node::VersionedNode::V1(v1_node) = versioned;
 
     let node_type = v1_node
         .node_type

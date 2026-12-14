@@ -128,10 +128,11 @@ pub struct PersistedRootLink {
     pub new_root_sig_b64: String,
 }
 
+/// An [`OpCertBundle`] decoded: the cert, its canonical bytes, its signature and the root links.
+pub type ParsedOpCert = (OperationalKeyCert, Vec<u8>, Vec<u8>, Vec<SignedRootRotationLink>);
+
 impl OpCertBundle {
-    pub fn to_parsed(
-        &self,
-    ) -> Result<(OperationalKeyCert, Vec<u8>, Vec<u8>, Vec<SignedRootRotationLink>)> {
+    pub fn to_parsed(&self) -> Result<ParsedOpCert> {
         let op_cert_canonical = STANDARD
             .decode(&self.op_cert_canonical_b64)
             .context("invalid base64 in op_cert_canonical_b64")?;
