@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use ::p256::ecdsa::Signature as P256Signature;
 use ::p256::ecdsa::signature::Signer as _;
 use ::p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey};
-use ::p384::elliptic_curve::bigint::Encoding as _;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -2905,7 +2904,7 @@ fn p384_log_cases(pool: &mut Pool, p384: &P384Agent) -> Vec<Value> {
     let (r, s) = (der_uint(&r_bytes), der_uint(&s_bytes));
     assert_eq!(der_pair(&r, &s), der, "the helpers re-encode the signature");
     let high = testkit::high_s_p384(&signature);
-    assert!(high.normalize_s().is_some(), "the variant is high-S");
+    assert!(high.normalize_s() != high, "the variant is high-S");
     let mut negative_r: Vec<u8> = r.iter().copied().skip_while(|b| *b == 0).collect();
     negative_r[0] |= 0x80;
     let order = <::p384::NistP384 as ::p384::elliptic_curve::Curve>::ORDER.to_be_bytes();
@@ -5927,8 +5926,8 @@ fn webauthn_cases() -> Vec<Value> {
         w
     };
     let base_spki = testkit::p256_spki(&testkit::p256_key());
-    let point = testkit::p256_key().verifying_key().to_encoded_point(false);
-    let compressed_point = testkit::p256_key().verifying_key().to_encoded_point(true);
+    let point = testkit::p256_key().verifying_key().to_sec1_point(false);
+    let compressed_point = testkit::p256_key().verifying_key().to_sec1_point(true);
     let mut flipped = base_spki.clone();
     flipped[90] ^= 1;
     let mut compressed =

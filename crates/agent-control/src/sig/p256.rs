@@ -102,7 +102,7 @@ mod tests {
             spki.as_slice()
         );
 
-        let compressed_point = key.verifying_key().to_encoded_point(true);
+        let compressed_point = key.verifying_key().to_sec1_point(true);
         let mut compressed =
             hex::decode("3039301306072a8648ce3d020106082a8648ce3d030107032200").unwrap();
         compressed.extend_from_slice(compressed_point.as_bytes());
@@ -146,7 +146,7 @@ mod tests {
             Ok(())
         );
         let high = testkit::high_s(&signature);
-        assert!(high.normalize_s().is_some(), "the vector is high-S");
+        assert!(high.normalize_s() != high, "the vector is high-S");
         assert_eq!(
             verify_p256_p1363(&public, message, &high.to_bytes()),
             Ok(())

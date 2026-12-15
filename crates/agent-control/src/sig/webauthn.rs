@@ -315,7 +315,7 @@ mod tests {
         let mut case = Case::new();
         let signature = ::p256::ecdsa::Signature::from_der(&case.assertion.signature).unwrap();
         let high = testkit::high_s(&signature);
-        assert!(high.normalize_s().is_some());
+        assert!(high.normalize_s() != high);
         case.assertion.signature = high.to_der().as_bytes().to_vec();
         assert!(case.verify().is_ok());
     }

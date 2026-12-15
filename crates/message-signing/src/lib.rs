@@ -770,7 +770,7 @@ fn read_der_sequence_body_relaxed(input: &[u8]) -> Option<&[u8]> {
 /// even when trailing bytes or inner fields are malformed. Used to refuse silent fallback to
 /// raw 32-byte Ed25519 seed slicing.
 pub fn looks_like_der_private_key(der: &[u8]) -> bool {
-    if p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok() {
+    if p384::pkcs8::PrivateKeyInfoRef::try_from(der).is_ok() {
         return true;
     }
     let Some(body) = read_der_sequence_body_relaxed(der) else {
@@ -2335,7 +2335,7 @@ pub fn canonical_execute_response(
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use rand::rngs::OsRng;
+    use p384::elliptic_curve::Generate as _;
 
     #[test]
     fn atomic_settle_canonical_fee_block() {
@@ -2365,7 +2365,7 @@ mod tests {
 
     #[test]
     fn verify_persisted_tx_fees_authorization_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key_b64url =
             URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
@@ -2404,7 +2404,7 @@ mod tests {
 
     #[test]
     fn verify_persisted_pay_fee_authorization_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key_b64url =
             URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
@@ -2446,7 +2446,7 @@ mod tests {
 
     #[test]
     fn verify_persisted_off_chain_authorization_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key_b64url =
             URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
@@ -2504,7 +2504,7 @@ mod tests {
     fn verify_persisted_p384_fee_authorizations_roundtrip() {
         use p384::pkcs8::EncodePublicKey;
 
-        let sk = p384::SecretKey::random(&mut OsRng);
+        let sk = p384::SecretKey::generate();
         let signing_key = p384::ecdsa::SigningKey::from(&sk);
         let spki = sk
             .public_key()
@@ -2628,7 +2628,7 @@ mod tests {
 
     #[test]
     fn test_sign_verify_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key = signing_key.verifying_key().to_bytes();
 
@@ -2647,7 +2647,7 @@ mod tests {
 
     #[test]
     fn test_tampered_payload_fails() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key = signing_key.verifying_key().to_bytes();
 
@@ -2671,10 +2671,10 @@ mod tests {
 
     #[test]
     fn test_wrong_key_fails() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
 
-        let other_key = SigningKey::generate(&mut OsRng);
+        let other_key = SigningKey::from_bytes(&rand::random());
         let other_public = other_key.verifying_key().to_bytes();
 
         let canonical = canonical_execute_request("tx-123", "sig-abc");
@@ -2702,7 +2702,7 @@ mod tests {
 
     #[test]
     fn test_parse_public_key_roundtrip() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let public_key = signing_key.verifying_key().to_bytes();
         let encoded = URL_SAFE_NO_PAD.encode(public_key);
         let decoded = parse_public_key(&encoded).expect("Should decode");
@@ -2994,7 +2994,7 @@ mod tests {
 
     #[test]
     fn test_unsupported_scheme_rejected() {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&rand::random());
         let private_key = signing_key.to_bytes();
         let public_key = signing_key.verifying_key().to_bytes();
         let canonical = b"test";
@@ -3133,7 +3133,7 @@ mod tests {
     #[test]
     fn public_key_text_lengths_fit_the_bounds() {
         for _ in 0..16 {
-            let spki = p384::SecretKey::random(&mut OsRng)
+            let spki = p384::SecretKey::generate()
                 .public_key()
                 .to_public_key_der()
                 .unwrap();

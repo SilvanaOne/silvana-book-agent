@@ -60,7 +60,7 @@ pub(crate) fn p256_key() -> P256SigningKey {
 }
 
 pub(crate) fn p256_spki(key: &P256SigningKey) -> Vec<u8> {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let mut out = P256_SPKI_PREFIX.to_vec();
     out.truncate(26);
     out.extend_from_slice(point.as_bytes());
@@ -69,7 +69,7 @@ pub(crate) fn p256_spki(key: &P256SigningKey) -> Vec<u8> {
 
 /// The same signature with s replaced by n - s when s is low.
 pub(crate) fn high_s(signature: &Signature) -> Signature {
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != *signature {
         return *signature;
     }
     let (r, s) = signature.split_scalars();
@@ -89,7 +89,7 @@ pub(crate) fn p384_key() -> P384SigningKey {
 }
 
 pub(crate) fn p384_spki(key: &P384SigningKey) -> [u8; 120] {
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let mut out = Vec::with_capacity(120);
     out.extend_from_slice(&P384_SPKI_PREFIX[..23]);
     out.extend_from_slice(point.as_bytes());
@@ -169,7 +169,7 @@ pub(crate) fn composite_agent_keys() -> CompositeKeyBundle {
 
 /// The same P-384 signature with s replaced by n - s when s is low.
 pub(crate) fn high_s_p384(signature: &P384Signature) -> P384Signature {
-    if signature.normalize_s().is_some() {
+    if signature.normalize_s() != *signature {
         return *signature;
     }
     let (r, s) = signature.split_scalars();

@@ -86,7 +86,7 @@ mod tests {
             spki.as_slice()
         );
 
-        let compressed_point = key.verifying_key().to_encoded_point(true);
+        let compressed_point = key.verifying_key().to_sec1_point(true);
         let mut compressed =
             hex::decode("3046301006072a8648ce3d020106052b81040022033200").unwrap();
         compressed.extend_from_slice(compressed_point.as_bytes());
@@ -122,7 +122,7 @@ mod tests {
         let der = signature.to_der();
         assert_eq!(verify_p384_der(&public, message, der.as_bytes()), Ok(()));
         let high = testkit::high_s_p384(&signature);
-        assert!(high.normalize_s().is_some(), "the vector is high-S");
+        assert!(high.normalize_s() != high, "the vector is high-S");
         assert_eq!(
             verify_p384_der(&public, message, high.to_der().as_bytes()),
             Ok(())

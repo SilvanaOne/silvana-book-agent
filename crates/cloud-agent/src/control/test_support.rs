@@ -2872,7 +2872,7 @@ mod tests {
 
     #[test]
     fn caller_of_verifies_p384_es384_control_jwt() {
-        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::generate();
         let mut scalar: [u8; 48] = sk.to_bytes().into();
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
@@ -2899,7 +2899,7 @@ mod tests {
     #[tokio::test]
     async fn p384_agent_links_and_appends_control_log() {
         let rpc = FakeRpc::start().await;
-        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::generate();
         let mut scalar: [u8; 48] = sk.to_bytes().into();
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();

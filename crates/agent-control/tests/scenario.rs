@@ -63,7 +63,7 @@ impl Passkey {
     }
 
     fn spki(&self) -> Vec<u8> {
-        let point = self.key.verifying_key().to_encoded_point(false);
+        let point = self.key.verifying_key().to_sec1_point(false);
         let mut spki = P256_SPKI_PREFIX[..26].to_vec();
         spki.extend_from_slice(point.as_bytes());
         spki

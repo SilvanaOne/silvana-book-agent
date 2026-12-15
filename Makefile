@@ -86,10 +86,10 @@ $(error Refused: make release cannot run with -i (--ignore-errors), because make
 endif
 endif
 
-release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests included; tags and publishes nothing
+release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests and the deny job's vulnerability check included; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
 
-release: ## Check (CI test job gates included), tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)
+release: ## Check (CI test and deny job gates included), tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)
 	@sh "$(RELEASE_SH)" publish "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
 
 delete: ## Delete tag v<version in Cargo.toml> on origin and locally once you type it, when GitHub has not published its release and no release run is unfinished

@@ -11,7 +11,7 @@ base64.workspace = true
 ed25519-dalek = { workspace = true }
 fips204.workspace = true
 hex.workspace = true
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 p384.workspace = true
 rust_decimal = { version = "1.36", default-features = false, features = ["std"] }
 serde.workspace = true
@@ -24,7 +24,7 @@ tx-verifier = { path = "../tx-verifier", optional = true }
 facts = ["dep:tx-verifier"]
 
 [dev-dependencies]
-curve25519-dalek = "4.1"
+curve25519-dalek = "5.1"
 prost.workspace = true
 # The facts binding's unit tests also run without the feature.
 tx-verifier = { path = "../tx-verifier" }
