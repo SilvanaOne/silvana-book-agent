@@ -1,0 +1,9 @@
+# Vulnerabilities a release may still carry: only those no upgrade can remove yet.
+# release-vulns.py refuses an entry once it expires (at most 30 days ahead), is gone, or is reached without its via crates.
+
+[[exception]]
+id = "RUSTSEC-2026-0387"
+crate = "crypto-bigint"
+via = ["alloy", "alloy-*"]
+reason = "alloy 2.8.0 and alloy-primitives 1.7.3, the newest releases, require k256 0.13, which needs elliptic-curve 0.13 and crypto-bigint 0.5"
+expiry = "2027-01-13"

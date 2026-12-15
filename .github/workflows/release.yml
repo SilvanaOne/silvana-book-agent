@@ -2,9 +2,9 @@
 # v* tag is pushed (by `make release`) or manually dispatched on a v* tag.
 #
 # Every check and build job runs with `contents: read` and drops checkout
-# credentials; only `publish` (after `release-tag`, `test` and all three native
-# `build` jobs succeed) gets job-level `contents: write` on `GITHUB_TOKEN`. No
-# secret is needed.
+# credentials; only `publish` (after `release-tag`, `test`, `deny` and all three
+# native `build` jobs succeed) gets job-level `contents: write` on `GITHUB_TOKEN`.
+# No secret is needed.
 name: release
 
 on:
@@ -81,6 +81,55 @@ jobs:
         run: cargo clippy --locked -p agent-control -p agent-controller -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto --lib --bins
       - name: Workspace tests
         run: cargo test --workspace --locked
+
+  deny:
+    name: deny
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
+    needs: [release-tag]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.ref }}
+          persist-credentials: false
+      # cargo-deny's release archive, checked against its published sha256.
+      - name: Install cargo-deny
+        env:
+          DENY_VERSION: 0.22.3
+          DENY_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+        run: |
+          set -euo pipefail
+          name="cargo-deny-$DENY_VERSION-x86_64-unknown-linux-musl"
+          dir="$RUNNER_TEMP/cargo-deny"
+          mkdir -p "$dir"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dir/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$DENY_VERSION/$name.tar.gz"
+          echo "$DENY_SHA256  $dir/$name.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dir/$name.tar.gz" -C "$dir" "$name/cargo-deny"
+          version=$("$dir/$name/cargo-deny" --version)
+          if [ "$version" != "cargo-deny $DENY_VERSION" ]; then
+            echo "::error::the archive holds '$version', not cargo-deny $DENY_VERSION"
+            exit 1
+          fi
+          echo "CARGO_DENY=$dir/$name/cargo-deny" >> "$GITHUB_ENV"
+      - name: Install stable Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          else
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          cargo -vV
+      - name: Advisories and sources
+        run: '"$CARGO_DENY" --log-level info --color never --config deny.toml --manifest-path Cargo.toml --all-features --locked check advisories sources'
+      - name: No known vulnerability beyond the listed exceptions
+        run: python3 -I scripts/ci/release-vulns.py scripts/ci/release-exceptions.toml deny.toml:Cargo.toml
 
   build:
     name: build (${{ matrix.archive }})
@@ -190,7 +239,7 @@ jobs:
   publish:
     name: publish
     if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && startsWith(github.ref, 'refs/tags/v')
-    needs: [release-tag, test, build]
+    needs: [release-tag, test, deny, build]
     permissions:
       contents: write
     runs-on: ubuntu-24.04

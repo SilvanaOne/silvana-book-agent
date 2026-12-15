@@ -40,7 +40,7 @@ pub fn der_p384_to_p1363(der: &[u8]) -> Result<[u8; 96]> {
         .map_err(|e| anyhow!("invalid ASN.1 DER P-384 signature: {e}"))?;
     let bytes = sig.to_bytes();
     let fixed: [u8; 96] = bytes
-        .as_ref()
+        .as_slice()
         .try_into()
         .map_err(|_| anyhow!("unexpected P-384 signature length"))?;
     Ok(fixed)

@@ -222,7 +222,7 @@ pub fn verify_quote(sig_der_hex: &str, msg: &str, pub_spki_hex: &str) -> bool {
     let inner = || -> Result<bool> {
         let der = hex::decode(sig_der_hex)?;
         let sig = Signature::from_der(&der)?;
-        let sig = sig.normalize_s().unwrap_or(sig);
+        let sig = sig.normalize_s();
         let point = hex::decode(point_from_spki(pub_spki_hex)?)?;
         let vk = VerifyingKey::from_sec1_bytes(&point)?;
         let digest = Sha256::digest(msg.as_bytes());
@@ -274,7 +274,7 @@ fn gen_keypair_with(rng: &mut impl rand::RngCore) -> Result<QuoteKeyFile> {
         rng.try_fill_bytes(seed.as_mut_slice())
             .map_err(|e| anyhow!("random source failed: {e}"))?;
         if let Ok(key) = SigningKey::from_slice(seed.as_slice()) {
-            let point = key.verifying_key().to_encoded_point(false);
+            let point = key.verifying_key().to_sec1_point(false);
             return Ok(QuoteKeyFile {
                 priv_scalar_hex: hex::encode(key.to_bytes()),
                 pub_spki_hex: spki_from_point(&hex::encode(point.as_bytes()))?,
@@ -290,7 +290,7 @@ pub fn keyfile_from_scalar(priv_scalar_hex: &str) -> Result<QuoteKeyFile> {
     let scalar = zeroize::Zeroizing::new(hex::decode(priv_scalar_hex)?);
     let key = SigningKey::from_slice(&scalar)
         .map_err(|e| anyhow!("invalid secp256k1 private key: {e}"))?;
-    let point = key.verifying_key().to_encoded_point(false);
+    let point = key.verifying_key().to_sec1_point(false);
     let bytes: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(key.to_bytes().into());
     Ok(QuoteKeyFile {
         priv_scalar_hex: hex::encode(bytes.as_slice()),
@@ -337,7 +337,7 @@ pub fn load_or_create_keyfile(path: &Path, create: bool) -> Result<QuoteKeyFile>
         // integrity: the stored pub key must match the scalar
         let key = SigningKey::from_slice(&hex::decode(&kf.priv_scalar_hex)?)
             .map_err(|e| anyhow!("invalid scalar in {}: {e}", path.display()))?;
-        let expected = spki_from_point(&hex::encode(key.verifying_key().to_encoded_point(false).as_bytes()))?;
+        let expected = spki_from_point(&hex::encode(key.verifying_key().to_sec1_point(false).as_bytes()))?;
         if !expected.eq_ignore_ascii_case(&kf.pub_spki_hex) {
             bail!("quote keyfile {} is corrupt: public key does not match the scalar", path.display());
         }
@@ -446,7 +446,7 @@ mod tests {
         // key material self-check: scalars reproduce the committed SPKI keys
         let qk = SigningKey::from_slice(&hex::decode(&quote_scalar).unwrap()).unwrap();
         assert_eq!(
-            spki_from_point(&hex::encode(qk.verifying_key().to_encoded_point(false).as_bytes())).unwrap(),
+            spki_from_point(&hex::encode(qk.verifying_key().to_sec1_point(false).as_bytes())).unwrap(),
             quote_pub
         );
 

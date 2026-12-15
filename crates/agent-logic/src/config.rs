@@ -1948,7 +1948,7 @@ pub fn decode_party_private_key(input: &str) -> Result<SealedPartyKey> {
                 if label != "EC PRIVATE KEY" || inspect_sec1_ec_private_key(&der) != Some(true) {
                     return Err(p384::elliptic_curve::Error);
                 }
-                p384::SecretKey::from_sec1_der(&der)
+                p384::SecretKey::from_sec1_der(&der).map_err(|_| p384::elliptic_curve::Error)
             })
             .context(
                 "Invalid PEM private key: expected an unencrypted P-384 or ML-DSA-65 PKCS#8 (or P-384 SEC1) key",
@@ -2035,11 +2035,11 @@ fn is_pkcs8_document(der: &[u8]) -> bool {
         let mut reader = SliceReader::new(der)?;
         reader.sequence(|r| {
             AlgorithmIdentifierRef::decode(r)?;
-            OctetStringRef::decode(r).map(|_| ())
+            <&OctetStringRef>::decode(r).map(|_| ())
         })?;
-        reader.finish(())
+        reader.finish()
     };
-    p384::pkcs8::PrivateKeyInfo::try_from(der).is_ok()
+    p384::pkcs8::PrivateKeyInfoRef::try_from(der).is_ok()
         || encrypted().is_ok()
         || message_signing::looks_like_der_private_key(der)
 }
@@ -2051,33 +2051,33 @@ fn inspect_sec1_ec_private_key(der: &[u8]) -> Option<bool> {
 
     let mut reader = SliceReader::new(der).ok()?;
     let (version, key_len, curve_oid) = reader
-        .sequence(|r| {
+        .sequence(|r| -> p384::pkcs8::der::Result<_> {
             let v = u8::decode(r)?;
-            let priv_key = OctetStringRef::decode(r)?;
+            let priv_key = <&OctetStringRef>::decode(r)?;
             let mut oid: Option<ObjectIdentifier> = None;
             while !r.is_finished() {
                 let any = AnyRef::decode(r)?;
                 match any.tag() {
                     Tag::ContextSpecific {
                         constructed: true,
-                        number: TagNumber::N0,
+                        number: TagNumber(0),
                     } => {
                         let mut inner = SliceReader::new(any.value())?;
                         let parsed = ObjectIdentifier::decode(&mut inner)?;
-                        inner.finish(())?;
+                        inner.finish()?;
                         oid = Some(parsed);
                     }
                     Tag::ContextSpecific {
                         constructed: true,
-                        number: TagNumber::N1,
+                        number: TagNumber(1),
                     } => {}
-                    _ => return Err(Tag::Sequence.value_error()),
+                    _ => return Err(Tag::Sequence.value_error().into()),
                 }
             }
             Ok((v, priv_key.as_bytes().len(), oid))
         })
         .ok()?;
-    reader.finish(()).ok()?;
+    reader.finish().ok()?;
     if version != 1 {
         return None;
     }
@@ -5234,7 +5234,7 @@ mod control_section_tests {
         use base64::{Engine, engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}};
         use p384::pkcs8::{EncodePrivateKey, LineEnding};
 
-        let sk = p384::SecretKey::random(&mut rand::rngs::OsRng);
+        let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::generate();
         let der = sk.to_pkcs8_der().unwrap();
         let pem = sk.to_pkcs8_pem(LineEnding::LF).unwrap();
         let expected_pub = derive_party_public_key(

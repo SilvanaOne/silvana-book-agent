@@ -34,13 +34,15 @@
 #          - cargo metadata --locked --offline passes;
 #          - .github/workflows/release.yml at <commit> is the reviewed file (RELEASE_YML_BLOB):
 #            its CI test job sets only CARGO_INCREMENTAL=0 and AWS_LC_SYS_USE_SYSTEM=0, and runs
-#            only cargo metadata, one clippy line and cargo test --workspace --locked. The pin
-#            cannot see CI's floating stable toolchain, the runner image, apt's protoc or later jobs;
+#            only cargo metadata, one clippy line and cargo test --workspace --locked (deny job: below).
+#            The pin cannot see CI's floating stable toolchain, the runner image, apt's protoc or later jobs;
 #          - protoc runs (the proto build scripts need it); PROTOC, when set, is a full path or a
 #            bare name, and PROTOC_INCLUDE, when set, is the full path of a folder;
 #          - the CI test job's gates pass on this machine's toolchain, with that env and no
 #            local Rust flags: clippy on the package list read from the workflow, then
 #            cargo test --workspace --locked;
+#          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then release-vulns.py,
+#            which refuses any vulnerability, ignored or not, missing from release-exceptions.toml;
 #          - after git fetch origin main, HEAD is on origin/main with the same files;
 #          - v<version> is not on origin (git ls-remote), is not a local tag, and
 #            is above the newest vX.Y.Z tag on origin;
@@ -66,7 +68,7 @@ REPO_RE="(^|[/@])github\.com[:/]$REPO(\.git)?/?\$"
 ACTIONS_URL="https://github.com/$REPO/actions/workflows/release.yml"
 # The Git (SHA-1) blob id of the reviewed .github/workflows/release.yml; check stops with exit 2
 # when <commit> has another file there, and lists what to review before changing this id.
-RELEASE_YML_BLOB=cf543dacf9a9f4817094004c2a20e5585ca8f398
+RELEASE_YML_BLOB=5551c8db590f57319299e64468701de7e07b643c
 
 say() { printf '%s\n' "$@"; }
 # Both end make delete's "nothing deleted yet" stage, which is reported only on an interrupt.
@@ -620,7 +622,7 @@ if ! lock_err=$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/
 	esac
 fi
 
-# ---------------------------------------------------------------- CI test job: clippy gate, workspace tests
+# ---------------------------------------------------------------- CI test and deny jobs: clippy gate, workspace tests, advisories
 lint_packages_ok() {
 	case $1 in
 	'' | *[!A-Za-z0-9_\ -]*) return 1 ;;
@@ -662,7 +664,9 @@ if [ "$yml_blob" != "$RELEASE_YML_BLOB" ]; then
 		"    - its only cargo commands are cargo -vV, cargo metadata, one line" \
 		"      'run: cargo clippy --locked <-p crate pairs> --lib --bins' and 'run: cargo test --workspace --locked';" \
 		"    - it runs no script from the repository;" \
-		"    - the release-tag job and the needs: of the publish job are unchanged." \
+		"    - the deny job installs cargo-deny 0.22.3 from its sha256-checked archive and runs only the" \
+		"      cargo-deny line (deny.toml: advisories, sources) and python3 -I scripts/ci/release-vulns.py;" \
+		"    - the release-tag job and the needs: of the publish job (release-tag, test, deny, build) are unchanged." \
 		"If anything else changed, update scripts/release.sh to match first." \
 		"Then set RELEASE_YML_BLOB=$yml_blob in scripts/release.sh, commit, merge to main and run make release-check again."
 fi
@@ -705,6 +709,15 @@ if ! protoc_out=$("$protoc_cmd" --version 2>&1); then
 	cannot "Cannot run: $protoc_cmd --version failed; the orderbook-proto and tx-verifier build scripts need protoc, and CI installs protobuf-compiler:" \
 		"$(indent "$protoc_out")" "Install it with: brew install protobuf${PROTOC:+ (or unset PROTOC)}, then run make release-check again."
 fi
+DENY_VERSION=0.22.3
+deny_cmd=${CARGO_DENY:-cargo-deny}
+if ! deny_out=$("$deny_cmd" --version 2>&1) || [ "$deny_out" != "cargo-deny $DENY_VERSION" ]; then
+	cannot "Cannot run: $deny_cmd --version gave '$deny_out', not cargo-deny $DENY_VERSION, which the CI deny job runs." \
+		"Install it with: cargo install cargo-deny --version $DENY_VERSION --locked (or set CARGO_DENY to it), then run make release-check again."
+fi
+if ! py_out=$(python3 -I -c 'import tomllib' 2>&1); then
+	cannot "Cannot run: scripts/ci/release-vulns.py needs python3 3.11 or newer (tomllib):" "$(indent "$py_out")"
+fi
 say "Toolchain: $rustc_version. CI installs the latest stable Rust; if this one is older, run rustup update stable."
 say "Running the CI test job at $sc: the clippy gate, then cargo test --workspace --locked (this takes a few minutes)."
 # Empty encoded flags override every rustc and rustdoc flag source (env and cargo config); other
@@ -742,6 +755,27 @@ case $gate_rc in
 		"Fix that, then run make release-check again."
 	;;
 esac
+say "Running the CI deny job at $sc: cargo-deny $DENY_VERSION on advisories and sources, then scripts/ci/release-vulns.py."
+"$deny_cmd" --log-level info --color never --config deny.toml --manifest-path Cargo.toml --all-features --locked check advisories sources
+gate_rc=$?
+if [ "$gate_rc" != 0 ]; then
+	refuse "Refused: cargo-deny fails at $sc (see above), so the CI deny job would fail and nothing would be published." \
+		"Fix it, commit, merge to main, then run make release-check again." \
+		"If the output above shows a problem on this machine instead (no network for the advisory database), fix that and run make release-check again."
+fi
+python3 -I scripts/ci/release-vulns.py scripts/ci/release-exceptions.toml deny.toml:Cargo.toml
+gate_rc=$?
+case $gate_rc in
+0) ;;
+1)
+	refuse "Refused: a known vulnerability is in the dependency graph at $sc (see above), so the CI deny job would fail and nothing would be published." \
+		"Upgrade the crate to a fixed version, commit, merge to main, then run make release-check again."
+	;;
+*)
+	cannot "Cannot check: scripts/ci/release-vulns.py stopped with exit code $gate_rc (see above); nothing was published." \
+		"Fix that, then run make release-check again."
+	;;
+esac
 after=$(git status --porcelain --untracked-files=all) || cannot "Cannot check: git status failed."
 head_after=$(git rev-parse --verify -q HEAD) || head_after=
 if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then
@@ -757,7 +791,7 @@ if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then
 		changed=$(indent "$after")
 		next="Undo the changes listed above, then run make release-check again."
 	fi
-	refuse "Refused: HEAD or the working tree changed while the clippy gate and the tests ran, so they did not check $sc." \
+	refuse "Refused: HEAD or the working tree changed while the gates ran, so they did not check $sc." \
 		${moved:+"$moved"} ${changed:+"git status now shows:"} ${changed:+"$changed"} "$next"
 fi
 
@@ -868,7 +902,7 @@ if [ "$mode" = check ]; then
 	fi
 	git tag -d "$tag" >/dev/null 2>&1 || cannot "Cannot run: could not delete temporary local tag $tag; delete it with: git tag -d $tag"
 	stage=done
-	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, clippy gate and workspace tests pass, SSH push access verified." \
+	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, clippy gate, workspace tests and the deny job (no known vulnerability beyond the listed exceptions) pass, SSH push access verified." \
 		"Ready to push $tag from $sc (on main, same files as origin/main $sm); make release tags and pushes it, and CI builds and publishes Cloud Agent $tag."
 	exit 0
 fi

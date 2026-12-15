@@ -9,7 +9,7 @@ description = "AtomicDVP canonical quote message + secp256k1 quote-key signing (
 [dependencies]
 anyhow.workspace = true
 hex.workspace = true
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
 rand.workspace = true
 rust_decimal = { version = "1.36", features = ["serde"] }
 serde.workspace = true

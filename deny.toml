@@ -1,0 +1,24 @@
+# cargo-deny 0.22 policy, checked before each release (scripts/release.sh and release.yml).
+# scripts/ci/release-vulns.py also refuses ignored vulnerabilities not in scripts/ci/release-exceptions.toml.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+unmaintained = "workspace"
+unsound = "workspace"
+yanked = "deny"
+patched = "deny"
+unused-ignored-advisory = "deny"
+ignore-expiry = "P0D"
+ignore = [
+    { id = "RUSTSEC-2026-0387", allow = ["elliptic-curve"], expiry = "2027-01-13", reason = "crypto-bigint 0.5 comes only through alloy, whose newest release (2.8.0, alloy-primitives 1.7.3) requires k256 0.13; our crates use the 0.14 generation" },
+    { id = "RUSTSEC-2026-0543", allow = ["agent-controller", "agent-logic", "cloud-agent"], expiry = "2027-03-31", reason = "chrono is unmaintained and has no fixed release; moving to another date-time crate is a separate change" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
