@@ -464,7 +464,7 @@ impl NetPositionTracker {
     fn snapshot_locked(inner: &Inner, window_hours: f64) -> SavedNetPositions {
         SavedNetPositions {
             version: NET_STATE_VERSION,
-            saved_at: crate::clock::now_utc().to_rfc3339(),
+            saved_at: crate::clock::format_rfc3339(crate::clock::now_utc()),
             window_hours,
             entries: inner
                 .nets
@@ -894,7 +894,7 @@ mod tests {
         let old_ms = now_ms() - 48 * 3_600_000; // 48h > 24h window
         let saved = SavedNetPositions {
             version: NET_STATE_VERSION,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: crate::clock::format_rfc3339(crate::clock::now_utc()),
             window_hours: 24.0,
             entries: vec![SavedNetEntry {
                 party: "alice".into(),
@@ -937,7 +937,7 @@ mod tests {
         let one_window_ago = now_ms() - 24 * 3_600_000 + 5_000; // just inside the drop cutoff
         let saved = SavedNetPositions {
             version: NET_STATE_VERSION,
-            saved_at: chrono::Utc::now().to_rfc3339(),
+            saved_at: crate::clock::format_rfc3339(crate::clock::now_utc()),
             window_hours: 24.0,
             entries: vec![SavedNetEntry {
                 party: "alice".into(),

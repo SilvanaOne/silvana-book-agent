@@ -1072,7 +1072,7 @@ async fn settle_unburned(
 /// When a signed burn absent from the ledger is settled from the bridge: the later of the
 /// command's expiry with the recovery grace and its last signature with the bridge's window.
 fn deadline_of(record: &CommandRecord, attempt: &CommandAttempt, entry: Option<&BurnEntry>) -> i64 {
-    let signed = entry.map_or(attempt.started_at, |e| e.last_signed_at.timestamp());
+    let signed = entry.map_or(attempt.started_at, |e| e.last_signed_at.unix_timestamp());
     record
         .expires_at
         .saturating_add(RECOVERY_GRACE_SECS)
@@ -1081,7 +1081,8 @@ fn deadline_of(record: &CommandRecord, attempt: &CommandAttempt, entry: Option<&
 
 /// The burn log's view of a signed burn it lacks, from the command's attempt.
 fn entry_of(request_id: &str, command: &Command, attempt: &CommandAttempt) -> BurnEntry {
-    let at = chrono::DateTime::from_timestamp(attempt.started_at, 0).unwrap_or_default();
+    let at = time::OffsetDateTime::from_unix_timestamp(attempt.started_at)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let (amount, destination) = terms_of(command)
         .map_or((String::new(), String::new()), |(a, d)| {
             (a.to_string(), d.to_string())
@@ -1468,7 +1469,7 @@ mod tests {
         assert_eq!(deadline_of(&record, &attempt, None), at + 1200);
         let mut entry = entry_of("r1", &burn_command("1"), &attempt);
         assert_eq!(entry.command_ids, vec!["ctl-x".to_string()]);
-        entry.last_signed_at = chrono::DateTime::from_timestamp(at + 900, 0).unwrap();
+        entry.last_signed_at = time::OffsetDateTime::from_unix_timestamp(at + 900).unwrap();
         assert_eq!(deadline_of(&record, &attempt, Some(&entry)), at + 900 + 960);
     }
 }

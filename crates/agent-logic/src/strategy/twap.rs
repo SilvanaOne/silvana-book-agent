@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, TimeDelta, Utc};
+use time::{Duration as TimeDuration, OffsetDateTime};
 use orderbook_proto::orderbook::{OrderType, Settlement};
 use rust_decimal::prelude::ToPrimitive;
 use tracing::{info, warn};
@@ -37,7 +37,7 @@ pub(crate) struct Twap {
     seed: u64,
     rng: SplitMix64,
     /// Schedule start; without `start_at` it is set on the first cycle
-    start: Option<DateTime<Utc>>,
+    start: Option<OffsetDateTime>,
     /// With `start_at`, earlier settlements are counted before any trade
     needs_history: bool,
     filled: f64,
@@ -58,8 +58,7 @@ impl Twap {
         let start = cfg
             .start_at
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc));
+            .and_then(crate::clock::parse_rfc3339_utc);
         info!(
             "Strategy {} [twap]: {} {} over {} s, seed {}, start {}",
             market_id,
@@ -67,7 +66,7 @@ impl Twap {
             total,
             cfg.duration_secs,
             seed,
-            start.map_or_else(|| format!("in {} s", cfg.start_delay_secs), |s| s.to_rfc3339())
+            start.map_or_else(|| format!("in {} s", cfg.start_delay_secs), crate::clock::format_rfc3339)
         );
         Self {
             needs_history: start.is_some(),
@@ -163,12 +162,12 @@ impl Decide for Twap {
         usize::try_from(self.cfg.max_inflight).unwrap_or(1)
     }
 
-    fn history_from(&self) -> Option<DateTime<Utc>> {
+    fn history_from(&self) -> Option<OffsetDateTime> {
         self.start.filter(|_| self.needs_history)
     }
 
     fn on_history(&mut self, settlements: &[Settlement], party: &str) {
-        let since = self.start.map_or(i64::MIN, |s| s.timestamp());
+        let since = self.start.map_or(i64::MIN, OffsetDateTime::unix_timestamp);
         let mut found = 0u32;
         for s in settlements {
             let ours = if self.side == OrderType::Bid { s.buyer == party } else { s.seller == party };
@@ -198,13 +197,13 @@ impl Decide for Twap {
         let start = match self.start {
             Some(s) => s,
             None => {
-                let delay = i64::try_from(self.cfg.start_delay_secs).ok().and_then(TimeDelta::try_seconds);
-                let Some(s) = delay.and_then(|d| v.wall.checked_add_signed(d)) else { return Decision::Take(None) };
+                let delay = i64::try_from(self.cfg.start_delay_secs).ok().map(TimeDuration::seconds);
+                let Some(s) = delay.and_then(|d| v.wall.checked_add(d)) else { return Decision::Take(None) };
                 self.start = Some(s);
                 s
             }
         };
-        let elapsed = v.wall.signed_duration_since(start).num_milliseconds() as f64 / 1000.0;
+        let elapsed = crate::clock::signed_millis_since(v.wall, start) as f64 / 1000.0;
         let r = v.reference;
         if elapsed < 0.0 || !v.inventory.usable || r.is_nan() || r <= 0.0 {
             return Decision::Take(None);
@@ -329,7 +328,7 @@ mod tests {
         let mut last_gtd: Option<Instant> = None;
         for step in 0..1300u64 {
             v.now = t0 + Duration::from_secs(5 * step);
-            v.wall = w0 + TimeDelta::seconds(i64::try_from(5 * step).unwrap());
+            v.wall = w0 + TimeDuration::seconds(i64::try_from(5 * step).unwrap());
             let Decision::Take(Some(w)) = t.decide(&v) else { continue };
             assert!(w.max_quantity <= 250_000.0 - t.filled + 1e-6, "{} after {}", w.max_quantity, t.filled);
             assert_eq!(w.side, OrderType::Bid);
@@ -360,9 +359,9 @@ mod tests {
     #[test]
     fn a_restart_resumes_from_the_settlement_history() {
         let v0 = view(None, 1e6, 1e6);
-        let start = v0.wall - TimeDelta::seconds(2400);
-        let mut t = Twap::new(cfg(TradeSide::Buy, Some(start.to_rfc3339())), "HTEST-USDC");
-        assert_eq!(t.history_from().map(|s| s.timestamp()), Some(start.timestamp()));
+        let start = v0.wall - TimeDuration::seconds(2400);
+        let mut t = Twap::new(cfg(TradeSide::Buy, Some(crate::clock::format_rfc3339(start))), "HTEST-USDC");
+        assert_eq!(t.history_from().map(OffsetDateTime::unix_timestamp), Some(start.unix_timestamp()));
         assert_eq!(t.decide(&v0), Decision::Take(None));
         assert!(t.status().contains("loading its settlement history"));
         // A fill seen before the history arrives is the same settlement as p1
@@ -370,7 +369,7 @@ mod tests {
         t.on_fill(&fill(OrderType::Offer, 9_000.0, "p9"));
         let old = settlement("p0", "us", "them", "70000");
         let mut old_one = old.clone();
-        old_one.settled_at = Some(prost_types::Timestamp { seconds: start.timestamp() - 60, nanos: 0 });
+        old_one.settled_at = Some(prost_types::Timestamp { seconds: start.unix_timestamp() - 60, nanos: 0 });
         t.on_history(
             &[
                 settlement("p1", "us", "them", "50000"),
@@ -397,7 +396,7 @@ mod tests {
         let (t0, w0) = (v.now, v.wall);
         let at = |v: &mut MarketView<'_>, secs: u64| {
             v.now = t0 + Duration::from_secs(secs);
-            v.wall = w0 + TimeDelta::seconds(i64::try_from(secs).unwrap());
+            v.wall = w0 + TimeDuration::seconds(i64::try_from(secs).unwrap());
         };
         v.can_take = false;
         assert_eq!(t.decide(&v), Decision::Take(None));
@@ -428,11 +427,11 @@ mod tests {
         let (t0, w0) = (v.now, v.wall);
         assert_eq!(t.decide(&v), Decision::Take(None));
         v.now = t0 + Duration::from_secs(300);
-        v.wall = w0 + TimeDelta::seconds(300);
+        v.wall = w0 + TimeDuration::seconds(300);
         assert!(matches!(t.decide(&v), Decision::Take(Some(Want { side: OrderType::Offer, tif: TakeTif::Gtd { .. }, .. }))));
         // A pending settlement holds the end; once settled the twap stops
         v.now = t0 + Duration::from_secs(300 + 4800 + 601);
-        v.wall = w0 + TimeDelta::seconds(300 + 4800 + 601);
+        v.wall = w0 + TimeDuration::seconds(300 + 4800 + 601);
         v.activity.open_settlements = 1;
         assert_eq!(t.decide(&v), Decision::Take(None));
         assert!(!t.finished);

@@ -315,8 +315,8 @@ impl ErrorEventBuilder {
                 error_type: error_type.to_string(),
                 error_message: error_message.into(),
                 occurred_at: Some(prost_types::Timestamp {
-                    seconds: now.timestamp(),
-                    nanos: i32::try_from(now.timestamp_subsec_nanos()).unwrap_or(0),
+                    seconds: now.unix_timestamp(),
+                    nanos: i32::try_from(now.nanosecond()).unwrap_or(0),
                 }),
                 ..Default::default()
             },

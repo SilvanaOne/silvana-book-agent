@@ -64,7 +64,6 @@ version = "0.6.7"
 dependencies = [
  "agent-control",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek",
  "hex",
  "orderbook-proto",
@@ -75,6 +74,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "time",
  "tokio",
  "tokio-stream",
  "tonic",
@@ -92,7 +92,6 @@ dependencies = [
  "atomic-quote",
  "base64 0.23.1",
  "bs58",
- "chrono",
  "ed25519-dalek",
  "fips204",
  "futures",
@@ -109,6 +108,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "time",
  "tokio",
  "tokio-stream",
  "toml",
@@ -1272,10 +1272,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -1368,7 +1366,6 @@ dependencies = [
  "atomic-quote",
  "base64 0.23.1",
  "bs58",
- "chrono",
  "clap",
  "csv",
  "dotenvy",
@@ -1390,6 +1387,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
+ "time",
  "tokio",
  "tokio-stream",
  "tonic",

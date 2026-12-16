@@ -686,7 +686,7 @@ fn validate_twap(k: &Check<'_>, c: &TwapConfig) -> Result<()> {
     ))?;
     if let Some(start) = c.start_at.as_deref() {
         k.rule(
-            chrono::DateTime::parse_from_rfc3339(start).is_ok(),
+            crate::clock::parse_rfc3339_utc(start).is_some(),
             format_args!("start_at '{start}' is not an RFC 3339 time"),
         )?;
     }

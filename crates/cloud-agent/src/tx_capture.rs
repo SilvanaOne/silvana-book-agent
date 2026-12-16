@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use chrono::{DateTime, Datelike, SecondsFormat, Utc};
+use time::{OffsetDateTime, UtcOffset};
 use orderbook_proto::ledger::{PrepareTransactionRequest, TransactionOperation};
 use orderbook_proto::rfqv2::PrepareAtomicTransactionRequest;
 use orderbook_proto::rfqv2::prepare_atomic_transaction_request::Params as AtomicParams;
@@ -173,7 +173,7 @@ impl OwnedRequest {
 /// One captured transaction; it is serialized on the writer thread.
 #[derive(Clone, Debug)]
 struct Record {
-    at: DateTime<Utc>,
+    at: OffsetDateTime,
     kind: &'static str,
     party: String,
     command_id: String,
@@ -189,7 +189,7 @@ struct Record {
 }
 
 impl Record {
-    fn of(signing: Signing<'_>, at: DateTime<Utc>) -> Self {
+    fn of(signing: Signing<'_>, at: OffsetDateTime) -> Self {
         // A mismatch leaves `computed_hash` zero and keeps the local hash in the check
         let computed = signing.verification.computed_hash;
         let computed_hash_hex = match &signing.verification.hash_check {
@@ -215,7 +215,8 @@ impl Record {
 
     /// `YYYYMMDD.jsonl` of the record's UTC day.
     fn file_name(&self) -> String {
-        format!("{:04}{:02}{:02}.jsonl", self.at.year(), self.at.month(), self.at.day())
+        let utc = self.at.to_offset(UtcOffset::UTC);
+        format!("{:04}{:02}{:02}.jsonl", utc.year(), u8::from(utc.month()), utc.day())
     }
 
     fn json(&self) -> Value {
@@ -228,7 +229,7 @@ impl Record {
         };
         let mut line = Map::new();
         line.insert("v".into(), Value::from(FORMAT_VERSION));
-        line.insert("at".into(), Value::String(self.at.to_rfc3339_opts(SecondsFormat::Micros, true)));
+        line.insert("at".into(), Value::String(agent_logic::clock::format_rfc3339_micros(self.at)));
         line.insert("kind".into(), text(self.kind));
         line.insert("path".into(), text(self.request.path()));
         line.insert("party".into(), text(&self.party));
@@ -297,7 +298,7 @@ impl Capture {
     }
 
     /// Hands the record to the writer, or drops it when the queue is full.
-    fn queue(&self, signing: Signing<'_>, at: DateTime<Utc>) {
+    fn queue(&self, signing: Signing<'_>, at: OffsetDateTime) {
         let len = signing.prepared_transaction.len();
         let before = self.queued_bytes.fetch_add(len, Ordering::SeqCst);
         if before.saturating_add(len) > QUEUE_BYTES {
@@ -426,7 +427,7 @@ mod tests {
         let request = request();
         let expectation = expectation();
         let checked = verification([9u8; 32], HashCheck::Match);
-        let at = DateTime::parse_from_rfc3339("2026-11-23T17:30:00.123456Z").unwrap().with_timezone(&Utc);
+        let at = agent_logic::clock::parse_rfc3339_utc("2026-11-23T17:30:00.123456Z").unwrap();
         let record = Record::of(
             Signing {
                 party: ME,
@@ -551,7 +552,7 @@ mod tests {
                 at,
             );
         }
-        let file = dir.join(format!("{:04}{:02}{:02}.jsonl", at.year(), at.month(), at.day()));
+        let file = dir.join(format!("{:04}{:02}{:02}.jsonl", at.year(), u8::from(at.month()), at.day()));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let lines = loop {
             let text = std::fs::read_to_string(&file).unwrap_or_default();

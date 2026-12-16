@@ -306,8 +306,12 @@ where
 }
 
 fn http_date(offset: i64) -> String {
-    let now = agent_logic::clock::now_utc() + chrono::Duration::seconds(offset);
-    now.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+    const HTTP_DATE: &[time::format_description::FormatItem<'static>] =
+        time::macros::format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        );
+    let now = agent_logic::clock::now_utc() + time::Duration::seconds(offset);
+    now.format(HTTP_DATE).unwrap()
 }
 
 /// The fake's clock, in seconds since the epoch.

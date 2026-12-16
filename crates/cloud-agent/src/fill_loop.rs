@@ -1765,7 +1765,7 @@ fn save_fill_state_only(
         Some(_) => anyhow::bail!("{} belongs to another party; move it first", path.display()),
     };
     state.fill_state = Some(fill_state);
-    state.saved_at = clock::now_utc().to_rfc3339();
+    state.saved_at = clock::format_rfc3339(clock::now_utc());
     agent_logic::state::save_state(path, &state)?;
     Ok(())
 }

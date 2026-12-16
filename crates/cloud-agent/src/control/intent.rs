@@ -326,7 +326,7 @@ fn allocate_legs(
         amount(&quantity.amount, "the allocation amount")?,
         ALLOCATION_KINDS,
     );
-    let now = agent_logic::clock::now_utc().timestamp_micros();
+    let now = agent_logic::clock::now_micros_i64();
     let own = facts.allocations.iter().filter(|a| a.settlement_ref_id == proposal_id && a.sender == agent);
     if let Some(why) = own.filter_map(|a| deadline_refusal(a, now)).next() {
         return Err(ContentRefusal::BadRequest(format!("the allocation for proposal {proposal_id} is refused: {why}")));
@@ -1978,7 +1978,7 @@ mod tests {
             settlement_operator: None,
         };
         let leg = flow(BOB, "reg::1220ab", "TOK", "4", FlowKind::Allocation);
-        let now = agent_logic::clock::now_utc().timestamp_micros();
+        let now = agent_logic::clock::now_micros_i64();
         let hour = 3_600_000_000_i64;
         let with = |allocate_before: i64, settle_before: i64| {
             let mut a = allocated("p1", &leg);

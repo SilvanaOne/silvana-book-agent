@@ -1,7 +1,7 @@
 # Calls that can panic, abort or race in ways the deny gates cannot see.
 # Use the agent_logic clock, sync and num helpers instead.
 disallowed-methods = [
-  { path = "chrono::Utc::now", reason = "panics if the clock is before 1970; use agent_logic::clock::now_utc" },
+  { path = "time::OffsetDateTime::now_utc", reason = "reads negative timestamps if the clock is before 1970; use agent_logic::clock::now_utc", allow-invalid = true },
   { path = "uuid::Uuid::now_v7", reason = "panics if the random source fails; use agent_logic::clock::uuid_v7" },
   { path = "uuid::Uuid::new_v4", reason = "panics if the random source fails; use agent_logic::clock::uuid_v7", allow-invalid = true },
   { path = "tokio::task::block_in_place", reason = "panics on a current-thread runtime; await instead", allow-invalid = true },

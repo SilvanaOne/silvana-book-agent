@@ -179,12 +179,11 @@ pub(crate) async fn settle(ctx: &mut Ctx, entry: &BurnEntry) -> Result<Settled> 
         }
         Err(_) => false,
     };
-    let window = chrono::Duration::minutes(BURN_WINDOW_MINUTES);
-    let since = clock::now_utc().signed_duration_since(entry.last_signed_at);
-    if since <= window {
+    let window_secs = BURN_WINDOW_MINUTES.saturating_mul(60);
+    let since_secs = clock::signed_secs_since(clock::now_utc(), entry.last_signed_at);
+    if since_secs <= window_secs {
         return Ok(Settled::Unsettled(format!(
-            "signed {}s ago and not on the ledger yet",
-            since.num_seconds()
+            "signed {since_secs}s ago and not on the ledger yet",
         )));
     }
     if complete {
@@ -596,7 +595,7 @@ pub(crate) async fn burn(ctx: &mut Ctx, args: BurnArgs) -> Result<()> {
 /// Settles one withdrawal, polling until its outcome is known or no
 /// signature could still commit. Ends with a pending error when neither.
 async fn settle_until_known(ctx: &mut Ctx, request_id: &str) -> Result<()> {
-    let window = chrono::Duration::minutes(BURN_WINDOW_MINUTES.saturating_add(1));
+    let window_secs = BURN_WINDOW_MINUTES.saturating_add(1).saturating_mul(60);
     loop {
         let mut log = BurnLog::load(&ctx.dir)?;
         let entry = log
@@ -618,7 +617,7 @@ async fn settle_until_known(ctx: &mut Ctx, request_id: &str) -> Result<()> {
                 entry.destination
             ),
             Settled::Unsettled(why) => {
-                if clock::now_utc().signed_duration_since(entry.last_signed_at) > window {
+                if clock::signed_secs_since(clock::now_utc(), entry.last_signed_at) > window_secs {
                     return Err(pending(format!(
                         "the outcome of withdrawal {request_id} is still unknown ({why}); \
                          continue with `usdcx track` — do not start another withdrawal"
@@ -860,10 +859,9 @@ async fn finish_confirmed(
     };
     // How long it took is known when this run saw the withdrawal still open.
     let after = entry.as_ref().filter(|_| seen_open).and_then(|e| {
-        clock::now_utc()
-            .signed_duration_since(e.last_signed_at)
-            .to_std()
+        u64::try_from(clock::signed_secs_since(clock::now_utc(), e.last_signed_at))
             .ok()
+            .map(Duration::from_secs)
     });
     for line in done_lines(
         ctx.eth,
@@ -969,15 +967,11 @@ const FALLBACK_FEE: Decimal = Decimal::TWO;
 
 /// Where the payout of `entry` is looked for from: the block recorded before
 /// its burn, else one estimated from when it was signed, with a margin.
-fn search_from(entry: &BurnEntry, head: u64, now: chrono::DateTime<chrono::Utc>) -> u64 {
+fn search_from(entry: &BurnEntry, head: u64, now: time::OffsetDateTime) -> u64 {
     if let Some(block) = entry.eth_block {
         return block;
     }
-    let secs = u64::try_from(
-        now.signed_duration_since(entry.last_signed_at)
-            .num_seconds(),
-    )
-    .unwrap_or(0);
+    let secs = u64::try_from(clock::signed_secs_since(now, entry.last_signed_at)).unwrap_or(0);
     let blocks = secs
         .checked_div(ETH_BLOCK_SECS)
         .unwrap_or(0)
@@ -2017,10 +2011,10 @@ mod tests {
         let me = entry("95", Some("93"), None);
         let mut older = entry("50", Some("48"), None);
         older.request_id = "r-older".into();
-        older.first_signed_at = me.first_signed_at - chrono::Duration::minutes(5);
+        older.first_signed_at = me.first_signed_at - time::Duration::minutes(5);
         let mut newer = older.clone();
         newer.request_id = "r-newer".into();
-        newer.first_signed_at = me.first_signed_at + chrono::Duration::minutes(5);
+        newer.first_signed_at = me.first_signed_at + time::Duration::minutes(5);
         let mut paid_older = older.clone();
         paid_older.request_id = "r-paid".into();
         paid_older.payout = Some(paid("48", &[TX], false));
@@ -2046,10 +2040,10 @@ mod tests {
         e.eth_block = None;
         // An hour after the burn: 300 blocks back, plus a margin of 25.
         assert_eq!(
-            search_from(&e, 10_000, now + chrono::Duration::hours(1)),
+            search_from(&e, 10_000, now + time::Duration::hours(1)),
             9_675
         );
-        assert_eq!(search_from(&e, 10, now + chrono::Duration::hours(1)), 0);
+        assert_eq!(search_from(&e, 10, now + time::Duration::hours(1)), 0);
     }
 
     #[test]

@@ -988,9 +988,14 @@ impl tonic::server::NamedService for ControllerService {
 }
 
 fn http_date(offset: i64) -> Option<String> {
+    const HTTP_DATE: &[time::format_description::FormatItem<'static>] =
+        time::macros::format_description!(
+            "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT"
+        );
     let secs = crate::clock::local_secs().ok()?.saturating_add(offset);
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|at| at.format("%a, %d %b %Y %H:%M:%S GMT").to_string())
+    time::OffsetDateTime::from_unix_timestamp(secs)
+        .ok()
+        .and_then(|at| at.format(HTTP_DATE).ok())
 }
 
 async fn serve<Q, R, B>(

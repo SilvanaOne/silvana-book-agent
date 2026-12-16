@@ -20,7 +20,7 @@ pub(crate) mod twap;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use orderbook_proto::orderbook::{OrderType, Settlement};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -57,7 +57,7 @@ pub(crate) struct Inventory {
 pub(crate) struct MarketView<'a> {
     pub now: Instant,
     /// The same moment on the wall clock
-    pub wall: DateTime<Utc>,
+    pub wall: OffsetDateTime,
     pub reference: f64,
     pub tick: f64,
     /// Least order value the server takes, in quote units
@@ -234,7 +234,7 @@ pub(crate) trait Decide {
         self.book_need() == BookNeed::Always
     }
     /// Own settlements since this time are needed before the first trade.
-    fn history_from(&self) -> Option<DateTime<Utc>> {
+    fn history_from(&self) -> Option<OffsetDateTime> {
         None
     }
     /// Those settlements; `party` tells which side was ours.
@@ -309,7 +309,7 @@ impl Decide for StrategyState {
     fn is_maker(&self) -> bool {
         dispatch!(self, s => s.is_maker(), false)
     }
-    fn history_from(&self) -> Option<DateTime<Utc>> {
+    fn history_from(&self) -> Option<OffsetDateTime> {
         dispatch!(self, s => s.history_from(), None)
     }
     fn on_history(&mut self, settlements: &[Settlement], party: &str) {

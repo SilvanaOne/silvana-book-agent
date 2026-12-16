@@ -2242,7 +2242,7 @@ impl OrderManager {
     async fn load_history(
         &mut self,
         market_id: &str,
-        from: chrono::DateTime<chrono::Utc>,
+        from: time::OffsetDateTime,
         rt: &mut StrategyRuntime,
         now: Instant,
         stop: &Shutdown,
@@ -2267,13 +2267,13 @@ impl OrderManager {
     async fn fetch_settlements(
         &mut self,
         market_id: &str,
-        from: chrono::DateTime<chrono::Utc>,
+        from: time::OffsetDateTime,
     ) -> Result<Vec<orderbook_proto::orderbook::Settlement>> {
         #[cfg(test)]
         if let Some(stub) = self.stub_settlements.clone() {
             return Ok(stub);
         }
-        let from_time = prost_types::Timestamp { seconds: from.timestamp(), nanos: 0 };
+        let from_time = prost_types::Timestamp { seconds: from.unix_timestamp(), nanos: 0 };
         self.client.get_settlements(Some(market_id), Some(from_time)).await
     }
 
@@ -5463,11 +5463,11 @@ mod strategy_visit_tests {
     // A twap with start_at waits for its history, rests a slice, cancels it past its ttl, then takes
     #[tokio::test]
     async fn a_twap_loads_its_history_then_rests_and_takes() {
-        let start = crate::clock::now_utc() - chrono::TimeDelta::seconds(60);
+        let start = crate::clock::now_utc() - time::Duration::seconds(60);
         let twap = TwapConfig {
             side: Some(TradeSide::Sell),
             total_quantity: Some("250000".into()),
-            start_at: Some(start.to_rfc3339()),
+            start_at: Some(crate::clock::format_rfc3339(start)),
             seed: Some(5),
             ..Default::default()
         };

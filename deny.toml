@@ -12,9 +12,7 @@ yanked = "deny"
 patched = "deny"
 unused-ignored-advisory = "deny"
 ignore-expiry = "P0D"
-ignore = [
-    { id = "RUSTSEC-2026-0543", allow = ["agent-controller", "agent-logic", "cloud-agent"], expiry = "2027-03-31", reason = "chrono is unmaintained and has no fixed release; moving to another date-time crate is a separate change" },
-]
+ignore = []
 
 [sources]
 unknown-registry = "deny"

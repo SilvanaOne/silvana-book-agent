@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use time::OffsetDateTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -297,8 +297,10 @@ pub struct BurnEntry {
     pub command_ids: Vec<String>,
     /// Ledger end read before the first signature: scans start here.
     pub ledger_offset: i64,
-    pub first_signed_at: DateTime<Utc>,
-    pub last_signed_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub first_signed_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_signed_at: OffsetDateTime,
     pub status: BurnStatus,
     #[serde(default)]
     pub update_id: Option<String>,
@@ -352,7 +354,7 @@ pub struct Signature<'a> {
     pub holdings: &'a [String],
     pub command_id: &'a str,
     pub ledger_offset: i64,
-    pub at: DateTime<Utc>,
+    pub at: OffsetDateTime,
     /// The latest Ethereum block, when it could be read.
     pub eth_block: Option<u64>,
     /// What Circle is expected to pay, when its fee was quoted.
@@ -567,7 +569,8 @@ pub struct DepositEntry {
     pub status: DepositStatus,
     #[serde(default)]
     pub error: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
     /// The block the deposit was mined in, once seen: a node behind it has
     /// not seen the receipt yet, which never means the deposit was replaced.
     #[serde(default)]
@@ -614,10 +617,8 @@ impl DepositLog {
 mod tests {
     use super::*;
 
-    fn at(minute: u32) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(&format!("2026-11-12T10:{minute:02}:00Z"))
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at(minute: u32) -> OffsetDateTime {
+        agent_logic::clock::parse_rfc3339_utc(&format!("2026-11-12T10:{minute:02}:00Z")).unwrap()
     }
 
     fn sig<'a>(request_id: &'a str, holdings: &'a [String], command_id: &'a str) -> Signature<'a> {
@@ -845,9 +846,21 @@ mod tests {
         log.record_signature(&sig("r1", &cids(&["h1"]), "c1"))
             .unwrap();
         log.save(&dir).unwrap();
+        let raw = fs::read_to_string(dir.join(BURNS_FILE)).unwrap();
+        assert!(
+            raw.contains("\"first_signed_at\": \"2026-11-12T10:00:00Z\""),
+            "persisted timestamps must be RFC 3339 strings: {raw}"
+        );
         let back = BurnLog::load(&dir).unwrap();
         assert_eq!(back.get("r1").unwrap().status, BurnStatus::Signed);
         assert!(DepositLog::load(&dir).unwrap().deposits.is_empty());
+        // Legacy chrono RFC 3339 with fractional seconds and +00:00 offset also deserializes.
+        let legacy = r#"{"deposits":[{"id":"d2","amount":"5","depositor":"0x01","signed_here":true,
+            "eth_block":5,"ledger_offset":7,"status":"confirmed","created_at":"2026-12-04T10:00:00.123456+00:00"}]}"#;
+        let dep: DepositLog = serde_json::from_str(legacy).unwrap();
+        assert_eq!(dep.deposits[0].created_at.unix_timestamp(), 1_796_378_400);
+        let reserialized = serde_json::to_string(&dep).unwrap();
+        assert!(reserialized.contains("2026-12-04T10:00:00.123456Z"), "{reserialized}");
         let _ = fs::remove_dir_all(&base);
     }
 
