@@ -3957,12 +3957,30 @@ pub fn maybe_write_agent_toml(
     }
 }
 
+/// Request timeout for onboarding RPCs (`SubmitCompositeOnboardingSignatures`,
+/// `SubmitOnboardingSignature`), exceeding `bridge-server`'s 110s transaction timeout so
+/// slow Canton party allocations return a structured response instead of a 30s transport cancel.
+pub const ONBOARDING_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
 /// Create a raw (unauthenticated) gRPC channel. Connect, TLS handshake and
 /// response headers are bounded; keepalive detects a dead peer.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 pub async fn create_raw_channel(grpc_url: &str) -> Result<tonic::transport::Channel> {
     agent_logic::transport::connect_channel(grpc_url, agent_logic::transport::ChannelOpts::default())
         .await
+}
+
+/// Create a raw (unauthenticated) gRPC channel with the 120s onboarding request timeout.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+pub async fn create_onboarding_channel(grpc_url: &str) -> Result<tonic::transport::Channel> {
+    agent_logic::transport::connect_channel(
+        grpc_url,
+        agent_logic::transport::ChannelOpts {
+            request: Some(ONBOARDING_RPC_TIMEOUT),
+            ..agent_logic::transport::ChannelOpts::default()
+        },
+    )
+    .await
 }
 
 /// Sign an onboarding RPC request with the agent's key
@@ -3979,7 +3997,11 @@ pub fn sign_onboarding_request(
 }
 
 /// Writes PARTY_AGENT, but only for a party whose namespace belongs to `public_key`.
-fn write_party_agent(env_file: &std::path::Path, party_id: &str, public_key: &[u8]) -> Result<()> {
+pub(crate) fn write_party_agent(
+    env_file: &std::path::Path,
+    party_id: &str,
+    public_key: &[u8],
+) -> Result<()> {
     agent_logic::config::require_party_matches_key(party_id, public_key)
         .context("refusing to record PARTY_AGENT")?;
     upsert_env_value(env_file, "PARTY_AGENT", party_id)
@@ -4887,7 +4909,7 @@ pub async fn run_onboard_with_link(
             let existing_pub_b58 =
                 bs58::encode(existing_signer.public_key().as_bytes()).into_string();
             println!("\nChecking server status before replacing key...");
-            let channel = create_raw_channel(&rpc).await?;
+            let channel = create_onboarding_channel(&rpc).await?;
             let mut client = DAppProviderServiceClient::new(channel)
                 .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
             let mut source = RpcStatus {
@@ -4927,7 +4949,7 @@ pub async fn run_onboard_with_link(
         let mut client = match early_client.take() {
             Some(c) => c,
             None => {
-                let channel = create_raw_channel(&rpc).await?;
+                let channel = create_onboarding_channel(&rpc).await?;
                 DAppProviderServiceClient::new(channel)
                     .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)
             }
@@ -5023,7 +5045,7 @@ pub async fn run_onboard_with_link(
         Some(c) => c,
         None => {
             println!("\nConnecting to {}...", rpc);
-            let channel = create_raw_channel(&rpc).await?;
+            let channel = create_onboarding_channel(&rpc).await?;
             println!("Connected.");
             DAppProviderServiceClient::new(channel)
                 .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)

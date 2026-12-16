@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "agent-control"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "base64 0.23.1",
  "curve25519-dalek",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "agent-controller"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "agent-control",
  "base64 0.23.1",
@@ -69,7 +69,7 @@ dependencies = [
  "orderbook-proto",
  "prost",
  "prost-types",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "agent-logic"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "aes-gcm",
  "agent-control",
@@ -102,7 +102,7 @@ dependencies = [
  "p384",
  "prost",
  "prost-types",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "rustls",
  "serde",
@@ -901,12 +901,12 @@ dependencies = [
 
 [[package]]
 name = "atomic-quote"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "hex",
  "k256 0.14.0",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rust_decimal",
  "serde",
  "serde_json",
@@ -1330,7 +1330,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "agent-logic",
  "anyhow",
@@ -1348,7 +1348,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-agent"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "agent-control",
  "agent-controller",
@@ -1380,7 +1380,7 @@ dependencies = [
  "p384",
  "prost",
  "prost-types",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest",
  "rust_decimal",
  "rustls",
@@ -3120,7 +3120,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "message-signing"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3129,7 +3129,7 @@ dependencies = [
  "fips204",
  "hex",
  "p384",
- "rand 0.10.4",
+ "rand 0.10.5",
  "serde_json",
  "sha2 0.11.3",
  "zeroize",
@@ -3264,7 +3264,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orderbook-proto"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "message-signing",
  "once_cell",
@@ -3621,7 +3621,7 @@ dependencies = [
  "chacha20",
  "core_detect",
  "num-traits",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_xorshift",
  "regex-syntax",
  "unarray",
@@ -3772,7 +3772,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.4",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -3851,9 +3851,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.4",
@@ -4113,7 +4113,7 @@ dependencies = [
  "parity-scale-codec",
  "primitive-types",
  "proptest",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand 0.8.8",
  "rand 0.9.5",
  "rlp",
@@ -5246,7 +5246,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tx-verifier"
-version = "0.6.7"
+version = "0.6.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",

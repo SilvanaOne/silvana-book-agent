@@ -1161,15 +1161,19 @@ impl DAppProviderClient {
         self.execute_transaction_authorized(&authorization, transaction_id, signature, Vec::new(), fees_json).await
     }
 
-    /// [`Self::execute_transaction`] with the fee consent already authorized.
-    async fn execute_transaction_authorized(
-        &mut self,
+    /// Build and locally sign an `ExecuteTransactionRequest` before transmitting over gRPC.
+    ///
+    /// Keeping local request/fee-consent signing separate from [`Self::send_signed_execute_request`]
+    /// ensures pre-send signing failures fail fast without triggering post-send ledger recovery scans
+    /// or `EXECUTE_OUTCOME_UNKNOWN`.
+    fn build_signed_execute_request(
+        &self,
         authorization: &Authorization,
         transaction_id: &str,
         signature: &str,
         party_signatures: Vec<CantonSignature>,
         fees_json: &str,
-    ) -> Result<ExecuteTransactionResponse> {
+    ) -> Result<ExecuteTransactionRequest> {
         let canonical = if party_signatures.is_empty() {
             canonical_execute_request(transaction_id, signature)
         } else {
@@ -1216,7 +1220,7 @@ impl DAppProviderClient {
             (None, Vec::new())
         };
 
-        let req = ExecuteTransactionRequest {
+        Ok(ExecuteTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
@@ -1228,7 +1232,14 @@ impl DAppProviderClient {
             }),
             fees_authorization,
             fees_authorizations,
-        };
+        })
+    }
+
+    /// Transmit a pre-signed `ExecuteTransactionRequest` and verify the server's response signature.
+    async fn send_signed_execute_request(
+        &mut self,
+        req: ExecuteTransactionRequest,
+    ) -> Result<ExecuteTransactionResponse> {
         let client = self.client.clone();
         let response = with_deadline_retry(self.bounds.call, "ExecuteTransaction", &self.signer, || {
             let mut c = client.clone();
@@ -1256,6 +1267,25 @@ impl DAppProviderClient {
             .context("ExecuteTransaction response signature verification failed")?;
 
         Ok(response)
+    }
+
+    /// [`Self::execute_transaction`] with the fee consent already authorized.
+    async fn execute_transaction_authorized(
+        &mut self,
+        authorization: &Authorization,
+        transaction_id: &str,
+        signature: &str,
+        party_signatures: Vec<CantonSignature>,
+        fees_json: &str,
+    ) -> Result<ExecuteTransactionResponse> {
+        let req = self.build_signed_execute_request(
+            authorization,
+            transaction_id,
+            signature,
+            party_signatures,
+            fees_json,
+        )?;
+        self.send_signed_execute_request(req).await
     }
 
     /// Verify the ledger service's response public key matches the configured key
@@ -1633,19 +1663,24 @@ impl DAppProviderClient {
             let request = crate::control::OwnRequest::Ledger(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
-            // 4. Execute (catch gRPC errors for update-based recovery).
-            //    Echo back the server's fees_json verbatim — the server
-            //    tampering check rejects substitutions.
-            let result = match self
-                .execute_transaction_authorized(
-                    &authorization,
-                    &prepared.transaction_id,
-                    &signature,
-                    party_signatures,
-                    &prepared.fees_json,
-                )
-                .await
-            {
+            // 4. Execute: sign request locally BEFORE sending so pre-send signing failures
+            //    return immediately without post-send recovery scans or EXECUTE_OUTCOME_UNKNOWN.
+            //    Echo back the server's fees_json verbatim — the server tampering check rejects
+            //    substitutions.
+            let exec_req = match self.build_signed_execute_request(
+                &authorization,
+                &prepared.transaction_id,
+                &signature,
+                party_signatures,
+                &prepared.fees_json,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.signer.release(authorization).await;
+                    return Err(e);
+                }
+            };
+            let result = match self.send_signed_execute_request(exec_req).await {
                 Ok(r) => r,
                 Err(e) => {
                     // gRPC/network error — transaction may have succeeded
@@ -3376,15 +3411,18 @@ impl AtomicProviderClient {
         self.execute_atomic_authorized(&authorization, transaction_id, signature, Vec::new(), fees_json).await
     }
 
-    /// [`Self::execute_atomic`] with the fee consent already authorized.
-    async fn execute_atomic_authorized(
-        &mut self,
+    /// Build and locally sign an `ExecuteAtomicTransactionRequest` before transmitting over gRPC.
+    ///
+    /// Keeping local request/fee-consent signing separate from [`Self::send_signed_atomic_execute_request`]
+    /// ensures pre-send signing failures return immediately without emitting `ATOMIC_EXECUTE_AMBIGUOUS`.
+    fn build_signed_atomic_execute_request(
+        &self,
         authorization: &Authorization,
         transaction_id: &str,
         signature: &str,
         party_signatures: Vec<CantonSignature>,
         fees_json: &str,
-    ) -> Result<AtomicExecuteResponse> {
+    ) -> Result<ExecuteAtomicTransactionRequest> {
         let canonical = if party_signatures.is_empty() {
             canonical_execute_request(transaction_id, signature)
         } else {
@@ -3421,7 +3459,7 @@ impl AtomicProviderClient {
             (None, Vec::new())
         };
 
-        let req = ExecuteAtomicTransactionRequest {
+        Ok(ExecuteAtomicTransactionRequest {
             transaction_id: transaction_id.to_string(),
             signature: signature.to_string(),
             fees_json: fees_json.to_string(),
@@ -3429,7 +3467,14 @@ impl AtomicProviderClient {
             request_signature,
             fees_authorization,
             fees_authorizations,
-        };
+        })
+    }
+
+    /// Transmit a pre-signed `ExecuteAtomicTransactionRequest` and verify the response signature.
+    async fn send_signed_atomic_execute_request(
+        &mut self,
+        req: ExecuteAtomicTransactionRequest,
+    ) -> Result<AtomicExecuteResponse> {
         let client = self.client.clone();
         let response = with_deadline_retry(
             self.bounds.call,
@@ -3469,6 +3514,25 @@ impl AtomicProviderClient {
         .context("ExecuteAtomicTransaction response signature verification failed")?;
 
         Ok(response)
+    }
+
+    /// [`Self::execute_atomic`] with the fee consent already authorized.
+    async fn execute_atomic_authorized(
+        &mut self,
+        authorization: &Authorization,
+        transaction_id: &str,
+        signature: &str,
+        party_signatures: Vec<CantonSignature>,
+        fees_json: &str,
+    ) -> Result<AtomicExecuteResponse> {
+        let req = self.build_signed_atomic_execute_request(
+            authorization,
+            transaction_id,
+            signature,
+            party_signatures,
+            fees_json,
+        )?;
+        self.send_signed_atomic_execute_request(req).await
     }
 
     /// Discovery + targeted blob backfill for the atomic-dvp templates.
@@ -3771,17 +3835,22 @@ impl AtomicProviderClient {
             let request = crate::control::OwnRequest::Atomic(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
-            // 4. Execute — echo fees_json verbatim
-            let result = match self
-                .execute_atomic_authorized(
-                    &authorization,
-                    &prepared.transaction_id,
-                    &signature,
-                    party_signatures,
-                    &prepared.fees_json,
-                )
-                .await
-            {
+            // 4. Execute — sign locally before sending so pre-send errors fail fast
+            //    without emitting ATOMIC_EXECUTE_AMBIGUOUS; echo fees_json verbatim.
+            let exec_req = match self.build_signed_atomic_execute_request(
+                &authorization,
+                &prepared.transaction_id,
+                &signature,
+                party_signatures,
+                &prepared.fees_json,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.signer.release(authorization).await;
+                    return Err(e);
+                }
+            };
+            let result = match self.send_signed_atomic_execute_request(exec_req).await {
                 Ok(r) => r,
                 Err(e) => {
                     // Transport error after the execute was sent: the tx may
@@ -6384,5 +6453,204 @@ mod rpc_status_tests {
         );
         let err = failed_call(tonic::Status::unauthenticated("unknown agent session (code 4185)")).await;
         assert_eq!(err.downcast_ref::<RpcStatus>().unwrap().code, tonic::Code::Unauthenticated);
+    }
+}
+
+#[cfg(test)]
+mod composite_execute_v2_tests {
+    use super::*;
+    use agent_logic::config::{decode_party_private_key, derive_party_public_key};
+    use agent_logic::secret::{CompositeSealedKey, SealedPartyKey};
+    use message_signing::{PartyKeySpec, PartyPublicKey};
+
+    fn composite_key_and_party() -> (SealedPartyKey, String, PartyPublicKey, PartyPublicKey) {
+        let (root_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (root_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (op_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let root_p384_sealed = match decode_party_private_key(root_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 root"),
+        };
+        let root_mldsa_sealed = decode_party_private_key(root_mldsa_priv.as_str()).unwrap();
+        let op_p384_sealed = match decode_party_private_key(op_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 op"),
+        };
+        let op_mldsa_sealed = decode_party_private_key(op_mldsa_priv.as_str()).unwrap();
+
+        let PartyPublicKey::EcP384(root_p384_spki) =
+            derive_party_public_key(&SealedPartyKey::EcP384(root_p384_sealed.clone())).unwrap()
+        else {
+            panic!("expected P-384 root spki");
+        };
+        let PartyPublicKey::MlDsa65(root_mldsa_spki) =
+            derive_party_public_key(&root_mldsa_sealed).unwrap()
+        else {
+            panic!("expected ML-DSA-65 root spki");
+        };
+        let op_p384_pk =
+            derive_party_public_key(&SealedPartyKey::EcP384(op_p384_sealed.clone())).unwrap();
+        let op_mldsa_pk = derive_party_public_key(&op_mldsa_sealed).unwrap();
+
+        let sealed = SealedPartyKey::from_composite(CompositeSealedKey {
+            op_p384: op_p384_sealed,
+            op_mldsa65: Box::new(op_mldsa_sealed),
+            root_p384_spki,
+            root_mldsa65_spki: root_mldsa_spki,
+            root_p384: Some(root_p384_sealed),
+            root_mldsa65: Some(Box::new(root_mldsa_sealed)),
+        });
+        let signer = agent_logic::signer::resolve(&sealed).unwrap();
+        let party_id = format!("comp-exec::{}", signer.public_key().namespace());
+        (sealed, party_id, op_p384_pk, op_mldsa_pk)
+    }
+
+    fn test_composite_clients(
+        key: &SealedPartyKey,
+        party_id: &str,
+    ) -> (DAppProviderClient, AtomicProviderClient) {
+        let channel = Channel::from_static("http://127.0.0.1:1").connect_lazy();
+        let signer = agent_logic::signer::resolve(key).unwrap();
+        let dapp = DAppProviderClient {
+            client: DAppProviderServiceClient::with_interceptor(
+                channel.clone(),
+                AuthInterceptor { identity: None },
+            ),
+            bounds: CallBounds::for_request_secs(None),
+            party_id: party_id.to_string(),
+            signer: signer.clone(),
+            ledger_service_public_key: [0u8; 32],
+            topup_trigger: None,
+            signing: crate::control::signing_settings(),
+        };
+        let atomic = AtomicProviderClient {
+            client: AtomicDvpProviderServiceClient::with_interceptor(
+                channel,
+                AuthInterceptor { identity: None },
+            ),
+            bounds: CallBounds::for_request_secs(None),
+            party_id: party_id.to_string(),
+            signer,
+            ledger_service_public_key: [0u8; 32],
+            signing: crate::control::signing_settings(),
+        };
+        (dapp, atomic)
+    }
+
+    #[tokio::test]
+    async fn composite_build_signed_execute_and_atomic_requests_sign_v2_canonical() {
+        let (key, party_id, op_p384_pk, op_mldsa_pk) = composite_key_and_party();
+        let (dapp, atomic) = test_composite_clients(&key, &party_id);
+
+        let auth = dapp
+            .signer
+            .authorize(&[Spend::FeeConsent { key: "tx-comp-v2", fees_json: "[]" }])
+            .await
+            .unwrap();
+        let party_sigs = vec![
+            CantonSignature {
+                signed_by: op_p384_pk.canton_fingerprint(),
+                signature: "cDM4NA==".to_string(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+            },
+            CantonSignature {
+                signed_by: op_mldsa_pk.canton_fingerprint(),
+                signature: "bWxkc2E=".to_string(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+            },
+        ];
+
+        let exec_req = dapp
+            .build_signed_execute_request(&auth, "tx-comp-v2", "", party_sigs.clone(), "[]")
+            .unwrap();
+        let req_sig = exec_req.request_signature.as_ref().unwrap();
+        assert_eq!(
+            req_sig.signing_scheme,
+            message_signing::SIGNING_SCHEME_COMPOSITE_P384_MLDSA65
+        );
+        assert_eq!(exec_req.fees_authorizations.len(), 2);
+
+        let pairs: Vec<(String, String)> = party_sigs
+            .iter()
+            .map(|s| (s.signed_by.clone(), s.signature.clone()))
+            .collect();
+        let canonical = message_signing::canonical_execute_request_v2("tx-comp-v2", &pairs);
+        let raw_sig = base64::engine::general_purpose::STANDARD
+            .decode(&req_sig.signature)
+            .unwrap();
+        message_signing::verify_composite_p384_mldsa65_canonical(
+            &op_p384_pk,
+            &op_mldsa_pk,
+            &canonical,
+            &raw_sig,
+        )
+        .unwrap();
+
+        let atomic_auth = atomic
+            .signer
+            .authorize(&[Spend::FeeConsent { key: "tx-comp-v2", fees_json: "[]" }])
+            .await
+            .unwrap();
+        let atomic_req = atomic
+            .build_signed_atomic_execute_request(&atomic_auth, "tx-comp-v2", "", party_sigs, "[]")
+            .unwrap();
+        let atomic_sig = atomic_req.request_signature.as_ref().unwrap();
+        assert_eq!(
+            atomic_sig.signing_scheme,
+            message_signing::SIGNING_SCHEME_COMPOSITE_P384_MLDSA65
+        );
+        assert_eq!(atomic_req.fees_authorizations.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn pre_send_fee_consent_mismatch_fails_fast_without_uncertain_marker() {
+        let (key, party_id, op_p384_pk, op_mldsa_pk) = composite_key_and_party();
+        let (dapp, atomic) = test_composite_clients(&key, &party_id);
+
+        let party_sigs = vec![
+            CantonSignature {
+                signed_by: op_p384_pk.canton_fingerprint(),
+                signature: "cDM4NA==".to_string(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::EcP384 as i32,
+            },
+            CantonSignature {
+                signed_by: op_mldsa_pk.canton_fingerprint(),
+                signature: "bWxkc2E=".to_string(),
+                key_spec: orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
+            },
+        ];
+
+        // Use an authorization minted for a different key so pre-send fee-consent signing
+        // refuses locally before any RPC is transmitted.
+        let (other_key, other_party_id, _, _) = composite_key_and_party();
+        let (other_dapp, _) = test_composite_clients(&other_key, &other_party_id);
+        let wrong_auth = other_dapp
+            .signer
+            .authorize(&[Spend::FeeConsent { key: "tx-mismatch", fees_json: "[]" }])
+            .await
+            .unwrap();
+        let err = dapp
+            .build_signed_execute_request(&wrong_auth, "tx-mismatch", "", party_sigs.clone(), "[]")
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(!msg.contains(EXECUTE_OUTCOME_UNKNOWN), "{msg}");
+
+        let atomic_err = atomic
+            .build_signed_atomic_execute_request(
+                &wrong_auth,
+                "tx-mismatch",
+                "",
+                party_sigs,
+                "[]",
+            )
+            .unwrap_err();
+        let atomic_msg = format!("{atomic_err:#}");
+        assert!(!atomic_msg.contains(ATOMIC_EXECUTE_AMBIGUOUS), "{atomic_msg}");
     }
 }

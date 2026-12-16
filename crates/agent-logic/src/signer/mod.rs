@@ -107,6 +107,7 @@ pub enum RequestKind {
     PrepareTransaction,
     PrepareAtomicTransaction,
     ExecuteTransaction,
+    ExecuteTransactionV2,
     PreparePayFee,
     ExecutePayFee,
     RegisterAgent,
@@ -123,10 +124,11 @@ pub enum RequestKind {
 }
 
 impl RequestKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::PrepareTransaction,
         Self::PrepareAtomicTransaction,
         Self::ExecuteTransaction,
+        Self::ExecuteTransactionV2,
         Self::PreparePayFee,
         Self::ExecutePayFee,
         Self::RegisterAgent,
@@ -147,6 +149,7 @@ impl RequestKind {
             Self::PrepareTransaction => "PrepareTransactionRequest",
             Self::PrepareAtomicTransaction => "PrepareAtomicTransactionRequest",
             Self::ExecuteTransaction => "ExecuteTransactionRequest",
+            Self::ExecuteTransactionV2 => "ExecuteTransactionRequestV2",
             Self::PreparePayFee => "PreparePayFeeRequest",
             Self::ExecutePayFee => "ExecutePayFeeRequest",
             Self::RegisterAgent => "RegisterAgent",
@@ -1077,7 +1080,10 @@ impl AgentSigner {
         let party_bound = verify_party_key(store.party(), self.public_key.as_bytes())
             || stored
                 .as_ref()
-                .is_some_and(|s| *s.log.agent_key() == self.public_key);
+                .is_some_and(|s| *s.log.agent_key() == self.public_key)
+            || session::SessionManager::composite_op_cert(&self.public_key)
+                .and_then(|b| b.to_parsed().ok())
+                .is_some_and(|(op_cert, _, _, _)| op_cert.party_id == store.party().as_str());
         ensure!(
             party_bound,
             "signing refused: the control store is for another key"
@@ -3704,6 +3710,257 @@ mod tests {
         let delta_q1 = signing_audit_snapshot().delta_since(before_q1);
         assert!(delta_q1.party.fee_consent >= 1);
         assert!(delta_q1.party.transaction >= 1);
+
+        SessionManager::clear_for_tests(&signer.public_key());
+    }
+
+    #[test]
+    fn request_kind_recognizes_all_agent_sent_canonical_builders() {
+        let cases: Vec<(Vec<u8>, RequestKind, bool)> = vec![
+            (
+                message_signing::canonical_prepare_request(1, "params"),
+                RequestKind::PrepareTransaction,
+                false,
+            ),
+            (
+                message_signing::canonical_prepare_atomic_request("atomic"),
+                RequestKind::PrepareAtomicTransaction,
+                false,
+            ),
+            (
+                message_signing::canonical_execute_request("tx-1", "c2ln"),
+                RequestKind::ExecuteTransaction,
+                false,
+            ),
+            (
+                message_signing::canonical_execute_request_v2(
+                    "tx-v2",
+                    &[("1220fp1".to_string(), "sig1".to_string())],
+                ),
+                RequestKind::ExecuteTransactionV2,
+                false,
+            ),
+            (
+                message_signing::canonical_prepare_pay_fee_request("prop-1", "taker"),
+                RequestKind::PreparePayFee,
+                false,
+            ),
+            (
+                message_signing::canonical_execute_pay_fee_request(
+                    "prop-1",
+                    "taker",
+                    "tx-fee",
+                    "c2ln",
+                ),
+                RequestKind::ExecutePayFee,
+                false,
+            ),
+            (
+                message_signing::canonical_register_agent("pk", Some("AGT-123")),
+                RequestKind::RegisterAgent,
+                true,
+            ),
+            (
+                message_signing::canonical_get_onboarding_status("pk"),
+                RequestKind::GetOnboardingStatus,
+                true,
+            ),
+            (
+                message_signing::canonical_submit_onboarding_signature("party::1220", "sig"),
+                RequestKind::SubmitOnboardingSignature,
+                true,
+            ),
+            (
+                message_signing::canonical_register_composite_agent(
+                    "comp",
+                    Some("AGT-123"),
+                    None,
+                    Some("comp"),
+                    &["1220r1".to_string(), "1220r2".to_string()],
+                    2,
+                    &["1220o1".to_string(), "1220o2".to_string()],
+                    2,
+                    &[],
+                    1,
+                ),
+                RequestKind::RegisterCompositeAgent,
+                true,
+            ),
+            (
+                message_signing::canonical_submit_composite_onboarding(1, "comp::1220", 4),
+                RequestKind::SubmitCompositeOnboardingSignatures,
+                true,
+            ),
+            (
+                message_signing::canonical_get_party_topology_state("comp::1220"),
+                RequestKind::GetPartyTopologyState,
+                false,
+            ),
+            (
+                message_signing::canonical_prepare_key_rotation(
+                    "comp::1220",
+                    "operational",
+                    &["1220o3".to_string()],
+                    2,
+                ),
+                RequestKind::PrepareKeyRotation,
+                false,
+            ),
+            (
+                message_signing::canonical_execute_key_rotation(
+                    "comp::1220",
+                    "operational",
+                    2,
+                    &["1220o3".to_string()],
+                    2,
+                ),
+                RequestKind::ExecuteKeyRotation,
+                false,
+            ),
+            (
+                message_signing::canonical_prepare_hosting_update(
+                    "comp::1220",
+                    "add",
+                    Some("PAR::other::1220"),
+                    Some("confirmation"),
+                    1,
+                    false,
+                ),
+                RequestKind::PrepareHostingUpdate,
+                false,
+            ),
+            (
+                message_signing::canonical_submit_hosting_proposal("comp::1220", true, 2, "aa"),
+                RequestKind::SubmitHostingProposal,
+                false,
+            ),
+            (
+                message_signing::canonical_export_hosting_acs("comp::1220", "PAR::other::1220", 0),
+                RequestKind::ExportHostingAcs,
+                false,
+            ),
+        ];
+
+        assert_eq!(cases.len(), RequestKind::ALL.len());
+        for (canonical, expected_kind, expected_onboarding) in cases {
+            let parsed = RequestKind::of(&canonical);
+            assert_eq!(parsed, Some(expected_kind));
+            assert_eq!(expected_kind.is_onboarding(), expected_onboarding);
+        }
+    }
+
+    #[test]
+    fn composite_signer_signs_execute_request_v2_direct_and_with_session() {
+        use crate::config::{decode_party_private_key, derive_party_public_key};
+        use crate::secret::CompositeSealedKey;
+        use message_signing::PartyKeySpec;
+        use message_signing::agent_session::OperationalKeyCert;
+
+        let (root_p384_priv, _) =
+            crate::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (root_mldsa_priv, _) =
+            crate::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (op_p384_priv, _) =
+            crate::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_mldsa_priv, _) =
+            crate::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let root_p384_sealed = match decode_party_private_key(root_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 root key"),
+        };
+        let root_mldsa_sealed = decode_party_private_key(root_mldsa_priv.as_str()).unwrap();
+        let op_p384_sealed = match decode_party_private_key(op_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 op key"),
+        };
+        let op_mldsa_sealed = decode_party_private_key(op_mldsa_priv.as_str()).unwrap();
+
+        let root_p384_pk =
+            derive_party_public_key(&SealedPartyKey::EcP384(root_p384_sealed.clone())).unwrap();
+        let root_mldsa_pk = derive_party_public_key(&root_mldsa_sealed).unwrap();
+        let op_p384_pk =
+            derive_party_public_key(&SealedPartyKey::EcP384(op_p384_sealed.clone())).unwrap();
+        let op_mldsa_pk = derive_party_public_key(&op_mldsa_sealed).unwrap();
+
+        let message_signing::PartyPublicKey::EcP384(root_p384_spki) = root_p384_pk.clone() else {
+            panic!("expected P-384 root spki");
+        };
+        let message_signing::PartyPublicKey::MlDsa65(root_mldsa_spki) = root_mldsa_pk.clone()
+        else {
+            panic!("expected ML-DSA-65 root spki");
+        };
+
+        let composite_key = SealedPartyKey::from_composite(CompositeSealedKey {
+            op_p384: op_p384_sealed,
+            op_mldsa65: Box::new(op_mldsa_sealed),
+            root_p384_spki,
+            root_mldsa65_spki: root_mldsa_spki,
+            root_p384: Some(root_p384_sealed),
+            root_mldsa65: Some(Box::new(root_mldsa_sealed)),
+        });
+        let signer = resolve_with(&composite_key, &ControlEnv::default()).unwrap();
+        let party_id = format!("comp-v2::{}", signer.public_key().namespace());
+
+        let canonical = message_signing::canonical_execute_request_v2(
+            "tx-comp-1",
+            &[
+                (op_p384_pk.canton_fingerprint(), "cDM4NA==".to_string()),
+                (op_mldsa_pk.canton_fingerprint(), "bWxkc2E=".to_string()),
+            ],
+        );
+
+        // 1. Direct operational composite signing (no active session)
+        let direct_sig = signer.sign_request(&canonical).unwrap();
+        assert_eq!(
+            direct_sig.signing_scheme,
+            message_signing::SIGNING_SCHEME_COMPOSITE_P384_MLDSA65
+        );
+        let raw_sig = STANDARD.decode(&direct_sig.signature_b64).unwrap();
+        message_signing::verify_composite_p384_mldsa65_canonical(
+            &op_p384_pk,
+            &op_mldsa_pk,
+            &canonical,
+            &raw_sig,
+        )
+        .unwrap();
+
+        // 2. Active 1-hour ML-DSA-65 session signing
+        let now = jwt::now_secs().unwrap();
+        let op_cert = OperationalKeyCert {
+            network: "devnet".to_string(),
+            party_id: party_id.clone(),
+            dnd_serial: 1,
+            ptp_serial: 1,
+            root_p384_public_key: root_p384_pk,
+            root_mldsa65_public_key: root_mldsa_pk,
+            op_p384_public_key: op_p384_pk,
+            op_mldsa65_public_key: op_mldsa_pk,
+            issued_at: now,
+        };
+        let op_cert_canonical = op_cert.canonical_bytes().unwrap();
+        let op_cert_sig = signer
+            .sign_root_delegation_canonical(&op_cert_canonical)
+            .unwrap();
+        SessionManager::set_composite_op_cert(
+            &signer.public_key(),
+            session::OpCertBundle {
+                op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+                op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+                root_links: Vec::new(),
+            },
+        );
+        let active =
+            SessionManager::activate_local_for_tests(&signer, "devnet", &party_id, now).unwrap();
+        let sess_sig = signer.sign_request(&canonical).unwrap();
+        assert_eq!(sess_sig.signing_scheme, message_signing::SIGNING_SCHEME_ML_DSA_65);
+        message_signing::verify_canonical_key(
+            active.verified_cert().session_public_key(),
+            &canonical,
+            &sess_sig.signature_b64,
+            &sess_sig.signing_scheme,
+        )
+        .unwrap();
 
         SessionManager::clear_for_tests(&signer.public_key());
     }
