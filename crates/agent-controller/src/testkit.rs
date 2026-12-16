@@ -47,7 +47,7 @@ pub fn temp_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let mut random = [0u8; 6];
-    let _ = rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut random);
+    let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut random);
     let dir = std::env::temp_dir().join(format!(
         "agent-controller-{tag}-{}-{n}-{}",
         std::process::id(),
@@ -614,7 +614,7 @@ fn challenge(
         .map_err(|_| refused(4084))?;
     agent_control::parse_ed25519_public_key(&key).map_err(|_| refused(4084))?;
     let mut nonce = [0u8; 16];
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut nonce)
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut nonce)
         .map_err(|_| Status::internal("no randomness"))?;
     let now = state.now()?;
     let mut minted = ControllerChallenge {
@@ -689,7 +689,7 @@ fn sign_in(
         return Err(refused(4097));
     }
     let mut raw = [0u8; 32];
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut raw)
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut raw)
         .map_err(|_| Status::internal("no randomness"))?;
     use base64::Engine;
     let token = format!(

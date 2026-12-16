@@ -52,15 +52,15 @@ csv = "1"
 
 # The `usdcx` bridge commands (feature `usdcx`): Ethereum client, Circle's
 # xReserve API and the local state files.
-alloy-consensus = { version = "1.0.41", default-features = false, features = ["std"], optional = true }
-alloy-json-rpc = { version = "1.0.41", default-features = false, optional = true }
-alloy-primitives = { version = "1.4.1", optional = true }
-alloy-rpc-types-eth = { version = "1.0.41", default-features = false, features = ["std", "serde"], optional = true }
-alloy-sol-types = { version = "1.4.1", optional = true }
+alloy-consensus = { version = "2.8", default-features = false, features = ["std"], optional = true }
+alloy-json-rpc = { version = "2.8", default-features = false, optional = true }
+alloy-primitives = { version = "1.6", optional = true }
+alloy-rpc-types-eth = { version = "2.8", default-features = false, features = ["std", "serde"], optional = true }
+alloy-sol-types = { version = "1.6", optional = true }
 # Not alloy's provider, contract, network or signer crates, nor its `k256` features: they need k256 0.13.
-alloy-rpc-client = { version = "1.8", default-features = false, features = ["reqwest"], optional = true }
-alloy-transport = { version = "1.0.41", default-features = false, optional = true }
-alloy-transport-http = { version = "1.8", default-features = false, features = ["reqwest"], optional = true }
+alloy-rpc-client = { version = "2.8", default-features = false, features = ["reqwest"], optional = true }
+alloy-transport = { version = "2.8", default-features = false, optional = true }
+alloy-transport-http = { version = "2.8", default-features = false, features = ["reqwest"], optional = true }
 h2 = { version = "0.4", optional = true }
 hyper = { version = "1.13.1", default-features = false, optional = true }
 k256 = { version = "0.14", features = ["ecdsa"], optional = true }

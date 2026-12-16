@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use rand::RngCore;
+use rand::TryRng;
 use zeroize::Zeroize;
 
 pub use zeroize::Zeroizing;
@@ -59,7 +59,7 @@ impl Drop for Sealed {
 impl<const N: usize> Secret<N> {
     /// Seal `bytes`; the input buffer is zeroed before returning, also on error.
     pub fn seal(bytes: &mut [u8; N]) -> Result<Self, SecretError> {
-        let sealed = seal_with(bytes, &mut rand::rngs::OsRng);
+        let sealed = seal_with(bytes, &mut rand::rngs::SysRng);
         bytes.zeroize();
         sealed.map(|s| Self { inner: Arc::new(s) })
     }
@@ -95,7 +95,7 @@ impl<const N: usize> Secret<N> {
 }
 
 /// The key lives on the heap from the start; a failed seal zeroes it on drop.
-fn seal_with<const N: usize, R: RngCore>(bytes: &[u8; N], rng: &mut R) -> Result<Sealed, SecretError> {
+fn seal_with<const N: usize, R: TryRng>(bytes: &[u8; N], rng: &mut R) -> Result<Sealed, SecretError> {
     let mut sealed = Sealed { key: Box::new([0u8; 32]), payload: Vec::new() };
     let mut nonce = [0u8; NONCE_LEN];
     rng.try_fill_bytes(&mut *sealed.key).map_err(|_| SecretError::Rng)?;
@@ -327,18 +327,17 @@ mod tests {
 
     struct FailingRng;
 
-    impl RngCore for FailingRng {
-        fn next_u32(&mut self) -> u32 {
-            0
+    impl TryRng for FailingRng {
+        type Error = std::io::Error;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
-        fn next_u64(&mut self) -> u64 {
-            0
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            dest.fill(0);
-        }
-        fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), rand::Error> {
-            Err(rand::Error::new("no entropy"))
+        fn try_fill_bytes(&mut self, _dest: &mut [u8]) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
     }
 

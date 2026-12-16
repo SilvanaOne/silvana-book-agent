@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use ed25519_dalek::SigningKey;
 use message_signing::PartyKeySpec;
 use p384::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rand::RngCore;
+use rand::TryRng;
 use zeroize::Zeroize;
 
 use crate::secret::{IntoSealedPartyKey, Zeroizing};
@@ -62,17 +62,17 @@ pub fn sign_binary(signer: &AgentSigner, hex_input: &str) -> Result<String> {
 
 /// Generate a new Ed25519 keypair. Returns (private_key_base58, public_key_base58).
 pub fn generate_keypair() -> Result<(Zeroizing<String>, String)> {
-    generate_keypair_with(&mut rand::rngs::OsRng)
+    generate_keypair_with(&mut rand::rngs::SysRng)
 }
 
 /// A new NIST P-384 keypair: (Base64 PKCS#8 private key, Base58 SPKI public key).
 pub fn generate_p384_keypair() -> Result<(Zeroizing<String>, String)> {
-    generate_p384_keypair_with(&mut rand::rngs::OsRng)
+    generate_p384_keypair_with(&mut rand::rngs::SysRng)
 }
 
 /// A new FIPS 204 ML-DSA-65 keypair: (Base64 RFC 9881 seed-only PKCS#8 private key, Base58 SPKI public key).
 pub fn generate_ml_dsa_65_keypair() -> Result<(Zeroizing<String>, String)> {
-    generate_ml_dsa_65_keypair_with(&mut rand::rngs::OsRng)
+    generate_ml_dsa_65_keypair_with(&mut rand::rngs::SysRng)
 }
 
 /// A new keypair for `spec`: (private key, Base58 public key).
@@ -84,7 +84,10 @@ pub fn generate_keypair_for_spec(spec: PartyKeySpec) -> Result<(Zeroizing<String
     }
 }
 
-fn generate_ml_dsa_65_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
+fn generate_ml_dsa_65_keypair_with<R: TryRng>(rng: &mut R) -> Result<(Zeroizing<String>, String)>
+where
+    R::Error: std::fmt::Display,
+{
     use fips204::traits::{KeyGen as _, SerDes as _};
     let mut seed = Zeroizing::new([0u8; message_signing::ML_DSA_65_SEED_LEN]);
     rng.try_fill_bytes(seed.as_mut_slice())
@@ -97,7 +100,10 @@ fn generate_ml_dsa_65_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing
     Ok((private_key_b64, public_key_b58))
 }
 
-fn generate_p384_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
+fn generate_p384_keypair_with<R: TryRng>(rng: &mut R) -> Result<(Zeroizing<String>, String)>
+where
+    R::Error: std::fmt::Display,
+{
     let mut scalar = Zeroizing::new([0u8; 48]);
     let mut drawn = None;
     for _ in 0..P384_KEYGEN_MAX_DRAWS {
@@ -123,7 +129,10 @@ fn generate_p384_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<Stri
     Ok((private_key_b64, public_key_b58))
 }
 
-fn generate_keypair_with<R: RngCore>(rng: &mut R) -> Result<(Zeroizing<String>, String)> {
+fn generate_keypair_with<R: TryRng>(rng: &mut R) -> Result<(Zeroizing<String>, String)>
+where
+    R::Error: std::fmt::Display,
+{
     let mut seed = [0u8; 32];
     if let Err(e) = rng.try_fill_bytes(&mut seed) {
         seed.zeroize();
@@ -148,35 +157,33 @@ mod tests {
 
     struct FailingRng;
 
-    impl RngCore for FailingRng {
-        fn next_u32(&mut self) -> u32 {
-            0
+    impl TryRng for FailingRng {
+        type Error = std::io::Error;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
-        fn next_u64(&mut self) -> u64 {
-            0
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            dest.fill(0);
-        }
-        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand::Error> {
-            Err(rand::Error::new(std::io::Error::other("no entropy")))
+        fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), Self::Error> {
+            Err(std::io::Error::other("no entropy"))
         }
     }
 
     /// A source that always succeeds with zeros, which is never a valid P-384 scalar.
     struct ZeroRng(usize);
 
-    impl RngCore for ZeroRng {
-        fn next_u32(&mut self) -> u32 {
-            0
+    impl TryRng for ZeroRng {
+        type Error = std::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            Ok(0)
         }
-        fn next_u64(&mut self) -> u64 {
-            0
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            Ok(0)
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            dest.fill(0);
-        }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             self.0 += 1;
             dest.fill(0);
             Ok(())

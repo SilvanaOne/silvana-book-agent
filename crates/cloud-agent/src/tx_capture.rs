@@ -363,7 +363,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut bytes = [0u8; 8];
-        let _ = rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
         std::env::temp_dir().join(format!("tx-capture-{tag}-{}", hex::encode(bytes)))
     }
 

@@ -26,7 +26,7 @@ use message_signing::agent_session::{
 use message_signing::{MessageSignatureData, PartyPublicKey, sign_canonical_ml_dsa_65};
 use orderbook_proto::orderbook::agent_session_service_client::AgentSessionServiceClient;
 use orderbook_proto::orderbook::{AgentSessionCredential, OpenSessionRequest};
-use rand::RngCore;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -246,14 +246,14 @@ impl ActiveSession {
         now_secs: u64,
     ) -> Result<Self> {
         let mut seed = Zeroizing::new([0u8; 32]);
-        rand::rngs::OsRng
+        rand::rngs::SysRng
             .try_fill_bytes(seed.as_mut())
             .map_err(|e| anyhow!("OS RNG failed generating ML-DSA-65 session seed: {e}"))?;
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
         let session_pk = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes())?;
 
         let mut nonce_bytes = [0u8; 16];
-        rand::rngs::OsRng
+        rand::rngs::SysRng
             .try_fill_bytes(&mut nonce_bytes)
             .map_err(|e| anyhow!("OS RNG failed generating session nonce: {e}"))?;
         let nonce = hex::encode(nonce_bytes);
@@ -546,7 +546,7 @@ pub fn is_local_expired_session_error(err: &anyhow::Error) -> bool {
 /// (`ResourceExhausted` / `Unavailable`) reusing the already-signed certificate.
 fn open_session_retry_delay() -> Duration {
     let mut jitter_bytes = [0u8; 4];
-    let jitter_ms = if rand::rngs::OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
+    let jitter_ms = if rand::rngs::SysRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
         u64::from(u32::from_le_bytes(jitter_bytes)) % 1501
     } else {
         250
@@ -1346,7 +1346,7 @@ impl SessionManager {
                             let now = crate::clock::now_secs();
                             let mut jitter_bytes = [0u8; 4];
                             let jitter =
-                                if rand::rngs::OsRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
+                                if rand::rngs::SysRng.try_fill_bytes(&mut jitter_bytes).is_ok() {
                                     u64::from(u32::from_le_bytes(jitter_bytes))
                                         % ROTATION_JITTER_SECS
                                 } else {

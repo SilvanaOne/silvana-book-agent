@@ -197,7 +197,7 @@ impl Service<RequestPacket> for Node {
     }
 
     fn call(&mut self, request: RequestPacket) -> Self::Future {
-        // alloy opens a debug span with the URL here; without a subscriber it opens none.
+        // alloy opens a ReqwestTransport debug span with the endpoint here; without a subscriber it opens none.
         let answer = with_default(&Dispatch::none(), || self.0.call(request));
         Box::pin(async move {
             match answer.await {
@@ -500,11 +500,14 @@ mod tests {
         let log = debug_log_of(over_http(&url).get_chain_id()).await;
         assert!(log.contains("received response"), "{log}");
         assert!(!log.contains("SECRET-KEY"), "{log}");
-        // alloy's transport alone does show it: the test would see it.
+        assert!(!log.contains("ReqwestTransport"), "{log}");
+        // alloy 2.8's transport alone opens the ReqwestTransport span (logging scheme/host/port
+        // without the secret path), which `Node` suppresses completely.
         let alloys = Http::with_client(plain_client(), url.parse().unwrap());
         let alloys = Provider::new(RpcClient::new(alloys, true));
         let log = debug_log_of(alloys.get_chain_id()).await;
-        assert!(log.contains("SECRET-KEY"), "{log}");
+        assert!(log.contains("ReqwestTransport"), "{log}");
+        assert!(!log.contains("SECRET-KEY"), "{log}");
     }
 
     /// alloy's client panics on such an answer.

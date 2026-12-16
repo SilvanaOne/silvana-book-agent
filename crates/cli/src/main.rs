@@ -1341,7 +1341,11 @@ fn version_info() -> String {
 }
 
 /// The first 12 characters of a commit hash, or all of a shorter one.
+/// `vergen-gitcl` 10 emits `"VERGEN_UNAVAILABLE"` when built outside a git worktree.
 fn short_sha(sha: &str) -> &str {
+    if sha.starts_with("VERGEN_") {
+        return "unknown";
+    }
     sha.get(..12).unwrap_or(sha)
 }
 

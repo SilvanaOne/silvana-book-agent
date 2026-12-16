@@ -854,7 +854,7 @@ pub(crate) struct TestAgent {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut bytes = [0u8; 8];
-    let _ = rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
     let dir = std::env::temp_dir().join(format!("control-cli-{tag}-{}", hex::encode(bytes)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
