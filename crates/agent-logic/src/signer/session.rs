@@ -361,6 +361,7 @@ struct KeySessionSlot {
     known_public_certs: RwLock<HashMap<String, VerifiedSessionCert>>,
     archive_dir: RwLock<Option<PathBuf>>,
     composite_op_cert: RwLock<Option<OpCertBundle>>,
+    composite_op_cert_path: RwLock<Option<PathBuf>>,
 }
 
 impl KeySessionSlot {
@@ -381,6 +382,7 @@ impl KeySessionSlot {
             known_public_certs: RwLock::new(HashMap::new()),
             archive_dir: RwLock::new(None),
             composite_op_cert: RwLock::new(None),
+            composite_op_cert_path: RwLock::new(None),
         }
     }
 
@@ -701,6 +703,13 @@ impl SessionManager {
         *crate::sync::write(&slot.composite_op_cert) = Some(bundle);
     }
 
+    /// Remember the on-disk path of `op-cert.json` for a composite key so long-running daemons
+    /// can hot-reload an updated root-rotation delegation bundle after `PermissionDenied`.
+    pub fn set_composite_op_cert_path(agent_key: &AgentKey, path: PathBuf) {
+        let slot = slot_for(agent_key);
+        *crate::sync::write(&slot.composite_op_cert_path) = Some(path);
+    }
+
     /// Return the currently registered composite operational key certificate bundle, if any.
     pub fn composite_op_cert(agent_key: &AgentKey) -> Option<OpCertBundle> {
         let slot = slot_for(agent_key);
@@ -755,8 +764,35 @@ impl SessionManager {
         if op_cert_file.is_file() {
             let bundle = load_op_cert_bundle(&op_cert_file)?;
             Self::set_composite_op_cert(agent_key, bundle);
+            Self::set_composite_op_cert_path(agent_key, op_cert_file);
         }
         Ok(())
+    }
+
+    /// Re-read `op-cert.json` from the slot's recorded path if present on disk and replace the
+    /// in-memory bundle when its canonical cert, root signature, or root link chain changed.
+    fn reload_composite_op_cert_from_disk(slot: &KeySessionSlot) -> Result<bool> {
+        let path = crate::sync::read(&slot.composite_op_cert_path).clone();
+        let Some(path) = path else {
+            return Ok(false);
+        };
+        if !path.is_file() {
+            return Ok(false);
+        }
+        let fresh = load_op_cert_bundle(&path)?;
+        let mut guard = crate::sync::write(&slot.composite_op_cert);
+        let changed = match guard.as_ref() {
+            Some(prev) => {
+                prev.op_cert_canonical_b64 != fresh.op_cert_canonical_b64
+                    || prev.op_cert_sig_b64 != fresh.op_cert_sig_b64
+                    || prev.root_links.len() != fresh.root_links.len()
+            }
+            None => true,
+        };
+        if changed {
+            *guard = Some(fresh);
+        }
+        Ok(changed)
     }
 
     /// Open and activate an initial 1-hour `ML-DSA-65` session against `grpc_url`.
@@ -796,12 +832,14 @@ impl SessionManager {
 
         let channel = transport::connect_channel(grpc_url, ChannelOpts::default()).await?;
         let now_secs = crate::clock::now_secs();
-        let active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
+        let mut active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
 
         let mut client = AgentSessionServiceClient::new(channel);
         const OPEN_SESSION_MAX_RETRIES: u32 = 2;
-        let mut last_err = None;
-        for attempt in 0..=OPEN_SESSION_MAX_RETRIES {
+        let mut transient_attempts: u32 = 0;
+        let mut reloaded_op_cert = false;
+        let last_err;
+        loop {
             let req = OpenSessionRequest {
                 credential: Some(active.credential()),
             };
@@ -847,15 +885,16 @@ impl SessionManager {
                     return Ok(None);
                 }
                 Ok(Err(status))
-                    if attempt < OPEN_SESSION_MAX_RETRIES
+                    if transient_attempts < OPEN_SESSION_MAX_RETRIES
                         && matches!(
                             status.code(),
                             tonic::Code::ResourceExhausted | tonic::Code::Unavailable
                         ) =>
                 {
+                    transient_attempts = transient_attempts.saturating_add(1);
                     let delay = open_session_retry_delay();
                     warn!(
-                        attempt = attempt.saturating_add(1),
+                        attempt = transient_attempts,
                         code = ?status.code(),
                         delay_ms = delay.as_millis(),
                         "AgentSessionService::OpenSession transiently failed ({}); \
@@ -864,6 +903,47 @@ impl SessionManager {
                     );
                     tokio::time::sleep(delay).await;
                     continue;
+                }
+                Ok(Err(status))
+                    if status.code() == tonic::Code::PermissionDenied
+                        && signer.is_composite()
+                        && !reloaded_op_cert =>
+                {
+                    reloaded_op_cert = true;
+                    match Self::reload_composite_op_cert_from_disk(&slot) {
+                        Ok(true) => {
+                            active = Arc::new(ActiveSession::mint(
+                                signer,
+                                network,
+                                party_id,
+                                crate::clock::now_secs(),
+                            )?);
+                            info!(
+                                party_id,
+                                "Reloaded updated composite op-cert.json from disk after PermissionDenied; retrying OpenSession"
+                            );
+                            continue;
+                        }
+                        Ok(false) => {
+                            last_err = Some(
+                                anyhow::Error::new(status)
+                                    .context("AgentSessionService::OpenSession failed"),
+                            );
+                            break;
+                        }
+                        Err(reload_err) => {
+                            warn!(
+                                party_id,
+                                error = %reload_err,
+                                "Failed reloading composite op-cert.json after PermissionDenied"
+                            );
+                            last_err = Some(
+                                anyhow::Error::new(status)
+                                    .context("AgentSessionService::OpenSession failed"),
+                            );
+                            break;
+                        }
+                    }
                 }
                 Ok(Err(status)) => {
                     last_err = Some(
@@ -1964,6 +2044,55 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         server_handle.abort();
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[test]
+    fn reload_composite_op_cert_from_disk_detects_updated_bundle() {
+        let key = AgentKey::Ed25519([0x77; 32]);
+        SessionManager::clear_for_tests(&key);
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silvana-op-cert-reload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("op-cert.json");
+
+        let b1 = OpCertBundle {
+            op_cert_canonical_b64: "Y2VydDE=".to_string(),
+            op_cert_sig_b64: "c2lnMQ==".to_string(),
+            root_links: Vec::new(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&b1).unwrap()).unwrap();
+        SessionManager::set_composite_op_cert(&key, b1.clone());
+        SessionManager::set_composite_op_cert_path(&key, path.clone());
+
+        let slot = slot_for(&key);
+        assert!(
+            !SessionManager::reload_composite_op_cert_from_disk(&slot).unwrap(),
+            "unchanged op-cert.json must return false"
+        );
+
+        let b2 = OpCertBundle {
+            op_cert_canonical_b64: "Y2VydDI=".to_string(),
+            op_cert_sig_b64: "c2lnMg==".to_string(),
+            root_links: vec![PersistedRootLink {
+                link_canonical_b64: "bGluazE=".to_string(),
+                old_root_sig_b64: "b2xk".to_string(),
+                new_root_sig_b64: "bmV3".to_string(),
+            }],
+        };
+        std::fs::write(&path, serde_json::to_vec(&b2).unwrap()).unwrap();
+        assert!(
+            SessionManager::reload_composite_op_cert_from_disk(&slot).unwrap(),
+            "updated op-cert.json must reload and return true"
+        );
+        let reloaded = SessionManager::composite_op_cert(&key).unwrap();
+        assert_eq!(reloaded.op_cert_canonical_b64, b2.op_cert_canonical_b64);
+        assert_eq!(reloaded.root_links.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         SessionManager::clear_for_tests(&key);
     }
 }

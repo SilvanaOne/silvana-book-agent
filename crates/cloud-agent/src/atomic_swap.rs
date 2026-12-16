@@ -1541,7 +1541,8 @@ impl AtomicSwapper {
                 .get(c.contract_id.as_str())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| self.config.synchronizer_id.clone());
-            let blob = (!c.created_event_blob.is_empty()).then(|| c.created_event_blob.clone());
+            let blob = (!c.created_event_blob.is_empty())
+                .then(|| Arc::<str>::from(c.created_event_blob.as_str()));
 
             if c.template_id.contains("Splice.Amulet:Amulet") && !c.template_id.contains("Locked") {
                 let Some(amount) = payload
@@ -1807,7 +1808,7 @@ mod settle_tests {
                 template_id: TEMPLATE_HOLDING.to_string(),
                 instrument: instrument_key(USDC_ADMIN, "USDC"),
                 amount: Decimal::from(1000),
-                created_event_blob: Some("blob".to_string()),
+                created_event_blob: Some(Arc::<str>::from("blob")),
                 synchronizer_id: SYNC.to_string(),
                 discovered_at: Instant::now(),
             }])

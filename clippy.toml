@@ -28,6 +28,11 @@ disallowed-methods = [
   { path = "std::env::remove_var", reason = "unsound once other threads run; remove before the runtime starts" },
   { path = "slice::split_at", reason = "panics when out of range; use split_at_checked" },
   { path = "slice::copy_from_slice", reason = "panics on a length mismatch; use try_into or a zip" },
+  # One way to make an HTTP client: it trusts the built-in certificates, not the machine's.
+  { path = "reqwest::Client::new", reason = "use usdcx::http::client_builder" },
+  { path = "reqwest::Client::builder", reason = "use usdcx::http::client_builder" },
+  { path = "reqwest::ClientBuilder::new", reason = "use usdcx::http::client_builder" },
+  { path = "reqwest::get", reason = "use usdcx::http::client_builder" },
   # Deprecated in newer Rust and its replacement is unstable on 1.88: write the compare_exchange_weak loop.
   { path = "std::sync::atomic::AtomicBool::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
   { path = "std::sync::atomic::AtomicU8::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },

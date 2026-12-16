@@ -43,9 +43,10 @@ use crate::hosting_script::{
 };
 use crate::{
     DAppProviderClient, OnboardPolling, OnboardTarget, UsdcxOnboarding, complete_ledger_onboarding,
-    complete_pending_after_registration, create_raw_channel, fetch_agent_config, finish_onboarding,
-    maybe_write_agent_toml, persist_registration_artifacts, print_pins, split_onboarding_invite,
-    upsert_env_value, write_server_config_to_env,
+    complete_pending_after_registration, create_raw_channel, fetch_agent_config,
+    maybe_write_agent_toml, persist_registration_artifacts, print_onboarding_complete, print_pins,
+    skip_onboarding_invite_link, split_onboarding_invite, start_usdcx_onboarding, upsert_env_value,
+    wait_usdcx_onboarding_confirmation, write_server_config_to_env,
 };
 
 /// Subcommands under `cloud-agent key`.
@@ -170,6 +171,7 @@ pub struct CompositeOnboardOptions {
     pub confirmation_threshold: Option<u32>,
     pub hosting_bundle_dir: Option<PathBuf>,
     pub required_package_ids: Vec<String>,
+    pub no_link: bool,
 }
 
 fn pending_hosting_offset_path(base_dir: &Path) -> PathBuf {
@@ -212,12 +214,38 @@ fn ensure_no_op_cert(op_cert: &Path) -> Result<()> {
     }
 }
 
+/// Strip an optional `PAR::` prefix from a participant UID CLI argument so Canton protobuf
+/// fields and expected-host checks match regardless of whether the operator pasted `PAR::...`.
+fn normalize_participant_uid_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("PAR::")
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// True if `err` indicates Canton Participant Admin API (`:5002`) is unavailable/unimplemented.
+fn is_admin_api_unavailable_err(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            return matches!(
+                status.code(),
+                tonic::Code::Unavailable | tonic::Code::Unimplemented
+            );
+        }
+        let msg = cause.to_string();
+        msg.contains("Participant Admin API") || msg.contains(":5002")
+    })
+}
+
 /// If `op_cert` exists and `signer.is_composite()`, load and register it into `SessionManager`
-/// so 1-hour `silvana.agent-session.v2` minting works automatically.
+/// so 1-hour `silvana.agent-session.v2` minting works automatically, and record its path for
+/// hot-reload after root rotation.
 pub fn try_load_op_cert_into_session_manager(op_cert: &Path, signer: &AgentSigner) -> Result<()> {
     if !signer.is_composite() {
         return Ok(());
     }
+    SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert.to_path_buf());
     if op_cert.is_file() {
         let raw = std::fs::read(op_cert)
             .with_context(|| format!("failed to read {}", op_cert.display()))?;
@@ -1631,6 +1659,12 @@ pub async fn run_onboard_composite(
         loop {
             match topo_client.get_party_topology_state().await {
                 Ok(st) if st.ptp_serial >= 1 => break,
+                Err(e) if is_admin_api_unavailable_err(&e) => {
+                    println!(
+                        "Note: Participant Admin API (:5002) is not exposed; proceeding directly to ledger onboarding for existing party {party_id}..."
+                    );
+                    break;
+                }
                 Ok(_) | Err(_) if started.elapsed() < polling.limit => {
                     println!(
                         "Waiting for multi-host topology to become active on synchronizer (retrying in {}s)...",
@@ -1653,23 +1687,37 @@ pub async fn run_onboard_composite(
             }
         }
         complete_ledger_onboarding(env_file, &target.rpc, Some(&party_id), None).await?;
-        match complete_pending_after_registration(env_file, &target.rpc, None, true).await {
-            Ok(resumed_link) => {
-                if !resumed_link && link_commitment.is_some() {
+        let pending_usdcx =
+            start_usdcx_onboarding(env_file, &target.rpc, Some(&party_id), None, usdcx).await;
+        if opts.no_link {
+            skip_onboarding_invite_link(env_file, &target.rpc, None, link_commitment.is_some());
+        } else {
+            match complete_pending_after_registration(env_file, &target.rpc, None, true).await {
+                Ok(resumed_link) => {
+                    if !resumed_link && link_commitment.is_some() {
+                        println!(
+                            "The invite's link part applies only when this run registers the agent; to link, ask \
+                             the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
+                        );
+                    }
+                }
+                Err(e) => {
                     println!(
-                        "The invite's link part applies only when this run registers the agent; to link, ask \
-                         the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
+                        "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
+                         and run `cloud-agent control link --code LNK-<code>`."
                     );
                 }
             }
-            Err(e) => {
-                println!(
-                    "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
-                     and run `cloud-agent control link --code LNK-<code>`."
-                );
-            }
         }
-        finish_onboarding(env_file, &target.rpc, Some(&party_id), None, usdcx).await?;
+        print_onboarding_complete();
+        wait_usdcx_onboarding_confirmation(
+            env_file,
+            &target.rpc,
+            Some(&party_id),
+            None,
+            pending_usdcx,
+        )
+        .await;
         return Ok(party_id);
     }
 
@@ -1792,14 +1840,14 @@ pub async fn run_onboard_composite(
     let mut extra_hosts = Vec::new();
     for uid in &opts.confirming_hosts {
         extra_hosts.push(HostingTarget {
-            participant_uid: uid.clone(),
+            participant_uid: normalize_participant_uid_arg(uid),
             permission: HostingPermission::Confirmation as i32,
             state: HostingParticipantState::Active as i32,
         });
     }
     for uid in &opts.observing_hosts {
         extra_hosts.push(HostingTarget {
-            participant_uid: uid.clone(),
+            participant_uid: normalize_participant_uid_arg(uid),
             permission: HostingPermission::Observation as i32,
             state: HostingParticipantState::Active as i32,
         });
@@ -2014,6 +2062,7 @@ pub async fn run_onboard_composite(
     };
     save_op_cert_bundle(&op_cert_file, &bundle)?;
     SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
+    SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert_file.clone());
 
     // If multi-host onboarding (`serial = 1`), emit auditable TypeScript bundle(s) for each external host
     if submit_resp.awaiting_external_hosts && !extra_hosts.is_empty() {
@@ -2082,7 +2131,7 @@ pub async fn run_onboard_composite(
         &target.rpc,
         None,
         &evidence,
-        link_commitment.is_some().then_some(invite_code.trim()),
+        (!opts.no_link && link_commitment.is_some()).then_some(invite_code.trim()),
     )?;
 
     println!("Composite party created: {}", submit_resp.party_id);
@@ -2125,17 +2174,31 @@ pub async fn run_onboard_composite(
     }
 
     // Complete ledger onboarding (Splice CC preapproval, CIP-56 preapprovals, UserService, DevNet
-    // faucet, 250 CC prepaid traffic top-up), interactive seq=1 dual-quorum invite Link, and USDCx.
+    // faucet, 250 CC prepaid traffic top-up), non-blocking USDCx bridge request submission,
+    // optional seq=1 invite Link, closing banner, and informational wait for DA's USDCx confirmation.
     complete_ledger_onboarding(env_file, &target.rpc, Some(&submit_resp.party_id), None).await?;
-    let _ = complete_pending_after_registration(env_file, &target.rpc, None, false).await?;
-    finish_onboarding(
+    let pending_usdcx = start_usdcx_onboarding(
         env_file,
         &target.rpc,
         Some(&submit_resp.party_id),
         None,
         usdcx,
     )
-    .await?;
+    .await;
+    if opts.no_link {
+        skip_onboarding_invite_link(env_file, &target.rpc, None, link_commitment.is_some());
+    } else {
+        let _ = complete_pending_after_registration(env_file, &target.rpc, None, false).await?;
+    }
+    print_onboarding_complete();
+    wait_usdcx_onboarding_confirmation(
+        env_file,
+        &target.rpc,
+        Some(&submit_resp.party_id),
+        None,
+        pending_usdcx,
+    )
+    .await;
     Ok(submit_resp.party_id)
 }
 
@@ -2755,6 +2818,7 @@ pub async fn run_hosting_command(
             root_keys_file,
             required_package_ids,
         } => {
+            let participant_uid = normalize_participant_uid_arg(&participant_uid);
             let (signer, vars) =
                 load_composite_signer_from_env_file(&env_file, root_keys_file.as_deref())?;
             ensure!(
@@ -2897,6 +2961,7 @@ pub async fn run_hosting_command(
             out_dir,
             begin_offset_exclusive,
         } => {
+            let participant_uid = normalize_participant_uid_arg(&participant_uid);
             let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
             let (_party_id, _net, _grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
@@ -2926,7 +2991,8 @@ pub async fn run_hosting_command(
                         .and_then(|v| v.as_i64())
                         .unwrap_or(0);
                     ensure!(
-                        saved_uid == participant_uid && saved_offset > 0,
+                        normalize_participant_uid_arg(saved_uid) == participant_uid
+                            && saved_offset > 0,
                         "saved pending offset in {} is for {} (offset={}), not {}; pass --begin-offset-exclusive explicitly",
                         offset_path.display(),
                         saved_uid,
@@ -3031,6 +3097,7 @@ pub async fn run_hosting_command(
             confirmation_threshold,
             root_keys_file,
         } => {
+            let participant_uid = normalize_participant_uid_arg(&participant_uid);
             let (signer, vars) =
                 load_composite_signer_from_env_file(&env_file, root_keys_file.as_deref())?;
             ensure!(

@@ -17,8 +17,9 @@ use cloud_agent::{
     UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments, read_env_secret,
     read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet, run_fill,
     run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
-    run_info_network_anonymous, run_info_party_from_env, run_key_command, run_lock, run_onboard,
-    run_onboard_composite, run_preapproval, run_sign, run_sign_standalone, run_subscription,
+    run_info_network_anonymous, run_info_party_from_env, run_key_command, run_lock,
+    run_onboard_composite, run_onboard_with_link, run_preapproval, run_sign, run_sign_standalone,
+    run_subscription,
     run_transfer, run_user_service,
     usdcx::{UsdcxCommands, UsdcxOptions},
 };
@@ -303,6 +304,9 @@ enum Commands {
         /// `usdcx mint` instead of being minted by Digital Asset
         #[arg(long, conflicts_with = "no_usdcx")]
         no_usdcx_pre_approval: bool,
+        /// Skip linking the agent to the invite owner's passkey/controllers (`control link --code LNK-...` links it later)
+        #[arg(long)]
+        no_link: bool,
         /// Required vetted Daml package IDs checked by generated serial=1 multi-host bundles (repeatable, composite only)
         #[arg(long = "require-package-id")]
         require_package_ids: Vec<String>,
@@ -385,6 +389,7 @@ const STTY_WAIT: Duration = Duration::from_secs(2);
 static SHELL_ETHEREUM_RPC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn main() -> Result<()> {
+    agent_logic::memory::configure_allocator();
     let mut cli = Cli::parse();
     // Env and directory changes happen here, while the process is still single-threaded.
     let config_dir = match cli.config_dir.take() {
@@ -433,6 +438,16 @@ fn main() -> Result<()> {
     }
 }
 
+/// Default Tokio async worker threads when `TOKIO_WORKER_THREADS` is unset.
+///
+/// Guarantees multi-threaded execution (2 async workers) across 2-vCPU shared hosts
+/// while avoiding 8-16 idle worker threads and glibc arena sprawl on larger boxes.
+const DEFAULT_WORKER_THREADS: usize = 2;
+/// Upper bound on Tokio's blocking thread pool (each thread uses an 8 MiB stack).
+const DEFAULT_MAX_BLOCKING_THREADS: usize = 16;
+/// Idle timeout for exited blocking-pool threads.
+const BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(15);
+
 /// Run `work` on a multi-threaded runtime; leftover tasks get `grace` to stop.
 fn run_on_runtime<T>(work: impl Future<Output = Result<T>>, grace: Duration) -> Result<T> {
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -440,9 +455,11 @@ fn run_on_runtime<T>(work: impl Future<Output = Result<T>>, grace: Duration) -> 
     // (~2 KiB public / ~4 KiB expanded secret) flow through deep async state machines.
     builder.thread_stack_size(8 * 1024 * 1024);
     // Set explicitly: tokio panics on a bad TOKIO_WORKER_THREADS it reads itself
-    if let Some(n) = worker_threads(std::env::var_os("TOKIO_WORKER_THREADS"))? {
-        builder.worker_threads(n);
-    }
+    let workers = worker_threads(std::env::var_os("TOKIO_WORKER_THREADS"))?.unwrap_or(DEFAULT_WORKER_THREADS);
+    builder
+        .worker_threads(workers)
+        .max_blocking_threads(DEFAULT_MAX_BLOCKING_THREADS)
+        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE);
     let runtime = start_runtime(|| builder.enable_all().build())?;
     let result = runtime.block_on(work);
     runtime.shutdown_timeout(grace);
@@ -583,6 +600,7 @@ struct OnboardArgs {
     poll_interval: u64,
     timeout: u64,
     usdcx: UsdcxOnboarding,
+    no_link: bool,
 }
 
 /// A command with its loaded config.
@@ -615,12 +633,13 @@ impl Job {
                     poll_interval,
                     timeout,
                     usdcx,
+                    no_link,
                 } = *args;
                 let polling = OnboardPolling {
                     interval: Duration::from_secs(poll_interval),
                     limit: Duration::from_secs(timeout),
                 };
-                Box::pin(run_onboard(
+                Box::pin(run_onboard_with_link(
                     target,
                     party,
                     key,
@@ -633,6 +652,7 @@ impl Job {
                     agent_toml,
                     polling,
                     usdcx,
+                    no_link,
                 ))
                 .await
             }
@@ -769,6 +789,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         timeout,
         no_usdcx,
         no_usdcx_pre_approval,
+        no_link,
         require_package_ids,
     } = cli.command
     {
@@ -807,6 +828,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
                     confirmation_threshold,
                     hosting_bundle_dir,
                     required_package_ids: require_package_ids,
+                    no_link,
                 },
             }))));
         }
@@ -858,6 +880,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
             poll_interval,
             timeout,
             usdcx: usdcx_onboarding(no_usdcx, no_usdcx_pre_approval),
+            no_link,
         }))));
     }
 
@@ -1722,6 +1745,37 @@ mod tests {
         assert_eq!(result.unwrap(), 7);
     }
 
+    #[test]
+    fn default_runtime_is_multi_threaded_and_runs_blocking_block_on() {
+        let result = run_on_runtime(
+            async {
+                let handle = tokio::runtime::Handle::try_current()?;
+                assert_eq!(handle.runtime_flavor(), tokio::runtime::RuntimeFlavor::MultiThread);
+                // Keep a sibling async task alive while a blocking thread calls `block_on`,
+                // mirroring `control::poller::on_blocking_thread`.
+                let sibling = tokio::spawn(async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    40usize
+                });
+                let runner = handle.clone();
+                let nested = handle
+                    .spawn_blocking(move || {
+                        runner.block_on(async {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            2usize
+                        })
+                    })
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                let other = sibling.await.map_err(|e| anyhow!("{e}"))?;
+                Ok(nested + other)
+            },
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(result, 42);
+    }
+
     /// A listener that completes TCP connects but never answers.
     fn silent_server() -> (std::net::TcpListener, String) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1982,6 +2036,7 @@ mod tests {
             timeout: 1800,
             no_usdcx: false,
             no_usdcx_pre_approval: false,
+            no_link: false,
             require_package_ids: Vec::new(),
         };
         let controller = Commands::Controller { command: ControllerCommands::Keygen { dir: PathBuf::from("k") } };
@@ -2233,6 +2288,18 @@ mod tests {
         assert_eq!(step(&["--no-usdcx-pre-approval"]).unwrap(), UsdcxOnboarding { request: true, pre_approval: false });
         let both = parse(&["onboard", "--agent-name", "a", "--invite-code", "i", "--no-usdcx", "--no-usdcx-pre-approval"]);
         assert!(matches!(both, Err(e) if e.kind() == clap::error::ErrorKind::ArgumentConflict));
+    }
+
+    #[test]
+    fn onboard_accepts_no_link_for_default_and_composite_specs() {
+        for extra in [&["--no-link"][..], &["--key-spec", "composite", "--no-link"][..]] {
+            let mut all = vec!["onboard", "--agent-name", "a", "--invite-code", "i"];
+            all.extend_from_slice(extra);
+            match parse(&all).unwrap().command {
+                Commands::Onboard { no_link, .. } => assert!(no_link),
+                _ => panic!("expected onboard"),
+            }
+        }
     }
 
     fn onboard_target(args: &[&str]) -> Result<OnboardTarget> {

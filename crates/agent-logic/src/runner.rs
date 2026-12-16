@@ -666,6 +666,17 @@ pub struct AcceptedRfqTrade {
     pub quote_quantity: String,
 }
 
+/// Maximum number of V1 quoted RFQ trades kept in memory at once.
+pub const MAX_QUOTED_TRADES: usize = 1_024;
+
+/// Grace period past a V1 RFQ quote's `valid_for_secs` before it is pruned from
+/// the in-memory verification buffer.
+pub const QUOTED_TRADE_GRACE: Duration = Duration::from_secs(300);
+
+/// TTL assigned to V1 quoted RFQ trades restored from `agent-state.json` (which
+/// does not persist monotonic `Instant` timestamps).
+const RESTORED_QUOTED_TRADE_TTL: Duration = Duration::from_secs(900);
+
 /// Trade parameters recorded when LP sends an RFQ quote
 #[derive(Debug, Clone)]
 pub struct QuotedTrade {
@@ -673,6 +684,24 @@ pub struct QuotedTrade {
     pub price: String,
     pub base_quantity: String,
     pub quote_quantity: String,
+    /// Monotonic expiry (`valid_for_secs + QUOTED_TRADE_GRACE`). `None` means no expiry (tests).
+    pub expires_at: Option<Instant>,
+}
+
+/// Drop expired V1 quoted trades, enforce `MAX_QUOTED_TRADES` FIFO cap, and
+/// shrink excess backing capacity. Returns the number of evicted entries.
+pub fn prune_expired_quoted_trades(trades: &mut Vec<QuotedTrade>, now: Instant) -> usize {
+    let before = trades.len();
+    trades.retain(|t| t.expires_at.is_none_or(|exp| exp > now));
+    if trades.len() > MAX_QUOTED_TRADES {
+        let excess = trades.len().saturating_sub(MAX_QUOTED_TRADES);
+        trades.drain(..excess);
+    }
+    let cap_limit = trades.len().max(64).saturating_mul(4);
+    if trades.capacity() > cap_limit {
+        trades.shrink_to(trades.len().max(64));
+    }
+    before.saturating_sub(trades.len())
 }
 
 /// Trait for fetching token balances
@@ -718,6 +747,10 @@ pub struct AgentOptions {
     pub lp_shutdown: Option<Shutdown>,
     /// Path to state file for save/restore on shutdown/restart
     pub state_file: Option<PathBuf>,
+    /// Optional state already loaded and pruned by the caller (e.g. `run_cloud_agent`
+    /// restoring RFQ V2 state before calling `run_agent`), so `agent-state.json` is
+    /// parsed once at startup instead of twice.
+    pub preloaded_state: Option<SavedState>,
     /// Skip state restoration even if state file exists
     pub no_restore: bool,
     /// Fill loop state for save on shutdown (set by fill loop before signaling shutdown)
@@ -1020,12 +1053,14 @@ async fn snapshot_state<B: SettlementBackend + 'static>(
             .collect();
     }
 
-    // Save quoted RFQ trades
+    // Save quoted RFQ trades (skip already-expired entries)
     if let Some(ref quoted) = options.quoted_rfq_trades
         && let Some(trades) = lock_within(quoted, lock_limit, "quoted RFQ trades").await
     {
+        let now = Instant::now();
         saved.quoted_rfq_trades = trades
             .iter()
+            .filter(|t| t.expires_at.is_none_or(|exp| exp > now))
             .map(|t| SavedQuotedTrade {
                 market_id: t.market_id.clone(),
                 price: t.price.clone(),
@@ -1103,7 +1138,7 @@ pub async fn run_agent<B, P>(
     config: BaseConfig,
     backend: B,
     balance_provider: P,
-    options: AgentOptions,
+    mut options: AgentOptions,
 ) -> Result<()>
 where
     B: SettlementBackend + 'static,
@@ -1121,34 +1156,39 @@ where
 
     info!("Connected to orderbook service");
 
-    // Try to restore state from previous session
-    let restored_state = if let Some(ref state_file) = options.state_file {
-        if options.no_restore {
+    // Try to restore state from previous session (consuming preloaded state when provided)
+    let mut restored_state = if options.no_restore {
+        if let Some(ref state_file) = options.state_file {
             info!("State restoration disabled (--no-restore)");
             delete_state(state_file);
-            None
-        } else {
-            match load_state(state_file) {
-                Some(saved) if saved.party_id == config.party_id => {
-                    info!(
-                        "Restoring state from previous session (saved at {}, start_time={})",
-                        saved.saved_at, saved.start_time_ms
-                    );
-                    Some(saved)
-                }
-                Some(saved) => {
-                    warn!(
-                        "State file party_id '{}' != config '{}', ignoring",
-                        saved.party_id, config.party_id
-                    );
-                    None
-                }
-                None => None,
-            }
         }
-    } else {
+        let _ = options.preloaded_state.take();
         None
+    } else {
+        let loaded = options
+            .preloaded_state
+            .take()
+            .or_else(|| options.state_file.as_ref().and_then(|p| load_state(p)));
+        match loaded {
+            Some(mut saved) if saved.party_id == config.party_id => {
+                prune_state(&mut saved);
+                info!(
+                    "Restoring state from previous session (saved at {}, start_time={})",
+                    saved.saved_at, saved.start_time_ms
+                );
+                Some(saved)
+            }
+            Some(saved) => {
+                warn!(
+                    "State file party_id '{}' != config '{}', ignoring",
+                    saved.party_id, config.party_id
+                );
+                None
+            }
+            None => None,
+        }
     };
+    let had_restored_state = restored_state.is_some();
 
     // Cancel ALL existing orders (all markets) before setting start_time
     info!("Clearing all existing orders...");
@@ -1160,7 +1200,7 @@ where
     } else {
         clock::now_millis()
     };
-    info!("Start time: {} ms{}", start_time_ms, if restored_state.is_some() { " (restored)" } else { "" });
+    info!("Start time: {} ms{}", start_time_ms, if had_restored_state { " (restored)" } else { "" });
 
     // Create shared order tracker
     let tracker = Arc::new(Mutex::new(OrderTracker::new(
@@ -1168,10 +1208,13 @@ where
         config.private_key.clone(),
     )));
 
-    // Restore order tracker state if available
-    if let Some(ref saved) = restored_state {
+    // Restore order tracker state if available (move vectors to avoid doubling peak RAM)
+    if let Some(ref mut saved) = restored_state {
         let mut t = tracker.lock().await;
-        t.import_state(saved.orders.clone(), saved.settlement_orders.clone());
+        t.import_state(
+            std::mem::take(&mut saved.orders),
+            std::mem::take(&mut saved.settlement_orders),
+        );
         t.strategy_starts_mut().restore(&saved.strategy_starts, clock::now_millis());
     }
 
@@ -1184,16 +1227,18 @@ where
         settlement_executor.set_no_reject(true);
     }
 
-    // Restore dedup sets if available
-    if let Some(ref saved) = restored_state {
-        settlement_executor
-            .inject_completed_proposals(saved.completed_proposals.iter().cloned().collect::<HashSet<_>>());
-        settlement_executor
-            .inject_rejected_proposals(saved.rejected_proposals.iter().cloned().collect::<HashSet<_>>());
+    // Restore dedup sets if available (moving Strings without cloning)
+    if let Some(ref mut saved) = restored_state {
+        let completed = std::mem::take(&mut saved.completed_proposals);
+        let rejected = std::mem::take(&mut saved.rejected_proposals);
+        let completed_len = completed.len();
+        let rejected_len = rejected.len();
+        settlement_executor.inject_completed_proposals(completed);
+        settlement_executor.inject_rejected_proposals(rejected);
         info!(
             "Restored {} completed and {} rejected proposal(s)",
-            saved.completed_proposals.len(),
-            saved.rejected_proposals.len()
+            completed_len,
+            rejected_len
         );
     }
 
@@ -1205,23 +1250,25 @@ where
     // Inject RFQ verification state if provided
     if let Some(ref accepted) = options.accepted_rfq_trades {
         // Restore saved RFQ trades into the shared map
-        if let Some(ref saved) = restored_state
+        if let Some(ref mut saved) = restored_state
             && !saved.accepted_rfq_trades.is_empty()
         {
+            let restored = std::mem::take(&mut saved.accepted_rfq_trades);
+            let restored_len = restored.len();
             let mut map = accepted.lock().await;
-            for trade in &saved.accepted_rfq_trades {
+            for trade in restored {
                 map.insert(
                     trade.proposal_id.clone(),
                     AcceptedRfqTrade {
-                        proposal_id: trade.proposal_id.clone(),
-                        market_id: trade.market_id.clone(),
-                        price: trade.price.clone(),
-                        base_quantity: trade.base_quantity.clone(),
-                        quote_quantity: trade.quote_quantity.clone(),
+                        proposal_id: trade.proposal_id,
+                        market_id: trade.market_id,
+                        price: trade.price,
+                        base_quantity: trade.base_quantity,
+                        quote_quantity: trade.quote_quantity,
                     },
                 );
             }
-            info!("Restored {} accepted RFQ trade(s)", saved.accepted_rfq_trades.len());
+            info!("Restored {} accepted RFQ trade(s)", restored_len);
         }
         settlement_executor.set_accepted_rfq_trades(accepted.clone());
     }
@@ -1229,20 +1276,26 @@ where
         settlement_executor.set_rejected_rfq_trades(rejected.clone());
     }
     if let Some(ref quoted) = options.quoted_rfq_trades {
-        // Restore saved quoted trades into the shared vec
-        if let Some(ref saved) = restored_state
+        // Restore saved quoted trades into the shared vec with bounded startup TTL
+        if let Some(ref mut saved) = restored_state
             && !saved.quoted_rfq_trades.is_empty()
         {
+            let restored = std::mem::take(&mut saved.quoted_rfq_trades);
+            let restored_len = restored.len();
+            let now = Instant::now();
+            let restored_expiry = now.checked_add(RESTORED_QUOTED_TRADE_TTL);
             let mut trades = quoted.lock().await;
-            for trade in &saved.quoted_rfq_trades {
+            for trade in restored {
                 trades.push(QuotedTrade {
-                    market_id: trade.market_id.clone(),
-                    price: trade.price.clone(),
-                    base_quantity: trade.base_quantity.clone(),
-                    quote_quantity: trade.quote_quantity.clone(),
+                    market_id: trade.market_id,
+                    price: trade.price,
+                    base_quantity: trade.base_quantity,
+                    quote_quantity: trade.quote_quantity,
+                    expires_at: restored_expiry,
                 });
             }
-            info!("Restored {} quoted RFQ trade(s)", saved.quoted_rfq_trades.len());
+            prune_expired_quoted_trades(&mut trades, now);
+            info!("Restored {} quoted RFQ trade(s)", restored_len);
         }
         settlement_executor.set_quoted_rfq_trades(quoted.clone());
     }
@@ -1250,14 +1303,20 @@ where
     // Inject liquidity manager from backend (if available)
     if let Some(lm) = settlement_executor.backend_liquidity_manager() {
         // Restore flow tracker from saved state before injecting
-        if let Some(ref saved) = restored_state
+        if let Some(ref mut saved) = restored_state
             && !saved.flow_tracker.is_empty()
         {
-            info!("Restoring flow tracker ({} tokens) from saved state", saved.flow_tracker.len());
-            lm.restore_flows(saved.flow_tracker.clone()).await;
+            let flows = std::mem::take(&mut saved.flow_tracker);
+            info!("Restoring flow tracker ({} tokens) from saved state", flows.len());
+            lm.restore_flows(flows).await;
         }
         settlement_executor.set_liquidity_manager(lm);
     }
+
+    // Drop the restored JSON snapshot immediately and release free startup pages
+    // back to the OS on Linux glibc.
+    drop(restored_state);
+    crate::memory::trim_allocator();
 
     // Create order manager with shared tracker
     let mut order_manager = OrderManager::new(
@@ -1287,7 +1346,7 @@ where
     };
 
     // The restored state file is removed only once startup has succeeded
-    if restored_state.is_some()
+    if had_restored_state
         && let Some(ref state_file) = options.state_file
     {
         delete_state(state_file);
@@ -1639,6 +1698,35 @@ where
                             let ids: Vec<&str> = active_settlements.keys().map(|s| s.as_str()).collect();
                             info!("Active settlements: {}", ids.join(", "));
                         }
+                        // Periodic memory housekeeping: evict post-cancel inactive
+                        // orders, prune expired V1 quoted trades, and release free
+                        // glibc heap pages back to the OS.
+                        let pruned_orders = if let Ok(mut t) =
+                            tokio::time::timeout(HEARTBEAT_STATS_TIMEOUT, tracker.lock()).await
+                        {
+                            t.prune_inactive_orders(clock::now_millis())
+                        } else {
+                            0
+                        };
+                        let pruned_quotes = if let Some(ref quoted) = options.quoted_rfq_trades {
+                            if let Ok(mut trades) =
+                                tokio::time::timeout(HEARTBEAT_STATS_TIMEOUT, quoted.lock()).await
+                            {
+                                prune_expired_quoted_trades(&mut trades, Instant::now())
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        };
+                        if pruned_orders > 0 || pruned_quotes > 0 {
+                            tracing::debug!(
+                                pruned_orders,
+                                pruned_quotes,
+                                "Heartbeat housekeeping pruned stale entries"
+                            );
+                        }
+                        crate::memory::trim_allocator();
                         finish_arm(&mut heartbeat_timer, "heartbeat", arm_started);
                     }
 
@@ -3465,6 +3553,7 @@ mod loop_tests {
             quoted_rfq_trades: None,
             lp_shutdown: None,
             state_file: None,
+            preloaded_state: None,
             no_restore: false,
             fill_state: None,
             no_reject: false,

@@ -17,29 +17,26 @@ use std::fmt;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use alloy::eips::eip2718::Encodable2718;
-use alloy::network::{EthereumWallet, TransactionBuilder};
-use alloy::primitives::{Address, B256, Bytes, U256};
-use alloy::providers::{DynProvider, Provider, ProviderBuilder};
-use alloy::rpc::client::RpcClient;
-use alloy::rpc::types::{Filter, Log, TransactionReceipt, TransactionRequest};
-use alloy::signers::local::PrivateKeySigner;
-use alloy::sol_types::{SolCall, SolEvent};
+use alloy_consensus::{SignableTransaction, TxEip1559};
+use alloy_primitives::{Address, B256, Bytes, Signature, U256};
+use alloy_rpc_types_eth::{Filter, Log, TransactionReceipt, TransactionRequest};
+use alloy_sol_types::{SolCall, SolEvent};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
+use k256::ecdsa::SigningKey;
 use rust_decimal::Decimal;
 use zeroize::Zeroizing;
 
 use super::chain::{CANTON_DOMAIN, EthNetwork};
 use super::ethaddr::{DepositIntent, addr, b256, deposit_nonce, party_hash, same_hex, wei_to_eth};
+use super::ethrpc::Provider;
 
 /// ABI bindings. The 8-field events make clippy's argument count trip on generated code.
 #[allow(clippy::too_many_arguments)]
 mod abi {
-    use alloy::sol;
+    use alloy_sol_types::sol;
 
     sol! {
-        #[sol(rpc)]
         interface IERC20 {
             function approve(address spender, uint256 amount) external returns (bool);
             function allowance(address owner, address spender) external view returns (uint256);
@@ -48,7 +45,6 @@ mod abi {
             event Approval(address indexed owner, address indexed spender, uint256 value);
         }
 
-        #[sol(rpc)]
         interface IXReserve {
             function depositToRemote(uint256 value, uint32 remoteDomain, bytes32 remoteRecipient, address localToken, uint256 maxFee, bytes calldata hookData) external;
             function paused() external view returns (bool);
@@ -481,7 +477,7 @@ fn with_margin(gas: u64) -> u64 {
 
 /// [`EthChain`] over an HTTP JSON-RPC provider.
 pub struct AlloyChain {
-    provider: DynProvider,
+    provider: Provider,
     net: &'static EthNetwork,
 }
 
@@ -490,12 +486,11 @@ impl AlloyChain {
     /// network's chain and the xReserve contract reports domain 0 (Ethereum).
     pub async fn connect(net: &'static EthNetwork, rpc: &str) -> Result<Self> {
         net.check_pins()?;
-        let http = reqwest::Client::builder()
+        let http = super::http::client_builder()
             .timeout(RPC_REQUEST_TIMEOUT)
             .build()
             .context("Ethereum RPC client")?;
-        let client = RpcClient::new_http_with_client(http, rpc_url(rpc)?);
-        let provider = ProviderBuilder::new().connect_client(client).erased();
+        let provider = Provider::http(http, rpc_url(rpc)?);
         let chain_id = provider.get_chain_id().await.context("eth_chainId")?;
         ensure!(
             chain_id == net.eth_chain_id,
@@ -504,9 +499,8 @@ impl AlloyChain {
             net.eth_chain_id,
             net.eth_chain_name
         );
-        let domain = IXReserve::new(addr(net.xreserve), &provider)
-            .domain()
-            .call()
+        let domain = provider
+            .call(addr(net.xreserve), IXReserve::domainCall {})
             .await
             .context("xReserve.domain()")?;
         ensure!(
@@ -590,16 +584,14 @@ impl EthChain for AlloyChain {
 
     async fn mined_nonce(&self, owner: Address) -> Result<u64> {
         self.provider
-            .get_transaction_count(owner)
-            .latest()
+            .get_transaction_count(owner, "latest")
             .await
             .context("eth_getTransactionCount")
     }
 
     async fn pending_nonce(&self, owner: Address) -> Result<u64> {
         self.provider
-            .get_transaction_count(owner)
-            .pending()
+            .get_transaction_count(owner, "pending")
             .await
             .context("eth_getTransactionCount")
     }
@@ -629,45 +621,53 @@ impl EthChain for AlloyChain {
     }
 
     async fn usdc_balance(&self, owner: Address) -> Result<U256> {
-        IERC20::new(addr(self.net.usdc), &self.provider)
-            .balanceOf(owner)
-            .call()
+        let call = IERC20::balanceOfCall { account: owner };
+        self.provider
+            .call(addr(self.net.usdc), call)
             .await
             .context("USDC.balanceOf")
     }
 
     async fn usdc_allowance(&self, owner: Address) -> Result<U256> {
-        IERC20::new(addr(self.net.usdc), &self.provider)
-            .allowance(owner, addr(self.net.xreserve))
-            .call()
+        let call = IERC20::allowanceCall {
+            owner,
+            spender: addr(self.net.xreserve),
+        };
+        self.provider
+            .call(addr(self.net.usdc), call)
             .await
             .context("USDC.allowance")
     }
 
     async fn preflight(&self, party: &str) -> Result<Vec<String>> {
         let net = self.net;
-        let x = IXReserve::new(addr(net.xreserve), &self.provider);
+        let xreserve = addr(net.xreserve);
+        let call = IXReserve::pausedCall {};
+        let paused = self.provider.call(xreserve, call).await;
+        ensure!(!paused.context("xReserve.paused()")?, "xReserve is paused");
+        let call = IXReserve::domainDepositsPausedCall {
+            remoteDomain: CANTON_DOMAIN,
+        };
+        let paused = self.provider.call(xreserve, call).await;
         ensure!(
-            !x.paused().call().await.context("xReserve.paused()")?,
-            "xReserve is paused"
-        );
-        ensure!(
-            !x.domainDepositsPaused(CANTON_DOMAIN)
-                .call()
-                .await
-                .context("xReserve.domainDepositsPaused")?,
+            !paused.context("xReserve.domainDepositsPaused")?,
             "xReserve deposits to Canton (domain {CANTON_DOMAIN}) are paused"
         );
+        let call = IXReserve::isRemoteDomainRegisteredCall {
+            remoteDomain: CANTON_DOMAIN,
+        };
+        let registered = self.provider.call(xreserve, call).await;
         ensure!(
-            x.isRemoteDomainRegistered(CANTON_DOMAIN)
-                .call()
-                .await
-                .context("xReserve.isRemoteDomainRegistered")?,
+            registered.context("xReserve.isRemoteDomainRegistered")?,
             "Canton (domain {CANTON_DOMAIN}) is not registered on xReserve"
         );
-        let remote_token = x
-            .getRemoteToken(CANTON_DOMAIN, addr(net.usdc))
-            .call()
+        let call = IXReserve::getRemoteTokenCall {
+            remoteDomain: CANTON_DOMAIN,
+            localToken: addr(net.usdc),
+        };
+        let remote_token = self
+            .provider
+            .call(xreserve, call)
             .await
             .context("xReserve.getRemoteToken")?;
         ensure!(
@@ -676,11 +676,11 @@ impl EthChain for AlloyChain {
             net.canton_remote_token
         );
         let mut warnings = Vec::new();
-        match x
-            .isBlocklisted(CANTON_DOMAIN, party_hash(party))
-            .call()
-            .await
-        {
+        let call = IXReserve::isBlocklistedCall {
+            remoteDomain: CANTON_DOMAIN,
+            remoteRecipient: party_hash(party),
+        };
+        match self.provider.call(xreserve, call).await {
             Ok(true) => bail!("the Canton recipient {party} is blocklisted on xReserve"),
             Ok(false) => {}
             Err(e) => warnings.push(format!("could not check the xReserve blocklist: {e}")),
@@ -754,12 +754,11 @@ impl EthChain for AlloyChain {
     }
 
     async fn signer(&self, key: &str) -> Result<Box<dyn EthSigner>> {
-        let signer = parse_private_key(key)?;
-        let from = signer.address();
+        let key = parse_private_key(key)?;
         Ok(Box::new(AlloySigner {
             provider: self.provider.clone(),
-            wallet: EthereumWallet::from(signer),
-            from,
+            from: address_of(&key)?,
+            key,
             chain_id: self.net.eth_chain_id,
             last_nonce: Mutex::new(None),
         }))
@@ -802,9 +801,9 @@ impl AlloyChain {
 
 /// `eth_sendRawTransaction`; the receipt is polled separately
 /// ([`EthChain::wait_receipt`]). Definitive refusals become [`NotSent`].
-async fn send_raw(provider: &DynProvider, raw: &[u8]) -> Result<B256> {
+async fn send_raw(provider: &Provider, raw: &[u8]) -> Result<B256> {
     match provider.send_raw_transaction(raw).await {
-        Ok(pending) => Ok(*pending.tx_hash()),
+        Ok(hash) => Ok(hash),
         Err(e) => {
             if let Some(resp) = e.as_error_resp()
                 && is_definitive_rejection(&resp.message)
@@ -819,23 +818,45 @@ async fn send_raw(provider: &DynProvider, raw: &[u8]) -> Result<B256> {
     }
 }
 
-/// A local signer from a hex private key: exactly 32 bytes as 64 hex
+/// A secp256k1 key from its hex form: exactly 32 bytes as 64 hex
 /// characters, with or without `0x`, surrounding whitespace ignored. The
 /// decoded bytes are wiped on drop and the input never appears in an error.
-fn parse_private_key(key: &str) -> Result<PrivateKeySigner> {
+fn parse_private_key(key: &str) -> Result<SigningKey> {
     let text = key.trim();
     let text = text.strip_prefix("0x").unwrap_or(text);
     let mut bytes = Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(text, bytes.as_mut_slice()).map_err(|_| {
         anyhow!("invalid Ethereum private key: expected 32 bytes as 64 hex characters")
     })?;
-    PrivateKeySigner::from_slice(bytes.as_slice())
+    SigningKey::from_slice(bytes.as_slice())
         .map_err(|_| anyhow!("invalid Ethereum private key: not a valid secp256k1 secret key"))
 }
 
+/// The Ethereum address of a key, from its uncompressed public point.
+fn address_of(key: &SigningKey) -> Result<Address> {
+    let point = key.verifying_key().to_sec1_point(false);
+    match point.as_bytes() {
+        [0x04, xy @ ..] if xy.len() == 64 => Ok(Address::from_raw_public_key(xy)),
+        _ => bail!("the Ethereum public key has no uncompressed form"),
+    }
+}
+
+/// Signs as alloy's local signer does, with k256 0.14 in place of its 0.13: the transaction's
+/// hash and its EIP-2718 bytes.
+fn sign(key: &SigningKey, tx: TxEip1559) -> (B256, Bytes) {
+    let (signature, recovery_id) = key.sign_prehash_recoverable(tx.signature_hash().as_slice());
+    let (r, s) = signature.split_bytes();
+    let (r, s) = (B256::new(r.into()), B256::new(s.into()));
+    let signature = Signature::from_scalars_and_parity(r, s, recovery_id.is_y_odd());
+    let signed = tx.into_signed(signature);
+    let mut raw = Vec::new();
+    signed.eip2718_encode(&mut raw);
+    (*signed.hash(), raw.into())
+}
+
 struct AlloySigner {
-    provider: DynProvider,
-    wallet: EthereumWallet,
+    provider: Provider,
+    key: SigningKey,
     from: Address,
     chain_id: u64,
     /// The nonce of the last transaction signed here: the next one is at
@@ -866,8 +887,7 @@ impl EthSigner for AlloySigner {
         );
         let pending = self
             .provider
-            .get_transaction_count(self.from)
-            .pending()
+            .get_transaction_count(self.from, "pending")
             .await
             .context("eth_getTransactionCount")?;
         let last = *self
@@ -878,12 +898,12 @@ impl EthSigner for AlloySigner {
             Some(n) => pending.max(n.checked_add(1).ok_or_else(|| anyhow!("nonce overflow"))?),
             None => pending,
         };
-        let request = TransactionRequest::default()
-            .with_from(self.from)
-            .with_to(to)
-            .with_input(input)
-            .with_nonce(nonce)
-            .with_chain_id(self.chain_id);
+        let mut request = TransactionRequest::default()
+            .from(self.from)
+            .to(to)
+            .input(input.clone().into())
+            .nonce(nonce);
+        request.chain_id = Some(self.chain_id);
         let mut attempt: u32 = 1;
         let gas = loop {
             match self.provider.estimate_gas(request.clone()).await {
@@ -904,22 +924,23 @@ impl EthSigner for AlloySigner {
             .estimate_eip1559_fees()
             .await
             .context("estimate EIP-1559 fees")?;
-        let envelope = request
-            .with_gas_limit(with_margin(gas))
-            .with_max_fee_per_gas(fees.max_fee_per_gas)
-            .with_max_priority_fee_per_gas(fees.max_priority_fee_per_gas)
-            .build(&self.wallet)
-            .await
-            .context("sign transaction")?;
+        let tx = TxEip1559 {
+            chain_id: self.chain_id,
+            nonce,
+            gas_limit: with_margin(gas),
+            max_fee_per_gas: fees.max_fee_per_gas,
+            max_priority_fee_per_gas: fees.max_priority_fee_per_gas,
+            to: to.into(),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input,
+        };
+        let (hash, raw) = sign(&self.key, tx);
         *self
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))? = Some(nonce);
-        Ok(SignedTx::new(
-            *envelope.tx_hash(),
-            nonce,
-            envelope.encoded_2718().into(),
-        ))
+        Ok(SignedTx::new(hash, nonce, raw))
     }
 
     async fn broadcast(&self, tx: SignedTx) -> Result<()> {
@@ -930,22 +951,23 @@ impl EthSigner for AlloySigner {
 #[cfg(test)]
 impl AlloyChain {
     /// Wraps a provider without the connect-time chain checks.
-    fn from_provider(net: &'static EthNetwork, provider: DynProvider) -> Self {
+    fn from_provider(net: &'static EthNetwork, provider: Provider) -> Self {
         Self { provider, net }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::chain::MAINNET;
+    use super::super::chain::{MAINNET, TESTNET};
     use super::super::ethaddr::hex0x;
+    use super::super::ethrpc::test_node::TestNode;
     use super::*;
-    use alloy::consensus::TxEnvelope;
-    use alloy::eips::eip2718::Decodable2718;
-    use alloy::primitives::{U64, keccak256};
-    use alloy::rpc::types::FeeHistory;
-    use alloy::transports::mock::Asserter;
-    use serde_json::Value;
+    use alloy_consensus::transaction::RlpEcdsaDecodableTx;
+    use alloy_primitives::{LogData, TxKind, U64, keccak256};
+    use alloy_rpc_client::RpcClient;
+    use alloy_rpc_types_eth::FeeHistory;
+    use alloy_transport::mock::Asserter;
+    use serde_json::{Value, json};
 
     // ---- A synthetic deposit vector (made-up party, depositor and tx). ----
     //
@@ -1020,9 +1042,9 @@ mod tests {
         }
     }
 
-    fn rpc_log(address: Address, data: alloy::primitives::LogData, log_index: u64) -> Log {
+    fn rpc_log(address: Address, data: LogData, log_index: u64) -> Log {
         Log {
-            inner: alloy::primitives::Log { address, data },
+            inner: alloy_primitives::Log { address, data },
             block_hash: Some(B256::repeat_byte(0x33)),
             block_number: Some(BLOCK_NUMBER),
             block_timestamp: None,
@@ -1171,6 +1193,9 @@ mod tests {
 
     // ---- Local key handling. ----
 
+    /// The address of [`test_key`], as alloy's signer gave it.
+    const TEST_ADDRESS: &str = "0x7Ea80c47AdEF054DEB99fb7cb33A56e676b3015d";
+
     /// A throwaway key derived at run time (no key literal in the source).
     fn test_key() -> String {
         hex::encode(keccak256(b"usdcx test signer"))
@@ -1179,12 +1204,9 @@ mod tests {
     #[test]
     fn private_key_forms_and_errors() {
         let key = test_key();
-        let reference: PrivateKeySigner = key.parse().unwrap();
         for form in [key.clone(), format!("0x{key}"), format!("  0x{key}\n")] {
-            assert_eq!(
-                parse_private_key(&form).unwrap().address(),
-                reference.address()
-            );
+            let address = address_of(&parse_private_key(&form).unwrap()).unwrap();
+            assert_eq!(address.to_string(), TEST_ADDRESS);
         }
         let bad = [
             key[..62].to_string(),       // 31 bytes: never zero-padded
@@ -1205,9 +1227,7 @@ mod tests {
 
     fn mocked() -> (AlloyChain, Asserter) {
         let asserter = Asserter::new();
-        let provider = ProviderBuilder::new()
-            .connect_mocked_client(asserter.clone())
-            .erased();
+        let provider = Provider::new(RpcClient::mocked(asserter.clone()));
         (AlloyChain::from_provider(&MAINNET, provider), asserter)
     }
 
@@ -1267,8 +1287,7 @@ mod tests {
     async fn signs_locally_with_monotonic_nonces() {
         let (chain, asserter) = mocked();
         let signer = chain.signer(&test_key()).await.unwrap();
-        let expected_from: PrivateKeySigner = test_key().parse().unwrap();
-        assert_eq!(signer.from(), expected_from.address());
+        assert_eq!(signer.from().to_string(), TEST_ADDRESS);
         let input = deposit_calldata(&MAINNET, U256::from(AMOUNT_UNITS), PARTY);
 
         // pending nonce, gas estimate, fee history
@@ -1282,19 +1301,13 @@ mod tests {
         assert_eq!(first.nonce, 7);
         assert_eq!(first.hash, keccak256(first.raw()));
 
-        let envelope = TxEnvelope::decode_2718(&mut first.raw().as_ref()).unwrap();
-        assert_eq!(*envelope.tx_hash(), first.hash);
-        let TxEnvelope::Eip1559(signed) = &envelope else {
-            panic!("expected an EIP-1559 transaction, got {envelope:?}");
-        };
+        let signed = TxEip1559::eip2718_decode(&mut first.raw().as_ref()).unwrap();
+        assert_eq!(*signed.hash(), first.hash);
         let tx = signed.tx();
         assert_eq!(tx.chain_id, MAINNET.eth_chain_id);
         assert_eq!(tx.nonce, 7);
         assert_eq!(tx.gas_limit, 120_000);
-        assert_eq!(
-            tx.to,
-            alloy::primitives::TxKind::Call(addr(MAINNET.xreserve))
-        );
+        assert_eq!(tx.to, TxKind::Call(addr(MAINNET.xreserve)));
         assert_eq!(tx.input, input);
         assert_eq!(tx.value, U256::ZERO);
         assert!(tx.max_fee_per_gas >= tx.max_priority_fee_per_gas);
@@ -1317,6 +1330,93 @@ mod tests {
         let unclear = signer.broadcast(first).await.unwrap_err();
         assert!(!is_not_sent(&unclear));
         assert!(asserter.read_q().is_empty());
+    }
+
+    /// Transaction hashes recorded from alloy 1.7's signer for the same keys, calls and node answers.
+    /// A hash covers every signed byte.
+    #[tokio::test]
+    async fn signed_transactions_match_alloys() {
+        let tips = |tips: &[u128]| Some(tips.iter().map(|t| vec![*t]).collect::<Vec<_>>());
+        let history = |base_fee: u128, reward| FeeHistory {
+            base_fee_per_gas: vec![base_fee; 11],
+            reward,
+            ..Default::default()
+        };
+        let recorded = [
+            (
+                (&MAINNET, 0u64, 0u64, 21_000u64),
+                history(10_000_000_000, tips(&[1_000_000_000; 10])),
+                "0x6621bc86f5a7b6d9d238c215ad45ba8e2626016d57e9c3afed2ead4fb57181e4",
+            ),
+            (
+                (&MAINNET, 3, 128, 126_789),
+                history(30_000_000_001, tips(&[3, 1, 2])),
+                "0xc29fa308e7f9304a04e94a822289f19e71173b9af4824018548d2bb2a3265d93",
+            ),
+            (
+                (&TESTNET, 1, 1, 100_000),
+                history(7, tips(&[0; 10])),
+                "0x1c5185f7527cea85c095402a071cd41b07f9444b4380deda7766787af46ad69a",
+            ),
+            (
+                (&TESTNET, 4, 4_294_967_299, 5_000_000),
+                history(55_000_000_000, None),
+                "0x53929634d0a0d57bee813a51b56122787e6b537b1b4a3a0f87e76aa4bcf3409c",
+            ),
+        ];
+        for ((net, index, nonce, gas), fees, hash) in recorded {
+            let asserter = Asserter::new();
+            let provider = Provider::new(RpcClient::mocked(asserter.clone()));
+            let chain = AlloyChain::from_provider(net, provider);
+            let key = hex::encode(keccak256(format!("usdcx vector key {index}")));
+            let signer = chain.signer(&key).await.unwrap();
+            asserter.push_success(&U64::from(nonce));
+            asserter.push_success(&U64::from(gas));
+            asserter.push_success(&fees);
+            let value = U256::from(1_000_000 * (index + 1) + index);
+            let (to, input) = if index % 2 == 0 {
+                (net.usdc, approve_calldata(net, value))
+            } else {
+                (net.xreserve, deposit_calldata(net, value, PARTY))
+            };
+            let tx = signer.sign_call(addr(to), input).await.unwrap();
+            assert_eq!(tx.hash.to_string(), hash, "key {index}");
+            assert_eq!(tx.hash, keccak256(tx.raw()));
+        }
+    }
+
+    /// What is asked before signing. The pending state counts: an approval sent just before is in
+    /// the nonce and in the gas estimate.
+    #[tokio::test]
+    async fn sign_call_asks_for_the_pending_state() {
+        let asserter = Asserter::new();
+        let node = TestNode::new(asserter.clone());
+        let chain = AlloyChain::from_provider(&MAINNET, node.provider());
+        let signer = chain.signer(&test_key()).await.unwrap();
+        let (from, to) = (signer.from(), addr(MAINNET.xreserve));
+        let input = deposit_calldata(&MAINNET, U256::from(AMOUNT_UNITS), PARTY);
+        asserter.push_success(&U64::from(7));
+        asserter.push_success(&U64::from(100_000));
+        asserter.push_success(&FeeHistory {
+            base_fee_per_gas: vec![1_000; 11],
+            ..Default::default()
+        });
+        signer.sign_call(to, input.clone()).await.unwrap();
+        asserter.push_success(&U64::from(7));
+        asserter.push_success(&U64::from(8));
+        assert_eq!(chain.mined_nonce(from).await.unwrap(), 7);
+        assert_eq!(chain.pending_nonce(from).await.unwrap(), 8);
+        let call =
+            json!({"from": from, "to": to, "input": input, "nonce": "0x7", "chainId": "0x1"});
+        let expected = [
+            ("eth_getTransactionCount", json!([from, "pending"])),
+            ("eth_estimateGas", json!([call, "pending"])),
+            ("eth_feeHistory", json!(["0xa", "latest", [20.0]])),
+            ("eth_getTransactionCount", json!([from, "latest"])),
+            ("eth_getTransactionCount", json!([from, "pending"])),
+        ]
+        .map(|(method, params)| (method.to_string(), params));
+        assert_eq!(node.requests(), expected);
     }
 
     #[tokio::test]
@@ -1373,7 +1473,7 @@ mod tests {
     }
 
     fn receipt_with(logs: Vec<Log>, success: bool) -> TransactionReceipt {
-        use alloy::consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
+        use alloy_consensus::{Eip658Value, Receipt, ReceiptEnvelope, ReceiptWithBloom};
         TransactionReceipt {
             inner: ReceiptEnvelope::Eip1559(ReceiptWithBloom {
                 receipt: Receipt {
@@ -1402,7 +1502,7 @@ mod tests {
         let (chain, asserter) = mocked();
         let approval_like = rpc_log(
             addr(MAINNET.usdc),
-            alloy::primitives::LogData::new_unchecked(vec![B256::repeat_byte(0x55)], Bytes::new()),
+            LogData::new_unchecked(vec![B256::repeat_byte(0x55)], Bytes::new()),
             LOG_INDEX - 1,
         );
         let deposit = rpc_log(

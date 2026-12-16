@@ -17,7 +17,10 @@ use orderbook_proto::orderbook::{Order, OrderType, SettlementProposal};
 use rust_decimal::prelude::ToPrimitive;
 
 use crate::signer::{AgentSigner, OrderToSign};
-use crate::state::{AdoptedTerms, SavedSettlementOrder, SavedTrackedOrder, StrategyStarts};
+use crate::state::{
+    AdoptedTerms, INACTIVE_MATCHED_RETENTION_MS, INACTIVE_UNMATCHED_RETENTION_MS,
+    SavedSettlementOrder, SavedTrackedOrder, StrategyStarts,
+};
 
 /// Tracked order with quantity accounting
 pub struct TrackedOrder {
@@ -33,6 +36,8 @@ pub struct TrackedOrder {
     pub signed_data: Vec<u8>,
     pub placed_by: String, // "agent" or "user"
     pub is_active: bool,
+    /// Epoch millis when the order became inactive (`None` while active).
+    pub inactive_since_ms: Option<u64>,
 }
 
 /// Result of settlement verification
@@ -350,6 +355,7 @@ impl OrderTracker {
             signed_data: signed_data.to_vec(),
             placed_by: "agent".to_string(),
             is_active: true,
+            inactive_since_ms: None,
         };
         debug!("Tracking agent order: id={}, market={}, type={}, price={}, qty={}",
             order_id, market_id, order_type, price, quantity);
@@ -376,6 +382,7 @@ impl OrderTracker {
             signed_data: order.signed_data.clone(),
             placed_by: "user".to_string(),
             is_active: true,
+            inactive_since_ms: None,
         };
         info!("Imported user order from server: id={}, market={}, price={}, qty={}",
             order_id, &order.market_id, &order.price, &order.quantity);
@@ -719,6 +726,7 @@ impl OrderTracker {
                 signed_data: base64::engine::general_purpose::STANDARD.encode(&o.signed_data),
                 placed_by: o.placed_by.clone(),
                 is_active: o.is_active,
+                inactive_since_ms: o.inactive_since_ms,
             })
             .collect();
 
@@ -761,10 +769,16 @@ impl OrderTracker {
         orders: Vec<SavedTrackedOrder>,
         settlement_orders: Vec<SavedSettlementOrder>,
     ) {
+        let now_ms = crate::clock::now_millis();
         for saved in orders {
             let signed_data = base64::engine::general_purpose::STANDARD
                 .decode(&saved.signed_data)
                 .unwrap_or_default();
+            let inactive_since_ms = if saved.is_active {
+                None
+            } else {
+                Some(saved.inactive_since_ms.unwrap_or(now_ms))
+            };
             let order = TrackedOrder {
                 order_id: saved.order_id,
                 market_id: saved.market_id,
@@ -778,6 +792,7 @@ impl OrderTracker {
                 signed_data,
                 placed_by: saved.placed_by,
                 is_active: saved.is_active,
+                inactive_since_ms,
             };
             self.orders.insert(order.order_id, order);
         }
@@ -823,16 +838,54 @@ impl OrderTracker {
 
     /// Cancel a specific order
     pub fn cancel_order(&mut self, order_id: u64) {
-        if let Some(order) = self.orders.get_mut(&order_id) {
+        if let Some(order) = self.orders.get_mut(&order_id)
+            && order.is_active
+        {
             order.is_active = false;
+            order.inactive_since_ms.get_or_insert_with(crate::clock::now_millis);
         }
     }
 
     /// Cancel all tracked orders
     pub fn cancel_all(&mut self) {
+        let now_ms = crate::clock::now_millis();
         for order in self.orders.values_mut() {
-            order.is_active = false;
+            if order.is_active {
+                order.is_active = false;
+                order.inactive_since_ms.get_or_insert(now_ms);
+            }
         }
+    }
+
+    /// Evict cancelled orders whose post-cancel retention window has elapsed and
+    /// shrink the underlying `HashMap` bucket table when over-allocated.
+    ///
+    /// Active orders, orders with pending quantity, and orders referenced by an
+    /// open settlement are always retained.
+    pub fn prune_inactive_orders(&mut self, now_ms: u64) -> usize {
+        let referenced: std::collections::HashSet<u64> =
+            self.settlement_orders.values().map(|e| e.order_id).collect();
+        let before = self.orders.len();
+        self.orders.retain(|order_id, o| {
+            if o.is_active
+                || referenced.contains(order_id)
+                || o.pending_quantity > Decimal::ZERO
+            {
+                return true;
+            }
+            let since_ms = o.inactive_since_ms.unwrap_or(now_ms);
+            let window = if o.settled_quantity > Decimal::ZERO {
+                INACTIVE_MATCHED_RETENTION_MS
+            } else {
+                INACTIVE_UNMATCHED_RETENTION_MS
+            };
+            now_ms.saturating_sub(since_ms) < window
+        });
+        let floor = self.orders.len().max(256);
+        if self.orders.capacity() > floor.saturating_mul(4) {
+            self.orders.shrink_to(floor.saturating_mul(2));
+        }
+        before.saturating_sub(self.orders.len())
     }
 }
 
@@ -1570,5 +1623,50 @@ mod tests {
         assert_eq!(ids, ["p1", "rfq-1"]);
         tracker.mark_settled("p1");
         assert_eq!(tracker.settlement_ids(), ["rfq-1"]);
+    }
+
+    #[test]
+    fn prune_inactive_orders_uses_cancel_time_and_shrinks_capacity() {
+        let mut tracker = OrderTracker::new(0, crate::secret::Secret::seal(&mut test_private_key()).unwrap());
+        let now_ms = crate::clock::now_millis();
+        let placed_12h_ago = now_ms - 12 * 3600 * 1000;
+
+        // 1. Resting order placed 12h ago, cancelled 1s ago -> MUST stay protected
+        tracker.track_order(1, "USX-USDCx", OrderType::Bid as i32, "1.0", "10", placed_12h_ago, "s", b"d");
+        tracker.cancel_order(1);
+        tracker.orders.get_mut(&1).unwrap().inactive_since_ms = Some(now_ms - 1_000);
+
+        // 2. Unmatched order cancelled 16m ago -> MUST be evicted
+        tracker.track_order(2, "USX-USDCx", OrderType::Bid as i32, "1.0", "10", placed_12h_ago, "s", b"d");
+        tracker.cancel_order(2);
+        tracker.orders.get_mut(&2).unwrap().inactive_since_ms = Some(now_ms - 16 * 60 * 1000);
+
+        // 3. Matched order cancelled 16m ago -> KEPT (within 2h matched window)
+        tracker.track_order(3, "USX-USDCx", OrderType::Bid as i32, "1.0", "10", placed_12h_ago, "s", b"d");
+        tracker.orders.get_mut(&3).unwrap().settled_quantity = Decimal::ONE;
+        tracker.cancel_order(3);
+        tracker.orders.get_mut(&3).unwrap().inactive_since_ms = Some(now_ms - 16 * 60 * 1000);
+
+        // 4. Old cancelled order referenced by an open settlement -> KEPT
+        tracker.track_order(4, "USX-USDCx", OrderType::Bid as i32, "1.0", "10", placed_12h_ago, "s", b"d");
+        tracker.cancel_order(4);
+        tracker.orders.get_mut(&4).unwrap().inactive_since_ms = Some(now_ms - 10 * 3600 * 1000);
+        tracker.record_settlement_order("prop-open", 4, Decimal::ONE);
+
+        // 5. Bulk 10,000 old cancelled grid orders to verify bucket table shrinks
+        for id in 100..10_100u64 {
+            tracker.track_order(id, "CC-USDCx", OrderType::Bid as i32, "0.1", "10", placed_12h_ago, "s", b"d");
+            tracker.cancel_order(id);
+            tracker.orders.get_mut(&id).unwrap().inactive_since_ms = Some(now_ms - 20 * 60 * 1000);
+        }
+        assert!(tracker.orders.capacity() >= 10_000);
+
+        let pruned = tracker.prune_inactive_orders(now_ms);
+        assert_eq!(pruned, 10_001);
+        assert!(tracker.orders.contains_key(&1), "recently cancelled resting order must remain");
+        assert!(!tracker.orders.contains_key(&2), "unmatched order >15m after cancel must be pruned");
+        assert!(tracker.orders.contains_key(&3), "matched order within 2h must remain");
+        assert!(tracker.orders.contains_key(&4), "settlement-referenced order must remain");
+        assert!(tracker.orders.capacity() <= 1_024, "capacity should shrink after bulk prune: {}", tracker.orders.capacity());
     }
 }

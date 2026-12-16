@@ -41,8 +41,8 @@
 #          - the CI test job's gates pass on this machine's toolchain, with that env and no
 #            local Rust flags: clippy on the package list read from the workflow, then
 #            cargo test --workspace --locked;
-#          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then release-vulns.py,
-#            which refuses any vulnerability, ignored or not, missing from release-exceptions.toml;
+#          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then crates.py check, which refuses
+#            any crate version that is under 7 days old or vulnerable and missing from allowed-crates.toml;
 #          - after git fetch origin main, HEAD is on origin/main with the same files;
 #          - v<version> is not on origin (git ls-remote), is not a local tag, and
 #            is above the newest vX.Y.Z tag on origin;
@@ -68,7 +68,7 @@ REPO_RE="(^|[/@])github\.com[:/]$REPO(\.git)?/?\$"
 ACTIONS_URL="https://github.com/$REPO/actions/workflows/release.yml"
 # The Git (SHA-1) blob id of the reviewed .github/workflows/release.yml; check stops with exit 2
 # when <commit> has another file there, and lists what to review before changing this id.
-RELEASE_YML_BLOB=5551c8db590f57319299e64468701de7e07b643c
+RELEASE_YML_BLOB=e335f8c0624a3aa8b3e09378d17cbe197fb5e92b
 
 say() { printf '%s\n' "$@"; }
 # Both end make delete's "nothing deleted yet" stage, which is reported only on an interrupt.
@@ -249,7 +249,7 @@ if [ -z "$version" ]; then
 fi
 if ! printf '%s\n' "$version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
 	refuse "Refused: the version in Cargo.toml is \"$version\"; a release needs X.Y.Z (digits only, no v prefix, no suffix)." \
-		"Set [workspace.package] version in Cargo.toml, update Cargo.lock (cargo metadata --format-version 1 >/dev/null), commit and merge to main."
+		"Set [workspace.package] version in Cargo.toml to X.Y.Z, run make bump VERSION=X.Y.Z with the same version, commit and merge to main."
 fi
 tag=v$version
 release_url="https://github.com/$REPO/releases/tag/$tag"
@@ -354,7 +354,7 @@ if [ "$mode" = delete ]; then
 	404) ;;
 	200)
 		refuse "Refused: GitHub has published $tag ($release_url), and installs download it by that tag. Nothing was deleted." \
-			"Release the next version instead: raise [workspace.package] version in Cargo.toml, update Cargo.lock, commit and merge to main."
+			"Release the next version instead: run make bump VERSION=X.Y.Z, commit and merge to main."
 		;;
 	*) cannot "Cannot check whether GitHub has published $tag: $api answered HTTP $rel_code$(rate_limit "$rel_code"). Nothing was deleted; run make delete again later." ;;
 	esac
@@ -469,7 +469,7 @@ if [ "$mode" = delete ]; then
 	404) ;;
 	200)
 		refuse "Refused: GitHub published $tag while you were typing ($release_url); nothing was deleted." \
-			"Release the next version instead: raise [workspace.package] version in Cargo.toml, update Cargo.lock, commit and merge to main."
+			"Release the next version instead: run make bump VERSION=X.Y.Z, commit and merge to main."
 		;;
 	*) cannot "Cannot check again whether GitHub has published $tag: $api answered HTTP $rel_code$(rate_limit "$rel_code"). Nothing was deleted; run make delete again." ;;
 	esac
@@ -665,7 +665,7 @@ if [ "$yml_blob" != "$RELEASE_YML_BLOB" ]; then
 		"      'run: cargo clippy --locked <-p crate pairs> --lib --bins' and 'run: cargo test --workspace --locked';" \
 		"    - it runs no script from the repository;" \
 		"    - the deny job installs cargo-deny 0.22.3 from its sha256-checked archive and runs only the" \
-		"      cargo-deny line (deny.toml: advisories, sources) and python3 -I scripts/ci/release-vulns.py;" \
+		"      cargo-deny line (deny.toml: advisories, sources) and python3 -I scripts/ci/crates.py check;" \
 		"    - the release-tag job and the needs: of the publish job (release-tag, test, deny, build) are unchanged." \
 		"If anything else changed, update scripts/release.sh to match first." \
 		"Then set RELEASE_YML_BLOB=$yml_blob in scripts/release.sh, commit, merge to main and run make release-check again."
@@ -716,7 +716,7 @@ if ! deny_out=$("$deny_cmd" --version 2>&1) || [ "$deny_out" != "cargo-deny $DEN
 		"Install it with: cargo install cargo-deny --version $DENY_VERSION --locked (or set CARGO_DENY to it), then run make release-check again."
 fi
 if ! py_out=$(python3 -I -c 'import tomllib' 2>&1); then
-	cannot "Cannot run: scripts/ci/release-vulns.py needs python3 3.11 or newer (tomllib):" "$(indent "$py_out")"
+	cannot "Cannot run: scripts/ci/crates.py needs python3 3.11 or newer (tomllib):" "$(indent "$py_out")"
 fi
 say "Toolchain: $rustc_version. CI installs the latest stable Rust; if this one is older, run rustup update stable."
 say "Running the CI test job at $sc: the clippy gate, then cargo test --workspace --locked (this takes a few minutes)."
@@ -755,7 +755,7 @@ case $gate_rc in
 		"Fix that, then run make release-check again."
 	;;
 esac
-say "Running the CI deny job at $sc: cargo-deny $DENY_VERSION on advisories and sources, then scripts/ci/release-vulns.py."
+say "Running the CI deny job at $sc: cargo-deny $DENY_VERSION on advisories and sources, then scripts/ci/crates.py check."
 "$deny_cmd" --log-level info --color never --config deny.toml --manifest-path Cargo.toml --all-features --locked check advisories sources
 gate_rc=$?
 if [ "$gate_rc" != 0 ]; then
@@ -763,16 +763,16 @@ if [ "$gate_rc" != 0 ]; then
 		"Fix it, commit, merge to main, then run make release-check again." \
 		"If the output above shows a problem on this machine instead (no network for the advisory database), fix that and run make release-check again."
 fi
-python3 -I scripts/ci/release-vulns.py scripts/ci/release-exceptions.toml deny.toml:Cargo.toml
+python3 -I scripts/ci/crates.py check scripts/ci/allowed-crates.toml deny.toml:Cargo.toml
 gate_rc=$?
 case $gate_rc in
 0) ;;
 1)
-	refuse "Refused: a known vulnerability is in the dependency graph at $sc (see above), so the CI deny job would fail and nothing would be published." \
-		"Upgrade the crate to a fixed version, commit, merge to main, then run make release-check again."
+	refuse "Refused: the dependency graph at $sc has a crate version that is under 7 days old or vulnerable and not allowed (see above), so the CI deny job would fail and nothing would be published." \
+		"Run make update, or make allow for that version, then commit, merge to main and run make release-check again."
 	;;
 *)
-	cannot "Cannot check: scripts/ci/release-vulns.py stopped with exit code $gate_rc (see above); nothing was published." \
+	cannot "Cannot check: scripts/ci/crates.py stopped with exit code $gate_rc (see above); nothing was published." \
 		"Fix that, then run make release-check again."
 	;;
 esac
@@ -837,12 +837,12 @@ if [ -n "$rt_obj" ]; then
 	fi
 	if [ -n "$wrong" ]; then
 		refuse "Refused: $tag is on origin, but it is not a release tag: $wrong. Nothing was changed." \
-			"Release the next version instead: raise [workspace.package] version in Cargo.toml, update Cargo.lock, commit and merge to main."
+			"Release the next version instead: run make bump VERSION=X.Y.Z, commit and merge to main."
 	fi
 	refuse "Refused: $tag is already tagged on origin (on $(short "$rt_commit"))." \
 		"Its GitHub Actions release run builds the archives and publishes $release_url (see $ACTIONS_URL to inspect or re-run failed jobs)." \
 		"If that run failed before publishing and $tag should name a fixed commit, make delete removes the tag first." \
-		"For a new release, raise [workspace.package] version in Cargo.toml, update Cargo.lock, commit and merge to main."
+		"For a new release, run make bump VERSION=X.Y.Z, commit and merge to main."
 fi
 if git rev-parse --verify -q "refs/tags/$tag" >/dev/null; then
 	refuse "Refused: a local tag $tag exists but origin does not have it (left over from an earlier run)." \
@@ -865,7 +865,7 @@ if [ -n "$newest" ]; then
 		print 0 }')
 	if [ "$above" != 1 ]; then
 		refuse "Refused: Cargo.toml says $version, which is not above the newest tag on origin, v$newest." \
-			"Raise [workspace.package] version in Cargo.toml above $newest, update Cargo.lock, commit and merge to main."
+			"Run make bump VERSION=X.Y.Z with a version above $newest, commit and merge to main."
 	fi
 fi
 
@@ -902,7 +902,7 @@ if [ "$mode" = check ]; then
 	fi
 	git tag -d "$tag" >/dev/null 2>&1 || cannot "Cannot run: could not delete temporary local tag $tag; delete it with: git tag -d $tag"
 	stage=done
-	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, clippy gate, workspace tests and the deny job (no known vulnerability beyond the listed exceptions) pass, SSH push access verified." \
+	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, clippy gate, workspace tests and the deny job (no fresh or vulnerable crate beyond the allowed ones) pass, SSH push access verified." \
 		"Ready to push $tag from $sc (on main, same files as origin/main $sm); make release tags and pushes it, and CI builds and publishes Cloud Agent $tag."
 	exit 0
 fi

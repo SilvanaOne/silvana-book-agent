@@ -45,6 +45,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context};
+#[cfg(test)]
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
@@ -61,7 +62,6 @@ use orderbook_proto::ledger::{
 use tx_verifier::OperationExpectation;
 
 use crate::ledger_client::DAppProviderClient;
-use crate::prost_struct_to_json;
 
 const TEMPLATE_DVP_PROPOSAL: &str =
     "#utility-settlement-app-v1:Utility.Settlement.App.V1.Model.Dvp:DvpProposal";
@@ -207,10 +207,57 @@ struct GcItem {
     settle_before_micros: i64,
 }
 
+fn prost_str<'a>(s: &'a prost_types::Struct, key: &str) -> Option<&'a str> {
+    match s.fields.get(key)?.kind.as_ref()? {
+        prost_types::value::Kind::StringValue(v) => Some(v.as_str()),
+        _ => None,
+    }
+}
+
+/// Daml timestamps arrive as micros-since-epoch, either as a finite protobuf
+/// number or as a decimal string.
+fn prost_micros_value(v: &prost_types::Value) -> Option<i64> {
+    match v.kind.as_ref()? {
+        prost_types::value::Kind::NumberValue(f) if f.is_finite() => Some(*f as i64),
+        prost_types::value::Kind::StringValue(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+/// Classify one DvpProposal directly from its protobuf `create_arguments`
+/// struct without allocating an intermediate `serde_json::Value`.
+fn classify_proposal_struct(
+    args: &prost_types::Struct,
+    party_id: &str,
+    now_micros: i64,
+    margin_micros: i64,
+    reject_enabled: bool,
+) -> Option<(GcAction, i64)> {
+    let terms = match args.fields.get("terms")?.kind.as_ref()? {
+        prost_types::value::Kind::StructValue(sub) => sub,
+        _ => return None,
+    };
+    let settle_before = prost_micros_value(terms.fields.get("settleBefore")?)?;
+    if settle_before >= now_micros.saturating_sub(margin_micros) {
+        return None; // still inside (or too close to) the settle window
+    }
+
+    let proposer = prost_str(args, "proposer")?;
+    if proposer == party_id {
+        return Some((GcAction::Cancel, settle_before));
+    }
+    let counterparty = prost_str(args, "counterparty")?;
+    if counterparty == party_id && reject_enabled {
+        return Some((GcAction::Reject, settle_before));
+    }
+    None
+}
+
 /// Classify one DvpProposal payload against the eligibility predicate.
 /// Returns the archival action, or None when the proposal must be left alone
 /// (still live, not ours to archive, or unparseable — unparseable is a skip,
 /// never an archive).
+#[cfg(test)]
 fn classify_proposal(
     args: &Value,
     party_id: &str,
@@ -236,6 +283,7 @@ fn classify_proposal(
 
 /// Daml timestamps arrive as micros-since-epoch, but the JSON encoding varies
 /// by path (integer, float, or decimal string). Accept all three.
+#[cfg(test)]
 fn micros_value(v: &Value) -> Option<i64> {
     if let Some(n) = v.as_i64() {
         return Some(n);
@@ -280,6 +328,7 @@ pub fn spawn_dvp_gc_worker(config: BaseConfig, shutdown: Shutdown) -> anyhow::Re
 
 async fn run(config: BaseConfig, shutdown: Shutdown) {
     let delay = Duration::from_secs((*GC_DELAY_SECS).max(1));
+    let mut client_slot: Option<DAppProviderClient> = None;
 
     loop {
         if shutdown.is_shutting_down() {
@@ -287,15 +336,18 @@ async fn run(config: BaseConfig, shutdown: Shutdown) {
             return;
         }
 
-        let mut client = match create_client(&config).await {
-            Ok(c) => c,
-            Err(e) => {
-                warn!("DvpProposal GC: client create failed: {:#}", e);
-                if shutdown.sleep(delay).await {
-                    return;
+        let mut client = match client_slot.take() {
+            Some(c) => c,
+            None => match create_client(&config).await {
+                Ok(c) => c,
+                Err(e) => {
+                    warn!("DvpProposal GC: client create failed: {:#}", e);
+                    if shutdown.sleep(delay).await {
+                        return;
+                    }
+                    continue;
                 }
-                continue;
-            }
+            },
         };
 
         // --- Scan: full DvpProposal ACS for this party, classify each ---
@@ -307,6 +359,8 @@ async fn run(config: BaseConfig, shutdown: Shutdown) {
             Some(Ok(r)) => r,
             Some(Err(e)) => {
                 warn!("DvpProposal GC: ACS scan failed: {:#}", e);
+                // Drop broken client so the next cycle reconnects cleanly.
+                drop(client);
                 if shutdown.sleep(Duration::from_secs(*GC_REFRESH_SECS)).await {
                     return;
                 }
@@ -462,6 +516,11 @@ async fn run(config: BaseConfig, shutdown: Shutdown) {
                     skipped_gone,
                 );
             }
+        }
+
+        // Persist healthy client across cycles; drop if we tripped the consecutive-failure breaker.
+        if consecutive_failures < MAX_CONSECUTIVE_FAILURES {
+            client_slot = Some(client);
         }
 
         // A gate timeout abandoned a queue that is still (mostly) live — rescan
@@ -656,35 +715,40 @@ where
     }
 }
 
-/// Fetch the party's active DvpProposals and classify them. Returns the
-/// eligible queue (oldest settleBefore first) and the total scanned count.
+/// Fetch the party's active DvpProposals and classify them incrementally while
+/// streaming so tens of thousands of proposals never buffer in memory. Returns
+/// the eligible queue (oldest settleBefore first) and the total scanned count.
 async fn scan(
     client: &mut DAppProviderClient,
     config: &BaseConfig,
 ) -> anyhow::Result<(Vec<GcItem>, usize)> {
-    let contracts = client
-        .get_active_contracts(&[TEMPLATE_DVP_PROPOSAL.to_string()])
-        .await?;
-    let scanned = contracts.len();
-
     let now = clock::now_micros_i64();
     let margin = margin_micros(*GC_SAFETY_MARGIN_SECS);
+    let party_id = config.party_id.as_str();
+    let reject_enabled = *GC_REJECT_ENABLED;
 
-    let mut queue: Vec<GcItem> = contracts
-        .into_iter()
-        .filter_map(|c| {
-            let args = prost_struct_to_json(c.create_arguments.as_ref()?);
-            let (action, settle_before_micros) =
-                classify_proposal(&args, &config.party_id, now, margin, *GC_REJECT_ENABLED)?;
-            Some(GcItem {
-                cid: c.contract_id,
-                action,
-                settle_before_micros,
-            })
-        })
-        .collect();
+    let (mut queue, scanned) = client
+        .fold_active_contracts(
+            &[TEMPLATE_DVP_PROPOSAL.to_string()],
+            (Vec::new(), 0usize),
+            |(queue, scanned), c| {
+                *scanned = scanned.saturating_add(1);
+                if let Some(args) = c.create_arguments.as_ref()
+                    && let Some((action, settle_before_micros)) =
+                        classify_proposal_struct(args, party_id, now, margin, reject_enabled)
+                {
+                    queue.push(GcItem {
+                        cid: c.contract_id,
+                        action,
+                        settle_before_micros,
+                    });
+                }
+            },
+        )
+        .await?;
 
     queue.sort_by_key(|i| i.settle_before_micros);
+    agent_logic::memory::trim_allocator();
     Ok((queue, scanned))
 }
 
@@ -1151,5 +1215,74 @@ mod tests {
             classify_proposal(&p, LP, NOW, HOUR, true),
             Some((GcAction::Cancel, NOW - 24 * HOUR)),
         );
+    }
+
+    fn json_to_prost_value(v: &Value) -> prost_types::Value {
+        use prost_types::value::Kind;
+        let kind = match v {
+            Value::Null => Kind::NullValue(0),
+            Value::Bool(b) => Kind::BoolValue(*b),
+            Value::Number(n) => Kind::NumberValue(n.as_f64().unwrap()),
+            Value::String(s) => Kind::StringValue(s.clone()),
+            Value::Array(a) => Kind::ListValue(prost_types::ListValue {
+                values: a.iter().map(json_to_prost_value).collect(),
+            }),
+            Value::Object(_) => Kind::StructValue(json_to_prost_struct(v)),
+        };
+        prost_types::Value { kind: Some(kind) }
+    }
+
+    fn json_to_prost_struct(v: &Value) -> prost_types::Struct {
+        prost_types::Struct {
+            fields: v
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), json_to_prost_value(v)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn classify_proposal_struct_matches_json_classifier() {
+        let mut string_ts = payload(LP, OTHER, 0);
+        string_ts["terms"]["settleBefore"] = json!((NOW - 24 * HOUR).to_string());
+        let mut float_ts = payload(OTHER, LP, 0);
+        float_ts["terms"]["settleBefore"] = json!((NOW - 24 * HOUR) as f64);
+
+        let cases = [
+            payload(LP, OTHER, -2 * HOUR),
+            payload(OTHER, LP, -2 * HOUR),
+            payload(LP, OTHER, -30 * 60 * 1_000_000),
+            payload(OTHER, "third::1220cc", -2 * HOUR),
+            string_ts,
+            float_ts,
+            json!({"proposer": LP}),
+        ];
+
+        for case in &cases {
+            let prost = json_to_prost_struct(case);
+            for reject_enabled in [false, true] {
+                assert_eq!(
+                    classify_proposal_struct(&prost, LP, NOW, HOUR, reject_enabled),
+                    classify_proposal(case, LP, NOW, HOUR, reject_enabled),
+                    "mismatch for case={case:?}, reject_enabled={reject_enabled}"
+                );
+            }
+        }
+
+        // Non-finite protobuf floats must be skipped (never panic or coerce to i64::MAX).
+        let mut nan_struct = json_to_prost_struct(&payload(LP, OTHER, -2 * HOUR));
+        if let Some(prost_types::value::Kind::StructValue(terms)) =
+            nan_struct.fields.get_mut("terms").and_then(|v| v.kind.as_mut())
+        {
+            terms.fields.insert(
+                "settleBefore".to_string(),
+                prost_types::Value {
+                    kind: Some(prost_types::value::Kind::NumberValue(f64::NAN)),
+                },
+            );
+        }
+        assert_eq!(classify_proposal_struct(&nan_struct, LP, NOW, HOUR, true), None);
     }
 }

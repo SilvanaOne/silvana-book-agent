@@ -17,7 +17,7 @@ pub const API_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// An HTTP client for the xReserve API, bounded by [`API_TIMEOUT`].
 pub fn http_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
+    super::http::client_builder()
         .timeout(API_TIMEOUT)
         .build()
         .context("xReserve API client")

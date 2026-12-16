@@ -79,6 +79,7 @@ async fn run(
     let budget = fetch_budget(&config);
     let rate_wait = ledger_client::call_wait(acs_request_timeout_secs(&config));
     let mut rate_warned_at: Option<Instant> = None;
+    let mut client: Option<DAppProviderClient> = None;
 
     loop {
         if shutdown.is_shutting_down() {
@@ -88,15 +89,23 @@ async fn run(
 
         // A request raised before this cycle starts is answered by it
         liquidity_manager.take_cc_refresh_request();
-        let (config_ref, cache_ref, lm, stop) = (&config, &cache, &liquidity_manager, &shutdown);
+        let (cache_ref, lm, stop) = (&cache, &liquidity_manager, &shutdown);
         let warned_at = &mut rate_warned_at;
-        let apply = move |(mut client, fetched): (DAppProviderClient, Fetched)| async move {
-            let applied = apply_holdings(config_ref, cache_ref, lm, fetched).await;
-            let refreshed = refresh_cc_usd_rate(client.get_dso_rates(), lm, stop, rate_wait).await;
+        let existing_client = client.take();
+        let client_slot = &mut client;
+        let apply = move |(mut c, fetched): (DAppProviderClient, Fetched)| async move {
+            let applied = apply_holdings(cache_ref, lm, fetched).await;
+            let refreshed = refresh_cc_usd_rate(c.get_dso_rates(), lm, stop, rate_wait).await;
             note_rate_refresh(refreshed, warned_at);
+            // Reuse the healthy client/channel across cycles; if fetch failed or timed
+            // out above, `apply` never runs and `client_slot` stays `None` so the next
+            // cycle reconnects cleanly.
+            *client_slot = Some(c);
             applied
         };
-        let Some(applied) = cycle(&shutdown, budget, fetch_holdings(&config), apply, &cache).await else {
+        let Some(applied) =
+            cycle(&shutdown, budget, fetch_holdings(&config, existing_client), apply, &cache).await
+        else {
             info!("ACS worker shutting down");
             return;
         };
@@ -156,9 +165,9 @@ where
 
 /// What one fetch read from the ledger.
 enum Fetched {
-    /// The snapshot, whether it is complete, and when it started.
+    /// The parsed snapshot, whether it is complete, and when it started.
     Snapshot {
-        contracts: Vec<ActiveContractInfo>,
+        holdings: Vec<CachedHolding>,
         complete: bool,
         started: Instant,
     },
@@ -166,33 +175,49 @@ enum Fetched {
     Amulets(Vec<AmuletInfo>, Instant),
 }
 
-/// Fetch amulets + CIP-56 holdings from the ledger. It changes nothing, so
-/// it may be dropped at any point.
-async fn fetch_holdings(config: &BaseConfig) -> anyhow::Result<(DAppProviderClient, Fetched)> {
-    let mut client = DAppProviderClient::new(
-        &config.orderbook_grpc_url,
-        &config.party_id,
-        &config.role,
-        &config.private_key,
-        config.token_ttl_secs,
-        Some(config.node_name.as_str()),
-        &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        // Streaming ACS snapshots need headroom beyond the channel default —
-        // this worker's client is only used for the refresh RPCs.
-        Some(acs_request_timeout_secs(config)),
-    )
-    .await?;
+/// Fetch amulets + CIP-56 holdings from the ledger, parsing each streamed
+/// contract incrementally so the full protobuf ACS is never materialized.
+/// It changes nothing in the cache, so it may be dropped at any point.
+async fn fetch_holdings(
+    config: &BaseConfig,
+    existing_client: Option<DAppProviderClient>,
+) -> anyhow::Result<(DAppProviderClient, Fetched)> {
+    let mut client = match existing_client {
+        Some(c) => c,
+        None => DAppProviderClient::new(
+            &config.orderbook_grpc_url,
+            &config.party_id,
+            &config.role,
+            &config.private_key,
+            config.token_ttl_secs,
+            Some(config.node_name.as_str()),
+            &config.ledger_service_public_key,
+            Some(config.connection_timeout_secs),
+            // Streaming ACS snapshots need headroom beyond the channel default —
+            // this worker's client is only used for the refresh RPCs.
+            Some(acs_request_timeout_secs(config)),
+        )
+        .await?,
+    };
 
     // Snapshot start marks the merge boundary: cache entries discovered after
     // this instant (updates watcher / own tx results racing the snapshot)
     // survive the refresh.
     let started = Instant::now();
+    let party_id = config.party_id.as_str();
     let fetched = match client
-        .get_active_contracts_partial(&[TEMPLATE_AMULET.to_string(), TEMPLATE_HOLDING.to_string()])
+        .fold_active_contracts_partial(
+            &[TEMPLATE_AMULET.to_string(), TEMPLATE_HOLDING.to_string()],
+            Vec::new(),
+            |holdings, contract| {
+                if let Some(h) = parse_acs_holding_one(contract, party_id, started) {
+                    holdings.push(h);
+                }
+            },
+        )
         .await
     {
-        Ok((contracts, complete)) => Fetched::Snapshot { contracts, complete, started },
+        Ok((holdings, complete)) => Fetched::Snapshot { holdings, complete, started },
         Err(e) => {
             // CC fallback: the lightweight GetAmulets RPC (no blobs — CC never
             // needs blobs for v1; V2 CC disclosure waits for the next full refresh)
@@ -210,15 +235,13 @@ async fn fetch_holdings(config: &BaseConfig) -> anyhow::Result<(DAppProviderClie
 /// Merge a fetch into the cache, then update the liquidity manager's CC balance, dated from the
 /// start of the read. In-memory only; true when a complete snapshot was applied.
 async fn apply_holdings(
-    config: &BaseConfig,
     cache: &Arc<HoldingsCache>,
     lm: &LiquidityManager,
     fetched: Fetched,
 ) -> bool {
     let complete_snapshot = matches!(fetched, Fetched::Snapshot { complete: true, .. });
     let cc_read_at = match fetched {
-        Fetched::Snapshot { contracts, complete, started } => {
-            let holdings = parse_acs_holdings(contracts, &config.party_id);
+        Fetched::Snapshot { holdings, complete, started } => {
             debug!(
                 "ACS worker: fetched {} holdings (complete={})",
                 holdings.len(),
@@ -259,6 +282,9 @@ async fn apply_holdings(
             Some(started)
         }
     };
+
+    // Release temporary snapshot-parse heap pages back to the OS on Linux glibc.
+    agent_logic::memory::trim_allocator();
 
     // Update liquidity manager with total CC (available minus consumed minus
     // V2-reserved; v1-reserved amulets are still on the ledger and their
@@ -309,6 +335,82 @@ fn note_rate_refresh(outcome: Result<(), String>, warned_at: &mut Option<Instant
     }
 }
 
+fn struct_str<'a>(s: &'a prost_types::Struct, key: &str) -> Option<&'a str> {
+    match s.fields.get(key)?.kind.as_ref()? {
+        prost_types::value::Kind::StringValue(v) => Some(v.as_str()),
+        _ => None,
+    }
+}
+
+fn struct_nested_str<'a>(
+    s: &'a prost_types::Struct,
+    outer: &str,
+    inner: &str,
+) -> Option<&'a str> {
+    match s.fields.get(outer)?.kind.as_ref()? {
+        prost_types::value::Kind::StructValue(sub) => struct_str(sub, inner),
+        _ => None,
+    }
+}
+
+fn struct_is_unlocked(s: &prost_types::Struct) -> bool {
+    matches!(
+        s.fields.get("lock").and_then(|v| v.kind.as_ref()),
+        None | Some(prost_types::value::Kind::NullValue(_))
+    )
+}
+
+/// Parse one Amulet or Holding `ActiveContractInfo` directly from its protobuf
+/// `create_arguments` struct without materializing an intermediate `serde_json::Value`.
+pub(crate) fn parse_acs_holding_one(
+    c: ActiveContractInfo,
+    party_id: &str,
+    now: Instant,
+) -> Option<CachedHolding> {
+    let args = c.create_arguments.as_ref()?;
+    let is_amulet = c.template_id.contains("Splice.Amulet:Amulet")
+        && !c.template_id.contains("Locked");
+    let is_holding = !is_amulet
+        && c.template_id.contains("Utility.Registry.Holding.V0.Holding:Holding");
+    if !is_amulet && !is_holding {
+        return None;
+    }
+
+    if is_amulet {
+        let amount: Decimal = struct_nested_str(args, "amount", "initialAmount")
+            .and_then(|s| s.parse().ok())?;
+        let blob = (!c.created_event_blob.is_empty()).then(|| Arc::<str>::from(c.created_event_blob));
+        Some(CachedHolding {
+            contract_id: c.contract_id,
+            template_id: c.template_id,
+            instrument: CC_INSTRUMENT.to_string(),
+            amount,
+            created_event_blob: blob,
+            synchronizer_id: c.synchronizer_id,
+            discovered_at: now,
+        })
+    } else {
+        let owner_ok = struct_str(args, "owner") == Some(party_id);
+        if !owner_ok || !struct_is_unlocked(args) {
+            return None;
+        }
+        let amount: Decimal = struct_str(args, "amount").and_then(|s| s.parse().ok())?;
+        let admin = struct_nested_str(args, "instrument", "source")?;
+        let id = struct_nested_str(args, "instrument", "id")?;
+        let instrument = instrument_key(admin, id);
+        let blob = (!c.created_event_blob.is_empty()).then(|| Arc::<str>::from(c.created_event_blob));
+        Some(CachedHolding {
+            contract_id: c.contract_id,
+            template_id: c.template_id,
+            instrument,
+            amount,
+            created_event_blob: blob,
+            synchronizer_id: c.synchronizer_id,
+            discovered_at: now,
+        })
+    }
+}
+
 /// Parse a mixed Amulet + Holding ACS snapshot into cache entries.
 /// Amulet: skip Locked templates, amount = `amount.initialAmount`.
 /// Holding: `owner == party` and `lock` null; amount = `amount`;
@@ -321,53 +423,7 @@ pub fn parse_acs_holdings(
     let now = std::time::Instant::now();
     contracts
         .into_iter()
-        .filter_map(|c| {
-            let args = c.create_arguments.as_ref()?;
-            let json = crate::prost_struct_to_json(args);
-            let blob = (!c.created_event_blob.is_empty()).then(|| c.created_event_blob.clone());
-
-            if c.template_id.contains("Splice.Amulet:Amulet")
-                && !c.template_id.contains("Locked")
-            {
-                let amount: Decimal = json
-                    .pointer("/amount/initialAmount")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())?;
-                Some(CachedHolding {
-                    contract_id: c.contract_id,
-                    template_id: c.template_id,
-                    instrument: CC_INSTRUMENT.to_string(),
-                    amount,
-                    created_event_blob: blob,
-                    synchronizer_id: c.synchronizer_id,
-                    discovered_at: now,
-                })
-            } else if c.template_id.contains("Utility.Registry.Holding.V0.Holding:Holding") {
-                let owner_ok = json.get("owner").and_then(|o| o.as_str()) == Some(party_id);
-                let lock = json.pointer("/lock");
-                let unlocked = lock.is_none() || lock.is_some_and(|l| l.is_null());
-                if !owner_ok || !unlocked {
-                    return None;
-                }
-                let amount: Decimal = json
-                    .get("amount")
-                    .and_then(|v| v.as_str())
-                    .and_then(|s| s.parse().ok())?;
-                let admin = json.pointer("/instrument/source").and_then(|v| v.as_str())?;
-                let id = json.pointer("/instrument/id").and_then(|v| v.as_str())?;
-                Some(CachedHolding {
-                    contract_id: c.contract_id,
-                    template_id: c.template_id,
-                    instrument: instrument_key(admin, id),
-                    amount,
-                    created_event_blob: blob,
-                    synchronizer_id: c.synchronizer_id,
-                    discovered_at: now,
-                })
-            } else {
-                None
-            }
-        })
+        .filter_map(|c| parse_acs_holding_one(c, party_id, now))
         .collect()
 }
 
@@ -666,27 +722,26 @@ mod tests {
     #[tokio::test]
     async fn a_cc_figure_is_dated_from_the_start_of_its_read() {
         use agent_logic::liquidity::Adoption;
-        let config = BaseConfig::test_minimal().unwrap();
         let cache = HoldingsCache::new(false);
 
         let lm = lm_with_a_ledger_read().await;
-        let snapshot = Fetched::Snapshot { contracts: Vec::new(), complete: true, started: ago(2) };
-        assert!(apply_holdings(&config, &cache, &lm, snapshot).await);
+        let snapshot = Fetched::Snapshot { holdings: Vec::new(), complete: true, started: ago(2) };
+        assert!(apply_holdings(&cache, &lm, snapshot).await);
         assert!(matches!(cc_verdict(&lm).await, Adoption::AwaitCc(_)), "read before the ledger read");
 
         let lm = lm_with_a_ledger_read().await;
-        let snapshot = Fetched::Snapshot { contracts: Vec::new(), complete: true, started: Instant::now() };
-        assert!(apply_holdings(&config, &cache, &lm, snapshot).await);
+        let snapshot = Fetched::Snapshot { holdings: Vec::new(), complete: true, started: Instant::now() };
+        assert!(apply_holdings(&cache, &lm, snapshot).await);
         assert!(matches!(cc_verdict(&lm).await, Adoption::Reject(_)), "read after the ledger read");
 
         // The fallback applies its figure but allows no early cycle, which would retry the failing snapshot
         let lm = lm_with_a_ledger_read().await;
-        assert!(!apply_holdings(&config, &cache, &lm, Fetched::Amulets(Vec::new(), ago(2))).await);
+        assert!(!apply_holdings(&cache, &lm, Fetched::Amulets(Vec::new(), ago(2))).await);
         assert!(matches!(cc_verdict(&lm).await, Adoption::AwaitCc(_)), "amulet fallback");
 
         let lm = lm_with_a_ledger_read().await;
-        let truncated = Fetched::Snapshot { contracts: Vec::new(), complete: false, started: ago(2) };
-        assert!(!apply_holdings(&config, &cache, &lm, truncated).await);
+        let truncated = Fetched::Snapshot { holdings: Vec::new(), complete: false, started: ago(2) };
+        assert!(!apply_holdings(&cache, &lm, truncated).await);
         assert_eq!(cc_verdict(&lm).await, Adoption::Defer("Balances not loaded yet".to_string()));
     }
 

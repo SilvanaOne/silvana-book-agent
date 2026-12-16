@@ -271,6 +271,9 @@ pub struct SavedTrackedOrder {
     pub signed_data: String,
     pub placed_by: String,
     pub is_active: bool,
+    /// Epoch millis when the order became inactive (cancelled). Absent in older state files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_since_ms: Option<u64>,
 }
 
 /// Serializable settlement-to-order mapping
@@ -571,11 +574,43 @@ pub fn load_state_strict(path: &Path) -> Result<Option<SavedState>> {
     Ok(Some(state))
 }
 
+/// Post-cancel retention for unmatched orders (`settled_quantity == 0`): 15 minutes
+/// after cancellation covers any match that raced `CancelOrder` over the settlement stream
+/// and reconciliation poller without retaining tens of thousands of dead grid orders.
+pub(crate) const INACTIVE_UNMATCHED_RETENTION_MS: u64 = 15 * 60 * 1000;
+
+/// Post-cancel retention for orders with settled fills (`settled_quantity > 0`): 2 hours.
+pub(crate) const INACTIVE_MATCHED_RETENTION_MS: u64 = 2 * 3600 * 1000;
+
+/// Legacy fallback retention by placement `nonce` when `inactive_since_ms` is absent.
+pub(crate) const LEGACY_NONCE_RETENTION_MS: u64 = 24 * 3600 * 1000;
+
+/// Whether a saved order should survive pruning at `now_ms`.
+pub(crate) fn keep_saved_order(
+    o: &SavedTrackedOrder,
+    referenced_order_ids: &HashSet<u64>,
+    now_ms: u64,
+) -> bool {
+    if o.is_active || referenced_order_ids.contains(&o.order_id) {
+        return true;
+    }
+    if let Some(since_ms) = o.inactive_since_ms {
+        let has_fills = Decimal::from_str_exact(&o.settled_quantity)
+            .ok()
+            .is_some_and(|d| d > Decimal::ZERO);
+        let window = if has_fills {
+            INACTIVE_MATCHED_RETENTION_MS
+        } else {
+            INACTIVE_UNMATCHED_RETENTION_MS
+        };
+        return now_ms.saturating_sub(since_ms) < window;
+    }
+    o.nonce > now_ms.saturating_sub(LEGACY_NONCE_RETENTION_MS)
+}
+
 /// Prune stale data from state before saving to disk.
 ///
 /// Removes orders, proposals, and RFQ trades that are no longer needed.
-/// Settlement deadlines max out at ~18h (6h allocate + 12h settle),
-/// so anything older than 24h is safe to discard.
 pub fn prune_state(state: &mut SavedState) {
     // Build reference sets from active settlement_orders
     let referenced_order_ids: HashSet<u64> = state
@@ -588,7 +623,7 @@ pub fn prune_state(state: &mut SavedState) {
         .iter()
         .map(|so| so.proposal_id.as_str())
         .collect();
-    let cutoff_ms = clock::now_millis().saturating_sub(24 * 3600 * 1000);
+    let now_ms = clock::now_millis();
 
     // Fix stale pending_quantity on orders not backed by a settlement_order
     let mut pending_fixed = 0usize;
@@ -601,13 +636,11 @@ pub fn prune_state(state: &mut SavedState) {
         }
     }
 
-    // Prune orders: keep if active, referenced by settlement, or recent
+    // Prune orders: keep if active, referenced by settlement, or within retention window
     let orders_before = state.orders.len();
-    state.orders.retain(|o| {
-        o.is_active
-            || referenced_order_ids.contains(&o.order_id)
-            || o.nonce > cutoff_ms
-    });
+    state
+        .orders
+        .retain(|o| keep_saved_order(o, &referenced_order_ids, now_ms));
     let orders_pruned = orders_before.saturating_sub(state.orders.len());
 
     // Cap dedup sets at 1000 (appended chronologically, drain oldest from front)
@@ -688,6 +721,7 @@ mod tests {
             signed_data: "dGVzdA==".to_string(), // "test" in base64
             placed_by: "agent".to_string(),
             is_active: true,
+            inactive_since_ms: None,
         });
         state.settlement_orders.push(SavedSettlementOrder {
             proposal_id: "prop-4".to_string(),
@@ -1004,6 +1038,7 @@ mod tests {
             signed_data: "data1".to_string(),
             placed_by: "agent".to_string(),
             is_active: false,
+            inactive_since_ms: None,
         });
 
         // Order 2: old, inactive, but referenced by settlement — should be KEPT
@@ -1020,6 +1055,7 @@ mod tests {
             signed_data: "data2".to_string(),
             placed_by: "agent".to_string(),
             is_active: false,
+            inactive_since_ms: None,
         });
 
         // Order 3: recent, inactive — should be KEPT (within 24h)
@@ -1036,6 +1072,7 @@ mod tests {
             signed_data: "data3".to_string(),
             placed_by: "agent".to_string(),
             is_active: false,
+            inactive_since_ms: None,
         });
 
         // Order 4: old, but active — should be KEPT
@@ -1052,6 +1089,7 @@ mod tests {
             signed_data: "data4".to_string(),
             placed_by: "agent".to_string(),
             is_active: true,
+            inactive_since_ms: None,
         });
 
         // Order 5: old, inactive, stale pending (no settlement_order) — should be PRUNED, pending fixed
@@ -1068,6 +1106,7 @@ mod tests {
             signed_data: "data5".to_string(),
             placed_by: "agent".to_string(),
             is_active: false,
+            inactive_since_ms: None,
         });
 
         // Settlement order referencing order 2
@@ -1223,5 +1262,38 @@ mod tests {
         assert_eq!(resent(|p| p.seller = "x".to_string()), Some("seller"));
         assert_eq!(resent(|p| p.base_instrument = "X".to_string()), Some("base_instrument"));
         assert_eq!(resent(|p| p.quote_instrument = "X".to_string()), Some("quote_instrument"));
+    }
+
+    #[test]
+    fn prune_state_uses_post_cancel_window_when_inactive_since_is_recorded() {
+        let now_ms = clock::now_millis();
+        let placed_12h_ago = now_ms - 12 * 3600 * 1000;
+        let mk = |order_id, settled: &str, inactive_since_ms| SavedTrackedOrder {
+            order_id,
+            market_id: "USX-USDCx".to_string(),
+            order_type: 1,
+            price: "1.0".to_string(),
+            quantity: "10".to_string(),
+            settled_quantity: settled.to_string(),
+            pending_quantity: "0".to_string(),
+            nonce: placed_12h_ago,
+            signature: "sig".to_string(),
+            signed_data: "ZGF0YQ==".to_string(),
+            placed_by: "agent".to_string(),
+            is_active: false,
+            inactive_since_ms,
+        };
+        let mut state = SavedState::new("party".to_string(), 1);
+        // Resting order placed 12h ago, cancelled 1s ago -> must be KEPT
+        state.orders.push(mk(10, "0", Some(now_ms - 1_000)));
+        // Unmatched order cancelled 16m ago -> must be PRUNED
+        state.orders.push(mk(11, "0", Some(now_ms - 16 * 60 * 1000)));
+        // Matched order cancelled 16m ago -> KEPT (within 2h matched window)
+        state.orders.push(mk(12, "5", Some(now_ms - 16 * 60 * 1000)));
+        // Matched order cancelled 3h ago -> PRUNED
+        state.orders.push(mk(13, "5", Some(now_ms - 3 * 3600 * 1000)));
+        prune_state(&mut state);
+        let kept: Vec<u64> = state.orders.iter().map(|o| o.order_id).collect();
+        assert_eq!(kept, vec![10, 12]);
     }
 }

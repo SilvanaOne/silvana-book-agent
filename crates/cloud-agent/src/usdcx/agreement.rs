@@ -71,14 +71,21 @@ fn print_onboarded(a: &Agreement, pre_approval: bool) {
     }
 }
 
-/// `usdcx onboard`: requests the agreement unless one or a request exists,
-/// then waits for DA's answer.
-pub(crate) async fn onboard(
+/// Outcome of submitting (or checking) the USDCx bridge agreement request before waiting on DA.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OnboardRequestStep {
+    AlreadyOnboarded,
+    DryRun,
+    WaitingForDa { rejected_before: Vec<String> },
+}
+
+/// Submits the party's USDCx bridge agreement request unless an agreement or pending request
+/// already exists, without waiting for Digital Asset's confirmation yet.
+pub(crate) async fn submit_onboard_request(
     ctx: &mut Ctx,
     pre_approval: bool,
     request_id: Option<String>,
-    timeout: Duration,
-) -> Result<()> {
+) -> Result<OnboardRequestStep> {
     agent_logic::out!("=== USDCx onboarding ({}) ===", ctx.net.name);
     agent_logic::out!("  Party:            {}", ctx.party);
     agent_logic::out!("  USDCx admin:      {}", ctx.net.admin);
@@ -87,7 +94,7 @@ pub(crate) async fn onboard(
         a.verify(ctx.eth, &ctx.party)?;
         agent_logic::out!("✓ Already onboarded");
         print_onboarded(&a, pre_approval);
-        return Ok(());
+        return Ok(OnboardRequestStep::AlreadyOnboarded);
     }
     let rejected_before: Vec<String> = ctx
         .reader()
@@ -161,8 +168,10 @@ pub(crate) async fn onboard(
             )
             .await;
         if ctx.dry_run {
-            return result
-                .map(|_| agent_logic::out!("(dry run — nothing was signed or submitted)"));
+            return result.map(|_| {
+                agent_logic::out!("(dry run — nothing was signed or submitted)");
+                OnboardRequestStep::DryRun
+            });
         }
         match result {
             Ok(r) => agent_logic::out!(
@@ -180,8 +189,20 @@ pub(crate) async fn onboard(
             Err(e) => return Err(e),
         }
     }
+    Ok(OnboardRequestStep::WaitingForDa { rejected_before })
+}
 
+/// Polls the ledger until Digital Asset accepts or rejects the USDCx bridge agreement request,
+/// or until `timeout` elapses.
+pub(crate) async fn wait_onboard_confirmation(
+    ctx: &mut Ctx,
+    pre_approval: bool,
+    rejected_before: &[String],
+    timeout: Duration,
+    show_heartbeat: bool,
+) -> Result<()> {
     let deadline = clock::deadline_after(timeout);
+    let mut prog = show_heartbeat.then(|| progress::Progress::new(timeout));
     loop {
         if let Some(a) = ctx.reader().agreement().await? {
             a.verify(ctx.eth, &ctx.party)?;
@@ -195,7 +216,7 @@ pub(crate) async fn onboard(
             .rejected_requests()
             .await?
             .into_iter()
-            .find(|(cid, _)| !rejected_before.contains(cid))
+            .find(|(cid, _)| !rejected_before.iter().any(|prev| prev == cid))
         {
             let _ = std::fs::remove_file(ctx.dir.join(ONBOARD_FILE));
             bail!("DA rejected the onboarding request ({reason}; {cid})");
@@ -206,7 +227,26 @@ pub(crate) async fn onboard(
                 onboard_command(pre_approval)
             )));
         }
+        if let Some(p) = prog.as_mut() {
+            p.update("waiting for Digital Asset to confirm the USDCx bridge agreement");
+        }
         tokio::time::sleep(ONBOARD_POLL).await;
+    }
+}
+
+/// `usdcx onboard`: requests the agreement unless one or a request exists,
+/// then waits for DA's answer.
+pub(crate) async fn onboard(
+    ctx: &mut Ctx,
+    pre_approval: bool,
+    request_id: Option<String>,
+    timeout: Duration,
+) -> Result<()> {
+    match submit_onboard_request(ctx, pre_approval, request_id).await? {
+        OnboardRequestStep::AlreadyOnboarded | OnboardRequestStep::DryRun => Ok(()),
+        OnboardRequestStep::WaitingForDa { rejected_before } => {
+            wait_onboard_confirmation(ctx, pre_approval, &rejected_before, timeout, false).await
+        }
     }
 }
 
