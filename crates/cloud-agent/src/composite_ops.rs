@@ -30,10 +30,10 @@ use message_signing::agent_session::{OperationalKeyCert, RootRotationLink};
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use orderbook_proto::ledger::{
     ExecuteKeyRotationResponse, GetPartyTopologyStateResponse, HostingParticipantState,
-    HostingPermission, HostingTarget,
-    HostingUpdateKind, MessageSignature,
-    PartyKeySpec as ProtoPartyKeySpec, PublicKeyDescriptor, RegisterCompositeAgentRequest,
-    RotationTarget, SignedTopologyTx, SubmitCompositeOnboardingSignaturesRequest,
+    HostingPermission, HostingTarget, HostingUpdateKind, MessageSignature,
+    OnboardingStatus as ProtoOnboardingStatus, PartyKeySpec as ProtoPartyKeySpec,
+    PublicKeyDescriptor, RegisterCompositeAgentRequest, RotationTarget, SignedTopologyTx,
+    SubmitCompositeOnboardingSignaturesRequest,
     d_app_provider_service_client::DAppProviderServiceClient,
 };
 
@@ -43,10 +43,10 @@ use crate::hosting_script::{
 };
 use crate::{
     DAppProviderClient, OnboardPolling, OnboardTarget, UsdcxOnboarding, complete_ledger_onboarding,
-    complete_pending_after_registration, create_raw_channel, fetch_agent_config,
+    complete_pending_after_registration, create_onboarding_channel, fetch_agent_config,
     maybe_write_agent_toml, persist_registration_artifacts, print_onboarding_complete, print_pins,
     skip_onboarding_invite_link, split_onboarding_invite, start_usdcx_onboarding, upsert_env_value,
-    wait_usdcx_onboarding_confirmation, write_server_config_to_env,
+    wait_usdcx_onboarding_confirmation, write_party_agent, write_server_config_to_env,
 };
 
 /// Subcommands under `cloud-agent key`.
@@ -254,6 +254,186 @@ pub fn try_load_op_cert_into_session_manager(op_cert: &Path, signer: &AgentSigne
         SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
     }
     Ok(())
+}
+
+/// Extract the Canton `PartyId` from a legacy `AlreadyExists` error returned by
+/// `RegisterCompositeAgent` (`"composite agent key already onboarded (party_id=<id>)"`).
+fn extract_already_onboarded_party_id(status: &tonic::Status) -> Option<String> {
+    if status.code() != tonic::Code::AlreadyExists {
+        return None;
+    }
+    let (_, after_prefix) = status.message().split_once("(party_id=")?;
+    let (candidate, _) = after_prefix.split_once(')')?;
+    let trimmed = candidate.trim();
+    agent_control::PartyId::parse(trimmed)
+        .ok()
+        .map(|p| p.as_str().to_string())
+}
+
+enum RegisterCompositeOutcome {
+    AlreadyAllocated(String),
+    NeedsSignatures(Box<orderbook_proto::ledger::RegisterCompositeAgentResponse>),
+}
+
+/// Inspect a `RegisterCompositeAgent` RPC outcome and return `AlreadyAllocated(party_id)` when the
+/// server reports the party is already allocated (`TopologyCreated` / `Onboarded` or legacy
+/// `AlreadyExists`), `NeedsSignatures(resp)` when Phase-2 topology signing is still required
+/// (`SignatureRequired`), or `Err` on refusal.
+fn classify_register_composite_outcome(
+    reg_rpc: std::result::Result<
+        orderbook_proto::ledger::RegisterCompositeAgentResponse,
+        tonic::Status,
+    >,
+) -> Result<RegisterCompositeOutcome> {
+    match reg_rpc {
+        Err(status) => {
+            if let Some(recovered_party_id) = extract_already_onboarded_party_id(&status) {
+                Ok(RegisterCompositeOutcome::AlreadyAllocated(
+                    recovered_party_id,
+                ))
+            } else {
+                Err(anyhow::Error::new(status).context("RegisterCompositeAgent RPC failed"))
+            }
+        }
+        Ok(reg_resp) => {
+            ensure!(
+                reg_resp.success,
+                "RegisterCompositeAgent refused: {}",
+                reg_resp.message
+            );
+            let already_allocated = reg_resp.status
+                == ProtoOnboardingStatus::TopologyCreated as i32
+                || reg_resp.status == ProtoOnboardingStatus::Onboarded as i32;
+            if already_allocated {
+                ensure!(
+                    !reg_resp.party_id.is_empty(),
+                    "RegisterCompositeAgent reported already-allocated status without party_id"
+                );
+                Ok(RegisterCompositeOutcome::AlreadyAllocated(
+                    reg_resp.party_id,
+                ))
+            } else {
+                Ok(RegisterCompositeOutcome::NeedsSignatures(Box::new(
+                    reg_resp,
+                )))
+            }
+        }
+    }
+}
+
+/// Load and verify an existing `op-cert.json` for `party_id`, or deterministically sign and save
+/// the initial `serial = 1` operational delegation certificate when root private keys are online.
+fn ensure_initial_op_cert_bundle(
+    op_cert_file: &Path,
+    network: &str,
+    party_id: &str,
+    signer: &AgentSigner,
+) -> Result<()> {
+    if op_cert_file.is_file() {
+        let raw = std::fs::read(op_cert_file)
+            .with_context(|| format!("failed to read {}", op_cert_file.display()))?;
+        let bundle: OpCertBundle = serde_json::from_slice(&raw)
+            .with_context(|| format!("failed to parse {}", op_cert_file.display()))?;
+        let (op_cert, _, _, _) = bundle
+            .to_parsed()
+            .with_context(|| format!("invalid existing {}", op_cert_file.display()))?;
+        ensure!(
+            op_cert.party_id == party_id,
+            "existing {} is for party {}, expected {party_id}",
+            op_cert_file.display(),
+            op_cert.party_id
+        );
+        SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
+        SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert_file.to_path_buf());
+        return Ok(());
+    }
+
+    agent_logic::config::require_party_matches_key(party_id, signer.public_key().as_bytes())
+        .with_context(|| {
+            format!("refusing to sign initial op-cert.json for mismatched party {party_id}")
+        })?;
+    let (root_p384_pk, root_mldsa_pk) = signer
+        .root_public_keys()
+        .ok_or_else(|| anyhow!("composite signer missing root public keys"))?;
+    let (op_p384_pk, op_mldsa_pk) = signer
+        .operational_public_keys()
+        .ok_or_else(|| anyhow!("composite signer missing operational public keys"))?;
+    ensure!(
+        signer.has_root_private_keys(),
+        "missing {} and root private keys are detached; restore op-cert.json or root keys before resuming onboarding",
+        op_cert_file.display()
+    );
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let op_cert = OperationalKeyCert {
+        network: network.to_string(),
+        party_id: party_id.to_string(),
+        dnd_serial: 1,
+        ptp_serial: 1,
+        root_p384_public_key: root_p384_pk,
+        root_mldsa65_public_key: root_mldsa_pk,
+        op_p384_public_key: op_p384_pk,
+        op_mldsa65_public_key: op_mldsa_pk,
+        issued_at: now_secs,
+    };
+    let op_cert_canonical = op_cert.canonical_bytes()?;
+    let op_cert_sig = signer.sign_root_delegation_canonical(&op_cert_canonical)?;
+    let bundle = OpCertBundle {
+        op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+        op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+        root_links: Vec::new(),
+    };
+    save_op_cert_bundle(op_cert_file, &bundle)?;
+    SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
+    SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert_file.to_path_buf());
+    Ok(())
+}
+
+/// Verify that `party_id` is active (`ptp_serial >= 1`) on the synchronizer via authenticated
+/// `GetPartyTopologyState`, polling up to `polling.limit`.
+async fn wait_for_composite_topology_active(
+    op_cert_file: &Path,
+    vars: &crate::env::FileVars,
+    signer: &AgentSigner,
+    party_id: &str,
+    polling: OnboardPolling,
+    allow_admin_unavailable_fallback: bool,
+) -> Result<()> {
+    let (_, _, _, mut topo_client) = connect_topology_client(op_cert_file, vars, signer).await?;
+    let started = tokio::time::Instant::now();
+    loop {
+        match topo_client.get_party_topology_state().await {
+            Ok(st) if st.ptp_serial >= 1 => return Ok(()),
+            Err(e) if allow_admin_unavailable_fallback && is_admin_api_unavailable_err(&e) => {
+                println!(
+                    "Note: Participant Admin API (:5002) is not exposed; proceeding directly to ledger onboarding for existing party {party_id}..."
+                );
+                return Ok(());
+            }
+            Ok(_) | Err(_) if started.elapsed() < polling.limit => {
+                println!(
+                    "Waiting for composite party topology to become active on synchronizer (retrying in {}s)...",
+                    polling.interval.as_secs()
+                );
+                tokio::time::sleep(polling.interval).await;
+            }
+            Err(e) => {
+                return Err(e.context(
+                    "timed out waiting for composite party topology activation on synchronizer; \
+                     ensure external hosts ran `join-hosting.ts --authorize`, then re-run onboard",
+                ));
+            }
+            Ok(_) => {
+                bail!(
+                    "timed out waiting for PartyToParticipant serial >= 1 on synchronizer; \
+                     ensure external hosts ran `join-hosting.ts --authorize`, then re-run onboard"
+                );
+            }
+        }
+    }
 }
 
 /// Print a freshly generated composite 2-of-2 (`P-384 + ML-DSA-65`) root + operational keyset.
@@ -1649,43 +1829,29 @@ pub async fn run_onboard_composite(
             "Found existing composite party {party_id} in {} — resuming onboarding without overwriting keys...",
             env_file.display()
         );
+        if lookup_from_file_vars(&existing_vars, "SYNCHRONIZER_ID").is_none()
+            || lookup_from_file_vars(&existing_vars, "ORDERBOOK_GRPC_URL").is_none()
+        {
+            println!("Server config incomplete in {} — fetching from {}...", env_file.display(), target.rpc);
+            let channel = create_onboarding_channel(&target.rpc).await?;
+            let mut cfg_client = DAppProviderServiceClient::new(channel);
+            let cfg = fetch_agent_config(&mut cfg_client, target).await?;
+            let pins = write_server_config_to_env(env_file, &target.rpc, &cfg)?;
+            println!("Server config written to {}", env_file.display());
+            print_pins(&pins);
+            maybe_write_agent_toml(agent_toml, &cfg, Some(agent_name));
+        }
         let (signer, vars) = load_composite_signer_from_env_file(env_file, None)?;
         let op_cert_file =
             process_op_cert_path(&agent_logic::agent_dir::of_env_file(Some(env_file))?)?;
-        try_load_op_cert_into_session_manager(&op_cert_file, &signer)?;
-        let (_, _, _, mut topo_client) =
-            connect_topology_client(&op_cert_file, &vars, &signer).await?;
-        let started = tokio::time::Instant::now();
-        loop {
-            match topo_client.get_party_topology_state().await {
-                Ok(st) if st.ptp_serial >= 1 => break,
-                Err(e) if is_admin_api_unavailable_err(&e) => {
-                    println!(
-                        "Note: Participant Admin API (:5002) is not exposed; proceeding directly to ledger onboarding for existing party {party_id}..."
-                    );
-                    break;
-                }
-                Ok(_) | Err(_) if started.elapsed() < polling.limit => {
-                    println!(
-                        "Waiting for multi-host topology to become active on synchronizer (retrying in {}s)...",
-                        polling.interval.as_secs()
-                    );
-                    tokio::time::sleep(polling.interval).await;
-                }
-                Err(e) => {
-                    return Err(e.context(
-                        "timed out waiting for composite party topology activation on synchronizer; \
-                         ensure external hosts ran `join-hosting.ts --authorize`, then re-run onboard",
-                    ));
-                }
-                Ok(_) => {
-                    bail!(
-                        "timed out waiting for PartyToParticipant serial >= 1 on synchronizer; \
-                         ensure external hosts ran `join-hosting.ts --authorize`, then re-run onboard"
-                    );
-                }
-            }
-        }
+        let network_str = target
+            .network
+            .clone()
+            .or_else(|| lookup_from_file_vars(&vars, agent_logic::control_store::CHAIN_ENV))
+            .unwrap_or_else(|| "devnet".to_string());
+        ensure_initial_op_cert_bundle(&op_cert_file, &network_str, &party_id, &signer)?;
+        wait_for_composite_topology_active(&op_cert_file, &vars, &signer, &party_id, polling, true)
+            .await?;
         complete_ledger_onboarding(env_file, &target.rpc, Some(&party_id), None).await?;
         let pending_usdcx =
             start_usdcx_onboarding(env_file, &target.rpc, Some(&party_id), None, usdcx).await;
@@ -1730,7 +1896,6 @@ pub async fn run_onboard_composite(
         env_file.display()
     );
     let op_cert_file = onboarding_op_cert_path(env_file)?;
-    ensure_no_op_cert(&op_cert_file)?;
 
     // 1. Reuse existing unallocated composite keys in .env (for crash-resumable retry after
     //    RegisterCompositeAgent or transient network failure), or generate 2 root + 2 operational keys.
@@ -1763,6 +1928,7 @@ pub async fn run_onboard_composite(
             .ok_or_else(|| anyhow!("existing composite keys missing operational public keys"))?;
         (signer, r_p384_pk, r_mldsa_pk, o_p384_pk, o_mldsa_pk)
     } else {
+        ensure_no_op_cert(&op_cert_file)?;
         let (root_p384_priv, root_p384_pub) =
             agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
         let (root_mldsa_priv, root_mldsa_pub) =
@@ -1919,7 +2085,7 @@ pub async fn run_onboard_composite(
         recorded_at: agent_logic::clock::now_secs_i64(),
     };
 
-    let channel = create_raw_channel(&target.rpc).await?;
+    let channel = create_onboarding_channel(&target.rpc).await?;
     let mut client = DAppProviderServiceClient::new(channel);
 
     // Fetch and persist server config (.env + agent.toml) without swallowing errors
@@ -1929,7 +2095,7 @@ pub async fn run_onboard_composite(
     print_pins(&pins);
     maybe_write_agent_toml(agent_toml, &cfg, Some(agent_name));
 
-    let reg_resp = client
+    let reg_rpc = client
         .register_composite_agent(RegisterCompositeAgentRequest {
             invite_code: Some(register_code),
             email: email.map(str::to_string),
@@ -1943,131 +2109,178 @@ pub async fn run_onboard_composite(
             confirmation_threshold,
             registration_signatures: reg_sigs,
         })
-        .await
-        .context("RegisterCompositeAgent RPC failed")?
-        .into_inner();
-    ensure!(
-        reg_resp.success,
-        "RegisterCompositeAgent refused: {}",
-        reg_resp.message
-    );
+        .await;
 
-    // Locally verify ALL 4 Canton topology transactions before signing a single byte!
-    let mut expected_hosts = vec![ExpectedHost {
-        participant_uid: reg_resp.silvana_participant_uid.clone(),
-        permission: 2,
-        onboarding: false,
-    }];
-    for h in &extra_hosts {
-        expected_hosts.push(ExpectedHost {
-            participant_uid: h.participant_uid.clone(),
-            permission: canton_perm_i32(h.permission),
-            onboarding: false,
-        });
+    enum AllocationResult {
+        Recovered {
+            party_id: String,
+        },
+        Submitted {
+            party_id: String,
+            awaiting_external_hosts: bool,
+            ptp_proposal_tx_hash: Option<Vec<u8>>,
+            synchronizer_id: String,
+            silvana_participant_uid: String,
+        },
     }
-    let tx_pairs: Vec<(Vec<u8>, Vec<u8>)> = reg_resp
-        .topology_transactions
-        .iter()
-        .map(|t| (t.serialized_tx.clone(), t.tx_hash.clone()))
-        .collect();
-    let local_multi_hash = verify_composite_onboarding_txs(
-        &tx_pairs,
-        reg_resp.multi_hash.as_deref(),
-        &reg_resp.party_id,
-        &[root_p384_pk.clone(), root_mldsa_pk.clone()],
-        &[op_p384_pk.clone(), op_mldsa_pk.clone()],
-        &expected_hosts,
-        confirmation_threshold,
-    )
-    .context("local Canton topology verification refused server transactions")?;
 
-    // Sign each topology tx strictly with its required signer keys (Canton isRootCertificate requires
-    // each NamespaceDelegation to carry ONLY its own root key's signature).
-    let mut signed_txs = Vec::with_capacity(reg_resp.topology_transactions.len());
-    for tx in &reg_resp.topology_transactions {
-        let with_op = tx.tx_kind == "party_to_participant";
-        let mut sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, with_op)?;
-        if !tx.required_signer_fingerprints.is_empty() {
-            sigs.retain(|s| tx.required_signer_fingerprints.contains(&s.signed_by));
+    let allocation = match classify_register_composite_outcome(reg_rpc.map(tonic::Response::into_inner))? {
+        RegisterCompositeOutcome::AlreadyAllocated(recovered_party_id) => {
+            println!(
+                "Composite party {recovered_party_id} is already allocated on the server — recovering local onboarding state..."
+            );
+            AllocationResult::Recovered {
+                party_id: recovered_party_id,
+            }
         }
-        signed_txs.push(SignedTopologyTx {
-            serialized_tx: tx.serialized_tx.clone(),
-            signatures: sigs,
-        });
-    }
-    let multi_hash_signatures = match local_multi_hash {
-        Some(mh) => signer.sign_topology_tx_hash(&mh, true, true)?,
-        None => Vec::new(),
+        RegisterCompositeOutcome::NeedsSignatures(reg_resp) => {
+            let reg_resp = *reg_resp;
+                // Locally verify ALL 4 Canton topology transactions before signing a single byte!
+                let mut expected_hosts = vec![ExpectedHost {
+                    participant_uid: reg_resp.silvana_participant_uid.clone(),
+                    permission: 2,
+                    onboarding: false,
+                }];
+                for h in &extra_hosts {
+                    expected_hosts.push(ExpectedHost {
+                        participant_uid: h.participant_uid.clone(),
+                        permission: canton_perm_i32(h.permission),
+                        onboarding: false,
+                    });
+                }
+                let tx_pairs: Vec<(Vec<u8>, Vec<u8>)> = reg_resp
+                    .topology_transactions
+                    .iter()
+                    .map(|t| (t.serialized_tx.clone(), t.tx_hash.clone()))
+                    .collect();
+                let local_multi_hash = verify_composite_onboarding_txs(
+                    &tx_pairs,
+                    reg_resp.multi_hash.as_deref(),
+                    &reg_resp.party_id,
+                    &[root_p384_pk.clone(), root_mldsa_pk.clone()],
+                    &[op_p384_pk.clone(), op_mldsa_pk.clone()],
+                    &expected_hosts,
+                    confirmation_threshold,
+                )
+                .context("local Canton topology verification refused server transactions")?;
+
+                // Sign each topology tx strictly with its required signer keys (Canton isRootCertificate
+                // requires each NamespaceDelegation to carry ONLY its own root key's signature).
+                let mut signed_txs = Vec::with_capacity(reg_resp.topology_transactions.len());
+                for tx in &reg_resp.topology_transactions {
+                    let with_op = tx.tx_kind == "party_to_participant";
+                    let mut sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, with_op)?;
+                    if !tx.required_signer_fingerprints.is_empty() {
+                        sigs.retain(|s| tx.required_signer_fingerprints.contains(&s.signed_by));
+                    }
+                    signed_txs.push(SignedTopologyTx {
+                        serialized_tx: tx.serialized_tx.clone(),
+                        signatures: sigs,
+                    });
+                }
+                let multi_hash_signatures = match local_multi_hash {
+                    Some(mh) => signer.sign_topology_tx_hash(&mh, true, true)?,
+                    None => Vec::new(),
+                };
+
+                let submit_canonical = message_signing::canonical_submit_composite_onboarding(
+                    reg_resp.waiting_list_id,
+                    &reg_resp.party_id,
+                    signed_txs.len(),
+                );
+                let submit_sigs: Vec<MessageSignature> = signer
+                    .sign_operational_message_signatures(&submit_canonical)?
+                    .into_iter()
+                    .map(|d| MessageSignature {
+                        signature: d.signature_b64,
+                        public_key: d.public_key_b64url,
+                        signing_scheme: d.signing_scheme,
+                    })
+                    .collect();
+
+                match client
+                    .submit_composite_onboarding_signatures(
+                        SubmitCompositeOnboardingSignaturesRequest {
+                            waiting_list_id: reg_resp.waiting_list_id,
+                            party_id: reg_resp.party_id.clone(),
+                            signed_transactions: signed_txs,
+                            multi_hash_signatures,
+                            request_signatures: submit_sigs,
+                        },
+                    )
+                    .await
+                {
+                    Ok(sub) => {
+                        let submit_resp = sub.into_inner();
+                        ensure!(
+                            submit_resp.success,
+                            "SubmitCompositeOnboardingSignatures refused: {}",
+                            submit_resp.message
+                        );
+                        AllocationResult::Submitted {
+                            party_id: submit_resp.party_id,
+                            awaiting_external_hosts: submit_resp.awaiting_external_hosts,
+                            ptp_proposal_tx_hash: submit_resp.ptp_proposal_tx_hash,
+                            synchronizer_id: reg_resp.synchronizer_id,
+                            silvana_participant_uid: reg_resp.silvana_participant_uid,
+                        }
+                    }
+                    Err(status) if status.code() == tonic::Code::AlreadyExists => {
+                        println!(
+                            "Composite party {} was already allocated on the server — recovering local onboarding state...",
+                            reg_resp.party_id
+                        );
+                        AllocationResult::Recovered {
+                            party_id: reg_resp.party_id,
+                        }
+                    }
+                    Err(status) => {
+                        return Err(anyhow::Error::new(status)
+                            .context("SubmitCompositeOnboardingSignatures RPC failed"));
+                    }
+                }
+        }
     };
 
-    let submit_canonical = message_signing::canonical_submit_composite_onboarding(
-        reg_resp.waiting_list_id,
-        &reg_resp.party_id,
-        signed_txs.len(),
-    );
-    let submit_sigs: Vec<MessageSignature> = signer
-        .sign_operational_message_signatures(&submit_canonical)?
-        .into_iter()
-        .map(|d| MessageSignature {
-            signature: d.signature_b64,
-            public_key: d.public_key_b64url,
-            signing_scheme: d.signing_scheme,
-        })
-        .collect();
+    let (party_id, recovered, awaiting_external_hosts, submitted_bundle_ctx) = match allocation {
+        AllocationResult::Recovered { party_id } => (party_id, true, false, None),
+        AllocationResult::Submitted {
+            party_id,
+            awaiting_external_hosts,
+            ptp_proposal_tx_hash,
+            synchronizer_id,
+            silvana_participant_uid,
+        } => (
+            party_id,
+            false,
+            awaiting_external_hosts,
+            Some((
+                ptp_proposal_tx_hash,
+                synchronizer_id,
+                silvana_participant_uid,
+            )),
+        ),
+    };
 
-    let submit_resp = client
-        .submit_composite_onboarding_signatures(SubmitCompositeOnboardingSignaturesRequest {
-            waiting_list_id: reg_resp.waiting_list_id,
-            party_id: reg_resp.party_id.clone(),
-            signed_transactions: signed_txs,
-            multi_hash_signatures,
-            request_signatures: submit_sigs,
-        })
-        .await
-        .context("SubmitCompositeOnboardingSignatures RPC failed")?
-        .into_inner();
-    ensure!(
-        submit_resp.success,
-        "SubmitCompositeOnboardingSignatures refused: {}",
-        submit_resp.message
-    );
+    // Cryptographically prove the server-reported party_id's namespace matches our local root
+    // DecentralizedNamespace before persisting op-cert.json or PARTY_AGENT.
+    agent_logic::config::require_party_matches_key(&party_id, signer.public_key().as_bytes())
+        .context("server returned party_id whose namespace does not match local composite root keys")?;
 
-    // Record PARTY_AGENT & sign the initial public zero-secret op-cert.json in the agent folder
-    upsert_env_value(env_file, "PARTY_AGENT", &submit_resp.party_id)?;
     let network = target
         .network
         .clone()
         .unwrap_or_else(|| "devnet".to_string());
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let op_cert = OperationalKeyCert {
-        network,
-        party_id: submit_resp.party_id.clone(),
-        dnd_serial: 1,
-        ptp_serial: 1,
-        root_p384_public_key: root_p384_pk.clone(),
-        root_mldsa65_public_key: root_mldsa_pk.clone(),
-        op_p384_public_key: op_p384_pk.clone(),
-        op_mldsa65_public_key: op_mldsa_pk.clone(),
-        issued_at: now_secs,
-    };
-    let op_cert_canonical = op_cert.canonical_bytes()?;
-    let op_cert_sig = signer.sign_root_delegation_canonical(&op_cert_canonical)?;
-    let bundle = OpCertBundle {
-        op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
-        op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
-        root_links: Vec::new(),
-    };
-    save_op_cert_bundle(&op_cert_file, &bundle)?;
-    SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
-    SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert_file.clone());
+    ensure_initial_op_cert_bundle(&op_cert_file, &network, &party_id, &signer)?;
+    write_party_agent(env_file, &party_id, signer.public_key().as_bytes())?;
 
     // If multi-host onboarding (`serial = 1`), emit auditable TypeScript bundle(s) for each external host
-    if submit_resp.awaiting_external_hosts && !extra_hosts.is_empty() {
-        let ptp_hash_hex = submit_resp
-            .ptp_proposal_tx_hash
+    if awaiting_external_hosts
+        && !extra_hosts.is_empty()
+        && let Some((ptp_proposal_tx_hash, synchronizer_id, silvana_participant_uid)) =
+            submitted_bundle_ctx
+    {
+        let ptp_hash_hex = ptp_proposal_tx_hash
             .as_deref()
             .map(hex::encode)
             .unwrap_or_default();
@@ -2082,7 +2295,7 @@ pub async fn run_onboard_composite(
                 base_out.join(format!("host-{}", idx.saturating_add(1)))
             };
             let mut other_hosts = vec![PinnedHost {
-                uid: reg_resp.silvana_participant_uid.clone(),
+                uid: silvana_participant_uid.clone(),
                 permission: "PARTICIPANT_PERMISSION_CONFIRMATION".to_string(),
             }];
             for o in &extra_hosts {
@@ -2096,12 +2309,12 @@ pub async fn run_onboard_composite(
             write_hosting_bundle(
                 &out_dir,
                 &HostingBundleParams {
-                    party_id: submit_resp.party_id.clone(),
+                    party_id: party_id.clone(),
                     decentralized_ns_owners: vec![
                         root_p384_pk.canton_fingerprint(),
                         root_mldsa_pk.canton_fingerprint(),
                     ],
-                    synchronizer_id: reg_resp.synchronizer_id.clone(),
+                    synchronizer_id: synchronizer_id.clone(),
                     serial: 1,
                     proposal_tx_hash_hex: ptp_hash_hex.clone(),
                     target_participant_uid: host.participant_uid.clone(),
@@ -2134,53 +2347,63 @@ pub async fn run_onboard_composite(
         (!opts.no_link && link_commitment.is_some()).then_some(invite_code.trim()),
     )?;
 
-    println!("Composite party created: {}", submit_resp.party_id);
+    if recovered {
+        println!("Composite party recovered: {party_id}");
+    } else {
+        println!("Composite party created: {party_id}");
+    }
     println!(
         "Operational delegation cert saved to {}",
         op_cert_file.display()
     );
 
-    // If external hosts must authorize the serial=1 PartyToParticipant proposal, wait until it
-    // becomes effective on the synchronizer (or let the user re-run onboard later to resume).
-    if submit_resp.awaiting_external_hosts {
+    if recovered {
+        let fresh_vars = crate::env::FileVars::load_if_exists(env_file)?;
+        wait_for_composite_topology_active(
+            &op_cert_file,
+            &fresh_vars,
+            &signer,
+            &party_id,
+            polling,
+            true,
+        )
+        .await?;
+    } else if awaiting_external_hosts {
+        // If external hosts must authorize the serial=1 PartyToParticipant proposal, wait until it
+        // becomes effective on the synchronizer (or let the user re-run onboard later to resume).
         println!(
             "\nAwaiting external host authorization (`node --experimental-strip-types join-hosting.ts --authorize`)..."
         );
         let fresh_vars = crate::env::FileVars::load_if_exists(env_file)?;
-        let (_, _, _, mut topo_client) =
-            connect_topology_client(&op_cert_file, &fresh_vars, &signer).await?;
-        let started = tokio::time::Instant::now();
-        loop {
-            match topo_client.get_party_topology_state().await {
-                Ok(st) if st.ptp_serial >= 1 => {
-                    println!("Multi-host serial=1 topology is now active on the synchronizer!");
-                    break;
-                }
-                Ok(_) | Err(_) if started.elapsed() < polling.limit => {
-                    tokio::time::sleep(polling.interval).await;
-                }
-                _ => {
-                    bail!(
-                        "Party {} is registered and hosting bundle(s) were written, but external host \
-                         authorization did not complete within {}s. Once external hosts run \
-                         `join-hosting.ts --authorize`, re-run `cloud-agent onboard --key-spec composite` \
-                         to resume ledger onboarding without overwriting keys.",
-                        submit_resp.party_id,
-                        polling.limit.as_secs()
-                    );
-                }
-            }
-        }
+        wait_for_composite_topology_active(
+            &op_cert_file,
+            &fresh_vars,
+            &signer,
+            &party_id,
+            polling,
+            false,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Party {party_id} is registered and hosting bundle(s) were written, but external host \
+                 authorization did not complete within {}s. Once external hosts run \
+                 `join-hosting.ts --authorize`, re-run `cloud-agent onboard --key-spec composite` \
+                 to resume ledger onboarding without overwriting keys.",
+                polling.limit.as_secs()
+            )
+        })?;
+        println!("Multi-host serial=1 topology is now active on the synchronizer!");
     }
 
     // Complete ledger onboarding (Splice CC preapproval, CIP-56 preapprovals, UserService, DevNet
     // faucet, 250 CC prepaid traffic top-up), non-blocking USDCx bridge request submission,
     // optional seq=1 invite Link, closing banner, and informational wait for DA's USDCx confirmation.
-    complete_ledger_onboarding(env_file, &target.rpc, Some(&submit_resp.party_id), None).await?;
+    complete_ledger_onboarding(env_file, &target.rpc, Some(&party_id), None).await?;
     let pending_usdcx = start_usdcx_onboarding(
         env_file,
         &target.rpc,
-        Some(&submit_resp.party_id),
+        Some(&party_id),
         None,
         usdcx,
     )
@@ -2194,12 +2417,12 @@ pub async fn run_onboard_composite(
     wait_usdcx_onboarding_confirmation(
         env_file,
         &target.rpc,
-        Some(&submit_resp.party_id),
+        Some(&party_id),
         None,
         pending_usdcx,
     )
     .await;
-    Ok(submit_resp.party_id)
+    Ok(party_id)
 }
 
 /// Dispatch `cloud-agent key <subcommand>`.
@@ -4350,5 +4573,180 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("no terminal to confirm on"), "{err}");
         assert!(!err.to_string().contains("--yes"), "{err}");
+    }
+
+    fn fresh_composite_signer() -> (AgentSigner, String) {
+        let (root_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (root_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (op_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let root_p384_sealed = match decode_party_private_key(root_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 root"),
+        };
+        let root_mldsa_sealed = decode_party_private_key(root_mldsa_priv.as_str()).unwrap();
+        let op_p384_sealed = match decode_party_private_key(op_p384_priv.as_str()).unwrap() {
+            SealedPartyKey::EcP384(s) => s,
+            _ => panic!("expected P-384 op"),
+        };
+        let op_mldsa_sealed = decode_party_private_key(op_mldsa_priv.as_str()).unwrap();
+
+        let PartyPublicKey::EcP384(root_p384_spki) =
+            derive_party_public_key(&SealedPartyKey::EcP384(root_p384_sealed.clone())).unwrap()
+        else {
+            panic!("expected P-384 root spki");
+        };
+        let PartyPublicKey::MlDsa65(root_mldsa_spki) =
+            derive_party_public_key(&root_mldsa_sealed).unwrap()
+        else {
+            panic!("expected ML-DSA-65 root spki");
+        };
+
+        let composite_key = SealedPartyKey::from_composite(CompositeSealedKey {
+            op_p384: op_p384_sealed,
+            op_mldsa65: Box::new(op_mldsa_sealed),
+            root_p384_spki,
+            root_mldsa65_spki: root_mldsa_spki,
+            root_p384: Some(root_p384_sealed),
+            root_mldsa65: Some(Box::new(root_mldsa_sealed)),
+        });
+        let signer = agent_logic::signer::resolve_with(
+            &composite_key,
+            &agent_logic::control_store::ControlEnv::default(),
+        )
+        .unwrap();
+        let party_id = format!("composite-test::{}", signer.public_key().namespace());
+        (signer, party_id)
+    }
+
+    #[test]
+    fn extract_already_onboarded_party_id_validates_status_and_party_syntax() {
+        let valid_party =
+            "composite-2::12206855e48dd60f77ddff50322a321d68dfd7371dcdc367d001058cf1af63729fe1";
+        let status = tonic::Status::already_exists(format!(
+            "composite agent key already onboarded (party_id={valid_party})"
+        ));
+        assert_eq!(
+            extract_already_onboarded_party_id(&status).as_deref(),
+            Some(valid_party)
+        );
+
+        let wrong_code = tonic::Status::invalid_argument(format!(
+            "composite agent key already onboarded (party_id={valid_party})"
+        ));
+        assert_eq!(extract_already_onboarded_party_id(&wrong_code), None);
+
+        let bad_party = tonic::Status::already_exists(
+            "composite agent key already onboarded (party_id=not-a-party)",
+        );
+        assert_eq!(extract_already_onboarded_party_id(&bad_party), None);
+    }
+
+    #[test]
+    fn classify_register_composite_outcome_recovers_legacy_and_idempotent_responses() {
+        let (signer, party_id) = fresh_composite_signer();
+
+        // 1. Legacy AlreadyExists response from pre-upgrade server
+        let legacy_err = tonic::Status::already_exists(format!(
+            "composite agent key already onboarded (party_id={party_id})"
+        ));
+        match classify_register_composite_outcome(Err(legacy_err)).unwrap() {
+            RegisterCompositeOutcome::AlreadyAllocated(id) => assert_eq!(id, party_id),
+            RegisterCompositeOutcome::NeedsSignatures(_) => panic!("expected AlreadyAllocated"),
+        }
+
+        // 2. Upgraded server idempotent TopologyCreated and Onboarded responses
+        for status in [
+            ProtoOnboardingStatus::TopologyCreated,
+            ProtoOnboardingStatus::Onboarded,
+        ] {
+            let resp = orderbook_proto::ledger::RegisterCompositeAgentResponse {
+                success: true,
+                message: "Composite party already allocated".to_string(),
+                waiting_list_id: 300005,
+                status: status as i32,
+                party_id: party_id.clone(),
+                synchronizer_id: "global-domain::1220".to_string(),
+                silvana_participant_uid: "PAR::Silvana::1220".to_string(),
+                topology_transactions: Vec::new(),
+                multi_hash: None,
+            };
+            match classify_register_composite_outcome(Ok(resp)).unwrap() {
+                RegisterCompositeOutcome::AlreadyAllocated(id) => assert_eq!(id, party_id),
+                RegisterCompositeOutcome::NeedsSignatures(_) => panic!("expected AlreadyAllocated"),
+            }
+        }
+
+        // 3. Normal SignatureRequired passes through to Phase-2 signing
+        let pending = orderbook_proto::ledger::RegisterCompositeAgentResponse {
+            success: true,
+            message: "Composite topology transactions generated".to_string(),
+            waiting_list_id: 300006,
+            status: ProtoOnboardingStatus::SignatureRequired as i32,
+            party_id: party_id.clone(),
+            synchronizer_id: "global-domain::1220".to_string(),
+            silvana_participant_uid: "PAR::Silvana::1220".to_string(),
+            topology_transactions: Vec::new(),
+            multi_hash: None,
+        };
+        match classify_register_composite_outcome(Ok(pending)).unwrap() {
+            RegisterCompositeOutcome::NeedsSignatures(resp) => {
+                assert_eq!(resp.waiting_list_id, 300006);
+            }
+            RegisterCompositeOutcome::AlreadyAllocated(_) => panic!("expected NeedsSignatures"),
+        }
+
+        // 4. Namespace verification fails closed on a foreign party_id
+        let (_, foreign_party_id) = fresh_composite_signer();
+        assert!(
+            agent_logic::config::require_party_matches_key(
+                &foreign_party_id,
+                signer.public_key().as_bytes()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ensure_initial_op_cert_bundle_self_heals_missing_cert_and_rejects_mismatch() {
+        let dir = TempDir::new("op-cert-self-heal");
+        let op_cert_file = dir.0.join("control").join("op-cert.json");
+        let (signer, party_id) = fresh_composite_signer();
+        let (_, foreign_party_id) = fresh_composite_signer();
+
+        // Fail closed when party_id does not belong to local composite root keys
+        let err =
+            ensure_initial_op_cert_bundle(&op_cert_file, "devnet", &foreign_party_id, &signer)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mismatched party"),
+            "unexpected error: {err:#}"
+        );
+        assert!(!op_cert_file.exists());
+
+        // Self-heals missing op-cert.json when party_id matches local root keys
+        ensure_initial_op_cert_bundle(&op_cert_file, "devnet", &party_id, &signer).unwrap();
+        assert!(op_cert_file.is_file());
+        let cached = SessionManager::composite_op_cert(&signer.public_key()).unwrap();
+        let (parsed, _, _, _) = cached.to_parsed().unwrap();
+        assert_eq!(parsed.party_id, party_id);
+        assert_eq!((parsed.dnd_serial, parsed.ptp_serial), (1, 1));
+
+        // Re-running loads & validates existing op-cert.json idempotently
+        ensure_initial_op_cert_bundle(&op_cert_file, "devnet", &party_id, &signer).unwrap();
+
+        // Existing op-cert.json for a different party is refused
+        let err =
+            ensure_initial_op_cert_bundle(&op_cert_file, "devnet", &foreign_party_id, &signer)
+                .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("is for party"),
+            "unexpected error: {err:#}"
+        );
     }
 }
