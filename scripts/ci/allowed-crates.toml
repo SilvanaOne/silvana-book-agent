@@ -2,7 +2,37 @@
 # make allow and make update write this file; every build prints it.
 
 [[fresh]]
+crate = "ecdsa"
+version = "0.17.1"
+until = "2026-12-16"
+reason = "already in v0.6.6"
+
+[[fresh]]
 crate = "fips204"
 version = "0.5.1"
 until = "2026-12-20"
 reason = "fixes RUSTSEC-2026-0682"
+
+[[fresh]]
+crate = "hybrid-array"
+version = "0.4.16"
+until = "2026-12-16"
+reason = "already in v0.6.6"
+
+[[fresh]]
+crate = "mio"
+version = "1.2.6"
+until = "2026-12-18"
+reason = "already in v0.6.6"
+
+[[fresh]]
+crate = "socket2"
+version = "0.6.7"
+until = "2026-12-18"
+reason = "already in v0.6.6"
+
+[[fresh]]
+crate = "tokio"
+version = "1.54.2"
+until = "2026-12-18"
+reason = "already in v0.6.6"
