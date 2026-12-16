@@ -757,15 +757,15 @@ impl MulticallSettler {
 
         // Timestamps — match cc_transfer_builders.rs formatting.
         let now = clock::now_utc();
-        let window = chrono::TimeDelta::try_seconds(10)
-            .and_then(|d| now.checked_sub_signed(d))
-            .zip(chrono::TimeDelta::try_seconds(300).and_then(|d| now.checked_add_signed(d)));
+        let window = now
+            .checked_sub(time::Duration::seconds(10))
+            .zip(now.checked_add(time::Duration::seconds(300)));
         let Some((requested, before)) = window else {
             warn!("Fee batch transfer timestamps out of range; no on-chain fee transfers built");
             return Vec::new();
         };
-        let requested_at = requested.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
-        let execute_before = before.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+        let requested_at = clock::format_rfc3339_micros(requested);
+        let execute_before = clock::format_rfc3339_millis(before);
 
         order
             .into_iter()

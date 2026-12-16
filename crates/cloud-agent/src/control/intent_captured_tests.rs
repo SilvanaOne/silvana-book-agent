@@ -159,7 +159,7 @@ fn allocate_without_recorded_terms_is_refused() {
 #[test]
 fn an_allocation_settling_a_year_from_now_is_refused() {
     let platform = platform();
-    let year = agent_logic::clock::now_utc().timestamp_micros() + 365 * 86_400_000_000;
+    let year = agent_logic::clock::now_micros_i64() + 365 * 86_400_000_000;
     for r in load("allocate") {
         let linked = VerifyMode { strict_all: true, setting: VerifySetting::Default };
         let verification = tx_verifier::verify_and_hash_with(

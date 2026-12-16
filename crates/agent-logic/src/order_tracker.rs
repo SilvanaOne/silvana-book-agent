@@ -1048,7 +1048,7 @@ mod tests {
     #[test]
     fn test_stale_nonce_rejected() {
         let key = test_private_key();
-        let start_time = chrono::Utc::now().timestamp_millis() as u64;
+        let start_time = crate::clock::now_millis();
         let mut tracker = OrderTracker::new(start_time, crate::secret::Secret::seal(&mut { key }).unwrap());
 
         // Create signed data with old nonce
@@ -1092,7 +1092,7 @@ mod tests {
         let key = test_private_key();
         let mut tracker = OrderTracker::new(1000, crate::secret::Secret::seal(&mut { key }).unwrap());
 
-        let nonce = chrono::Utc::now().timestamp_millis() as u64;
+        let nonce = crate::clock::now_millis();
         let signed_data = serde_json::to_vec(&serde_json::json!({
             "market_id": "BTC-USD",
             "nonce": nonce,

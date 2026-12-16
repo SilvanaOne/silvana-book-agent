@@ -4,9 +4,19 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use chrono::{DateTime, Utc};
 use rand::TryRng;
+use time::format_description::FormatItem;
+use time::format_description::well_known::{Rfc2822, Rfc3339};
+use time::macros::format_description;
+use time::{OffsetDateTime, UtcOffset};
 use uuid::Uuid;
+
+const RFC3339_MILLIS_Z: &[FormatItem<'static>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z");
+const RFC3339_MICROS_Z: &[FormatItem<'static>] =
+    format_description!("[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:6]Z");
+const FILENAME_UTC: &[FormatItem<'static>] =
+    format_description!("[year]-[month]-[day]T[hour]-[minute]-[second]Z");
 
 /// Fallback horizon for a deadline whose duration does not fit in an `Instant`.
 pub const FAR_HORIZON: Duration = Duration::from_secs(365 * 24 * 3600);
@@ -40,12 +50,13 @@ fn secs_i64_at(t: SystemTime) -> i64 {
     i64::try_from(secs_at(t)).unwrap_or(i64::MAX)
 }
 
-fn utc_at(t: SystemTime) -> DateTime<Utc> {
+fn utc_at(t: SystemTime) -> OffsetDateTime {
     let d = elapsed_or_zero(t);
     i64::try_from(d.as_secs())
         .ok()
-        .and_then(|s| DateTime::from_timestamp(s, d.subsec_nanos()))
-        .unwrap_or(DateTime::UNIX_EPOCH)
+        .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
+        .and_then(|dt| dt.replace_nanosecond(d.subsec_nanos()).ok())
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
 /// Seconds since the epoch (0 before 1970).
@@ -68,9 +79,54 @@ pub fn now_micros_i64() -> i64 {
     micros_i64_at(SystemTime::now())
 }
 
-/// Current UTC time; replaces `chrono::Utc::now`, which panics before 1970.
-pub fn now_utc() -> DateTime<Utc> {
+/// Current UTC time; clamps clocks before 1970 to `UNIX_EPOCH`.
+pub fn now_utc() -> OffsetDateTime {
     utc_at(SystemTime::now())
+}
+
+/// Format `dt` in UTC as an RFC 3339 string (e.g. `2026-12-04T10:00:00Z`).
+pub fn format_rfc3339(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC).format(&Rfc3339).unwrap_or_default()
+}
+
+/// Format `dt` in UTC as RFC 3339 with 3 fractional millisecond digits and trailing `Z`.
+pub fn format_rfc3339_millis(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC).format(RFC3339_MILLIS_Z).unwrap_or_default()
+}
+
+/// Format `dt` in UTC as RFC 3339 with 6 fractional microsecond digits and trailing `Z`.
+pub fn format_rfc3339_micros(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC).format(RFC3339_MICROS_Z).unwrap_or_default()
+}
+
+/// Format `dt` in UTC with dashes instead of colons for filesystem-safe backup names.
+pub fn format_filename_utc(dt: OffsetDateTime) -> String {
+    dt.to_offset(UtcOffset::UTC).format(FILENAME_UTC).unwrap_or_default()
+}
+
+/// Parse an RFC 3339 timestamp and normalize its offset to UTC.
+pub fn parse_rfc3339_utc(s: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(s, &Rfc3339).ok().map(|dt| dt.to_offset(UtcOffset::UTC))
+}
+
+/// Parse an RFC 2822 / HTTP `Date` header into whole Unix seconds.
+pub fn parse_rfc2822_secs(s: &str) -> Option<i64> {
+    OffsetDateTime::parse(s.trim(), &Rfc2822).ok().map(OffsetDateTime::unix_timestamp)
+}
+
+/// Signed whole seconds from `earlier` to `later` (saturating).
+pub fn signed_secs_since(later: OffsetDateTime, earlier: OffsetDateTime) -> i64 {
+    later.unix_timestamp().saturating_sub(earlier.unix_timestamp())
+}
+
+/// Signed whole milliseconds from `earlier` to `later` (saturating).
+pub fn signed_millis_since(later: OffsetDateTime, earlier: OffsetDateTime) -> i64 {
+    let diff_ms = later
+        .unix_timestamp_nanos()
+        .saturating_sub(earlier.unix_timestamp_nanos())
+        .checked_div(1_000_000)
+        .unwrap_or(0);
+    i64::try_from(diff_ms).unwrap_or(if diff_ms < 0 { i64::MIN } else { i64::MAX })
 }
 
 /// A UUIDv7 from the wall clock and the OS RNG; replaces `Uuid::now_v7`.
@@ -137,7 +193,7 @@ mod tests {
         assert_eq!(secs_i64_at(t), 0);
         assert_eq!(millis_at(t), 0);
         assert_eq!(micros_i64_at(t), 0);
-        assert_eq!(utc_at(t), DateTime::UNIX_EPOCH);
+        assert_eq!(utc_at(t), OffsetDateTime::UNIX_EPOCH);
     }
 
     #[test]
@@ -153,7 +209,7 @@ mod tests {
         assert_eq!(secs_i64_at(t), 1_700_000_000);
         assert_eq!(millis_at(t), 1_700_000_000_123);
         assert_eq!(micros_i64_at(t), 1_700_000_000_123_000);
-        assert_eq!(utc_at(t).timestamp_millis(), 1_700_000_000_123);
+        assert_eq!(utc_at(t).unix_timestamp_nanos() / 1_000_000, 1_700_000_000_123);
     }
 
     #[test]
@@ -174,7 +230,7 @@ mod tests {
         assert!(now_secs_i64() > 1_577_836_800);
         assert!(now_millis() > 1_577_836_800_000);
         assert!(now_micros_i64() > 1_577_836_800_000_000);
-        assert!(now_utc().timestamp() > 1_577_836_800);
+        assert!(now_utc().unix_timestamp() > 1_577_836_800);
         assert!(unix_now().is_some());
     }
 

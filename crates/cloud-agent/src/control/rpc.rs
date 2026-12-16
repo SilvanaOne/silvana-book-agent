@@ -108,7 +108,7 @@ impl ServerTime for ListNodePackagesResponse {
 /// The `date` header, in seconds since the epoch.
 fn date_header_secs(metadata: &MetadataMap) -> Option<i64> {
     let text = metadata.get("date").and_then(|v| v.to_str().ok())?;
-    chrono::DateTime::parse_from_rfc2822(text).ok().map(|at| at.timestamp())
+    agent_logic::clock::parse_rfc2822_secs(text)
 }
 
 /// The rpc's time from a response: its `server_time`, else its `date` header.
@@ -955,7 +955,7 @@ mod tests {
         let mut metadata = MetadataMap::new();
         assert_eq!(response_secs(None, &metadata), None);
         metadata.insert("date", "Sun, 22 Nov 2026 10:00:00 GMT".parse().unwrap());
-        let header = chrono::DateTime::parse_from_rfc2822("Sun, 22 Nov 2026 10:00:00 GMT").unwrap().timestamp();
+        let header = agent_logic::clock::parse_rfc2822_secs("Sun, 22 Nov 2026 10:00:00 GMT").unwrap();
         assert_eq!(response_secs(None, &metadata), Some(header));
         let field = prost_types::Timestamp { seconds: header + 500, nanos: 0 };
         assert_eq!(response_secs(Some(&field), &metadata), Some(header + 500));

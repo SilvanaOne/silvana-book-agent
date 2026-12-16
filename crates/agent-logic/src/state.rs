@@ -409,7 +409,7 @@ impl SavedState {
     pub fn new(party_id: String, start_time_ms: u64) -> Self {
         Self {
             version: STATE_VERSION,
-            saved_at: clock::now_utc().to_rfc3339(),
+            saved_at: clock::format_rfc3339(clock::now_utc()),
             party_id,
             start_time_ms,
             completed_proposals: Vec::new(),
@@ -490,9 +490,7 @@ pub fn save_backup(path: &Path, state: &SavedState) {
     }
 
     // Use ISO8601 timestamp with colons replaced by dashes for filesystem safety
-    let timestamp = clock::now_utc()
-        .format("%Y-%m-%dT%H-%M-%SZ")
-        .to_string();
+    let timestamp = clock::format_filename_utc(clock::now_utc());
     let backup_path = backup_dir.join(format!("agent-state-{}.json", timestamp));
 
     let json = match serde_json::to_string_pretty(state) {
@@ -1018,7 +1016,7 @@ mod tests {
 
     #[test]
     fn test_prune_state() {
-        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        let now_ms = clock::now_millis();
         let old_nonce = now_ms - (48 * 3600 * 1000); // 48h ago
         let recent_nonce = now_ms - (1 * 3600 * 1000); // 1h ago
 

@@ -3597,7 +3597,7 @@ enum CcCoverage {
 /// Classify `(template_id, expiresAt)` pairs from a Splice ACS snapshot.
 fn classify_cc_coverage(
     entries: &[(String, Option<String>)],
-    deadline: chrono::DateTime<chrono::Utc>,
+    deadline: time::OffsetDateTime,
 ) -> CcCoverage {
     let mut proposal = false;
     let mut stale_accepted = false;
@@ -3624,20 +3624,19 @@ fn classify_cc_coverage(
 }
 
 /// Renew a CC preapproval this far ahead of its on-chain expiry.
-fn cc_renewal_deadline(now: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
-    now.checked_add_signed(chrono::Duration::days(30))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MAX_UTC)
+fn cc_renewal_deadline(now: time::OffsetDateTime) -> time::OffsetDateTime {
+    now.checked_add(time::Duration::days(30))
+        .unwrap_or(time::PrimitiveDateTime::MAX.assume_utc())
 }
 
 /// Daml timestamps arrive as RFC 3339 or as microseconds since the epoch.
-fn parse_daml_timestamp(raw: &str) -> Option<chrono::DateTime<chrono::Utc>> {
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return Some(t.with_timezone(&chrono::Utc));
+fn parse_daml_timestamp(raw: &str) -> Option<time::OffsetDateTime> {
+    if let Some(t) = agent_logic::clock::parse_rfc3339_utc(raw) {
+        return Some(t);
     }
-    raw.trim()
-        .parse::<i64>()
-        .ok()
-        .and_then(chrono::DateTime::from_timestamp_micros)
+    let micros = i128::from(raw.trim().parse::<i64>().ok()?);
+    let nanos = micros.checked_mul(1_000)?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
 }
 
 /// Read a top-level string field off a contract's create arguments.
@@ -9342,8 +9341,8 @@ mod onboard_key_tests {
 
     #[test]
     fn test_cc_renewal_margin_is_thirty_days() {
-        let now = chrono::Utc::now();
-        assert_eq!(cc_renewal_deadline(now) - now, chrono::Duration::days(30));
+        let now = agent_logic::clock::now_utc();
+        assert_eq!(cc_renewal_deadline(now) - now, time::Duration::days(30));
     }
 
     #[test]
@@ -9377,7 +9376,7 @@ mod onboard_key_tests {
         assert_eq!(read, micros.to_string());
         assert_eq!(
             parse_daml_timestamp(&read),
-            chrono::DateTime::from_timestamp_micros(micros)
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(micros) * 1_000).ok()
         );
 
         assert_eq!(
@@ -9457,14 +9456,14 @@ mod onboard_key_tests {
 
     #[test]
     fn test_cc_coverage_classification() {
-        let now = chrono::Utc::now();
-        let deadline = now + chrono::Duration::days(30);
+        let now = agent_logic::clock::now_utc();
+        let deadline = now + time::Duration::days(30);
         let accepted = "#splice-amulet:Splice.AmuletRules:TransferPreapproval".to_string();
         let proposal =
             "#splice-wallet:Splice.Wallet.TransferPreapproval:TransferPreapprovalProposal"
                 .to_string();
-        let far = (now + chrono::Duration::days(365)).to_rfc3339();
-        let soon = (now + chrono::Duration::days(2)).to_rfc3339();
+        let far = agent_logic::clock::format_rfc3339(now + time::Duration::days(365));
+        let soon = agent_logic::clock::format_rfc3339(now + time::Duration::days(2));
 
         assert_eq!(
             classify_cc_coverage(&[(accepted.clone(), Some(far.clone()))], deadline),
@@ -9494,7 +9493,7 @@ mod onboard_key_tests {
         assert_eq!(classify_cc_coverage(&[], deadline), CcCoverage::Missing);
 
         // Microsecond timestamps parse too.
-        let micros = ((now + chrono::Duration::days(365)).timestamp_micros()).to_string();
+        let micros = ((now + time::Duration::days(365)).unix_timestamp_nanos() / 1_000).to_string();
         assert_eq!(
             classify_cc_coverage(&[(accepted, Some(micros))], deadline),
             CcCoverage::Active

@@ -77,9 +77,10 @@ fn step_of(entry: &BurnEntry) -> Option<Step> {
 
 /// The withdrawals a round follows at `now`, oldest signature first, at most
 /// [`MAX_PER_ROUND`], none last signed over [`MAX_AGE_DAYS`] ago.
-fn steps_of(log: &BurnLog, now: chrono::DateTime<chrono::Utc>) -> Vec<(BurnEntry, Step)> {
+fn steps_of(log: &BurnLog, now: time::OffsetDateTime) -> Vec<(BurnEntry, Step)> {
+    let max_age_secs = MAX_AGE_DAYS.saturating_mul(86_400);
     let recent = |b: &&BurnEntry| {
-        now.signed_duration_since(b.last_signed_at) <= chrono::Duration::days(MAX_AGE_DAYS)
+        agent_logic::clock::signed_secs_since(now, b.last_signed_at) <= max_age_secs
     };
     let mut steps: Vec<(BurnEntry, Step)> = log
         .burns
@@ -288,7 +289,7 @@ mod tests {
     use crate::usdcx::state::Payout;
 
     fn entry(request_id: &str, status: BurnStatus, minute: i64) -> BurnEntry {
-        let at = chrono::DateTime::from_timestamp(1_795_000_000 + minute * 60, 0).unwrap();
+        let at = time::OffsetDateTime::from_unix_timestamp(1_795_000_000 + minute * 60).unwrap();
         BurnEntry {
             request_id: request_id.into(),
             amount: "10".into(),
@@ -336,7 +337,7 @@ mod tests {
                 entry("reclaimed", BurnStatus::Reclaimed, 0),
             ],
         };
-        let now = chrono::DateTime::from_timestamp(1_795_000_000 + 3600, 0).unwrap();
+        let now = time::OffsetDateTime::from_unix_timestamp(1_795_000_000 + 3600).unwrap();
         let steps: Vec<(String, Step)> = steps_of(&log, now)
             .into_iter()
             .map(|(b, s)| (b.request_id, s))
@@ -357,7 +358,7 @@ mod tests {
         };
         assert_eq!(steps_of(&many, now).len(), MAX_PER_ROUND);
         // A week and more after its last signature, a withdrawal is left to `usdcx track`.
-        let later = now + chrono::Duration::days(MAX_AGE_DAYS) + chrono::Duration::hours(1);
+        let later = now + time::Duration::days(MAX_AGE_DAYS) + time::Duration::hours(1);
         assert!(steps_of(&log, later).is_empty());
     }
 

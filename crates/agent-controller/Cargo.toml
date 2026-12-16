@@ -9,7 +9,7 @@ description = "An Ed25519 controller of linked agents: sign-in, a locally verifi
 [dependencies]
 agent-control = { path = "../agent-control" }
 orderbook-proto = { path = "../orderbook-proto" }
-chrono.workspace = true
+time.workspace = true
 ed25519-dalek = { workspace = true }
 hex.workspace = true
 prost-types.workspace = true

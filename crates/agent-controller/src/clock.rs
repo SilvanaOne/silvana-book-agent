@@ -31,9 +31,12 @@ pub fn local_now() -> Result<UtcTime, ControllerError> {
 /// The `date` header, in seconds since the epoch.
 pub fn date_header_secs(metadata: &MetadataMap) -> Option<i64> {
     let text = metadata.get("date").and_then(|v| v.to_str().ok())?;
-    chrono::DateTime::parse_from_rfc2822(text)
-        .ok()
-        .map(|at| at.timestamp())
+    time::OffsetDateTime::parse(
+        text.trim(),
+        &time::format_description::well_known::Rfc2822,
+    )
+    .ok()
+    .map(time::OffsetDateTime::unix_timestamp)
 }
 
 #[derive(Clone, Copy, Debug)]
