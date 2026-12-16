@@ -8,7 +8,7 @@ name = "cloud-agent"
 path = "src/main.rs"
 
 [build-dependencies]
-vergen-gitcl = "1"
+vergen-gitcl = "10"
 
 [dependencies]
 cloud-agent = { path = "../cloud-agent", features = ["usdcx"] }

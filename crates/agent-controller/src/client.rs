@@ -418,7 +418,7 @@ fn new_uuid7() -> Result<Uuid7, ControllerError> {
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .ok_or_else(|| ControllerError::Clock("the local clock is unreadable".into()))?;
     let mut random = [0u8; 10];
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut random)
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut random)
         .map_err(|e| ControllerError::Refusal(format!("no randomness for a command id: {e}")))?;
     let [_, _, m0, m1, m2, m3, m4, m5] = millis.to_be_bytes();
     let [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] = random;

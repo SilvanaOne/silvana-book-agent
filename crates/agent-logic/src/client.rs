@@ -1160,7 +1160,7 @@ mod tests {
         let seed = [0x5c; 32];
         let party = party_for(seed, "agent-1").unwrap();
         let mut bytes = [0u8; 8];
-        let _ = rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+        let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
         let base = std::env::temp_dir().join(format!("client-remint-{}", hex::encode(bytes)));
         let store = ControlStore::open(&base, agent_control::Network::Devnet, &party);
         let chain = TestChain::build(seed, &party, agent_control::Network::Devnet, 2).unwrap();

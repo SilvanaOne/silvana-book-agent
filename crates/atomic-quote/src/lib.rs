@@ -265,10 +265,13 @@ pub struct QuoteKeyFile {
 const KEYGEN_ATTEMPTS: usize = 8;
 
 pub fn gen_keypair() -> Result<QuoteKeyFile> {
-    gen_keypair_with(&mut rand::rngs::OsRng)
+    gen_keypair_with(&mut rand::rngs::SysRng)
 }
 
-fn gen_keypair_with(rng: &mut impl rand::RngCore) -> Result<QuoteKeyFile> {
+fn gen_keypair_with<R: rand::TryRng>(rng: &mut R) -> Result<QuoteKeyFile>
+where
+    R::Error: std::fmt::Display,
+{
     let mut seed = zeroize::Zeroizing::new([0u8; 32]);
     for _ in 0..KEYGEN_ATTEMPTS {
         rng.try_fill_bytes(seed.as_mut_slice())
@@ -566,44 +569,39 @@ mod tests {
         assert!(keyfile_from_scalar(&"01".repeat(10)).is_err());
     }
 
-    /// Test RNG: `try_fill_bytes` fails or yields `byte`; `fill_bytes` (the
-    /// panicking path) is only tolerated for a bounded number of calls.
+    /// Test RNG: `try_fill_bytes` fails or yields `byte`.
     struct TestRng {
         byte: Option<u8>,
-        fill_calls: usize,
     }
 
-    impl rand::RngCore for TestRng {
-        fn next_u32(&mut self) -> u32 {
+    impl rand::TryRng for TestRng {
+        type Error = std::io::Error;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
             let mut b = [0u8; 4];
-            self.fill_bytes(&mut b);
-            u32::from_le_bytes(b)
+            self.try_fill_bytes(&mut b)?;
+            Ok(u32::from_le_bytes(b))
         }
-        fn next_u64(&mut self) -> u64 {
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
             let mut b = [0u8; 8];
-            self.fill_bytes(&mut b);
-            u64::from_le_bytes(b)
+            self.try_fill_bytes(&mut b)?;
+            Ok(u64::from_le_bytes(b))
         }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            self.fill_calls += 1;
-            assert!(self.fill_calls < 100, "fill_bytes looped");
-            self.try_fill_bytes(dest).expect("fill_bytes on a failing source");
-        }
-        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand::Error> {
+        fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
             match self.byte {
                 Some(b) => {
                     dest.fill(b);
                     Ok(())
                 }
-                None => Err(rand::Error::new(std::io::Error::other("no entropy"))),
+                None => Err(std::io::Error::other("no entropy")),
             }
         }
     }
-    impl rand::CryptoRng for TestRng {}
+    impl rand::TryCryptoRng for TestRng {}
 
     #[test]
     fn gen_keypair_reports_rng_failure() {
-        let mut rng = TestRng { byte: None, fill_calls: 0 };
+        let mut rng = TestRng { byte: None };
         let err = gen_keypair_with(&mut rng).err().expect("must fail");
         assert!(err.to_string().contains("random source failed"), "{err}");
     }
@@ -612,7 +610,7 @@ mod tests {
     fn gen_keypair_gives_up_on_invalid_scalars() {
         // all-zero and all-0xff (>= group order) are not valid scalars
         for byte in [0x00u8, 0xff] {
-            let mut rng = TestRng { byte: Some(byte), fill_calls: 0 };
+            let mut rng = TestRng { byte: Some(byte) };
             let err = gen_keypair_with(&mut rng).err().expect("must fail");
             assert!(err.to_string().contains("valid secp256k1 scalar"), "{err}");
         }
@@ -620,7 +618,7 @@ mod tests {
 
     #[test]
     fn gen_keypair_uses_the_drawn_scalar() {
-        let mut rng = TestRng { byte: Some(0x11), fill_calls: 0 };
+        let mut rng = TestRng { byte: Some(0x11) };
         let kf = gen_keypair_with(&mut rng).unwrap();
         assert_eq!(kf.priv_scalar_hex, "11".repeat(32));
         assert_eq!(keyfile_from_scalar(&kf.priv_scalar_hex).unwrap().pub_spki_hex, kf.pub_spki_hex);

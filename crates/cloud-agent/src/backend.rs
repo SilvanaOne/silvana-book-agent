@@ -146,6 +146,9 @@ pub struct CloudSettlementBackend {
     shutdown: Shutdown,
     /// Prepaid top-up nudge, fired after every settlement step.
     topup: Option<crate::topup::TopupTrigger>,
+    /// Shared HTTP/2 channel reused across concurrent settlement calls on this
+    /// backend instance (never process-global so multi-URL tests stay isolated).
+    channel: tokio::sync::OnceCell<tonic::transport::Channel>,
 }
 
 impl CloudSettlementBackend {
@@ -183,7 +186,22 @@ impl CloudSettlementBackend {
         // spawns an all-instrument merge; the fill path spawns a CC-only merge.
 
         let amulet_cache = cache.cc();
-        Ok(Self { config, verbose, dry_run, force, confirm, confirm_lock, payment_queue, holdings_cache: cache, amulet_cache, liquidity_manager, mid_prices: None, shutdown, topup: None })
+        Ok(Self {
+            config,
+            verbose,
+            dry_run,
+            force,
+            confirm,
+            confirm_lock,
+            payment_queue,
+            holdings_cache: cache,
+            amulet_cache,
+            liquidity_manager,
+            mid_prices: None,
+            shutdown,
+            topup: None,
+            channel: tokio::sync::OnceCell::new(),
+        })
     }
 
     /// Nudge the prepaid top-up runner after each settlement step, paid or refused.
@@ -318,20 +336,37 @@ impl CloudSettlementBackend {
         self
     }
 
-    /// Create a new DAppProviderClient for this request
+    /// Create a DAppProviderClient backed by this backend's shared HTTP/2 channel.
     async fn create_client(&self) -> Result<DAppProviderClient> {
-        DAppProviderClient::new(
-            &self.config.orderbook_grpc_url,
+        let ch = self
+            .channel
+            .get_or_try_init(|| async {
+                Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+                    &self.config,
+                    None,
+                    None,
+                ))
+                .await?;
+                DAppProviderClient::create_channel(
+                    &self.config.orderbook_grpc_url,
+                    Some(self.config.connection_timeout_secs),
+                    Some(self.config.request_timeout_secs),
+                )
+                .await
+            })
+            .await?;
+        Ok(DAppProviderClient::from_channel(
+            ch.clone(),
             &self.config.party_id,
             &self.config.role,
             &self.config.private_key,
             self.config.token_ttl_secs,
             Some(self.config.node_name.as_str()),
             &self.config.ledger_service_public_key,
-            Some(self.config.connection_timeout_secs),
-            Some(self.config.request_timeout_secs),
-        )
-        .await
+        )?
+        .with_request_timeout(std::time::Duration::from_secs(
+            self.config.request_timeout_secs,
+        )))
     }
 
     /// Public accessor for the CC cache view (used by multicall settlement path).

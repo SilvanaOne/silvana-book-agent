@@ -65,6 +65,15 @@ pub type InstrumentKey = String;
 /// The CC instrument key.
 pub const CC_INSTRUMENT: &str = "CC";
 
+/// Shrink a cache map once its bucket allocation is more than 4x its active
+/// floor (`len.max(64)`), preventing post-spike hash-table bloat.
+fn shrink_map_if_oversized<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    let floor = map.len().max(64);
+    if map.capacity() > floor.saturating_mul(4) {
+        map.shrink_to(floor);
+    }
+}
+
 /// Build the instrument key for a utility instrument.
 pub fn instrument_key(admin: &str, id: &str) -> InstrumentKey {
     format!("{}::{}", admin, id)
@@ -80,8 +89,9 @@ pub struct CachedHolding {
     pub amount: Decimal,
     /// None = blob-pending (watcher-discovered / own-tx-created); such holdings
     /// are selectable by v1 (never needs blobs) but not disclosable by V2 until
-    /// the next ACS refresh backfills the blob.
-    pub created_event_blob: Option<String>,
+    /// the next ACS refresh backfills the blob. Stored as `Arc<str>` so cloning
+    /// holdings during selection/disclosure never duplicates multi-KB blobs.
+    pub created_event_blob: Option<Arc<str>>,
     pub synchronizer_id: String,
     pub discovered_at: Instant,
 }
@@ -260,6 +270,8 @@ impl HoldingsCache {
                     kept_recent
                 );
             }
+            shrink_map_if_oversized(&mut available);
+            shrink_map_if_oversized(&mut consumed);
         }
 
         debug!("ACS refresh: {} holdings available", new_count);
@@ -729,6 +741,7 @@ impl HoldingsCache {
         if removed > 0 {
             info!("Cleaned up {} expired holding reservations", removed);
         }
+        shrink_map_if_oversized(&mut reserved);
     }
 
     /// Total available amount for one instrument, excluding consumed and
@@ -1150,7 +1163,7 @@ mod tests {
             },
             instrument: instrument.to_string(),
             amount: amount.parse().unwrap(),
-            created_event_blob: blob.then(|| format!("blob-{cid}")),
+            created_event_blob: blob.then(|| Arc::<str>::from(format!("blob-{cid}"))),
             synchronizer_id: "sync::1".to_string(),
             discovered_at,
         }

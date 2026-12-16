@@ -114,6 +114,7 @@ async fn run(args: Args) -> Result<()> {
         confirm: false,
         confirm_lock,
         fee_debits: Default::default(),
+        channel: Default::default(),
     });
 
     let params = FillParams {

@@ -23,7 +23,9 @@ pub mod circle;
 mod deposit;
 pub mod eth;
 pub mod ethaddr;
+mod ethrpc;
 pub mod follow;
+mod http;
 mod progress;
 pub mod rpc;
 pub mod state;
@@ -483,16 +485,50 @@ fn default_party_dir(folder: &Path, net: &UsdcxNetwork, party: &str) -> Result<P
     )
 }
 
-/// The bridge step of `cloud-agent onboard`: what `usdcx onboard` does for
-/// `party` on `net`, with the state in the agent folder `folder` as for the
-/// `usdcx` commands run there. An agreement the party has is kept as it is,
-/// and an open or interrupted request is continued, not repeated.
-pub(crate) async fn onboard_party(
+/// Phase 1 of the bridge step during `cloud-agent onboard`: submits the USDCx bridge agreement
+/// request on `net` unless an agreement or pending request already exists, without blocking on
+/// Digital Asset's confirmation. Returns `Ok(Some(rejected_before))` when a request is waiting
+/// for Digital Asset's confirmation at the end of onboarding, or `Ok(None)` when already onboarded.
+pub(crate) async fn submit_onboard_party(
     client: DAppProviderClient,
     party: &str,
     net: &'static UsdcxNetwork,
     folder: &Path,
     pre_approval: bool,
+) -> Result<Option<Vec<String>>> {
+    let mut ctx = Ctx {
+        client,
+        party: party.to_string(),
+        net,
+        eth: EthNetwork::by_name(net.name)?,
+        dir: default_party_dir(folder, net, party)?,
+        verbose: false,
+        dry_run: false,
+        yes: false,
+        confirm_all: false,
+    };
+    match agreement::submit_onboard_request(&mut ctx, pre_approval, None).await? {
+        agreement::OnboardRequestStep::AlreadyOnboarded
+        | agreement::OnboardRequestStep::DryRun => Ok(None),
+        agreement::OnboardRequestStep::WaitingForDa { rejected_before } => {
+            agent_logic::out!(
+                "  USDCx bridge agreement request is on the ledger — continuing onboarding now; \
+                 will wait for Digital Asset's confirmation at the end."
+            );
+            Ok(Some(rejected_before))
+        }
+    }
+}
+
+/// Phase 2 of the bridge step at the very end of `cloud-agent onboard`: polls for Digital Asset's
+/// confirmation of the USDCx bridge agreement request with a 1-minute progress heartbeat.
+pub(crate) async fn wait_onboard_party_confirmation(
+    client: DAppProviderClient,
+    party: &str,
+    net: &'static UsdcxNetwork,
+    folder: &Path,
+    pre_approval: bool,
+    rejected_before: &[String],
 ) -> Result<()> {
     let mut ctx = Ctx {
         client,
@@ -505,11 +541,12 @@ pub(crate) async fn onboard_party(
         yes: false,
         confirm_all: false,
     };
-    agreement::onboard(
+    agreement::wait_onboard_confirmation(
         &mut ctx,
         pre_approval,
-        None,
+        rejected_before,
         Duration::from_secs(ONBOARD_WAIT_SECS),
+        true,
     )
     .await
 }

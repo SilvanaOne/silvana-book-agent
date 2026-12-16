@@ -1,4 +1,4 @@
-.PHONY: help lint build-arm build-x86 build-mac build-all release-check release delete
+.PHONY: help lint build-arm build-x86 build-mac build-all update allow bump release-check release delete
 
 .DEFAULT_GOAL := help
 
@@ -22,7 +22,18 @@ lint: ## Run clippy with the no-panic gates (deny attributes plus clippy.toml) a
 	new=$$(printf '%s\n' "$$hits" | grep -v '^$$' | LC_ALL=C sort | LC_ALL=C comm -23 - "$$tmp"); \
 	if [ -n "$$new" ]; then printf 'Unreviewed {:.N} formatting; use num::Dp on Decimal:\n%s\n' "$$new" >&2; exit 1; fi
 
+# Each build prints the crate versions allowed although fresh or vulnerable; without python3 3.11 it only says so.
+ALLOWED_CRATES := scripts/ci/allowed-crates.toml
+PRINT_ALLOWED := python3 -I scripts/ci/crates.py list --quiet $(ALLOWED_CRATES) || true
+
+update: ## Update every crate in Cargo.lock to its newest compatible version that is at least 7 days old; security fixes at once
+	@python3 -I scripts/ci/crates.py update --edit-policies $(ALLOWED_CRATES) deny.toml:Cargo.toml
+
+allow: ## Print the crates allowed although fresh or vulnerable, or allow one: make allow FRESH=name@1.2.3 REASON="why" (or VULNERABLE=name@1.2.3)
+	@python3 -I scripts/ci/crates.py allow --fresh "$$FRESH" --vulnerable "$$VULNERABLE" --reason "$$REASON" --edit-policies $(ALLOWED_CRATES) deny.toml:Cargo.toml
+
 build-arm: ## Build cloud-agent for Ubuntu Linux ARM64 (aarch64) using Docker
+	@$(PRINT_ALLOWED)
 	@echo "Building cloud-agent for Ubuntu Linux ARM64..."
 	@mkdir -p docker/release/arm
 	@DOCKER_BUILDKIT=1 docker build \
@@ -40,6 +51,7 @@ build-arm: ## Build cloud-agent for Ubuntu Linux ARM64 (aarch64) using Docker
 	@echo "Binary location: docker/release/arm/cloud-agent"
 
 build-x86: ## Build cloud-agent for Ubuntu Linux x86_64 (amd64) using Docker
+	@$(PRINT_ALLOWED)
 	@echo "Building cloud-agent for Ubuntu Linux x86_64..."
 	@mkdir -p docker/release/x86
 	@DOCKER_BUILDKIT=1 docker build \
@@ -59,6 +71,7 @@ build-x86: ## Build cloud-agent for Ubuntu Linux x86_64 (amd64) using Docker
 # build-mac removes target/release/cloud-agent before the build, so it never copies an older binary:
 # with build.target or CARGO_BUILD_TARGET set, cargo writes target/<target>/release/cloud-agent instead.
 build-mac: ## Build cloud-agent for macOS Apple Silicon (M1/M2/M3) natively
+	@$(PRINT_ALLOWED)
 	@echo "Building cloud-agent for macOS Apple Silicon..."
 	@mkdir -p docker/release/mac
 	@rm -f target/release/cloud-agent
@@ -86,7 +99,10 @@ $(error Refused: make release cannot run with -i (--ignore-errors), because make
 endif
 endif
 
-release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests and the deny job's vulnerability check included; tags and publishes nothing
+bump: ## Set a new version in Cargo.toml and Cargo.lock: make bump VERSION=X.Y.Z
+	@sh "$(dir $(RELEASE_MAKEFILE))scripts/bump-version.sh" "$(if $(filter command,$(origin VERSION)),$(VERSION))"
+
+release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests and the deny job's crate checks included; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"
 
 release: ## Check (CI test and deny job gates included), tag HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release (SIGN=1 signs the tag)

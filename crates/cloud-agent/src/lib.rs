@@ -807,6 +807,31 @@ pub async fn run_cloud_agent(
     // v1 deployments keep their exact selection behavior.
     let holdings_cache = holdings_cache::HoldingsCache::new(rfq_v2_active);
 
+    // Load and prune agent-state.json ONCE at startup so RFQ V2 restore and
+    // run_agent share the parsed snapshot instead of decoding it twice.
+    let state_file = PathBuf::from("agent-state.json");
+    let mut preloaded_state = if no_restore {
+        None
+    } else {
+        agent_logic::state::load_state(&state_file).map(|mut saved| {
+            if saved.party_id == config.party_id {
+                agent_logic::state::prune_state(&mut saved);
+            }
+            saved
+        })
+    };
+
+    // One shared HTTP/2 gRPC channel for startup discovery, balance queries,
+    // prepaid polling, and auto-topup (avoids 4-5 redundant TLS+HTTP/2 sessions).
+    let shared_ledger_channel = DAppProviderClient::create_channel(
+        &config.orderbook_grpc_url,
+        Some(config.connection_timeout_secs),
+        Some(config.request_timeout_secs),
+    )
+    .await
+    .context("Failed to connect to DAppProvider service")?;
+    let shared_request_timeout = std::time::Duration::from_secs(config.request_timeout_secs);
+
     let mut atomic_v2_snapshot: Option<agent_logic::runner::AtomicV2Snapshot> = None;
 
     // Captured from the RfqHandler (LP mode only) so the LIQUIDITY heartbeat can
@@ -887,7 +912,16 @@ pub async fn run_cloud_agent(
             .zip(config.atomic_quote_key.as_ref())
             .filter(|_| rfq_v2_active)
         {
-            match setup_rfq_v2(
+            let preloaded_v2 = preloaded_state
+                .as_mut()
+                .filter(|saved| saved.party_id == config.party_id)
+                .map(|saved| {
+                    (
+                        std::mem::take(&mut saved.atomic_tickets),
+                        std::mem::take(&mut saved.pending_v2_quotes),
+                    )
+                });
+            match setup_rfq_v2_inner(
                 &config,
                 v2cfg,
                 quote_key,
@@ -899,6 +933,8 @@ pub async fn run_cloud_agent(
                 no_restore,
                 version_info,
                 lp_shutdown.clone(),
+                V2RestoreSource::Preloaded(preloaded_v2),
+                Some(shared_ledger_channel.clone()),
             )
             .await
             {
@@ -956,59 +992,53 @@ pub async fn run_cloud_agent(
         )?;
     }
 
-    let ledger_client = DAppProviderClient::new(
-        &config.orderbook_grpc_url,
+    let ledger_client = DAppProviderClient::from_channel(
+        shared_ledger_channel.clone(),
         &config.party_id,
         &config.role,
         &config.private_key,
         config.token_ttl_secs,
         Some(config.node_name.as_str()),
         &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
     )
-    .await
-    .context("Failed to create ledger client")?;
+    .context("Failed to create ledger client")?
+    .with_request_timeout(shared_request_timeout);
 
     // Settlement fees are debited from prepaid credit; the fee checks need a fresh figure.
-    let prepaid_client = DAppProviderClient::new(
-        &config.orderbook_grpc_url,
+    let prepaid_client = DAppProviderClient::from_channel(
+        shared_ledger_channel.clone(),
         &config.party_id,
         &config.role,
         &config.private_key,
         config.token_ttl_secs,
         Some(config.node_name.as_str()),
         &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
     )
-    .await
-    .context("Failed to create prepaid poller client")?;
+    .context("Failed to create prepaid poller client")?
+    .with_request_timeout(shared_request_timeout);
     prepaid_poller::spawn(prepaid_client, Arc::clone(&liquidity_manager), lp_shutdown.clone())?;
 
     // Auto-topup wiring: build a separate DAppProviderClient for the
-    // background topup runner (its own JWT, its own connection — so its
-    // submit_transaction never recurses through the main client's
-    // post-success hook). Returns None when env vars aren't set, in
-    // which case auto-topup is fully disabled.
+    // background topup runner (its own JWT interceptor and no post-success hook
+    // so its submit_transaction never recurses, multiplexing on the shared
+    // HTTP/2 channel). Returns None when env vars aren't set, in which case
+    // auto-topup is fully disabled.
     let topup_trigger = match (
         config.min_prepaid_traffic_balance_cc,
         config.prepaid_traffic_topup_cc,
     ) {
         (Some(min_cc), Some(topup_cc)) => {
-            let topup_client = DAppProviderClient::new(
-                &config.orderbook_grpc_url,
+            let topup_client = DAppProviderClient::from_channel(
+                shared_ledger_channel.clone(),
                 &config.party_id,
                 &config.role,
                 &config.private_key,
                 config.token_ttl_secs,
                 Some(config.node_name.as_str()),
                 &config.ledger_service_public_key,
-                Some(config.connection_timeout_secs),
-                Some(config.request_timeout_secs),
             )
-            .await
-            .context("Failed to create topup ledger client")?;
+            .context("Failed to create topup ledger client")?
+            .with_request_timeout(shared_request_timeout);
             let runner = topup::TopupRunner::new(
                 topup_client,
                 config.party_id.clone(),
@@ -1062,21 +1092,20 @@ pub async fn run_cloud_agent(
         client: TokioMutex::new(ledger_client),
     };
 
-    // The background balance poller gets its own client so it never contends
-    // with the main loop's.
-    let poller_ledger_client = DAppProviderClient::new(
-        &config.orderbook_grpc_url,
+    // The background balance poller gets its own client (separate Mutex)
+    // multiplexing on the shared HTTP/2 channel so it never contends with the
+    // main loop's client lock.
+    let poller_ledger_client = DAppProviderClient::from_channel(
+        shared_ledger_channel,
         &config.party_id,
         &config.role,
         &config.private_key,
         config.token_ttl_secs,
         Some(config.node_name.as_str()),
         &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
     )
-    .await
-    .context("Failed to create balance poller client")?;
+    .context("Failed to create balance poller client")?
+    .with_request_timeout(shared_request_timeout);
     let poller_balance_provider: std::sync::Arc<dyn agent_logic::runner::BalanceProvider> =
         std::sync::Arc::new(CloudBalanceProvider {
             client: TokioMutex::new(poller_ledger_client),
@@ -1097,7 +1126,8 @@ pub async fn run_cloud_agent(
             rejected_rfq_trades: None,
             quoted_rfq_trades,
             lp_shutdown: Some(lp_shutdown),
-            state_file: Some(PathBuf::from("agent-state.json")),
+            state_file: Some(state_file),
+            preloaded_state,
             no_restore,
             fill_state: None,
             no_reject,
@@ -1118,6 +1148,15 @@ pub async fn run_cloud_agent(
         Some(task) => Err(anyhow!("required background task {task} failed; the agent stopped")),
         None => Ok(()),
     }
+}
+
+/// Source of saved RFQ V2 reservations for `setup_rfq_v2_inner`.
+enum V2RestoreSource {
+    /// Standalone embedders calling `setup_rfq_v2` directly load `agent-state.json`.
+    LoadFromDisk,
+    /// `run_cloud_agent` already parsed `agent-state.json` once and hands the
+    /// moved V2 vectors in directly without a second JSON parse.
+    Preloaded(Option<(Vec<agent_logic::state::SavedTicket>, Vec<agent_logic::state::SavedPendingV2>)>),
 }
 
 /// Wire the RFQ V2 stack: ticket pool + venue registry + quote state, restore
@@ -1143,6 +1182,49 @@ pub async fn setup_rfq_v2(
     no_restore: bool,
     version_info: Option<&str>,
     lp_shutdown: Shutdown,
+) -> Result<
+    Arc<
+        dyn Fn() -> (
+                Vec<agent_logic::state::SavedTicket>,
+                Vec<agent_logic::state::SavedPendingV2>,
+            ) + Send
+            + Sync,
+    >,
+> {
+    setup_rfq_v2_inner(
+        config,
+        v2cfg,
+        quote_key,
+        market_instrument_ids,
+        rfq_handler,
+        holdings_cache,
+        liquidity_manager,
+        net_positions,
+        no_restore,
+        version_info,
+        lp_shutdown,
+        V2RestoreSource::LoadFromDisk,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+async fn setup_rfq_v2_inner(
+    config: &BaseConfig,
+    v2cfg: &agent_logic::config::RfqV2Config,
+    quote_key: &agent_logic::config::AtomicQuoteKey,
+    market_instrument_ids: &std::collections::HashMap<String, (String, String)>,
+    rfq_handler: Arc<rfq_handler::RfqHandler>,
+    holdings_cache: Arc<holdings_cache::HoldingsCache>,
+    liquidity_manager: Arc<agent_logic::liquidity::LiquidityManager>,
+    net_positions: Option<Arc<agent_logic::net_position::NetPositionTracker>>,
+    no_restore: bool,
+    version_info: Option<&str>,
+    lp_shutdown: Shutdown,
+    restore_source: V2RestoreSource,
+    shared_channel: Option<tonic::transport::Channel>,
 ) -> Result<
     Arc<
         dyn Fn() -> (
@@ -1363,30 +1445,52 @@ pub async fn setup_rfq_v2(
     // envelope is self-contained (the ledger verifies it), so the reservations
     // backing it must exist before the first ACS refresh could hand those
     // holdings to another selection.
-    if !no_restore
-        && let Some(saved) = agent_logic::state::load_state(&PathBuf::from("agent-state.json"))
-            .filter(|s| s.party_id == config.party_id)
-    {
-        if let Some(pool) = &ticket_pool {
-            pool.restore(saved.atomic_tickets, rfq_v2::RfqV2State::restore_ttl_cap());
+    let restored_v2 = if no_restore {
+        None
+    } else {
+        match restore_source {
+            V2RestoreSource::Preloaded(pair) => pair,
+            V2RestoreSource::LoadFromDisk => {
+                agent_logic::state::load_state(&PathBuf::from("agent-state.json"))
+                    .filter(|s| s.party_id == config.party_id)
+                    .map(|saved| (saved.atomic_tickets, saved.pending_v2_quotes))
+            }
         }
-        state.restore_pending(saved.pending_v2_quotes).await;
+    };
+    if let Some((atomic_tickets, pending_v2_quotes)) = restored_v2 {
+        if let Some(pool) = &ticket_pool {
+            pool.restore(atomic_tickets, rfq_v2::RfqV2State::restore_ttl_cap());
+        }
+        state.restore_pending(pending_v2_quotes).await;
     }
 
-    // Initial venue discovery + validation
-    let mut discovery_client = DAppProviderClient::new(
-        &config.orderbook_grpc_url,
-        &config.party_id,
-        &config.role,
-        &config.private_key,
-        config.token_ttl_secs,
-        Some(config.node_name.as_str()),
-        &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
-    )
-    .await
-    .context("RFQ V2: failed to create venue discovery client")?;
+    // Initial venue discovery + validation (reuses caller's shared channel when provided)
+    let mut discovery_client = match shared_channel {
+        Some(ch) => DAppProviderClient::from_channel(
+            ch,
+            &config.party_id,
+            &config.role,
+            &config.private_key,
+            config.token_ttl_secs,
+            Some(config.node_name.as_str()),
+            &config.ledger_service_public_key,
+        )
+        .context("RFQ V2: failed to create venue discovery client")?
+        .with_request_timeout(std::time::Duration::from_secs(config.request_timeout_secs)),
+        None => DAppProviderClient::new(
+            &config.orderbook_grpc_url,
+            &config.party_id,
+            &config.role,
+            &config.private_key,
+            config.token_ttl_secs,
+            Some(config.node_name.as_str()),
+            &config.ledger_service_public_key,
+            Some(config.connection_timeout_secs),
+            Some(config.request_timeout_secs),
+        )
+        .await
+        .context("RFQ V2: failed to create venue discovery client")?,
+    };
     if let Err(e) = venue_registry.refresh(&mut discovery_client).await {
         tracing::error!("RFQ V2: initial venue refresh failed: {:#}", e);
     }
@@ -1655,6 +1759,7 @@ pub async fn run_fill(
         confirm,
         confirm_lock: confirm_lock.clone(),
         fee_debits: accept_settle::FeeDebits::default(),
+        channel: Arc::new(tokio::sync::OnceCell::new()),
     });
 
     // RFQ V2 taker driver — shares the backend's holdings cache (its ACS
@@ -4705,6 +4810,40 @@ pub async fn run_onboard(
     polling: OnboardPolling,
     usdcx: UsdcxOnboarding,
 ) -> Result<()> {
+    run_onboard_with_link(
+        target,
+        party,
+        private_key,
+        key_spec,
+        replace_refused_key,
+        invite_code,
+        agent_name,
+        email,
+        env_file,
+        agent_toml,
+        polling,
+        usdcx,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_onboard_with_link(
+    target: OnboardTarget,
+    party: Option<String>,
+    private_key: Option<agent_logic::secret::Zeroizing<String>>,
+    key_spec: Option<PartyKeySpec>,
+    replace_refused_key: bool,
+    invite_code: String,
+    agent_name: String,
+    email: Option<String>,
+    env_file: PathBuf,
+    agent_toml: PathBuf,
+    polling: OnboardPolling,
+    usdcx: UsdcxOnboarding,
+    no_link: bool,
+) -> Result<()> {
     println!("=== Cloud Agent Self-Service Onboarding ===\n");
     let rpc = target.rpc.clone();
     // An env file of another network is never mixed with this one's settings.
@@ -4845,23 +4984,39 @@ pub async fn run_onboard(
         }
         println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
         complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
-        match complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), true).await {
-            Ok(resumed_link) => {
-                if !resumed_link && link_commitment.is_some() {
+        let pending_usdcx =
+            start_usdcx_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx)
+                .await;
+        if no_link {
+            skip_onboarding_invite_link(&env_file, &rpc, Some(&effective_key), link_commitment.is_some());
+        } else {
+            match complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), true).await {
+                Ok(resumed_link) => {
+                    if !resumed_link && link_commitment.is_some() {
+                        println!(
+                            "The invite's link part applies only when this run registers the agent; to link, ask \
+                             the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
+                        );
+                    }
+                }
+                Err(e) => {
                     println!(
-                        "The invite's link part applies only when this run registers the agent; to link, ask \
-                         the owner for a link code and run `cloud-agent control link --code LNK-<code>`."
+                        "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
+                         and run `cloud-agent control link --code LNK-<code>`."
                     );
                 }
             }
-            Err(e) => {
-                println!(
-                    "\nWarning: {e:#}\nTo link this agent later, ask the owner for a link code \
-                     and run `cloud-agent control link --code LNK-<code>`."
-                );
-            }
         }
-        return finish_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key), usdcx).await;
+        print_onboarding_complete();
+        wait_usdcx_onboarding_confirmation(
+            &env_file,
+            &rpc,
+            Some(&party_id),
+            Some(&effective_key),
+            pending_usdcx,
+        )
+        .await;
+        return Ok(());
     }
 
     // Step 2: Connect to RPC (raw channel, no JWT auth needed), reusing early connection if any
@@ -5142,14 +5297,32 @@ pub async fn run_onboard(
         &rpc,
         Some(&effective_key),
         &evidence,
-        link_commitment.is_some().then_some(invite_code.trim()),
+        (!no_link && link_commitment.is_some()).then_some(invite_code.trim()),
     )?;
 
-    // Steps 9-11: Complete ledger onboarding; step 12, the USDCx bridge agreement, comes last
+    // Steps 9-12: Ledger onboarding + non-blocking USDCx request submit first, then optional
+    // passkey linking, then the closing banner, and finally an informational wait for DA's
+    // USDCx bridge confirmation.
     let party_id = read_env_value(&env_file, "PARTY_AGENT");
     complete_ledger_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key)).await?;
-    let _ = complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), false).await?;
-    finish_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key), usdcx).await
+    let pending_usdcx =
+        start_usdcx_onboarding(&env_file, &rpc, party_id.as_deref(), Some(&effective_key), usdcx)
+            .await;
+    if no_link {
+        skip_onboarding_invite_link(&env_file, &rpc, Some(&effective_key), link_commitment.is_some());
+    } else {
+        let _ = complete_pending_after_registration(&env_file, &rpc, Some(&effective_key), false).await?;
+    }
+    print_onboarding_complete();
+    wait_usdcx_onboarding_confirmation(
+        &env_file,
+        &rpc,
+        party_id.as_deref(),
+        Some(&effective_key),
+        pending_usdcx,
+    )
+    .await;
+    Ok(())
 }
 
 /// The code RegisterAgent gets and the link commitment of `AGT-<invite>-<commitment>`.
@@ -5312,16 +5485,52 @@ pub(crate) async fn complete_pending_after_registration(
         )
         .await
     };
-    if let Err(e) = link.await {
-        if is_terminal_invite_link_error(&e) {
-            let _ = store.clear_pending_invite_link();
+    match link.await {
+        Ok(control::link::InviteLinkOutcome::Linked(_))
+        | Ok(control::link::InviteLinkOutcome::Skipped) => {
+            store.clear_pending_invite_link()?;
+            Ok(true)
         }
-        return Err(e.context(
-            "the agent is onboarded, but linking it to its owner failed; see `cloud-agent control show`",
-        ));
+        Ok(control::link::InviteLinkOutcome::NoTerminal) => {
+            // Keep pending_invite_link.json so re-running `cloud-agent onboard` in a terminal resumes it.
+            Ok(true)
+        }
+        Err(e) => {
+            if is_terminal_invite_link_error(&e) {
+                let _ = store.clear_pending_invite_link();
+            }
+            Err(e.context(
+                "the agent is onboarded, but linking it to its owner failed; see `cloud-agent control show`",
+            ))
+        }
     }
-    store.clear_pending_invite_link()?;
-    Ok(true)
+}
+
+/// Clears any stored pending invite link when `--no-link` is passed and explains how to link later.
+pub(crate) fn skip_onboarding_invite_link(
+    env_file: &std::path::Path,
+    rpc: &str,
+    key: Option<&agent_logic::secret::Zeroizing<String>>,
+    invite_had_link: bool,
+) {
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
+    let mut had_stored = false;
+    if let Ok(config) = onboarding_control_config(env_file, rpc, key, &|name| std::env::var_os(name))
+        && let ChainNetwork::Mapped(network) = control::network_of(&config)
+        && let Ok(party) = agent_control::PartyId::parse(&config.party_id)
+        && let Ok(env) = onboarding_control_env(env_file, &config, ControlEnv::from_process())
+        && let Ok(store) = ControlStore::locate(&env, network, &party)
+    {
+        had_stored = store.read_pending_invite_link().ok().flatten().is_some();
+        let _ = store.clear_pending_invite_link();
+    }
+    if invite_had_link || had_stored {
+        println!(
+            "\nPasskey linking: skipped (--no-link); this agent remains unlinked.\n\
+             To link this agent later, create a link code on the Agent page and run:\n  \
+             cloud-agent control link --code LNK-<code>"
+        );
+    }
 }
 
 /// The control settings of onboarding: the agent folder is the env file's directory.
@@ -5811,6 +6020,35 @@ pub async fn complete_ledger_onboarding(
             "Splice CC preapproval proposal is pending featured-app acceptance; not creating another."
         );
     }
+    /// Submit an onboarding ledger transaction, retrying `UNKNOWN_INFORMEES` up to 30 seconds
+    /// while a newly allocated decentralized party propagates on the synchronizer.
+    async fn submit_onboarding_tx_with_informee_retry(
+        client: &mut DAppProviderClient,
+        req: PrepareTransactionRequest,
+        expectation: &OperationExpectation,
+    ) -> Result<()> {
+        const MAX_RETRIES: u32 = 30;
+        let mut attempt = 0u32;
+        loop {
+            match client
+                .submit_transaction(req.clone(), expectation, false, false, false)
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(e) if attempt < MAX_RETRIES && format!("{e:#}").contains("UNKNOWN_INFORMEES") => {
+                    attempt = attempt.saturating_add(1);
+                    if attempt == 1 {
+                        println!(
+                            "Waiting for synchronizer topology indexing (UNKNOWN_INFORMEES); retrying..."
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     if cc_coverage == Some(CcCoverage::Missing) {
         if amulet_entry.is_none() {
             println!(
@@ -5826,24 +6064,21 @@ pub async fn complete_ledger_onboarding(
                 operator: named_party(&amulet_operator),
                 instrument_admin: named_party(&dso_for_cc),
             };
-            match client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::RequestPreapproval as i32,
-                        params: Some(Params::RequestPreapproval(RequestPreapprovalParams {
-                            instrument_admin: dso_for_cc,
-                            instrument_allowances: vec![],
-                            operator: amulet_operator,
-                        })),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    false,
-                    false,
-                    false,
-                )
-                .await
+            match submit_onboarding_tx_with_informee_retry(
+                &mut client,
+                PrepareTransactionRequest {
+                    operation: TransactionOperation::RequestPreapproval as i32,
+                    params: Some(Params::RequestPreapproval(RequestPreapprovalParams {
+                        instrument_admin: dso_for_cc,
+                        instrument_allowances: vec![],
+                        operator: amulet_operator,
+                    })),
+                    request_signature: None,
+                    controller_command: None,
+                },
+                &expectation,
+            )
+            .await
             {
                 Ok(_) => println!(
                     "Splice preapproval proposal created for CC (pending featured-app acceptance)."
@@ -5899,24 +6134,21 @@ pub async fn complete_ledger_onboarding(
                 operator: named_party(&t.operator),
                 instrument_admin: named_party(&t.admin),
             };
-            match client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::RequestPreapproval as i32,
-                        params: Some(Params::RequestPreapproval(RequestPreapprovalParams {
-                            instrument_admin: t.admin.clone(),
-                            instrument_allowances: vec![],
-                            operator: t.operator.clone(),
-                        })),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    false,
-                    false,
-                    false,
-                )
-                .await
+            match submit_onboarding_tx_with_informee_retry(
+                &mut client,
+                PrepareTransactionRequest {
+                    operation: TransactionOperation::RequestPreapproval as i32,
+                    params: Some(Params::RequestPreapproval(RequestPreapprovalParams {
+                        instrument_admin: t.admin.clone(),
+                        instrument_allowances: vec![],
+                        operator: t.operator.clone(),
+                    })),
+                    request_signature: None,
+                    controller_command: None,
+                },
+                &expectation,
+            )
+            .await
             {
                 Ok(_) => println!("CIP-56 preapproval created for admin={}.", t.admin),
                 Err(e) => {
@@ -5942,24 +6174,21 @@ pub async fn complete_ledger_onboarding(
         let expectation = OperationExpectation::RequestUserService {
             party: cfg.party_id.clone(),
         };
-        client
-            .submit_transaction(
-                PrepareTransactionRequest {
-                    operation: TransactionOperation::RequestUserService as i32,
-                    params: Some(Params::RequestUserService(RequestUserServiceParams {
-                        reference_id: None,
-                        party_name: None,
-                    })),
-                    request_signature: None,
-                    controller_command: None,
-                },
-                &expectation,
-                false,
-                false,
-                false,
-            )
-            .await
-            .context("Failed to request user service")?;
+        submit_onboarding_tx_with_informee_retry(
+            &mut client,
+            PrepareTransactionRequest {
+                operation: TransactionOperation::RequestUserService as i32,
+                params: Some(Params::RequestUserService(RequestUserServiceParams {
+                    reference_id: None,
+                    party_name: None,
+                })),
+                request_signature: None,
+                controller_command: None,
+            },
+            &expectation,
+        )
+        .await
+        .context("Failed to request user service")?;
         println!("User service requested.");
     } else {
         println!(
@@ -6203,19 +6432,38 @@ pub async fn complete_ledger_onboarding(
     Ok(())
 }
 
-/// Onboarding's last step: the party's USDCx bridge agreement with Digital Asset (what
-/// `usdcx onboard` does), on a network with the bridge unless `--no-usdcx`; then the
-/// closing line. It runs after every other step, so that waiting for Digital Asset's
-/// answer, or a refused request, costs the agent none of them.
-pub(crate) async fn finish_onboarding(
+/// State carried from submitting the USDCx bridge agreement request (before passkey linking)
+/// to the informational confirmation wait at the very end of `cloud-agent onboard`.
+#[cfg(feature = "usdcx")]
+pub(crate) struct PendingUsdcxWait {
+    net: &'static tx_verifier::usdcx::UsdcxNetwork,
+    pre_approval: bool,
+    rejected_before: Vec<String>,
+}
+
+#[cfg(not(feature = "usdcx"))]
+pub(crate) struct PendingUsdcxWait;
+
+/// Submits the party's USDCx bridge agreement request on a network with Digital Asset's bridge
+/// (unless `--no-usdcx`), **without** waiting for Digital Asset's confirmation yet so passkey
+/// linking and the rest of onboarding are never blocked by a slow DA response.
+pub(crate) async fn start_usdcx_onboarding(
     env_file: &std::path::Path,
     rpc: &str,
     party_override: Option<&str>,
     key_override: Option<&agent_logic::secret::Zeroizing<String>>,
     usdcx: UsdcxOnboarding,
-) -> Result<()> {
+) -> Option<PendingUsdcxWait> {
     let process = |name: &str| std::env::var_os(name);
-    let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
+    let (cfg, file_vars) = match onboard_env(env_file, &process, party_override, key_override) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            println!(
+                "\nWarning: skipping USDCx bridge agreement setup ({e:#}) — retry later with `cloud-agent usdcx status`."
+            );
+            return None;
+        }
+    };
     let synchronizer = file_vars.get_with("SYNCHRONIZER_ID", &process);
     // An empty variable in the environment does not hide the endpoint the env file sets.
     let ethereum_rpc = file_vars
@@ -6224,11 +6472,97 @@ pub(crate) async fn finish_onboarding(
         .or_else(|| read_env_value(env_file, "ETHEREUM_RPC_URL"));
     onboarding_ethereum_rpc(env_file, synchronizer.as_deref(), ethereum_rpc.as_deref());
     match usdcx_onboarding_network(usdcx, synchronizer.as_deref()) {
-        Ok(net) => request_usdcx_agreement(env_file, rpc, &cfg, net, usdcx.pre_approval).await?,
-        Err(skipped) => println!("\nUSDCx bridge agreement: {skipped}."),
+        Ok(net) => submit_usdcx_agreement_request(env_file, rpc, &cfg, net, usdcx.pre_approval).await,
+        Err(skipped) => {
+            println!("\nUSDCx bridge agreement: {skipped}.");
+            None
+        }
     }
+}
+
+/// Informational end-of-onboarding wait for Digital Asset's confirmation of a previously submitted
+/// USDCx bridge agreement request. Never fails or blocks completion of `cloud-agent onboard`.
+#[cfg(feature = "usdcx")]
+pub(crate) async fn wait_usdcx_onboarding_confirmation(
+    env_file: &std::path::Path,
+    rpc: &str,
+    party_override: Option<&str>,
+    key_override: Option<&agent_logic::secret::Zeroizing<String>>,
+    pending: Option<PendingUsdcxWait>,
+) {
+    let Some(wait) = pending else {
+        return;
+    };
+    let wait_mins = usdcx::ONBOARD_WAIT_SECS / 60;
+    println!(
+        "\n=== Waiting for USDCx Bridge Confirmation (informational) ===\n\
+         Your agent onboarding is complete. Waiting up to {wait_mins}m for Digital Asset to confirm \
+         the USDCx bridge agreement...\n\
+         (Informational only — press Ctrl-C anytime and check status later with `cloud-agent usdcx status`.)"
+    );
+    let process = |name: &str| std::env::var_os(name);
+    let waited = async {
+        let (cfg, _) = onboard_env(env_file, &process, party_override, key_override)?;
+        let client = DAppProviderClient::new(
+            rpc,
+            &cfg.party_id,
+            &cfg.role,
+            &cfg.private_key,
+            cfg.token_ttl_secs,
+            Some(cfg.node_name.as_str()),
+            &cfg.ledger_service_public_key,
+            Some(cfg.connection_timeout_secs),
+            Some(usdcx::REQUEST_TIMEOUT_SECS),
+        )
+        .await
+        .context("Failed to create the client for USDCx confirmation wait")?;
+        let folder = agent_logic::agent_dir::of_env_file(Some(env_file))?;
+        usdcx::wait_onboard_party_confirmation(
+            client,
+            &cfg.party_id,
+            wait.net,
+            &folder,
+            wait.pre_approval,
+            &wait.rejected_before,
+        )
+        .await
+    }
+    .await;
+    match waited {
+        Ok(()) => {}
+        Err(e) if usdcx::is_pending(&e) => {
+            println!(
+                "\nNote: Digital Asset has not confirmed the USDCx bridge agreement yet (your request remains active on the ledger).\n\
+                 Your agent is fully onboarded and ready to use; check confirmation later with:\n  \
+                 cloud-agent usdcx status\n\
+                 (or wait again with `cloud-agent {}`)",
+                usdcx::onboard_command(wait.pre_approval)
+            );
+        }
+        Err(e) => {
+            println!(
+                "\nWarning: USDCx bridge confirmation check ended early ({e:#}).\n\
+                 Your agent is fully onboarded; check bridge status anytime with `cloud-agent usdcx status` \
+                 or retry with `cloud-agent {}`.",
+                usdcx::onboard_command(wait.pre_approval)
+            );
+        }
+    }
+}
+
+#[cfg(not(feature = "usdcx"))]
+pub(crate) async fn wait_usdcx_onboarding_confirmation(
+    _env_file: &std::path::Path,
+    _rpc: &str,
+    _party_override: Option<&str>,
+    _key_override: Option<&agent_logic::secret::Zeroizing<String>>,
+    _pending: Option<PendingUsdcxWait>,
+) {
+}
+
+/// Prints the final closing banner after ledger onboarding, USDCx bridge request setup, and optional linking.
+pub(crate) fn print_onboarding_complete() {
     println!("\n=== Onboarding complete! ===");
-    Ok(())
 }
 
 /// The network of Digital Asset's bridge that onboarding requests the USDCx agreement
@@ -6274,18 +6608,18 @@ fn onboarding_eth_network(synchronizer_id: Option<&str>) -> Option<&'static usdc
 #[cfg(not(feature = "usdcx"))]
 fn onboarding_ethereum_rpc(_env_file: &std::path::Path, _synchronizer_id: Option<&str>, _current: Option<&str>) {}
 
-/// Requests the party's USDCx bridge agreement on `net` and waits for Digital Asset's
-/// answer; an agreement or a request the party has is kept, not repeated.
+/// Submits the party's USDCx bridge agreement request on `net` without blocking on Digital
+/// Asset's confirmation; returns `Some(PendingUsdcxWait)` when a request is waiting for DA.
 #[cfg(feature = "usdcx")]
-async fn request_usdcx_agreement(
+async fn submit_usdcx_agreement_request(
     env_file: &std::path::Path,
     rpc: &str,
     cfg: &OnboardConfig,
     net: &'static tx_verifier::usdcx::UsdcxNetwork,
     pre_approval: bool,
-) -> Result<()> {
+) -> Option<PendingUsdcxWait> {
     println!();
-    let requested = async {
+    let submitted = async {
         let client = DAppProviderClient::new(
             rpc,
             &cfg.party_id,
@@ -6300,33 +6634,48 @@ async fn request_usdcx_agreement(
         .await
         .context("Failed to create the client for the USDCx bridge agreement")?;
         let folder = agent_logic::agent_dir::of_env_file(Some(env_file))?;
-        usdcx::onboard_party(client, &cfg.party_id, net, &folder, pre_approval).await
+        usdcx::submit_onboard_party(client, &cfg.party_id, net, &folder, pre_approval).await
     }
     .await;
-    match requested {
-        Ok(()) => Ok(()),
-        // Exit code 3: the request may be on the ledger, and `usdcx onboard` continues it.
+    match submitted {
+        Ok(Some(rejected_before)) => Some(PendingUsdcxWait {
+            net,
+            pre_approval,
+            rejected_before,
+        }),
+        Ok(None) => None,
         Err(e) if usdcx::is_pending(&e) => {
-            Err(e.context("the agent is onboarded; its USDCx bridge agreement is not finished"))
+            println!(
+                "  Note: {e:#}\n  Continuing onboarding now; will check Digital Asset's confirmation at the end."
+            );
+            Some(PendingUsdcxWait {
+                net,
+                pre_approval,
+                rejected_before: Vec::new(),
+            })
         }
-        Err(e) => Err(e.context(format!(
-            "the agent is onboarded, but its USDCx bridge agreement failed — retry with `cloud-agent {}`",
-            usdcx::onboard_command(pre_approval)
-        ))),
+        Err(e) => {
+            println!(
+                "  Warning: could not submit USDCx bridge agreement request ({e:#}) — continuing onboarding; \
+                 you can request it later with `cloud-agent {}`.",
+                usdcx::onboard_command(pre_approval)
+            );
+            None
+        }
     }
 }
 
 /// A build without the `usdcx` commands requests no bridge agreement.
 #[cfg(not(feature = "usdcx"))]
-async fn request_usdcx_agreement(
+async fn submit_usdcx_agreement_request(
     _env_file: &std::path::Path,
     _rpc: &str,
     _cfg: &OnboardConfig,
     _net: &'static tx_verifier::usdcx::UsdcxNetwork,
     _pre_approval: bool,
-) -> Result<()> {
+) -> Option<PendingUsdcxWait> {
     println!("\nUSDCx bridge agreement: skipped: this build has no `usdcx` commands.");
-    Ok(())
+    None
 }
 
 /// The error an onboarding ends with when a preapproval failed: the CC (Splice) one and the

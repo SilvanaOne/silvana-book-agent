@@ -1166,25 +1166,25 @@ impl RfqV2State {
         let ticket_acs = ticket.as_ref().map(|(_, entry)| {
             // assign() only returns disclosable entries — fields present
             let template_id = entry.template_id.clone().unwrap_or_default();
-            let blob = entry.created_event_blob.clone().unwrap_or_default();
+            let blob = entry.created_event_blob.as_deref().unwrap_or_default();
             disclosed.push(AtomicDisclosedContract {
                 contract_id: entry.contract_id.clone(),
                 template_id: template_id.clone(),
-                created_event_blob: blob.clone(),
+                created_event_blob: blob.to_string(),
                 synchronizer_id: self.synchronizer_id.clone(),
             });
             AtomicAcsContract {
                 contract_id: entry.contract_id.clone(),
                 template_id,
-                created_event_blob: blob,
-                payload_json: entry.payload_json.clone().unwrap_or_default(),
+                created_event_blob: blob.to_string(),
+                payload_json: entry.payload_json.as_deref().unwrap_or_default().to_string(),
             }
         });
         for h in &picks {
             disclosed.push(AtomicDisclosedContract {
                 contract_id: h.contract_id.clone(),
                 template_id: h.template_id.clone(),
-                created_event_blob: h.created_event_blob.clone().unwrap_or_default(),
+                created_event_blob: h.created_event_blob.as_deref().unwrap_or_default().to_string(),
                 synchronizer_id: h.synchronizer_id.clone(),
             });
         }
@@ -1682,7 +1682,7 @@ pub(crate) mod tests {
             template_id: "#utility:Holding".to_string(),
             instrument: USDCX_KEY.to_string(),
             amount: Decimal::from(1000),
-            created_event_blob: Some("holding-blob".to_string()),
+            created_event_blob: Some(Arc::<str>::from("holding-blob")),
             synchronizer_id: "sync::test".to_string(),
             discovered_at: Instant::now(),
         }

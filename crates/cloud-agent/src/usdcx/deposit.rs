@@ -788,7 +788,7 @@ impl DepositWatch {
 
 /// Whether Circle has confirmed (attested) the deposit `tx`.
 async fn circle_confirmed(ctx: &Ctx, tx: &str) -> Result<bool> {
-    let http = reqwest::Client::builder()
+    let http = super::http::client_builder()
         .timeout(CIRCLE_TIMEOUT)
         .build()
         .context("HTTP client")?;
@@ -1510,7 +1510,7 @@ struct CircleReads {
 impl CircleReads {
     fn new() -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: super::http::client_builder()
                 .timeout(CIRCLE_TIMEOUT)
                 .build()
                 .ok(),

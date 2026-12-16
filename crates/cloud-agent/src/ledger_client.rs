@@ -803,14 +803,58 @@ impl DAppProviderClient {
         Ok(contracts)
     }
 
-    /// Streaming ACS fetch that reports completeness instead of failing on a
-    /// mid-stream error. `complete == false` means the stream broke partway:
-    /// the returned contracts exist on the ledger and may be merged
-    /// ADDITIVELY, but the list MUST NOT drive eviction/reconciliation.
-    pub async fn get_active_contracts_partial(
+    /// Streaming ACS fold that fails on an incomplete stream.
+    ///
+    /// Processes each `ActiveContractInfo` incrementally via `on_contract` without
+    /// buffering the full `Vec<GetActiveContractsResponse>` in memory.
+    pub async fn fold_active_contracts<Acc, F>(
         &mut self,
         template_filters: &[String],
-    ) -> Result<(Vec<ActiveContractInfo>, bool)> {
+        init: Acc,
+        on_contract: F,
+    ) -> Result<Acc>
+    where
+        F: FnMut(&mut Acc, ActiveContractInfo),
+    {
+        let (acc, seen, complete) = self
+            .fold_active_contracts_counted(template_filters, init, on_contract)
+            .await?;
+        if !complete {
+            return Err(anyhow!(
+                "GetActiveContracts stream aborted mid-stream after {} contract(s) — snapshot incomplete",
+                seen
+            ));
+        }
+        Ok(acc)
+    }
+
+    /// Streaming ACS fold that reports completeness instead of failing on a
+    /// mid-stream error. Processes each `ActiveContractInfo` incrementally so
+    /// large snapshots never materialize the full protobuf stream in memory.
+    pub async fn fold_active_contracts_partial<Acc, F>(
+        &mut self,
+        template_filters: &[String],
+        init: Acc,
+        on_contract: F,
+    ) -> Result<(Acc, bool)>
+    where
+        F: FnMut(&mut Acc, ActiveContractInfo),
+    {
+        let (acc, _seen, complete) = self
+            .fold_active_contracts_counted(template_filters, init, on_contract)
+            .await?;
+        Ok((acc, complete))
+    }
+
+    async fn fold_active_contracts_counted<Acc, F>(
+        &mut self,
+        template_filters: &[String],
+        init: Acc,
+        mut on_contract: F,
+    ) -> Result<(Acc, usize, bool)>
+    where
+        F: FnMut(&mut Acc, ActiveContractInfo),
+    {
         let req = GetActiveContractsRequest {
             template_filters: template_filters.to_vec(),
         };
@@ -821,24 +865,47 @@ impl DAppProviderClient {
             async move { c.get_active_contracts(r).await }
         })
         .await?;
-        let (responses, end) =
-            transport::collect_stream(stream, self.bounds.stream_idle, self.bounds.stream_total).await;
-        let contracts: Vec<ActiveContractInfo> =
-            responses.into_iter().filter_map(|response| response.contract).collect();
+        let ((acc, seen), end) = transport::fold_stream(
+            stream,
+            self.bounds.stream_idle,
+            self.bounds.stream_total,
+            (init, 0usize),
+            |(acc, seen), response| {
+                if let Some(contract) = response.contract {
+                    *seen = seen.saturating_add(1);
+                    on_contract(acc, contract);
+                }
+            },
+        )
+        .await;
         match &end {
             StreamEnd::Complete => {}
             StreamEnd::Error(e) => warn!(
                 "GetActiveContracts stream error after {} contract(s): {}",
-                contracts.len(),
+                seen,
                 e
             ),
             incomplete => warn!(
                 "GetActiveContracts stream incomplete after {} contract(s): {}",
-                contracts.len(),
+                seen,
                 incomplete
             ),
         }
-        Ok((contracts, end.is_complete()))
+        Ok((acc, seen, end.is_complete()))
+    }
+
+    /// Streaming ACS fetch that reports completeness instead of failing on a
+    /// mid-stream error. `complete == false` means the stream broke partway:
+    /// the returned contracts exist on the ledger and may be merged
+    /// ADDITIVELY, but the list MUST NOT drive eviction/reconciliation.
+    pub async fn get_active_contracts_partial(
+        &mut self,
+        template_filters: &[String],
+    ) -> Result<(Vec<ActiveContractInfo>, bool)> {
+        self.fold_active_contracts_partial(template_filters, Vec::new(), |contracts, contract| {
+            contracts.push(contract);
+        })
+        .await
     }
 
     /// Get current ledger end offset
@@ -3122,6 +3189,39 @@ impl AtomicProviderClient {
             ledger_service_public_key,
             CallBounds::for_request_secs(request_timeout_secs),
         )
+    }
+
+    /// Create an AtomicProviderClient from a pre-existing shared channel.
+    ///
+    /// Skips TCP+TLS handshake; callers should ensure a session exists via
+    /// `SessionManager::ensure_for_config` / `ensure_for_signer` before use.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_channel(
+        channel: Channel,
+        party_id: &str,
+        role: &str,
+        private_key: impl IntoSealedPartyKey,
+        ttl_secs: u64,
+        node_name: Option<&str>,
+        ledger_service_public_key: &[u8; 32],
+    ) -> Result<Self> {
+        let signer = agent_logic::signer::resolve(private_key)?;
+        Self::with_signer_channel(
+            channel,
+            party_id,
+            role,
+            signer,
+            ttl_secs,
+            node_name,
+            ledger_service_public_key,
+            CallBounds::for_request_secs(None),
+        )
+    }
+
+    /// Set call deadlines to match a channel built with this request timeout.
+    pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.bounds = CallBounds::for_request_timeout(request_timeout);
+        self
     }
 
     #[cfg(test)]

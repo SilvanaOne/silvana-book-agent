@@ -854,7 +854,7 @@ pub(crate) struct TestAgent {
 
 fn temp_dir(tag: &str) -> PathBuf {
     let mut bytes = [0u8; 8];
-    let _ = rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, &mut bytes);
+    let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
     let dir = std::env::temp_dir().join(format!("control-cli-{tag}-{}", hex::encode(bytes)));
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -2354,6 +2354,7 @@ mod tests {
         let head = super::super::link::run_invite_link(&ctx, &client, &Scripted::new(["link"]), &mut out, invite, commitment)
             .await
             .unwrap()
+            .linked()
             .unwrap();
         assert_eq!(head.seq, 1);
         assert_eq!(appends_of(&rpc.state()), vec![Some(head)]);
@@ -2388,6 +2389,7 @@ mod tests {
         super::super::link::run_invite_link(&ctx, &client, &Scripted::new(["link"]), &mut out, invite, commitment)
             .await
             .unwrap()
+            .linked()
             .unwrap();
         let out = String::from_utf8_lossy(&out).into_owned();
         let fingerprint = super::super::link::party_fingerprint(&agent.party);
@@ -2401,6 +2403,39 @@ mod tests {
             out.contains("Re-running `cloud-agent onboard` in a terminal resumes an unfinished invite link"),
             "{out}"
         );
+        assert!(out.contains("Type 'skip' or press Enter") && out.contains("--no-link"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn an_invite_link_at_onboarding_can_be_skipped_with_skip_or_enter() {
+        let rpc = FakeRpc::start().await;
+        let invite = "AGT-A4DQOBYHA4DQOBYHA4DQOBYHA4";
+        for (idx, answer) in [(0xd1u8, "skip"), (0xd2u8, "")] {
+            let mut agent_seed = [idx; 32];
+            agent_seed[0] = 0x5f;
+            let agent = TestAgent::new(agent_seed, &rpc, &format!("invite-skip-{idx}"));
+            let (code, _) = offer(&rpc, LinkPurpose::Link, None, &[idx.wrapping_add(0x10)]);
+            let commitment = agent_control::parse_link_code(&code).unwrap();
+            let ctx = agent.context().await;
+            let client = super::super::ControlRpc::connect(&ctx.config).await.unwrap();
+            let mut out = Vec::new();
+            let outcome = super::super::link::run_invite_link(
+                &ctx,
+                &client,
+                &Scripted::new([answer]),
+                &mut out,
+                invite,
+                commitment,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome, super::super::link::InviteLinkOutcome::Skipped);
+            assert!(rpc.state().entries.is_empty());
+            let out = String::from_utf8_lossy(&out);
+            assert!(out.contains("Skipped passkey linking"), "{out}");
+            assert!(out.contains("cloud-agent control link --code LNK-<code>"), "{out}");
+            assert!(out.contains("--no-link"), "{out}");
+        }
     }
 
     /// The fake's rows equal the local log, byte for byte.

@@ -128,8 +128,8 @@ jobs:
           cargo -vV
       - name: Advisories and sources
         run: '"$CARGO_DENY" --log-level info --color never --config deny.toml --manifest-path Cargo.toml --all-features --locked check advisories sources'
-      - name: No known vulnerability beyond the listed exceptions
-        run: python3 -I scripts/ci/release-vulns.py scripts/ci/release-exceptions.toml deny.toml:Cargo.toml
+      - name: No fresh or vulnerable crate beyond the allowed ones
+        run: python3 -I scripts/ci/crates.py check scripts/ci/allowed-crates.toml deny.toml:Cargo.toml
 
   build:
     name: build (${{ matrix.archive }})

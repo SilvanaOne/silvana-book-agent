@@ -14,7 +14,7 @@
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_logic::state::SavedTicket;
@@ -35,9 +35,9 @@ pub struct TicketEntry {
     /// Full template id as the ledger returned it (disclosure needs it)
     pub template_id: Option<String>,
     /// None = blob-pending (not yet disclosable; refill/reconcile backfills)
-    pub created_event_blob: Option<String>,
+    pub created_event_blob: Option<Arc<str>>,
     /// create-arguments JSON, verbatim text (for the envelope's AtomicAcsContract)
-    pub payload_json: Option<String>,
+    pub payload_json: Option<Arc<str>>,
     pub status: TicketStatus,
 }
 
@@ -56,8 +56,8 @@ pub struct TicketAcsInfo {
     pub ticket_id: String,
     pub contract_id: String,
     pub template_id: Option<String>,
-    pub created_event_blob: Option<String>,
-    pub payload_json: Option<String>,
+    pub created_event_blob: Option<Arc<str>>,
+    pub payload_json: Option<Arc<str>>,
 }
 
 /// Ticket pool keyed by ticket_id. Sync mutex: all critical sections are
@@ -289,8 +289,8 @@ mod tests {
             ticket_id: tid.to_string(),
             contract_id: format!("00{tid}"),
             template_id: Some("#atomic-dvp-v2:AtomicDVP:SettlementTicket".to_string()),
-            created_event_blob: Some(format!("blob-{tid}")),
-            payload_json: Some(format!("{{\"ticketId\":\"{tid}\"}}")),
+            created_event_blob: Some(Arc::<str>::from(format!("blob-{tid}"))),
+            payload_json: Some(Arc::<str>::from(format!("{{\"ticketId\":\"{tid}\"}}"))),
         }
     }
 

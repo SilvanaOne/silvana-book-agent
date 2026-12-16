@@ -25,6 +25,7 @@ pub mod grid_task;
 pub mod ledger_health;
 pub mod liquidity;
 pub mod logging;
+pub mod memory;
 pub mod net_position;
 pub mod num;
 pub mod order_manager;

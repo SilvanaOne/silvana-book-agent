@@ -116,6 +116,9 @@ pub struct MulticallSettler {
     pub confirm: bool,
     pub confirm_lock: ConfirmLock,
     pub fee_debits: FeeDebits,
+    /// Shared HTTP/2 channel reused across multicall settlements and background
+    /// fee debits on this settler instance.
+    pub channel: std::sync::Arc<tokio::sync::OnceCell<tonic::transport::Channel>>,
 }
 
 /// (verbose, dry_run, force) for the submit.
@@ -294,6 +297,7 @@ where
     }
 }
 
+#[cfg(test)]
 async fn create_client(config: &BaseConfig) -> Result<DAppProviderClient> {
     DAppProviderClient::new(
         &config.orderbook_grpc_url,
@@ -307,6 +311,38 @@ async fn create_client(config: &BaseConfig) -> Result<DAppProviderClient> {
         Some(config.request_timeout_secs),
     )
     .await
+}
+
+async fn create_client_shared(
+    config: &BaseConfig,
+    cell: &tokio::sync::OnceCell<tonic::transport::Channel>,
+) -> Result<DAppProviderClient> {
+    let ch = cell
+        .get_or_try_init(|| async {
+            Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+                config,
+                None,
+                None,
+            ))
+            .await?;
+            DAppProviderClient::create_channel(
+                &config.orderbook_grpc_url,
+                Some(config.connection_timeout_secs),
+                Some(config.request_timeout_secs),
+            )
+            .await
+        })
+        .await?;
+    Ok(DAppProviderClient::from_channel(
+        ch.clone(),
+        &config.party_id,
+        &config.role,
+        &config.private_key,
+        config.token_ttl_secs,
+        Some(config.node_name.as_str()),
+        &config.ledger_service_public_key,
+    )?
+    .with_request_timeout(Duration::from_secs(config.request_timeout_secs)))
 }
 
 /// Debits one off-chain processing fee; the ledger client in production.
@@ -397,6 +433,7 @@ impl MulticallSettler {
             confirm: false,
             confirm_lock: agent_logic::confirm::new_confirm_lock(),
             fee_debits: FeeDebits::default(),
+            channel: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         }
     }
 }
@@ -556,7 +593,9 @@ impl MulticallSettler {
         };
         let connect_wait =
             ledger_client::connect_wait(config.connection_timeout_secs, config.request_timeout_secs);
-        let mut client = within("ledger connect", connect_wait, create_client(config)).await?;
+        let mut client =
+            within("ledger connect", connect_wait, create_client_shared(config, &self.channel))
+                .await?;
 
         // Non-CC allocation (e.g. USDC for a buy on CC-USDC): fetch the party's
         // CIP-56 Holdings for that instrument and add them to the multicall's
@@ -655,7 +694,10 @@ impl MulticallSettler {
     /// Debit the processing fees of a committed multicall in the background;
     /// a failure is only logged. Call it once per commit.
     pub fn debit_fees(&self, proposal_id: &str) {
-        self.debit_fees_with(proposal_id, |config| async move { create_client(&config).await });
+        let cell = std::sync::Arc::clone(&self.channel);
+        self.debit_fees_with(proposal_id, move |config| async move {
+            create_client_shared(&config, &cell).await
+        });
     }
 
     /// [`Self::debit_fees`] over the client that `connect` makes.

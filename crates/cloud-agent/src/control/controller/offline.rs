@@ -78,7 +78,7 @@ pub(crate) fn keygen(dir: &Path, out: &mut dyn Write) -> Result<()> {
         );
     }
     let mut seed = agent_logic::secret::Zeroizing::new([0u8; 32]);
-    rand::RngCore::try_fill_bytes(&mut rand::rngs::OsRng, seed.as_mut_slice())
+    rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, seed.as_mut_slice())
         .map_err(|e| anyhow!("no randomness: {e}"))?;
     let signer = ControllerSigner::from_seed(&seed);
     let text = signer.key_file_text();

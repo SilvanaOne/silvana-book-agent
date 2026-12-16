@@ -20,7 +20,7 @@ use agent_logic::liquidity::{Adoption, LiquidityManager};
 use agent_logic::net_position::NetPositionTracker;
 use agent_logic::num::Px;
 use agent_logic::pool_impact::{self, ImpactSide, MarketMid};
-use agent_logic::runner::QuotedTrade;
+use agent_logic::runner::{prune_expired_quoted_trades, QuotedTrade, QUOTED_TRADE_GRACE};
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
 use std::borrow::Cow;
@@ -1048,12 +1048,20 @@ impl RfqHandler {
 
         // Record trade for settlement verification (v1 only — V2 settles are
         // watcher-verified, never proposal-verified)
-        self.quoted_trades.lock().await.push(QuotedTrade {
-            market_id: request.market_id.clone(),
-            price: priced.price_str.clone(),
-            base_quantity: priced.quantity_str.clone(),
-            quote_quantity: priced.quote_quantity_str.clone(),
-        });
+        {
+            let now = std::time::Instant::now();
+            let ttl = std::time::Duration::from_secs(u64::from(priced.valid_for_secs))
+                .saturating_add(QUOTED_TRADE_GRACE);
+            let mut trades = self.quoted_trades.lock().await;
+            prune_expired_quoted_trades(&mut trades, now);
+            trades.push(QuotedTrade {
+                market_id: request.market_id.clone(),
+                price: priced.price_str.clone(),
+                base_quantity: priced.quantity_str.clone(),
+                quote_quantity: priced.quote_quantity_str.clone(),
+                expires_at: now.checked_add(ttl),
+            });
+        }
 
         RfqResponse::Quote(RfqQuote {
             rfq_id,

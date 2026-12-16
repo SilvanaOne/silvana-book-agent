@@ -8,7 +8,6 @@ orderbook-proto = { path = "../orderbook-proto" }
 atomic-quote = { path = "../atomic-quote" }
 message-signing = { path = "../message-signing" }
 agent-control = { path = "../agent-control" }
-aes = { workspace = true } # direct dep only to enable aes/zeroize
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
@@ -31,7 +30,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }
-toml = "0.8"
+toml = "1"
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }

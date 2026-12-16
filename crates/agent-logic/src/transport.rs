@@ -142,25 +142,40 @@ impl fmt::Display for StreamEnd {
     }
 }
 
-/// Collect a server stream under an idle and a total bound, keeping every item received.
-pub async fn collect_stream<S, T>(stream: S, idle: Duration, total: Duration) -> (Vec<T>, StreamEnd)
+/// Fold a server stream under an idle and a total bound, processing each item
+/// incrementally without buffering the whole stream in memory.
+pub async fn fold_stream<S, T, Acc, F>(
+    stream: S,
+    idle: Duration,
+    total: Duration,
+    mut acc: Acc,
+    mut on_item: F,
+) -> (Acc, StreamEnd)
 where
     S: Stream<Item = Result<T, tonic::Status>>,
+    F: FnMut(&mut Acc, T),
 {
     tokio::pin!(stream);
     let deadline = clock::deadline_after(total);
-    let mut items = Vec::new();
     let end = loop {
         let next = tokio::time::timeout(idle, stream.next());
         match tokio::time::timeout_at(deadline, next).await {
             Err(_) => break StreamEnd::Deadline(total),
             Ok(Err(_)) => break StreamEnd::Idle(idle),
             Ok(Ok(None)) => break StreamEnd::Complete,
-            Ok(Ok(Some(Ok(item)))) => items.push(item),
+            Ok(Ok(Some(Ok(item)))) => on_item(&mut acc, item),
             Ok(Ok(Some(Err(status)))) => break StreamEnd::Error(status),
         }
     };
-    (items, end)
+    (acc, end)
+}
+
+/// Collect a server stream under an idle and a total bound, keeping every item received.
+pub async fn collect_stream<S, T>(stream: S, idle: Duration, total: Duration) -> (Vec<T>, StreamEnd)
+where
+    S: Stream<Item = Result<T, tonic::Status>>,
+{
+    fold_stream(stream, idle, total, Vec::new(), |items, item| items.push(item)).await
 }
 
 #[cfg(test)]

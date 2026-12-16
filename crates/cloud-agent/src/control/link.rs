@@ -12,9 +12,26 @@ use anyhow::{Result, anyhow, bail, ensure};
 use orderbook_proto::orderbook::ControlLinkStatus;
 
 use super::ControlContext;
-use super::prompt::{PROMPT_TIMEOUT, Prompter, Yes, confirm_typed};
+use super::prompt::{PROMPT_TIMEOUT, PromptOutcome, Prompter, Yes, confirm_typed, confirm_typed_or_skip};
 use super::rpc::{ControlRpc, Descriptor};
 use super::sync;
+
+/// Result of attempting the optional invite-link step at the end of `cloud-agent onboard`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InviteLinkOutcome {
+    Linked(HeadRef),
+    Skipped,
+    NoTerminal,
+}
+
+impl InviteLinkOutcome {
+    pub fn linked(self) -> Option<HeadRef> {
+        match self {
+            Self::Linked(head) => Some(head),
+            Self::Skipped | Self::NoTerminal => None,
+        }
+    }
+}
 
 /// `--yes` as given; it is accepted for link and add.
 fn yes_of(yes: bool) -> Yes {
@@ -156,6 +173,10 @@ fn write_page_check(out: &mut dyn Write, ctx: &ControlContext, descriptor: &Link
         "You have {} min to type 'link'. Re-running `cloud-agent onboard` in a terminal resumes an unfinished invite link while the code remains valid, unless declined.",
         PROMPT_TIMEOUT.as_secs().checked_div(60).unwrap_or_default()
     );
+    let _ = writeln!(
+        out,
+        "Don't want to link a passkey? Type 'skip' or press Enter at the prompt below (or pass `--no-link` to `cloud-agent onboard`)."
+    );
 }
 
 /// The descriptor of `commitment`, refused early when the rpc reports it closed.
@@ -199,6 +220,7 @@ impl Planned<'_> {
 }
 
 /// Signs, after a typed confirmation, the entry a descriptor asks for.
+/// Returns `Ok(None)` only when an onboarding invite link is explicitly skipped.
 async fn sign_descriptor(
     ctx: &ControlContext,
     rpc: &ControlRpc,
@@ -207,7 +229,7 @@ async fn sign_descriptor(
     planned: Planned<'_>,
     phrase: &str,
     yes: Yes,
-) -> Result<HeadRef> {
+) -> Result<Option<HeadRef>> {
     let prepared = sync::prepare_change(ctx, rpc, out).await?;
     let now = rpc.checked_now()?;
     if planned.purpose == LinkPurpose::Link {
@@ -231,7 +253,19 @@ async fn sign_descriptor(
         write_page_check(out, ctx, &decoded);
     }
     let (state, _) = prepared.release();
-    confirm_typed(prompter, out, phrase, yes).await?;
+    if planned.allow_invite {
+        if confirm_typed_or_skip(prompter, out, phrase).await? == PromptOutcome::Skipped {
+            let _ = writeln!(
+                out,
+                "Skipped passkey linking; this agent remains unlinked (nothing was signed).\n\
+                 To link this agent later, create a link code on the Agent page and run:\n  \
+                 cloud-agent control link --code LNK-<code>"
+            );
+            return Ok(None);
+        }
+    } else {
+        confirm_typed(prompter, out, phrase, yes).await?;
+    }
     let (lock, state) = sync::relock(ctx, state.head()).await?;
     let created_at = rpc.checked_now()?;
     let entry = planned.build(&state, created_at)?;
@@ -241,7 +275,7 @@ async fn sign_descriptor(
     if let Some(env_file) = ctx.env_file.as_deref() {
         super::pins::write_after_link(out, env_file, &planned.pins);
     }
-    Ok(head)
+    Ok(Some(head))
 }
 
 /// `control link --code LNK-…`: the first controllers, from a code naming this agent.
@@ -268,7 +302,9 @@ pub async fn run_link(
     let rp = RpPolicy::for_network(ctx.network);
     let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
     let planned = Planned { commitment, bytes: descriptor.bytes, purpose: LinkPurpose::Link, allow_invite: false, rp: &rp, pins };
-    let head = sign_descriptor(ctx, rpc, prompter, out, planned, "link", yes_of(yes)).await?;
+    let head = sign_descriptor(ctx, rpc, prompter, out, planned, "link", yes_of(yes))
+        .await?
+        .ok_or_else(|| anyhow!("missing signed head"))?;
     let _ = writeln!(
         out,
         "Linked at seq {}. Party fingerprint (the Agent page shows the same): {}",
@@ -329,7 +365,9 @@ pub async fn run_add(
             ensure!(decoded.purpose() == LinkPurpose::AddController, "this code links an agent: use `cloud-agent control link --code`");
             let rp = RpPolicy::for_network(ctx.network);
             let planned = Planned { commitment, bytes: descriptor.bytes, purpose: LinkPurpose::AddController, allow_invite: false, rp: &rp, pins: Vec::new() };
-            let head = sign_descriptor(ctx, rpc, prompter, out, planned, "add", yes_of(yes)).await?;
+            let head = sign_descriptor(ctx, rpc, prompter, out, planned, "add", yes_of(yes))
+                .await?
+                .ok_or_else(|| anyhow!("missing signed head"))?;
             let _ = writeln!(out, "Controller added at seq {}.", head.seq);
             Ok(head)
         }
@@ -377,17 +415,18 @@ pub async fn run_invite_link(
     out: &mut dyn Write,
     invite: &str,
     commitment: Commitment,
-) -> Result<Option<HeadRef>> {
+) -> Result<InviteLinkOutcome> {
     if !prompter.interactive() {
         let _ = writeln!(
             out,
             "This invite also links the agent to its owner's controllers, which needs a typed confirmation. \
-             No terminal is attached, so nothing was linked. Ask the owner for a link code for party {} \
+             No terminal is attached, so nothing was linked. Re-run `cloud-agent onboard` in a terminal to \
+             confirm, pass `--no-link` to skip linking, or ask the owner for a link code for party {} \
              (fingerprint {}) and run:\n  cloud-agent control link --code LNK-<code>",
             ctx.party,
             party_fingerprint(&ctx.party)
         );
-        return Ok(None);
+        return Ok(InviteLinkOutcome::NoTerminal);
     }
     ctx.require_env_file()?;
     let (descriptor, decoded) = fetch_descriptor(rpc, &commitment).await?;
@@ -403,14 +442,18 @@ pub async fn run_invite_link(
     let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
     let planned = Planned { commitment, bytes: descriptor.bytes, purpose: LinkPurpose::Link, allow_invite: true, rp: &rp, pins };
     let _ = writeln!(out, "\nLink this agent to the owner who invited it:");
-    let head = sign_descriptor(ctx, rpc, prompter, out, planned, "link", Yes::NotGiven).await?;
-    let _ = writeln!(
-        out,
-        "Linked at seq {}. On the Agent page, confirm this agent by checking its party fingerprint: {}",
-        head.seq,
-        party_fingerprint(&ctx.party)
-    );
-    Ok(Some(head))
+    match sign_descriptor(ctx, rpc, prompter, out, planned, "link", Yes::NotGiven).await? {
+        Some(head) => {
+            let _ = writeln!(
+                out,
+                "Linked at seq {}. On the Agent page, confirm this agent by checking its party fingerprint: {}",
+                head.seq,
+                party_fingerprint(&ctx.party)
+            );
+            Ok(InviteLinkOutcome::Linked(head))
+        }
+        None => Ok(InviteLinkOutcome::Skipped),
+    }
 }
 
 #[cfg(test)]

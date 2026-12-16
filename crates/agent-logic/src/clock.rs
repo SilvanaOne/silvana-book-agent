@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
-use rand::RngCore;
+use rand::TryRng;
 use uuid::Uuid;
 
 /// Fallback horizon for a deadline whose duration does not fit in an `Instant`.
@@ -76,7 +76,7 @@ pub fn now_utc() -> DateTime<Utc> {
 /// A UUIDv7 from the wall clock and the OS RNG; replaces `Uuid::now_v7`.
 pub fn uuid_v7() -> Result<Uuid> {
     let mut random = [0u8; 10];
-    rand::rngs::OsRng
+    rand::rngs::SysRng
         .try_fill_bytes(&mut random)
         .map_err(|e| anyhow!("OS random source failed: {e}"))?;
     uuid_v7_at(SystemTime::now(), &random)
@@ -86,7 +86,7 @@ pub fn uuid_v7() -> Result<Uuid> {
 /// when the random source fails.
 pub fn uuid_v4() -> Result<Uuid> {
     let mut random = [0u8; 16];
-    rand::rngs::OsRng
+    rand::rngs::SysRng
         .try_fill_bytes(&mut random)
         .map_err(|e| anyhow!("OS random source failed: {e}"))?;
     Ok(uuid::Builder::from_random_bytes(random).into_uuid())
@@ -114,7 +114,7 @@ fn deadline_from(now: tokio::time::Instant, d: Duration) -> tokio::time::Instant
 /// or the RNG fails.
 pub fn jitter_ms(max: u64) -> u64 {
     let mut bytes = [0u8; 8];
-    match rand::rngs::OsRng.try_fill_bytes(&mut bytes) {
+    match rand::rngs::SysRng.try_fill_bytes(&mut bytes) {
         Ok(()) => u64::from_le_bytes(bytes).checked_rem(max).unwrap_or(0),
         Err(_) => 0,
     }

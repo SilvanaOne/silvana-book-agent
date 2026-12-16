@@ -924,7 +924,7 @@ pub(crate) async fn confirmed_payout(
         found
     } else {
         // A Circle withdrawal id: its transferSpecHashes tag the releases.
-        let http = reqwest::Client::builder()
+        let http = super::http::client_builder()
             .timeout(FEE_QUOTE_TIMEOUT)
             .build()
             .map_err(|e| Unreadable(e.to_string()))?;
@@ -1551,7 +1551,7 @@ pub(crate) async fn fee_quote(
     amount: Decimal,
     fee_on_top: bool,
 ) -> Result<Decimal> {
-    let http = reqwest::Client::builder()
+    let http = super::http::client_builder()
         .timeout(FEE_QUOTE_TIMEOUT)
         .build()
         .context("HTTP client")?;

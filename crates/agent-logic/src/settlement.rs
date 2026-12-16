@@ -615,15 +615,30 @@ pub struct HoldingsHistogram {
     pub priced: bool,
 }
 
+/// Cap on in-memory completed/rejected proposal dedup sets (FIFO eviction).
+const MAX_IN_MEMORY_DEDUP: usize = 4_000;
+
+/// Insert `id` into a FIFO-bounded `IndexSet`, evicting the oldest entry once
+/// at `MAX_IN_MEMORY_DEDUP`.
+fn insert_bounded_dedup(set: &mut IndexSet<String>, id: String) {
+    if set.contains(&id) {
+        return;
+    }
+    while set.len() >= MAX_IN_MEMORY_DEDUP {
+        let _ = set.shift_remove_index(0);
+    }
+    set.insert(id);
+}
+
 /// Settlement executor handles the DVP workflow
 pub struct SettlementExecutor<B: SettlementBackend> {
     config: BaseConfig,
     backend: Arc<B>,
     active_settlements: IndexMap<String, SettlementState>,
-    /// Proposals we already rejected — skip in polling to avoid re-discovery loop
-    rejected_proposals: HashSet<String>,
-    /// Proposals that completed successfully — skip in polling to avoid re-processing
-    completed_proposals: HashSet<String>,
+    /// Proposals we already rejected — skip in polling to avoid re-discovery loop (FIFO-bounded)
+    rejected_proposals: IndexSet<String>,
+    /// Proposals that completed successfully — skip in polling to avoid re-processing (FIFO-bounded)
+    completed_proposals: IndexSet<String>,
     /// Shared with the runner — same `AtomicBool` + `Notify`. Polled at the
     /// top of every loop iteration and used to cancel all bare jitter sleeps
     /// inside spawn_settlement_task.
@@ -691,8 +706,8 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             config: config.clone(),
             backend: Arc::new(backend),
             active_settlements: IndexMap::new(),
-            rejected_proposals: HashSet::new(),
-            completed_proposals: HashSet::new(),
+            rejected_proposals: IndexSet::new(),
+            completed_proposals: IndexSet::new(),
             shutdown: Shutdown::new(),
             tracker,
             query_client: None,
@@ -918,7 +933,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             );
             // Do NOT mark_failed here: a later Settled stream event needs the
             // preserved settlement_orders entry for tracker accounting.
-            self.rejected_proposals.insert(proposal_id);
+            insert_bounded_dedup(&mut self.rejected_proposals, proposal_id);
             return;
         }
 
@@ -944,7 +959,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 if let Some(ref rejected) = self.rejected_rfq_trades {
                     rejected.lock().await.insert(proposal_id.clone());
                 }
-                self.rejected_proposals.insert(proposal_id);
+                insert_bounded_dedup(&mut self.rejected_proposals, proposal_id);
             }
             Ok(false) => {
                 // Settlement tx submitted between the status read and the
@@ -1252,9 +1267,9 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
         }
         self.release_commitment(proposal_id);
         if status == FinalStatus::Settled {
-            self.completed_proposals.insert(proposal_id.to_string());
+            insert_bounded_dedup(&mut self.completed_proposals, proposal_id.to_string());
         } else {
-            self.rejected_proposals.insert(proposal_id.to_string());
+            insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.to_string());
         }
         self.active_settlements.shift_remove(proposal_id);
         self.in_progress.remove(proposal_id);
@@ -1290,7 +1305,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 "[{}] Already settled on-chain, adding to completed set",
                 proposal.proposal_id
             );
-            self.completed_proposals.insert(proposal.proposal_id.clone());
+            insert_bounded_dedup(&mut self.completed_proposals, proposal.proposal_id.clone());
             return Ok(());
         }
 
@@ -1321,7 +1336,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
         // Another client of this party runs this RFQ trade as taker: neither reject nor adopt it
         if self.is_untracked_rfq_taker(&proposal).await {
             info!("[{}] RFQ proposal as taker is not tracked by this agent; ignoring it", proposal_id);
-            self.rejected_proposals.insert(proposal_id);
+            insert_bounded_dedup(&mut self.rejected_proposals, proposal_id);
             return Ok(());
         }
 
@@ -1379,7 +1394,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                             let mut t = self.tracker.lock().await;
                             t.mark_failed(&proposal_id);
                         }
-                        self.rejected_proposals.insert(proposal_id.clone());
+                        insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.clone());
                         self.notify_server_cancel(&proposal_id, "agent abandoned on restart: past settle deadline");
                         self.update_actionable_count();
                         return Ok(());
@@ -2247,7 +2262,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             AdvanceResult::Rejected { proposal_id } => {
                 self.release_commitment(&proposal_id);
-                self.rejected_proposals.insert(proposal_id.clone());
+                insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.clone());
                 self.active_settlements.shift_remove(&proposal_id);
                 self.failed_settlements.remove(&proposal_id);
                 self.needs_readvance.remove(&proposal_id);
@@ -2257,7 +2272,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 // removing the entry, then release the CC reservation.
                 self.record_settlement_inflow(&proposal_id);
                 self.release_commitment(&proposal_id);
-                self.completed_proposals.insert(proposal_id.clone());
+                insert_bounded_dedup(&mut self.completed_proposals, proposal_id.clone());
                 self.active_settlements.shift_remove(&proposal_id);
                 self.failed_settlements.remove(&proposal_id);
                 self.needs_readvance.remove(&proposal_id);
@@ -2352,7 +2367,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                     // (and so a restart won't resume it). Mirrors the Rejected arm.
                     // Without this, an expired/permanently-failed proposal that the
                     // server still returns as pending loops forever.
-                    self.rejected_proposals.insert(proposal_id.clone());
+                    insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.clone());
                     self.active_settlements.shift_remove(&proposal_id);
                     self.failed_settlements.remove(&proposal_id);
                     self.needs_readvance.remove(&proposal_id);
@@ -2447,7 +2462,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                     }
                     // Record as terminal so polling won't re-discover and re-add it
                     // (and so a restart won't resume it). Mirrors the Rejected arm.
-                    self.rejected_proposals.insert(proposal_id.clone());
+                    insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.clone());
                     self.active_settlements.shift_remove(&proposal_id);
                     self.failed_settlements.remove(&proposal_id);
                     self.needs_readvance.remove(&proposal_id);
@@ -2967,6 +2982,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
         // Path 2: LP — match by ALL trade parameters (exact string comparison)
         if let Some(ref trades) = self.quoted_rfq_trades {
             let mut trades = trades.lock().await;
+            crate::runner::prune_expired_quoted_trades(&mut trades, Instant::now());
             if let Some(idx) = trades.iter().position(|t| {
                 t.market_id == proposal.market_id
                     && t.price == proposal.settlement_price
@@ -3006,7 +3022,7 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             &self.config.party_id,
             false,
         ).await?;
-        self.rejected_proposals.insert(proposal_id.to_string());
+        insert_bounded_dedup(&mut self.rejected_proposals, proposal_id.to_string());
         self.active_settlements.shift_remove(proposal_id);
         info!("[{}] Proposal rejected", proposal_id);
         Ok(())
@@ -3026,23 +3042,29 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
     }
 
     /// Get completed proposals set (for state persistence)
-    pub fn completed_proposals(&self) -> &HashSet<String> {
+    pub fn completed_proposals(&self) -> &IndexSet<String> {
         &self.completed_proposals
     }
 
     /// Get rejected proposals set (for state persistence)
-    pub fn rejected_proposals(&self) -> &HashSet<String> {
+    pub fn rejected_proposals(&self) -> &IndexSet<String> {
         &self.rejected_proposals
     }
 
     /// Inject previously saved completed proposals (for state restoration)
-    pub fn inject_completed_proposals(&mut self, proposals: HashSet<String>) {
-        self.completed_proposals = proposals;
+    pub fn inject_completed_proposals(&mut self, proposals: impl IntoIterator<Item = String>) {
+        self.completed_proposals.clear();
+        for id in proposals {
+            insert_bounded_dedup(&mut self.completed_proposals, id);
+        }
     }
 
     /// Inject previously saved rejected proposals (for state restoration)
-    pub fn inject_rejected_proposals(&mut self, proposals: HashSet<String>) {
-        self.rejected_proposals = proposals;
+    pub fn inject_rejected_proposals(&mut self, proposals: impl IntoIterator<Item = String>) {
+        self.rejected_proposals.clear();
+        for id in proposals {
+            insert_bounded_dedup(&mut self.rejected_proposals, id);
+        }
     }
 }
 
@@ -4299,6 +4321,7 @@ mod tests {
             price: String::new(),
             base_quantity: "1000".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }]));
         exec.set_quoted_rfq_trades(quoted);
         let mut p4 = test_proposal("p4");
@@ -4384,6 +4407,7 @@ mod tests {
             price: String::new(),
             base_quantity: "1000".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }]));
         exec.set_quoted_rfq_trades(quoted);
 
@@ -4449,6 +4473,7 @@ mod tests {
             price: String::new(),
             base_quantity: "1000".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }]));
         exec.set_quoted_rfq_trades(quoted);
 
@@ -5101,6 +5126,7 @@ mod tests {
                 price: String::new(),
                 base_quantity: "1000".to_string(),
                 quote_quantity: "500".to_string(),
+                expires_at: None,
             }])));
             let rejected = Arc::new(Mutex::new(HashSet::new()));
             exec.set_rejected_rfq_trades(rejected.clone());
@@ -5422,6 +5448,7 @@ mod tests {
             price: String::new(),
             base_quantity: "1000".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }])));
 
         // Loaded but stale balances hold it as well
@@ -5461,6 +5488,7 @@ mod tests {
             price: String::new(),
             base_quantity: "164.3395".to_string(),
             quote_quantity: "12.17".to_string(),
+            expires_at: None,
         };
         exec.set_quoted_rfq_trades(Arc::new(Mutex::new(vec![quote; quotes])));
         let rejected = Arc::new(Mutex::new(HashSet::new()));
@@ -5911,6 +5939,7 @@ mod tests {
             price: String::new(),
             base_quantity: "-5".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }])));
 
         for proposal in [fees, negative] {
@@ -5946,6 +5975,7 @@ mod tests {
                 signed_data: String::new(),
                 placed_by: "test-party".to_string(),
                 is_active: true,
+                inactive_since_ms: None,
             }],
             vec![SavedSettlementOrder {
                 proposal_id: "p-restored".to_string(),
@@ -5982,6 +6012,7 @@ mod tests {
             price: String::new(),
             base_quantity: "1000".to_string(),
             quote_quantity: "500".to_string(),
+            expires_at: None,
         }])));
         exec.handle_settlement_update(created_update(our_sale("p1"))).await.unwrap();
         assert!(exec.active_settlements.contains_key("p1"));
@@ -6054,6 +6085,7 @@ mod tests {
                 signed_data: String::new(),
                 placed_by: "test-party".to_string(),
                 is_active: true,
+                inactive_since_ms: None,
             }],
             vec![SavedSettlementOrder {
                 proposal_id: "p-restored".to_string(),
@@ -7275,6 +7307,7 @@ mod tests {
             price: p.settlement_price.clone(),
             base_quantity: p.base_quantity.clone(),
             quote_quantity: p.quote_quantity.clone(),
+            expires_at: None,
         });
         exec.set_quoted_rfq_trades(Arc::new(Mutex::new(quotes.collect())));
         for p in trades {
@@ -7663,5 +7696,69 @@ mod tests {
         assert_eq!(exec.reconcile_unattended(&read, STARTUP_RECONCILE).await, ReconcileReport::default());
         assert_eq!(reads.load(Ordering::SeqCst), 0);
         assert!(tracker.lock().await.has_settlement_order("p1"));
+    }
+
+    #[test]
+    fn dedup_set_evicts_oldest_fifo_at_cap() {
+        let mut set = IndexSet::new();
+        for i in 0..(MAX_IN_MEMORY_DEDUP + 25) {
+            insert_bounded_dedup(&mut set, format!("p-{i}"));
+        }
+        assert_eq!(set.len(), MAX_IN_MEMORY_DEDUP);
+        // Oldest 25 were evicted; newest are retained.
+        assert!(!set.contains("p-0"));
+        assert!(!set.contains("p-24"));
+        assert!(set.contains("p-25"));
+        assert!(set.contains(&format!("p-{}", MAX_IN_MEMORY_DEDUP + 24)));
+        // Re-inserting an existing id does not evict anything.
+        insert_bounded_dedup(&mut set, "p-25".to_string());
+        assert_eq!(set.len(), MAX_IN_MEMORY_DEDUP);
+        assert!(set.contains("p-25"));
+    }
+
+    #[tokio::test]
+    async fn expired_quoted_trades_are_evicted_before_verification() {
+        let config = BaseConfig::test_minimal().unwrap();
+        let tracker = Arc::new(Mutex::new(OrderTracker::new(
+            0,
+            crate::secret::Secret::seal(&mut [0u8; 32]).unwrap(),
+        )));
+        let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
+        let expired = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        let live = Instant::now().checked_add(Duration::from_secs(60)).unwrap();
+        let quoted = Arc::new(Mutex::new(vec![
+            QuotedTrade {
+                market_id: "USDCx-CCY".to_string(),
+                price: "0.5".to_string(),
+                base_quantity: "100".to_string(),
+                quote_quantity: "50".to_string(),
+                expires_at: Some(expired),
+            },
+            QuotedTrade {
+                market_id: "USDCx-CCY".to_string(),
+                price: "0.5".to_string(),
+                base_quantity: "200".to_string(),
+                quote_quantity: "100".to_string(),
+                expires_at: Some(live),
+            },
+        ]));
+        exec.set_quoted_rfq_trades(quoted.clone());
+
+        let mut p_expired = our_sale("p-exp");
+        p_expired.market_id = "USDCx-CCY".to_string();
+        p_expired.settlement_price = "0.5".to_string();
+        p_expired.base_quantity = "100".to_string();
+        p_expired.quote_quantity = "50".to_string();
+        assert!(!exec.verify_rfq_proposal(&p_expired).await);
+        // Expired quote was pruned; live quote remains.
+        assert_eq!(quoted.lock().await.len(), 1);
+
+        let mut p_live = our_sale("p-live");
+        p_live.market_id = "USDCx-CCY".to_string();
+        p_live.settlement_price = "0.5".to_string();
+        p_live.base_quantity = "200".to_string();
+        p_live.quote_quantity = "100".to_string();
+        assert!(exec.verify_rfq_proposal(&p_live).await);
+        assert!(quoted.lock().await.is_empty());
     }
 }

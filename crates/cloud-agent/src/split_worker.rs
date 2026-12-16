@@ -287,6 +287,30 @@ struct Maintenance {
     ticket_pool: Option<Arc<TicketPool>>,
     targets: Vec<SplitTarget>,
     v2: RfqV2Config,
+    channel: tokio::sync::OnceCell<tonic::transport::Channel>,
+}
+
+impl Maintenance {
+    async fn shared_channel(&self) -> Result<tonic::transport::Channel> {
+        let ch = self
+            .channel
+            .get_or_try_init(|| async {
+                Box::pin(agent_logic::signer::SessionManager::ensure_for_config(
+                    &self.config,
+                    None,
+                    None,
+                ))
+                .await?;
+                DAppProviderClient::create_channel(
+                    &self.config.orderbook_grpc_url,
+                    Some(self.config.connection_timeout_secs),
+                    Some(self.config.request_timeout_secs),
+                )
+                .await
+            })
+            .await?;
+        Ok(ch.clone())
+    }
 }
 
 /// Spawn the maintenance worker (LP mode with rfq_v2 enabled only); it
@@ -299,7 +323,14 @@ pub fn spawn_maintenance_worker(
     v2: RfqV2Config,
     shutdown: Shutdown,
 ) -> Result<()> {
-    let ctx = Arc::new(Maintenance { config, cache, ticket_pool, targets, v2 });
+    let ctx = Arc::new(Maintenance {
+        config,
+        cache,
+        ticket_pool,
+        targets,
+        v2,
+        channel: tokio::sync::OnceCell::new(),
+    });
     let s = shutdown.clone();
     supervise::spawn_supervised("V2 maintenance worker", shutdown, Policy::Restart, move || {
         run(Arc::clone(&ctx), s.clone())
@@ -324,7 +355,7 @@ async fn run(ctx: Arc<Maintenance>, shutdown: Shutdown) {
     let work = || {
         let ctx = Arc::clone(&ctx);
         async move {
-            if let Err(e) = tick(&ctx.config, &ctx.cache, &ctx.ticket_pool, &ctx.targets, &ctx.v2).await {
+            if let Err(e) = tick(&ctx).await {
                 warn!("V2 maintenance tick failed: {:#}", e);
             }
         }
@@ -350,14 +381,23 @@ fn new_ticket_ids(n: usize) -> Result<Vec<String>> {
     (0..n).map(|_| clock::uuid_v7().map(|u| u.to_string())).collect()
 }
 
-async fn tick(
-    config: &BaseConfig,
-    cache: &Arc<HoldingsCache>,
-    ticket_pool: &Option<Arc<TicketPool>>,
-    targets: &[SplitTarget],
-    v2: &RfqV2Config,
-) -> Result<()> {
-    let mut atomic_client = create_atomic_client(config).await?;
+async fn tick(ctx: &Maintenance) -> Result<()> {
+    let config = &ctx.config;
+    let cache = &ctx.cache;
+    let ticket_pool = &ctx.ticket_pool;
+    let targets = &ctx.targets;
+    let v2 = &ctx.v2;
+    let channel = ctx.shared_channel().await?;
+    let mut atomic_client = AtomicProviderClient::from_channel(
+        channel.clone(),
+        &config.party_id,
+        &config.role,
+        &config.private_key,
+        config.token_ttl_secs,
+        Some(config.node_name.as_str()),
+        &config.ledger_service_public_key,
+    )?
+    .with_request_timeout(Duration::from_secs(config.request_timeout_secs));
 
     // --- (a) ticket pool: reconcile every tick + refill when below low-water ---
     if let Some(pool) = ticket_pool {
@@ -415,8 +455,14 @@ async fn tick(
             continue;
         }
 
-        if let Err(e) = ensure_denominations(
-            config, cache, &mut atomic_client, &target.instrument, &rungs, v2,
+        if let Err(e) = ensure_denominations_with_channel(
+            config,
+            cache,
+            &mut atomic_client,
+            Some(&channel),
+            &target.instrument,
+            &rungs,
+            v2,
         )
         .await
         {
@@ -447,6 +493,18 @@ pub(crate) async fn ensure_denominations(
     config: &BaseConfig,
     cache: &Arc<HoldingsCache>,
     atomic_client: &mut AtomicProviderClient,
+    instrument: &SplitInstrument,
+    rungs: &[(Decimal, u32)],
+    v2: &RfqV2Config,
+) -> Result<()> {
+    ensure_denominations_with_channel(config, cache, atomic_client, None, instrument, rungs, v2).await
+}
+
+async fn ensure_denominations_with_channel(
+    config: &BaseConfig,
+    cache: &Arc<HoldingsCache>,
+    atomic_client: &mut AtomicProviderClient,
+    shared_channel: Option<&tonic::transport::Channel>,
     instrument: &SplitInstrument,
     rungs: &[(Decimal, u32)],
     v2: &RfqV2Config,
@@ -557,7 +615,7 @@ pub(crate) async fn ensure_denominations(
     cache.record_split_op(&instrument.key).await;
 
     let result: Result<String> = if instrument.is_cc {
-        split_cc(config, &input_cids, &splits).await
+        split_cc(config, shared_channel, &input_cids, &splits).await
     } else {
         split_utility(config, atomic_client, instrument, &input_cids, &splits).await
     };
@@ -614,6 +672,7 @@ fn fund_splits(reserve_amount: Decimal, deficits: Vec<(Decimal, u32)>) -> Vec<(D
 /// CC split via the existing v1 SplitCc operation (mirror of merge_worker).
 async fn split_cc(
     config: &BaseConfig,
+    shared_channel: Option<&tonic::transport::Channel>,
     input_cids: &[String],
     splits: &[(Decimal, u32)],
 ) -> Result<String> {
@@ -624,7 +683,19 @@ async fn split_cc(
         }
     }
 
-    let mut client = create_v1_client(config).await?;
+    let mut client = match shared_channel {
+        Some(ch) => DAppProviderClient::from_channel(
+            ch.clone(),
+            &config.party_id,
+            &config.role,
+            &config.private_key,
+            config.token_ttl_secs,
+            Some(config.node_name.as_str()),
+            &config.ledger_service_public_key,
+        )?
+        .with_request_timeout(Duration::from_secs(config.request_timeout_secs)),
+        None => create_v1_client(config).await?,
+    };
     let expectation = OperationExpectation::SplitCc {
         party: config.party_id.clone(),
         output_amounts: output_amounts.clone(),
@@ -720,32 +791,18 @@ async fn reconcile_tickets(
         let Some(ticket_id) = payload.get("ticketId").and_then(|v| v.as_str()) else {
             continue;
         };
+        let ticket_id = ticket_id.to_string();
         on_ledger.push(TicketAcsInfo {
-            ticket_id: ticket_id.to_string(),
-            contract_id: c.contract_id.clone(),
-            template_id: Some(c.template_id.clone()),
+            ticket_id,
+            contract_id: c.contract_id,
+            template_id: Some(c.template_id),
             created_event_blob: (!c.created_event_blob.is_empty())
-                .then(|| c.created_event_blob.clone()),
-            payload_json: Some(c.payload_json.clone()),
+                .then(|| Arc::<str>::from(c.created_event_blob)),
+            payload_json: Some(Arc::<str>::from(c.payload_json)),
         });
     }
     pool.reconcile_from_acs(on_ledger);
     Ok(())
-}
-
-async fn create_atomic_client(config: &BaseConfig) -> Result<AtomicProviderClient> {
-    AtomicProviderClient::new(
-        &config.orderbook_grpc_url,
-        &config.party_id,
-        &config.role,
-        &config.private_key,
-        config.token_ttl_secs,
-        Some(config.node_name.as_str()),
-        &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
-    )
-    .await
 }
 
 async fn create_v1_client(config: &BaseConfig) -> Result<DAppProviderClient> {

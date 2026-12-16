@@ -92,6 +92,13 @@ pub enum Yes {
     Refused,
 }
 
+/// Result of a confirmation prompt that also allows an explicit skip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptOutcome {
+    Confirmed,
+    Skipped,
+}
+
 /// Requires `expected` typed exactly; `--yes` skips it only where accepted.
 pub async fn confirm_typed(
     prompter: &dyn Prompter,
@@ -112,6 +119,30 @@ pub async fn confirm_typed(
     let _ = out.flush();
     match prompter.line(PROMPT_TIMEOUT).await? {
         Some(answer) if answer.trim() == expected => Ok(()),
+        Some(_) => bail!("not confirmed: the text typed was not '{expected}'; nothing was signed"),
+        None => bail!("not confirmed within {PROMPT_TIMEOUT:?}; nothing was signed"),
+    }
+}
+
+/// Requires `expected` typed exactly to confirm, or `'skip'` / pressing Enter to skip cleanly.
+pub async fn confirm_typed_or_skip(
+    prompter: &dyn Prompter,
+    out: &mut dyn Write,
+    expected: &str,
+) -> Result<PromptOutcome> {
+    if !prompter.interactive() {
+        bail!("no terminal to confirm on: this change needs the typed confirmation '{expected}'");
+    }
+    let _ = write!(
+        out,
+        "Type '{expected}' to continue, or 'skip' (or press Enter) to skip linking: "
+    );
+    let _ = out.flush();
+    match prompter.line(PROMPT_TIMEOUT).await? {
+        Some(answer) if answer.trim() == expected => Ok(PromptOutcome::Confirmed),
+        Some(answer) if answer.trim().is_empty() || answer.trim().eq_ignore_ascii_case("skip") => {
+            Ok(PromptOutcome::Skipped)
+        }
         Some(_) => bail!("not confirmed: the text typed was not '{expected}'; nothing was signed"),
         None => bail!("not confirmed within {PROMPT_TIMEOUT:?}; nothing was signed"),
     }
@@ -146,5 +177,42 @@ mod tests {
         assert!(err.to_string().contains("(or --yes)"), "{err}");
         let err = confirm_typed(&Scripted::none(), &mut out, "freeze x", Yes::Refused).await.unwrap_err();
         assert!(!err.to_string().contains("--yes"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn confirm_typed_or_skip_accepts_phrase_or_skip_or_enter_and_rejects_typos_and_eof() {
+        let mut out = Vec::new();
+        assert_eq!(
+            confirm_typed_or_skip(&Scripted::new(["link"]), &mut out, "link").await.unwrap(),
+            PromptOutcome::Confirmed
+        );
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("Type 'link' to continue"), "{text}");
+        assert!(text.contains("'skip'"), "{text}");
+
+        for skip_input in ["", "   ", "skip", "SKIP", " Skip "] {
+            let mut buf = Vec::new();
+            assert_eq!(
+                confirm_typed_or_skip(&Scripted::new([skip_input]), &mut buf, "link")
+                    .await
+                    .unwrap(),
+                PromptOutcome::Skipped,
+                "input={skip_input:?}"
+            );
+        }
+
+        for bad in ["Link", "lin", "no"] {
+            let mut buf = Vec::new();
+            let err = confirm_typed_or_skip(&Scripted::new([bad]), &mut buf, "link")
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("not confirmed: the text typed was not 'link'"), "{err}");
+        }
+
+        let mut buf = Vec::new();
+        let err = confirm_typed_or_skip(&Scripted::new(Vec::<String>::new()), &mut buf, "link")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not confirmed within"), "{err}");
     }
 }
