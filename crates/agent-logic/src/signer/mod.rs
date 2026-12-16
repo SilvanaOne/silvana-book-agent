@@ -1081,9 +1081,10 @@ impl AgentSigner {
             || stored
                 .as_ref()
                 .is_some_and(|s| *s.log.agent_key() == self.public_key)
-            || session::SessionManager::composite_op_cert(&self.public_key)
-                .and_then(|b| b.to_parsed().ok())
-                .is_some_and(|(op_cert, _, _, _)| op_cert.party_id == store.party().as_str());
+            || (self.public_key.is_composite()
+                && session::SessionManager::composite_op_cert(&self.public_key)
+                    .and_then(|b| b.to_parsed().ok())
+                    .is_some_and(|(op_cert, _, _, _)| op_cert.party_id == store.party().as_str()));
         ensure!(
             party_bound,
             "signing refused: the control store is for another key"

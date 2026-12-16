@@ -354,7 +354,7 @@ struct KeySessionSlot {
     fallback_until: Mutex<Option<Instant>>,
     /// Rate-limits emergency fresh party-key mints during `4185` recovery (max 1 per 30 s).
     last_fresh_mint: Mutex<Option<Instant>>,
-    auth_mode: RwLock<AuthMode>,
+    auth_mode: RwLock<Option<AuthMode>>,
     /// True only for ephemeral unit-test keys created by `BaseConfig::test_minimal()`
     /// whose local stub servers do not serve `AgentSessionService`.
     test_minimal_legacy: AtomicBool,
@@ -377,7 +377,7 @@ impl KeySessionSlot {
             reopen_lock: tokio::sync::Mutex::new(None),
             fallback_until: Mutex::new(None),
             last_fresh_mint: Mutex::new(None),
-            auth_mode: RwLock::new(AuthMode::from_env()),
+            auth_mode: RwLock::new(None),
             test_minimal_legacy: AtomicBool::new(false),
             known_public_certs: RwLock::new(HashMap::new()),
             archive_dir: RwLock::new(None),
@@ -464,20 +464,29 @@ pub fn active_session_for(key: &AgentKey) -> Option<Arc<ActiveSession>> {
     }
 }
 
+fn env_requires_session() -> bool {
+    std::env::var(AUTH_MODE_ENV)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|v| v.eq_ignore_ascii_case("session"))
+}
+
 /// True when `key` must refuse legacy party-key fallback for `{Jwt, Request, Order}`
 /// (either `AuthMode::Session` was configured on its slot or explicitly via
 /// `SILVANA_AGENT_AUTH_MODE=session`, or a session has already been activated
 /// in this process so silent downgrade to party-key signing is forbidden).
 pub(crate) fn must_refuse_legacy_fallback(key: &AgentKey) -> bool {
     let Some(slot) = crate::sync::read(&SESSIONS).get(key).cloned() else {
-        return std::env::var(AUTH_MODE_ENV)
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|v| v.eq_ignore_ascii_case("session"));
+        return env_requires_session();
     };
-    let mode = *crate::sync::read(&slot.auth_mode);
-    mode == AuthMode::Session || slot.ever_activated.load(Ordering::Acquire)
+    if slot.ever_activated.load(Ordering::Acquire) {
+        return true;
+    }
+    match *crate::sync::read(&slot.auth_mode) {
+        Some(mode) => mode == AuthMode::Session,
+        None => env_requires_session(),
+    }
 }
 
 /// Look up a verified public session cert by `session_id` for `agent_key` (active session,
@@ -712,7 +721,7 @@ impl SessionManager {
 
     /// Return the currently registered composite operational key certificate bundle, if any.
     pub fn composite_op_cert(agent_key: &AgentKey) -> Option<OpCertBundle> {
-        let slot = slot_for(agent_key);
+        let slot = crate::sync::read(&SESSIONS).get(agent_key).cloned()?;
         crate::sync::read(&slot.composite_op_cert).clone()
     }
 
@@ -810,7 +819,7 @@ impl SessionManager {
         let agent_key = signer.public_key();
         Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
-        *crate::sync::write(&slot.auth_mode) = auth_mode;
+        *crate::sync::write(&slot.auth_mode) = Some(auth_mode);
         if !grpc_url.trim().is_empty() {
             *crate::sync::write(&slot.grpc_url) = Some(grpc_url.to_string());
         }
@@ -1101,7 +1110,7 @@ impl SessionManager {
         let mode = if slot.ever_activated.load(Ordering::Acquire) {
             AuthMode::Session
         } else {
-            *crate::sync::read(&slot.auth_mode)
+            (*crate::sync::read(&slot.auth_mode)).unwrap_or_else(AuthMode::from_env)
         };
         let activated = Box::pin(Self::open_and_activate(
             signer, &grpc_url, &network, &party_id, None, mode,
@@ -1173,7 +1182,7 @@ impl SessionManager {
     pub fn mark_test_minimal_key(key: &AgentKey) {
         let slot = slot_for(key);
         slot.test_minimal_legacy.store(true, Ordering::Release);
-        *crate::sync::write(&slot.auth_mode) = AuthMode::Legacy;
+        *crate::sync::write(&slot.auth_mode) = Some(AuthMode::Legacy);
     }
 
     /// Ensure a 1-hour `ML-DSA-65` session is active for an already-resolved [`AgentSigner`].
@@ -1220,7 +1229,7 @@ impl SessionManager {
         let agent_key = signer.public_key();
         Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
-        *crate::sync::write(&slot.auth_mode) = auth_mode;
+        *crate::sync::write(&slot.auth_mode) = Some(auth_mode);
         if !grpc_url.trim().is_empty() {
             *crate::sync::write(&slot.grpc_url) = Some(grpc_url.to_string());
         }
@@ -1433,7 +1442,7 @@ impl SessionManager {
         let agent_key = signer.public_key();
         Self::maybe_autoload_composite_op_cert(signer, &agent_key)?;
         let slot = slot_for(&agent_key);
-        *crate::sync::write(&slot.auth_mode) = AuthMode::Session;
+        *crate::sync::write(&slot.auth_mode) = Some(AuthMode::Session);
         let active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
         activate_slot(&agent_key, &slot, Arc::clone(&active));
         Ok(active)
@@ -2093,6 +2102,36 @@ mod tests {
         assert_eq!(reloaded.root_links.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[test]
+    fn composite_op_cert_lookup_and_registration_do_not_enable_session_fallback_refusal() {
+        let key = AgentKey::Ed25519([0x78; 32]);
+        SessionManager::clear_for_tests(&key);
+
+        // Read-only lookup must not allocate a slot in SESSIONS.
+        assert!(SessionManager::composite_op_cert(&key).is_none());
+        assert!(
+            crate::sync::read(&SESSIONS).get(&key).is_none(),
+            "composite_op_cert must not allocate a session slot on read"
+        );
+        assert!(!must_refuse_legacy_fallback(&key));
+
+        // Pre-registering composite op-cert metadata before ensure_for_signer must not flip
+        // must_refuse_legacy_fallback until a session mode is explicitly configured.
+        SessionManager::set_composite_op_cert(
+            &key,
+            OpCertBundle {
+                op_cert_canonical_b64: "Y2VydDE=".to_string(),
+                op_cert_sig_b64: "c2lnMQ==".to_string(),
+                root_links: Vec::new(),
+            },
+        );
+        SessionManager::set_composite_op_cert_path(&key, PathBuf::from("/tmp/nonexistent-op-cert.json"));
+        assert!(SessionManager::composite_op_cert(&key).is_some());
+        assert!(!must_refuse_legacy_fallback(&key));
+
         SessionManager::clear_for_tests(&key);
     }
 }
