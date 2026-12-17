@@ -19,7 +19,7 @@ use agent_logic::config::BaseConfig;
 use agent_logic::runner::{AgentOptions, BalanceProvider, run_agent};
 use agent_logic::shutdown::Shutdown;
 use agent_logic::supervise;
-pub use message_signing::PartyKeySpec;
+pub use message_signing::{AgentKeyMode, PartyKeySpec};
 use orderbook_proto::ledger::{
     AcceptCip56Params, ExecuteMultiCallParams, FaucetInstrument, FaucetRequest, PreapprovalInfo,
     GetAgentConfigRequest, GetAgentConfigResponse, GetOnboardingStatusRequest, LockHoldingsParams,
@@ -2147,7 +2147,45 @@ fn short_id(id: &str) -> String {
     }
 }
 
+fn composite_root_status(has_root_p384: bool, has_root_mldsa65: bool) -> &'static str {
+    match (has_root_p384, has_root_mldsa65) {
+        (true, true) => "online",
+        (false, false) => "detached (cold root)",
+        (true, false) | (false, true) => "INVALID (partial: 1 of 2 root private keys)",
+    }
+}
+
 fn print_party_info(config: &BaseConfig) {
+    if let agent_logic::secret::SealedPartyKey::CompositeP384MlDsa65(comp) = &config.private_key {
+        let root_status =
+            composite_root_status(comp.root_p384.is_some(), comp.root_mldsa65.is_some());
+        let root_p384_fp = message_signing::PartyPublicKey::EcP384(comp.root_p384_spki)
+            .canton_fingerprint();
+        let root_mldsa_fp = message_signing::PartyPublicKey::MlDsa65(comp.root_mldsa65_spki)
+            .canton_fingerprint();
+        let op_p384_fp = agent_logic::config::derive_party_public_key(
+            &agent_logic::secret::SealedPartyKey::EcP384(comp.op_p384.clone()),
+        )
+        .map(|pk| pk.canton_fingerprint())
+        .unwrap_or_else(|_| "(invalid)".to_string());
+        let op_mldsa_fp = agent_logic::config::derive_party_public_key(&comp.op_mldsa65)
+            .map(|pk| pk.canton_fingerprint())
+            .unwrap_or_else(|_| "(invalid)".to_string());
+        let node = (!config.node_name.trim().is_empty()).then_some(config.node_name.as_str());
+        print!(
+            "{}",
+            format_composite_party_info(
+                &config.party_id,
+                root_status,
+                Some(&root_p384_fp),
+                Some(&root_mldsa_fp),
+                Some(&op_p384_fp),
+                Some(&op_mldsa_fp),
+                node,
+            )
+        );
+        return;
+    }
     println!("Party ID: {}", config.party_id);
     println!("Public key: {}", config.public_key_hex);
     println!("Node name: {}", config.node_name);
@@ -3711,11 +3749,20 @@ pub fn upsert_env_value(env_file: &std::path::Path, key: &str, value: &str) -> R
         .context("Failed to write .env file")
 }
 
+/// [`upsert_env_value`] enforcing mode `0600` on the env file even when updating an existing file.
+pub(crate) fn upsert_env_value_private(
+    path: &std::path::Path,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let content = upserted_env(path, key, value)?;
+    agent_logic::control_store::write_atomic_private(path, content.as_bytes())
+        .context("Failed to write .env file")
+}
+
 /// [`upsert_env_value`] for a secret: the env file ends up with mode 0600.
 fn upsert_env_secret(env_file: &std::path::Path, key: &str, value: &str) -> Result<()> {
-    let content = upserted_env(env_file, key, value)?;
-    agent_logic::control_store::write_atomic_private(env_file, content.as_bytes())
-        .context("Failed to write .env file")
+    upsert_env_value_private(env_file, key, value)
 }
 
 /// The env file's text with `key` set to `value`, kept inside [`Zeroizing`] throughout.
@@ -6893,46 +6940,531 @@ pub async fn run_info_network_anonymous(
 }
 
 /// The hex of a Base58 `PARTY_AGENT_PUBLIC_KEY`: raw Ed25519 or P-384 SPKI bytes.
-#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+#[cfg(test)]
 fn public_key_hex_from_base58(b58: &str) -> Result<String> {
     message_signing::PartyPublicKey::from_base58(b58.trim())
         .map(|pk| hex::encode(pk.as_bytes()))
         .context("PARTY_AGENT_PUBLIC_KEY")
 }
 
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn format_composite_party_info(
+    party_id: &str,
+    root_status: &str,
+    root_p384_fp: Option<&str>,
+    root_mldsa_fp: Option<&str>,
+    op_p384_fp: Option<&str>,
+    op_mldsa_fp: Option<&str>,
+    node_name: Option<&str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Party ID: {party_id}");
+    let _ = writeln!(out, "Key spec: composite-p384-mldsa65 (2-of-2)");
+    let _ = writeln!(out, "Root keys: {root_status}");
+    let _ = writeln!(
+        out,
+        "Root P-384 FP: {}",
+        root_p384_fp.unwrap_or("(not configured)")
+    );
+    let _ = writeln!(
+        out,
+        "Root ML-DSA-65 FP: {}",
+        root_mldsa_fp.unwrap_or("(not configured)")
+    );
+    let _ = writeln!(
+        out,
+        "Op P-384 FP: {}",
+        op_p384_fp.unwrap_or("(not configured)")
+    );
+    let _ = writeln!(
+        out,
+        "Op ML-DSA-65 FP: {}",
+        op_mldsa_fp.unwrap_or("(not configured)")
+    );
+    if let Some(node) = node_name {
+        let _ = writeln!(out, "Node name: {node}");
+    }
+    out
+}
+
+const INFO_PARTY_COMPOSITE_VARS: [&str; 8] = [
+    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_P384_PUBLIC_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+    "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+    "PARTY_AGENT_OP_P384_PUBLIC_KEY",
+    "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+    "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY",
+];
+const INFO_PARTY_SINGLE_KEY_VARS: [&str; 2] =
+    ["PARTY_AGENT_PRIVATE_KEY", "PARTY_AGENT_PUBLIC_KEY"];
+
+/// Pure offline formatter for `cloud-agent info party`, supporting single-key (`ed25519`, `p384`,
+/// `ml-dsa-65`) and composite 2-of-2 (`P-384 + ML-DSA-65`, online/detached/public-only) layouts.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn format_party_info_from_lookup(
+    party_override: Option<&str>,
+    key_override: Option<&str>,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
+    use std::fmt::Write as _;
+
+    if let Some(p) = party_override
+        && p.trim().is_empty()
+    {
+        anyhow::bail!("Party ID is empty");
+    }
+    if let Some(k) = key_override
+        && k.trim().is_empty()
+    {
+        anyhow::bail!("Private key is empty");
+    }
+
+    let nonblank = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    let party = party_override
+        .map(str::to_string)
+        .or_else(|| nonblank("PARTY_AGENT"))
+        .ok_or_else(|| anyhow::anyhow!("PARTY_AGENT env var (or --party) is required"))?;
+    let node_name = nonblank("NODE_NAME");
+
+    let explicit_mode = match get("PARTY_AGENT_KEY_SPEC") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                anyhow::bail!("PARTY_AGENT_KEY_SPEC is set to an empty value");
+            }
+            Some(message_signing::AgentKeyMode::parse(trimmed)?)
+        }
+        None => None,
+    };
+
+    const PRIVATE_KEY_VARS: [&str; 5] = [
+        "PARTY_AGENT_PRIVATE_KEY",
+        "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+        "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+        "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+        "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+    ];
+    for var in PRIVATE_KEY_VARS {
+        if var == "PARTY_AGENT_PRIVATE_KEY" && key_override.is_some() {
+            continue;
+        }
+        if let Some(v) = get(var)
+            && v.trim().is_empty()
+        {
+            anyhow::bail!("{var} is set to an empty value");
+        }
+    }
+
+    let set_composite_var = INFO_PARTY_COMPOSITE_VARS
+        .iter()
+        .copied()
+        .find(|v| nonblank(v).is_some());
+    let set_single_var = INFO_PARTY_SINGLE_KEY_VARS
+        .iter()
+        .copied()
+        .find(|v| nonblank(v).is_some());
+
+    let (is_composite, expected_single_spec) = match explicit_mode {
+        Some(message_signing::AgentKeyMode::CompositeP384MlDsa65) => {
+            if key_override.is_some() {
+                anyhow::bail!(
+                    "--private-key cannot be used with composite key configuration (PARTY_AGENT_KEY_SPEC is composite)"
+                );
+            }
+            if let Some(var) = set_single_var {
+                anyhow::bail!(
+                    "mixed key configuration: {var} cannot be set when PARTY_AGENT_KEY_SPEC is composite"
+                );
+            }
+            (true, None)
+        }
+        Some(message_signing::AgentKeyMode::Single(spec)) => {
+            if let Some(var) = set_composite_var {
+                anyhow::bail!(
+                    "mixed key configuration: {var} cannot be set when PARTY_AGENT_KEY_SPEC is {}",
+                    spec.as_str()
+                );
+            }
+            (false, Some(spec))
+        }
+        None => match (set_composite_var, set_single_var, key_override) {
+            (Some(comp_var), Some(single_var), _) => {
+                anyhow::bail!(
+                    "mixed key configuration: {comp_var} cannot be combined with {single_var}"
+                );
+            }
+            (Some(comp_var), None, Some(_)) => {
+                anyhow::bail!(
+                    "--private-key cannot be used with composite key configuration ({comp_var} is set)"
+                );
+            }
+            (Some(_), None, None) => (true, None),
+            (None, _, _) => (false, None),
+        },
+    };
+
+    if is_composite {
+        let resolve_slot = |priv_var: &str,
+                            pub_var: &str,
+                            expected_spec: PartyKeySpec|
+         -> Result<(bool, Option<String>)> {
+            let configured_pub = nonblank(pub_var)
+                .map(|raw| -> Result<message_signing::PartyPublicKey> {
+                    let pk = agent_logic::config::parse_party_public_key_env(raw.trim())
+                        .with_context(|| pub_var.to_string())?;
+                    if pk.key_spec() != expected_spec {
+                        anyhow::bail!(
+                            "{pub_var} must be a {} public key, got {}",
+                            expected_spec.as_str(),
+                            pk.key_spec().as_str()
+                        );
+                    }
+                    Ok(pk)
+                })
+                .transpose()?;
+
+            let derived_pub = nonblank(priv_var)
+                .map(|raw| -> Result<message_signing::PartyPublicKey> {
+                    let raw = agent_logic::secret::Zeroizing::new(raw);
+                    let sealed = agent_logic::config::decode_party_private_key(&raw)
+                        .with_context(|| priv_var.to_string())?;
+                    let pk = agent_logic::config::derive_party_public_key(&sealed)
+                        .with_context(|| priv_var.to_string())?;
+                    if pk.key_spec() != expected_spec {
+                        anyhow::bail!(
+                            "{priv_var} must be a {} private key, got {}",
+                            expected_spec.as_str(),
+                            pk.key_spec().as_str()
+                        );
+                    }
+                    Ok(pk)
+                })
+                .transpose()?;
+
+            if let (Some(derived), Some(configured)) = (&derived_pub, &configured_pub) {
+                anyhow::ensure!(
+                    derived == configured,
+                    "{priv_var} does not match {pub_var}"
+                );
+            }
+
+            let has_priv = derived_pub.is_some();
+            let fp = derived_pub.or(configured_pub).map(|pk| pk.canton_fingerprint());
+            Ok((has_priv, fp))
+        };
+
+        let (has_root_p384_priv, root_p384_fp) = resolve_slot(
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_P384_PUBLIC_KEY",
+            PartyKeySpec::EcP384,
+        )?;
+        let (has_root_mldsa_priv, root_mldsa_fp) = resolve_slot(
+            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+            PartyKeySpec::MlDsa65,
+        )?;
+        let (has_op_p384_priv, op_p384_fp) = resolve_slot(
+            "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+            "PARTY_AGENT_OP_P384_PUBLIC_KEY",
+            PartyKeySpec::EcP384,
+        )?;
+        let (has_op_mldsa_priv, op_mldsa_fp) = resolve_slot(
+            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+            "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY",
+            PartyKeySpec::MlDsa65,
+        )?;
+
+        if has_op_p384_priv != has_op_mldsa_priv {
+            let missing = if has_op_p384_priv {
+                "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY"
+            } else {
+                "PARTY_AGENT_OP_P384_PRIVATE_KEY"
+            };
+            anyhow::bail!(
+                "incomplete composite operational private keys: {missing} is missing \
+                 (both operational private keys must be set or both omitted)"
+            );
+        }
+        if has_root_p384_priv != has_root_mldsa_priv {
+            let missing = if has_root_p384_priv {
+                "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"
+            } else {
+                "PARTY_AGENT_ROOT_P384_PRIVATE_KEY"
+            };
+            anyhow::bail!(
+                "incomplete composite root private keys: {missing} is missing \
+                 (both root private keys must be set or both omitted)"
+            );
+        }
+
+        let has_root_priv = has_root_p384_priv && has_root_mldsa_priv;
+        let has_op_priv = has_op_p384_priv && has_op_mldsa_priv;
+        if has_op_priv && !has_root_priv {
+            if root_p384_fp.is_none() {
+                anyhow::bail!(
+                    "PARTY_AGENT_ROOT_P384_PUBLIC_KEY (or PARTY_AGENT_ROOT_P384_PRIVATE_KEY) is required for composite keys"
+                );
+            }
+            if root_mldsa_fp.is_none() {
+                anyhow::bail!(
+                    "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY (or PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY) is required for composite keys"
+                );
+            }
+        }
+
+        let root_status = match (has_root_priv, has_op_priv) {
+            (true, true) | (true, false) => "online",
+            (false, true) => "detached (cold root)",
+            (false, false) => "public-only",
+        };
+
+        return Ok(format_composite_party_info(
+            &party,
+            root_status,
+            root_p384_fp.as_deref(),
+            root_mldsa_fp.as_deref(),
+            op_p384_fp.as_deref(),
+            op_mldsa_fp.as_deref(),
+            node_name.as_deref(),
+        ));
+    }
+
+    // Single-key mode (`ed25519`, `p384`, `ml-dsa-65`).
+    let pub_key = if let Some(k) = key_override {
+        let sealed = agent_logic::config::decode_party_private_key(k)?;
+        Some(agent_logic::config::derive_party_public_key(&sealed)?)
+    } else {
+        let derived_pub = nonblank("PARTY_AGENT_PRIVATE_KEY")
+            .map(|raw| -> Result<message_signing::PartyPublicKey> {
+                let raw = agent_logic::secret::Zeroizing::new(raw);
+                let sealed = agent_logic::config::decode_party_private_key(&raw)
+                    .context("PARTY_AGENT_PRIVATE_KEY")?;
+                agent_logic::config::derive_party_public_key(&sealed)
+                    .context("PARTY_AGENT_PRIVATE_KEY")
+            })
+            .transpose()?;
+        let raw_configured_pub = nonblank("PARTY_AGENT_PUBLIC_KEY");
+        let mut configured_pub = raw_configured_pub
+            .as_deref()
+            .map(|raw| {
+                agent_logic::config::parse_party_public_key_env(raw.trim())
+                    .context("PARTY_AGENT_PUBLIC_KEY")
+            })
+            .transpose()?;
+        if derived_pub.is_none()
+            && let (Some(raw), Some(configured)) =
+                (raw_configured_pub.as_deref(), configured_pub.as_mut())
+            && matches!(configured, message_signing::PartyPublicKey::Ed25519(_))
+        {
+            let trimmed = raw.trim();
+            if trimmed.len() == 43
+                && let Some((_, ns)) = party.split_once("::")
+                && ns.len() == 68
+                && ns.starts_with("1220")
+                && ns.bytes().all(|b| b.is_ascii_hexdigit())
+                && configured.canton_fingerprint() != ns
+                && let Ok(b64_pk @ message_signing::PartyPublicKey::Ed25519(_)) =
+                    message_signing::PartyPublicKey::from_base64url(trimmed)
+                && b64_pk.canton_fingerprint() == ns
+            {
+                *configured = b64_pk;
+            }
+        }
+        if let (Some(derived), Some(configured)) = (&derived_pub, &configured_pub) {
+            anyhow::ensure!(
+                derived == configured,
+                "PARTY_AGENT_PRIVATE_KEY does not match PARTY_AGENT_PUBLIC_KEY"
+            );
+        }
+        derived_pub.or(configured_pub)
+    };
+
+    if let (Some(pk), Some(expected_spec)) = (&pub_key, expected_single_spec)
+        && pk.key_spec() != expected_spec
+    {
+        anyhow::bail!(
+            "configured key is {}, which does not match PARTY_AGENT_KEY_SPEC={}",
+            pk.key_spec().as_str(),
+            expected_spec.as_str()
+        );
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Party ID: {party}");
+    match pub_key {
+        Some(pk) => {
+            let _ = writeln!(out, "Public key: {}", hex::encode(pk.as_bytes()));
+        }
+        None => {
+            let _ = writeln!(out, "Public key: (no key configured)");
+        }
+    }
+    if let Some(node) = node_name {
+        let _ = writeln!(out, "Node name: {node}");
+    }
+    Ok(out)
+}
+
+fn format_party_info_from_env_file(
+    path: &std::path::Path,
+    party_override: Option<&str>,
+    key: Option<&str>,
+) -> Result<String> {
+    let body = crate::env::read_env_file(path)?;
+    let vars = crate::env::FileVars::from_body(&body)?;
+    format_party_info_from_lookup(party_override, key, &|k| {
+        vars.all(k).last().map(str::to_string)
+    })
+}
+
+/// Pure helper for default-`.env` `info party`: classifies whether `dotenv_vars` declares a
+/// composite or single-key layout and shields it from opposite-mode ambient parent-shell vars,
+/// while still failing closed on malformed mixed `.env` files.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn format_party_info_with_dotenv_and_env(
+    party_override: Option<&str>,
+    key_override: Option<&str>,
+    dotenv_vars: &crate::env::FileVars,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
+    let dotenv_get = |k: &str| dotenv_vars.get(k).map(str::to_string);
+    let dotenv_nonblank = |k: &str| dotenv_vars.get(k).filter(|v| !v.trim().is_empty());
+
+    let dotenv_mode = match dotenv_vars.get("PARTY_AGENT_KEY_SPEC") {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return format_party_info_from_lookup(party_override, key_override, &|k| {
+                    dotenv_get(k).or_else(|| env_lookup(k))
+                });
+            }
+            match message_signing::AgentKeyMode::parse(trimmed) {
+                Ok(mode) => Some(mode),
+                Err(_) => {
+                    return format_party_info_from_lookup(party_override, key_override, &|k| {
+                        dotenv_get(k).or_else(|| env_lookup(k))
+                    });
+                }
+            }
+        }
+        None => None,
+    };
+
+    let has_composite = matches!(
+        dotenv_mode,
+        Some(message_signing::AgentKeyMode::CompositeP384MlDsa65)
+    ) || INFO_PARTY_COMPOSITE_VARS
+        .iter()
+        .any(|v| dotenv_vars.get(v).is_some());
+    let has_single = matches!(dotenv_mode, Some(message_signing::AgentKeyMode::Single(_)))
+        || INFO_PARTY_SINGLE_KEY_VARS
+            .iter()
+            .any(|v| dotenv_vars.get(v).is_some());
+
+    match (has_composite, has_single) {
+        (true, true) => {
+            // Malformed mixed .env: fail closed without letting ambient env mask it.
+            format_party_info_from_lookup(party_override, key_override, &|k| match k {
+                "PARTY_AGENT" | "NODE_NAME" => dotenv_get(k).or_else(|| env_lookup(k)),
+                _ => dotenv_get(k),
+            })
+        }
+        (true, false) => {
+            // Composite-only .env: prefer .env, fall back to env_lookup for unset composite or
+            // identity vars, and ignore ambient single-key vars and non-composite specs.
+            format_party_info_from_lookup(party_override, key_override, &|k| {
+                if INFO_PARTY_SINGLE_KEY_VARS.contains(&k) {
+                    return dotenv_get(k);
+                }
+                if k == "PARTY_AGENT_KEY_SPEC" {
+                    return dotenv_get(k).or_else(|| {
+                        env_lookup(k).filter(|v| {
+                            matches!(
+                                message_signing::AgentKeyMode::parse(v.trim()),
+                                Ok(message_signing::AgentKeyMode::CompositeP384MlDsa65)
+                            )
+                        })
+                    });
+                }
+                dotenv_get(k).or_else(|| env_lookup(k))
+            })
+        }
+        (false, true) => {
+            // Single-key-only .env: prefer .env, fall back to env_lookup for identity vars (and
+            // for single-key material only when .env sets neither private nor public key), and
+            // ignore ambient composite vars and composite specs.
+            let dotenv_has_single_key = dotenv_vars.get("PARTY_AGENT_PRIVATE_KEY").is_some()
+                || dotenv_nonblank("PARTY_AGENT_PUBLIC_KEY").is_some();
+            format_party_info_from_lookup(party_override, key_override, &|k| {
+                if INFO_PARTY_COMPOSITE_VARS.contains(&k) {
+                    return dotenv_get(k);
+                }
+                if k == "PARTY_AGENT_KEY_SPEC" {
+                    return dotenv_get(k).or_else(|| {
+                        env_lookup(k).filter(|v| {
+                            !matches!(
+                                message_signing::AgentKeyMode::parse(v.trim()),
+                                Ok(message_signing::AgentKeyMode::CompositeP384MlDsa65)
+                            )
+                        })
+                    });
+                }
+                if k == "PARTY_AGENT_PRIVATE_KEY" || k == "PARTY_AGENT_PUBLIC_KEY" {
+                    return dotenv_get(k).or_else(|| {
+                        (!dotenv_has_single_key)
+                            .then(|| env_lookup(k))
+                            .flatten()
+                    });
+                }
+                dotenv_get(k).or_else(|| env_lookup(k))
+            })
+        }
+        (false, false) => format_party_info_from_lookup(party_override, key_override, &|k| {
+            dotenv_get(k).or_else(|| env_lookup(k))
+        }),
+    }
+}
+
+/// Offline `info party`: when an explicit `--env-file` or `--config-dir` was given, reads
+/// strictly from that env file so parent-shell `PARTY_AGENT_*` variables cannot bleed in.
+/// On the default `.env` path, isolates the `.env`'s key mode from opposite-mode ambient vars.
+pub fn run_info_party(
+    env_file: Option<&std::path::Path>,
+    explicit_env_file: bool,
+    party_override: Option<&str>,
+    key: Option<&str>,
+) -> Result<()> {
+    if explicit_env_file
+        && let Some(path) = env_file
+    {
+        let rendered = format_party_info_from_env_file(path, party_override, key)?;
+        print!("{rendered}");
+        return Ok(());
+    }
+    if let Some(dotenv_path) = crate::env::find_dotenv()? {
+        let dotenv_vars = crate::env::FileVars::load_if_exists(&dotenv_path)?;
+        let rendered = format_party_info_with_dotenv_and_env(
+            party_override,
+            key,
+            &dotenv_vars,
+            &|k| std::env::var(k).ok(),
+        )?;
+        print!("{rendered}");
+        return Ok(());
+    }
+    run_info_party_from_env(party_override, key)
+}
+
 /// `info party` without a private key: the identity is read from the
 /// environment, and the public key derived only when a key is configured.
 pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) -> Result<()> {
-    let party = party_override
-        .map(str::to_string)
-        .or_else(|| std::env::var("PARTY_AGENT").ok())
-        .filter(|p| !p.trim().is_empty())
-        .ok_or_else(|| anyhow::anyhow!("PARTY_AGENT env var (or --party) is required"))?;
-    println!("Party ID: {}", party);
-
-    let configured_key = key
-        .map(str::to_string)
-        .or_else(|| std::env::var("PARTY_AGENT_PRIVATE_KEY").ok())
-        .filter(|k| !k.trim().is_empty());
-    let public_key_hex = match configured_key {
-        Some(k) => {
-            let sealed = agent_logic::config::decode_party_private_key(&k)?;
-            let pub_key = agent_logic::config::derive_party_public_key(&sealed)?;
-            Some(hex::encode(pub_key.as_bytes()))
-        }
-        None => std::env::var("PARTY_AGENT_PUBLIC_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .map(|b58| public_key_hex_from_base58(&b58))
-            .transpose()?,
-    };
-    match public_key_hex {
-        Some(hex) => println!("Public key: {}", hex),
-        None => println!("Public key: (no key configured)"),
-    }
-    if let Ok(node) = std::env::var("NODE_NAME") {
-        println!("Node name: {}", node);
-    }
+    let rendered =
+        format_party_info_from_lookup(party_override, key, &|k| std::env::var(k).ok())?;
+    print!("{rendered}");
     Ok(())
 }
 
@@ -11285,5 +11817,733 @@ mod onboarding_resilience_tests {
         // Clearing when already absent is a no-op.
         store.clear_pending_invite_link().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn format_party_info_handles_composite_online_detached_public_only_and_single_key() {
+        use std::collections::HashMap;
+        use message_signing::PartyKeySpec;
+
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let r_p384_fp = agent_logic::config::parse_party_public_key_env(&r_p384_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let r_mldsa_fp = agent_logic::config::parse_party_public_key_env(&r_mldsa_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let o_p384_fp = agent_logic::config::parse_party_public_key_env(&o_p384_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let o_mldsa_fp = agent_logic::config::parse_party_public_key_env(&o_mldsa_pub)
+            .unwrap()
+            .canton_fingerprint();
+
+        // 1. Composite online root
+        let mut map: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "composite-1::1220abcd".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.clone()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str().to_string()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.clone()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.clone()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.clone()),
+            ("NODE_NAME", "silvana".to_string()),
+        ]);
+        let online = format_party_info_from_lookup(None, None, &|k| map.get(k).cloned()).unwrap();
+        assert!(online.contains("Party ID: composite-1::1220abcd\n"), "{online}");
+        assert!(online.contains("Key spec: composite-p384-mldsa65 (2-of-2)\n"), "{online}");
+        assert!(online.contains("Root keys: online\n"), "{online}");
+        assert!(online.contains(&format!("Root P-384 FP: {r_p384_fp}\n")), "{online}");
+        assert!(online.contains(&format!("Root ML-DSA-65 FP: {r_mldsa_fp}\n")), "{online}");
+        assert!(online.contains(&format!("Op P-384 FP: {o_p384_fp}\n")), "{online}");
+        assert!(online.contains(&format!("Op ML-DSA-65 FP: {o_mldsa_fp}\n")), "{online}");
+        assert!(online.contains("Node name: silvana\n"), "{online}");
+        assert!(!online.contains("(no key configured)"), "{online}");
+
+        // 2. Composite detached cold root
+        map.remove("PARTY_AGENT_ROOT_P384_PRIVATE_KEY");
+        map.remove("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY");
+        let detached = format_party_info_from_lookup(None, None, &|k| map.get(k).cloned()).unwrap();
+        assert!(detached.contains("Root keys: detached (cold root)\n"), "{detached}");
+        assert!(detached.contains(&format!("Root P-384 FP: {r_p384_fp}\n")), "{detached}");
+        assert!(detached.contains(&format!("Op ML-DSA-65 FP: {o_mldsa_fp}\n")), "{detached}");
+
+        // 3. Composite public-only env
+        map.remove("PARTY_AGENT_OP_P384_PRIVATE_KEY");
+        map.remove("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY");
+        let pub_only = format_party_info_from_lookup(None, None, &|k| map.get(k).cloned()).unwrap();
+        assert!(pub_only.contains("Root keys: public-only\n"), "{pub_only}");
+        assert!(pub_only.contains(&format!("Root P-384 FP: {r_p384_fp}\n")), "{pub_only}");
+        assert!(pub_only.contains(&format!("Op P-384 FP: {o_p384_fp}\n")), "{pub_only}");
+
+        // 4. Single-key (ed25519, p384, ml-dsa-65) via PRIVATE_KEY and PUBLIC_KEY (Base58 / Base64)
+        for spec in [PartyKeySpec::Ed25519, PartyKeySpec::EcP384, PartyKeySpec::MlDsa65] {
+            let (priv_k, pub_k) = agent_logic::sign::generate_keypair_for_spec(spec).unwrap();
+            let expected_hex = hex::encode(
+                agent_logic::config::parse_party_public_key_env(&pub_k)
+                    .unwrap()
+                    .as_bytes(),
+            );
+            let m_priv: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "single::1220".to_string()),
+                ("PARTY_AGENT_PRIVATE_KEY", priv_k.as_str().to_string()),
+            ]);
+            let out_priv =
+                format_party_info_from_lookup(None, None, &|k| m_priv.get(k).cloned()).unwrap();
+            assert!(out_priv.contains(&format!("Public key: {expected_hex}\n")), "{out_priv}");
+
+            let m_pub: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "single::1220".to_string()),
+                ("PARTY_AGENT_PUBLIC_KEY", pub_k),
+            ]);
+            let out_pub =
+                format_party_info_from_lookup(None, None, &|k| m_pub.get(k).cloned()).unwrap();
+            assert!(out_pub.contains(&format!("Public key: {expected_hex}\n")), "{out_pub}");
+        }
+
+        // 5. Unconfigured key fallback
+        let m_empty: HashMap<&str, String> =
+            HashMap::from([("PARTY_AGENT", "unconfigured::1220".to_string())]);
+        let out_empty =
+            format_party_info_from_lookup(None, None, &|k| m_empty.get(k).cloned()).unwrap();
+        assert!(out_empty.contains("Public key: (no key configured)\n"), "{out_empty}");
+    }
+
+    #[test]
+    fn composite_root_status_flags_partial_root_keys_as_invalid() {
+        assert_eq!(composite_root_status(true, true), "online");
+        assert_eq!(composite_root_status(false, false), "detached (cold root)");
+        assert_eq!(
+            composite_root_status(true, false),
+            "INVALID (partial: 1 of 2 root private keys)"
+        );
+        assert_eq!(
+            composite_root_status(false, true),
+            "INVALID (partial: 1 of 2 root private keys)"
+        );
+    }
+
+    #[test]
+    fn format_party_info_validates_overrides_specs_mixed_partial_and_mismatched_keys() {
+        use std::collections::HashMap;
+        use message_signing::PartyKeySpec;
+
+        let (ed_priv, ed_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
+        let (_ed_priv_2, ed_pub_2) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let r_p384_fp = agent_logic::config::parse_party_public_key_env(&r_p384_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let r_mldsa_fp = agent_logic::config::parse_party_public_key_env(&r_mldsa_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let ed_hex = hex::encode(
+            agent_logic::config::parse_party_public_key_env(&ed_pub)
+                .unwrap()
+                .as_bytes(),
+        );
+
+        let empty_lookup = |_: &str| None;
+
+        // 1. Blank party_override and blank key_override are rejected.
+        for blank in ["", "   "] {
+            let err = format_party_info_from_lookup(Some(blank), None, &empty_lookup)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, "Party ID is empty");
+
+            let err =
+                format_party_info_from_lookup(Some("party::1220"), Some(blank), &empty_lookup)
+                    .unwrap_err()
+                    .to_string();
+            assert_eq!(err, "Private key is empty");
+        }
+
+        // 2. Standalone --private-key override works when no composite vars are set.
+        let standalone = format_party_info_from_lookup(
+            Some("standalone::1220"),
+            Some(ed_priv.as_str()),
+            &empty_lookup,
+        )
+        .unwrap();
+        assert!(standalone.contains("Party ID: standalone::1220\n"), "{standalone}");
+        assert!(standalone.contains(&format!("Public key: {ed_hex}\n")), "{standalone}");
+
+        // 3. Invalid or empty PARTY_AGENT_KEY_SPEC is rejected.
+        for bad_spec in ["", "  ", "rsa2048"] {
+            let m: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", bad_spec.to_string()),
+            ]);
+            assert!(
+                format_party_info_from_lookup(None, None, &|k| m.get(k).cloned()).is_err(),
+                "expected error for PARTY_AGENT_KEY_SPEC={bad_spec:?}"
+            );
+        }
+
+        // 4. Empty *_PRIVATE_KEY env vars are rejected explicitly.
+        for var in [
+            "PARTY_AGENT_PRIVATE_KEY",
+            "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+        ] {
+            let m: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                (var, "   ".to_string()),
+            ]);
+            let err = format_party_info_from_lookup(None, None, &|k| m.get(k).cloned())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(var) && err.contains("empty"), "{var}: {err}");
+        }
+
+        // 5. Mixed composite + single-key configs and --private-key with composite are rejected.
+        let m_comp_plus_single: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(None, None, &|k| m_comp_plus_single.get(k).cloned())
+                .is_err()
+        );
+        let m_comp_spec_only: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(
+                None,
+                Some(ed_priv.as_str()),
+                &|k| m_comp_spec_only.get(k).cloned()
+            )
+            .is_err()
+        );
+        let m_single_spec_plus_comp: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "p384".to_string()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(
+                None,
+                None,
+                &|k| m_single_spec_plus_comp.get(k).cloned()
+            )
+            .is_err()
+        );
+        let m_inferred_mixed: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.clone()),
+            ("PARTY_AGENT_PUBLIC_KEY", ed_pub.clone()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(None, None, &|k| m_inferred_mixed.get(k).cloned())
+                .is_err()
+        );
+
+        // 6. Composite mode inferred without PARTY_AGENT_KEY_SPEC.
+        let m_inferred_comp: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.clone()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.clone()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+        ]);
+        let inferred_out =
+            format_party_info_from_lookup(None, None, &|k| m_inferred_comp.get(k).cloned())
+                .unwrap();
+        assert!(inferred_out.contains("Root keys: detached (cold root)\n"), "{inferred_out}");
+
+        // 7. Partial 1-of-2 operational private keys are rejected.
+        for partial_op in [
+            HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+                ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ]),
+            HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+                ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ]),
+        ] {
+            let err = format_party_info_from_lookup(None, None, &|k| partial_op.get(k).cloned())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("incomplete composite operational private keys"), "{err}");
+        }
+
+        // 8. Partial 1-of-2 root private keys are rejected.
+        for partial_root in [
+            HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+                ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str().to_string()),
+                ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.clone()),
+                ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+                ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ]),
+            HashMap::from([
+                ("PARTY_AGENT", "p::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+                ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.clone()),
+                ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str().to_string()),
+                ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+                ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ]),
+        ] {
+            let err = format_party_info_from_lookup(None, None, &|k| partial_root.get(k).cloned())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("incomplete composite root private keys"), "{err}");
+        }
+
+        // 9. Root private keys present + op private keys absent validates root privs and reports online.
+        let m_root_only: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "vault::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str().to_string()),
+        ]);
+        let root_only_out =
+            format_party_info_from_lookup(None, None, &|k| m_root_only.get(k).cloned()).unwrap();
+        assert!(root_only_out.contains("Root keys: online\n"), "{root_only_out}");
+        assert!(root_only_out.contains(&format!("Root P-384 FP: {r_p384_fp}\n")), "{root_only_out}");
+        assert!(
+            root_only_out.contains(&format!("Root ML-DSA-65 FP: {r_mldsa_fp}\n")),
+            "{root_only_out}"
+        );
+        assert!(root_only_out.contains("Op P-384 FP: (not configured)\n"), "{root_only_out}");
+
+        // 10. Composite wrong slot algorithm and private/public mismatches are rejected.
+        let m_wrong_pub_slot: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", ed_pub.clone()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(None, None, &|k| m_wrong_pub_slot.get(k).cloned())
+                .is_err()
+        );
+        let m_wrong_priv_slot: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+        ]);
+        assert!(
+            format_party_info_from_lookup(None, None, &|k| m_wrong_priv_slot.get(k).cloned())
+                .is_err()
+        );
+        let m_op_mismatch: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.clone()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.clone()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", r_p384_pub.clone()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.clone()),
+        ]);
+        let err = format_party_info_from_lookup(None, None, &|k| m_op_mismatch.get(k).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PARTY_AGENT_OP_P384_PRIVATE_KEY does not match"), "{err}");
+
+        // 11. Single-key private/public mismatch and PARTY_AGENT_KEY_SPEC mismatch are rejected.
+        let m_single_mismatch: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+            ("PARTY_AGENT_PUBLIC_KEY", ed_pub_2),
+        ]);
+        let err = format_party_info_from_lookup(None, None, &|k| m_single_mismatch.get(k).cloned())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PARTY_AGENT_PRIVATE_KEY does not match"), "{err}");
+
+        let m_single_spec_mismatch: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "p::1220".to_string()),
+            ("PARTY_AGENT_KEY_SPEC", "p384".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+        ]);
+        let err =
+            format_party_info_from_lookup(None, None, &|k| m_single_spec_mismatch.get(k).cloned())
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("does not match PARTY_AGENT_KEY_SPEC=p384"), "{err}");
+
+        // 12. Explicit env-file helper reads strictly from the file (no ambient env bleed).
+        let dir = std::env::temp_dir().join(format!(
+            "silvana-info-party-file-{}",
+            agent_logic::clock::now_micros_i64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join("agent.env");
+        std::fs::write(
+            &env_path,
+            format!("PARTY_AGENT=from-file::1220\nPARTY_AGENT_PUBLIC_KEY={ed_pub}\n"),
+        )
+        .unwrap();
+        let file_out = format_party_info_from_env_file(&env_path, None, None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(file_out.contains("Party ID: from-file::1220\n"), "{file_out}");
+        assert!(file_out.contains(&format!("Public key: {ed_hex}\n")), "{file_out}");
+
+        // 13. --private-key override succeeds even when PARTY_AGENT_PRIVATE_KEY is set empty.
+        let m_empty_priv: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "override::1220".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", "   ".to_string()),
+        ]);
+        let override_out = format_party_info_from_lookup(
+            None,
+            Some(ed_priv.as_str()),
+            &|k| m_empty_priv.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(override_out.contains("Party ID: override::1220\n"), "{override_out}");
+        assert!(override_out.contains(&format!("Public key: {ed_hex}\n")), "{override_out}");
+    }
+
+    #[test]
+    fn format_party_info_with_dotenv_and_env_blocks_opposite_mode_bleed_and_rejects_mixed_dotenv() {
+        use std::collections::HashMap;
+        use message_signing::PartyKeySpec;
+
+        let (ed_priv, ed_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
+        let (ed_priv_2, _ed_pub_2) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let ed_hex = hex::encode(
+            agent_logic::config::parse_party_public_key_env(&ed_pub)
+                .unwrap()
+                .as_bytes(),
+        );
+        let r_p384_fp = agent_logic::config::parse_party_public_key_env(&r_p384_pub)
+            .unwrap()
+            .canton_fingerprint();
+        let o_mldsa_fp = agent_logic::config::parse_party_public_key_env(&o_mldsa_pub)
+            .unwrap()
+            .canton_fingerprint();
+
+        // 1. Ambient single-key shell vars must not bleed into a composite .env (with or without
+        //    explicit PARTY_AGENT_KEY_SPEC=composite).
+        for spec_line in ["PARTY_AGENT_KEY_SPEC=composite\n", ""] {
+            let dotenv_body = format!(
+                "PARTY_AGENT=comp-dotenv::1220\n\
+                 {spec_line}\
+                 PARTY_AGENT_ROOT_P384_PUBLIC_KEY={r_p384_pub}\n\
+                 PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY={r_mldsa_pub}\n\
+                 PARTY_AGENT_OP_P384_PRIVATE_KEY={}\n\
+                 PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY={}\n",
+                o_p384_priv.as_str(),
+                o_mldsa_priv.as_str(),
+            );
+            let dotenv = crate::env::FileVars::from_body(dotenv_body.as_bytes()).unwrap();
+            let ambient: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "stale-shell::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", "ed25519".to_string()),
+                ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+                ("PARTY_AGENT_PUBLIC_KEY", ed_pub.clone()),
+                ("NODE_NAME", "from-shell".to_string()),
+            ]);
+            let out = format_party_info_with_dotenv_and_env(
+                None,
+                None,
+                &dotenv,
+                &|k| ambient.get(k).cloned(),
+            )
+            .unwrap();
+            assert!(out.contains("Party ID: comp-dotenv::1220\n"), "{out}");
+            assert!(out.contains("Key spec: composite-p384-mldsa65 (2-of-2)\n"), "{out}");
+            assert!(out.contains("Root keys: detached (cold root)\n"), "{out}");
+            assert!(out.contains(&format!("Root P-384 FP: {r_p384_fp}\n")), "{out}");
+            assert!(out.contains(&format!("Op ML-DSA-65 FP: {o_mldsa_fp}\n")), "{out}");
+            assert!(out.contains("Node name: from-shell\n"), "{out}");
+        }
+
+        // 2. Ambient composite shell vars must not bleed into a single-key .env (and a public-only
+        //    single-key .env must not pick up an unrelated ambient PARTY_AGENT_PRIVATE_KEY).
+        let single_dotenv_body = format!(
+            "PARTY_AGENT=single-dotenv::1220\n\
+             PARTY_AGENT_PUBLIC_KEY={ed_pub}\n"
+        );
+        let single_dotenv = crate::env::FileVars::from_body(single_dotenv_body.as_bytes()).unwrap();
+        let ambient_comp: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv_2.as_str().to_string()),
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+        ]);
+        let single_out = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &single_dotenv,
+            &|k| ambient_comp.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(single_out.contains("Party ID: single-dotenv::1220\n"), "{single_out}");
+        assert!(single_out.contains(&format!("Public key: {ed_hex}\n")), "{single_out}");
+
+        // 3. Single-key spec-only .env (neither private nor public key set in .env) falls back to
+        //    ambient PARTY_AGENT_PRIVATE_KEY while still blocking ambient composite vars.
+        let spec_only_dotenv = crate::env::FileVars::from_body(
+            b"PARTY_AGENT=spec-only::1220\nPARTY_AGENT_KEY_SPEC=ed25519\n",
+        )
+        .unwrap();
+        let ambient_mixed: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.clone()),
+        ]);
+        let spec_only_out = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &spec_only_dotenv,
+            &|k| ambient_mixed.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(spec_only_out.contains("Party ID: spec-only::1220\n"), "{spec_only_out}");
+        assert!(spec_only_out.contains(&format!("Public key: {ed_hex}\n")), "{spec_only_out}");
+
+        // 4. Malformed mixed .env still fails closed.
+        let mixed_body = format!(
+            "PARTY_AGENT=mixed::1220\n\
+             PARTY_AGENT_KEY_SPEC=composite\n\
+             PARTY_AGENT_PRIVATE_KEY={}\n\
+             PARTY_AGENT_OP_P384_PUBLIC_KEY={o_p384_pub}\n",
+            ed_priv.as_str(),
+        );
+        let mixed_dotenv = crate::env::FileVars::from_body(mixed_body.as_bytes()).unwrap();
+        let err = format_party_info_with_dotenv_and_env(None, None, &mixed_dotenv, &|_| None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("mixed key configuration"), "{err}");
+
+        // 5. .env with no key vars delegates to env_lookup.
+        let bare_dotenv = crate::env::FileVars::from_body(b"ORDERBOOK_GRPC_URL=http://x\n").unwrap();
+        let env_only: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "env-only::1220".to_string()),
+            ("PARTY_AGENT_PUBLIC_KEY", ed_pub),
+        ]);
+        let env_only_out = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &bare_dotenv,
+            &|k| env_only.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(env_only_out.contains("Party ID: env-only::1220\n"), "{env_only_out}");
+        assert!(env_only_out.contains(&format!("Public key: {ed_hex}\n")), "{env_only_out}");
+    }
+
+    #[test]
+    fn format_party_info_i3_1_dotenv_party_only_blank_key_and_base64url_ed25519_disambiguation() {
+        use std::collections::HashMap;
+        use message_signing::PartyKeySpec;
+        use sha2::{Digest as _, Sha256};
+
+        let (ed_priv, ed_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
+        let (o_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let ed_hex = hex::encode(
+            agent_logic::config::parse_party_public_key_env(&ed_pub)
+                .unwrap()
+                .as_bytes(),
+        );
+
+        // 1. .env with only PARTY_AGENT=... prefers .env's PARTY_AGENT over conflicting ambient
+        //    PARTY_AGENT while falling back to ambient key vars.
+        let party_only_dotenv =
+            crate::env::FileVars::from_body(b"PARTY_AGENT=from-dotenv::1220\n").unwrap();
+        let ambient_conflict: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "from-shell::1220".to_string()),
+            ("PARTY_AGENT_PUBLIC_KEY", ed_pub),
+            ("NODE_NAME", "shell-node".to_string()),
+        ]);
+        let party_only_out = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &party_only_dotenv,
+            &|k| ambient_conflict.get(k).cloned(),
+        )
+        .unwrap();
+        assert!(
+            party_only_out.contains("Party ID: from-dotenv::1220\n"),
+            "{party_only_out}"
+        );
+        assert!(
+            party_only_out.contains(&format!("Public key: {ed_hex}\n")),
+            "{party_only_out}"
+        );
+        assert!(
+            party_only_out.contains("Node name: shell-node\n"),
+            "{party_only_out}"
+        );
+
+        // 2. .env with blank PARTY_AGENT_PRIVATE_KEY= classifies as single-key, blocks ambient
+        //    composite vars, and fails with empty PARTY_AGENT_PRIVATE_KEY instead of mixed-mode error.
+        let blank_single_dotenv = crate::env::FileVars::from_body(
+            b"PARTY_AGENT=blank-single::1220\nPARTY_AGENT_PRIVATE_KEY=\n",
+        )
+        .unwrap();
+        let ambient_composite: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT_KEY_SPEC", "composite".to_string()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str().to_string()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str().to_string()),
+        ]);
+        let err = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &blank_single_dotenv,
+            &|k| ambient_composite.get(k).cloned(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("PARTY_AGENT_PRIVATE_KEY") && err.contains("empty"),
+            "{err}"
+        );
+
+        // 3. .env with blank PARTY_AGENT_OP_P384_PRIVATE_KEY= classifies as composite, blocks
+        //    ambient single-key vars, and fails with empty PARTY_AGENT_OP_P384_PRIVATE_KEY.
+        let blank_comp_dotenv = crate::env::FileVars::from_body(
+            b"PARTY_AGENT=blank-comp::1220\nPARTY_AGENT_OP_P384_PRIVATE_KEY=   \n",
+        )
+        .unwrap();
+        let ambient_single: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT_KEY_SPEC", "ed25519".to_string()),
+            ("PARTY_AGENT_PRIVATE_KEY", ed_priv.as_str().to_string()),
+        ]);
+        let err = format_party_info_with_dotenv_and_env(
+            None,
+            None,
+            &blank_comp_dotenv,
+            &|k| ambient_single.get(k).cloned(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("PARTY_AGENT_OP_P384_PRIVATE_KEY") && err.contains("empty"),
+            "{err}"
+        );
+
+        // 4. 43-char raw Ed25519 Base64URL key that also parses as Base58 Ed25519 is disambiguated
+        //    using the party's 1220<64-hex> namespace when PARTY_AGENT_PRIVATE_KEY is absent.
+        let mut found = None;
+        for i in 0u32..50_000 {
+            let digest: [u8; 32] = Sha256::digest(i.to_le_bytes()).into();
+            let Ok(b64_pk) = message_signing::PartyPublicKey::from_bytes(&digest) else {
+                continue;
+            };
+            let b64url = b64_pk.to_base64url();
+            if b64url.len() == 43
+                && let Ok(b58_pk) = message_signing::PartyPublicKey::from_base58(&b64url)
+                && b58_pk != b64_pk
+            {
+                found = Some((b64url, b64_pk, b58_pk));
+                break;
+            }
+        }
+        let (colliding_str, b64_pk, b58_pk) =
+            found.expect("deterministic 43-char Base64URL/Base58 Ed25519 collision");
+
+        // Matching Base64URL namespace selects the Base64URL-decoded key
+        let party_b64 = format!("alice::{}", b64_pk.canton_fingerprint());
+        let m_b64: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", party_b64),
+            ("PARTY_AGENT_PUBLIC_KEY", colliding_str.clone()),
+        ]);
+        let out_b64 =
+            format_party_info_from_lookup(None, None, &|k| m_b64.get(k).cloned()).unwrap();
+        assert!(
+            out_b64.contains(&format!("Public key: {}\n", hex::encode(b64_pk.as_bytes()))),
+            "{out_b64}"
+        );
+
+        // Matching Base58 namespace retains the Base58-decoded key
+        let party_b58 = format!("bob::{}", b58_pk.canton_fingerprint());
+        let m_b58: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", party_b58),
+            ("PARTY_AGENT_PUBLIC_KEY", colliding_str.clone()),
+        ]);
+        let out_b58 =
+            format_party_info_from_lookup(None, None, &|k| m_b58.get(k).cloned()).unwrap();
+        assert!(
+            out_b58.contains(&format!("Public key: {}\n", hex::encode(b58_pk.as_bytes()))),
+            "{out_b58}"
+        );
+
+        // Unrelated namespace retains the default Base58-decoded key
+        let party_other =
+            "carol::12200000000000000000000000000000000000000000000000000000000000000000";
+        let m_other: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", party_other.to_string()),
+            ("PARTY_AGENT_PUBLIC_KEY", colliding_str),
+        ]);
+        let out_other =
+            format_party_info_from_lookup(None, None, &|k| m_other.get(k).cloned()).unwrap();
+        assert!(
+            out_other.contains(&format!("Public key: {}\n", hex::encode(b58_pk.as_bytes()))),
+            "{out_other}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn upsert_env_value_private_enforces_0600_on_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "silvana-upsert-private-{}",
+            agent_logic::clock::now_micros_i64()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env_path = dir.join(".env");
+        std::fs::write(&env_path, "PARTY_AGENT=a::1220\n").unwrap();
+        std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        upsert_env_value_private(&env_path, "AGENT_CONTROL_HEAD", "devnet:1:aa").unwrap();
+        let mode = std::fs::metadata(&env_path).unwrap().permissions().mode() & 0o777;
+        let body = std::fs::read_to_string(&env_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600);
+        assert!(body.contains("AGENT_CONTROL_HEAD=devnet:1:aa\n"), "{body}");
     }
 }

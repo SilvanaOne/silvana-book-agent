@@ -81,11 +81,23 @@ fn view_from(
     stored: StoredLog,
     marker: Option<&ControlMarker>,
 ) -> Result<LinkedView> {
-    ensure!(
-        *stored.log.agent_key() == public_key,
-        "the control log in {} belongs to another key",
-        store.dir().display()
-    );
+    if *stored.log.agent_key() != public_key {
+        if stored
+            .log
+            .entries()
+            .iter()
+            .any(|e| e.entry().agent_key() == &public_key)
+        {
+            bail!(
+                "the control log in {} rotated to a new key; restart the agent daemon to load the updated .env keys",
+                store.dir().display()
+            );
+        }
+        bail!(
+            "the control log in {} belongs to another key",
+            store.dir().display()
+        );
+    }
     let state = replay(&stored.log, &stored.documents).map_err(|e| {
         anyhow!(
             "the control log in {} does not replay at seq {}: {} (run `cloud-agent control sync`)",
@@ -536,4 +548,167 @@ fn decode_segment(segment: &[u8]) -> Result<serde_json::Value> {
         .decode(segment)
         .map_err(|_| anyhow!("signing refused: not a JWT"))?;
     serde_json::from_slice(&raw).map_err(|_| anyhow!("signing refused: not a JWT"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_control::{
+        Capability, CapabilitySet, ControllerDescriptor, ControllerKey, EntryBuilder, Label,
+        LinkDescriptor, LinkPurpose, Nonce16, OwnerAccount, RpPolicy, UtcTime,
+    };
+    use crate::config::{decode_party_private_key, derive_party_public_key};
+    use crate::control_store::ControlEnv;
+    use crate::secret::{CompositeSealedKey, SealedPartyKey};
+
+    fn make_composite_signer(
+        root_p384_priv: &str,
+        root_mldsa_priv: &str,
+        op_p384_priv: &str,
+        op_mldsa_priv: &str,
+    ) -> crate::signer::AgentSigner {
+        let SealedPartyKey::EcP384(r_p384) = decode_party_private_key(root_p384_priv).unwrap()
+        else {
+            panic!("expected p384");
+        };
+        let r_mldsa = decode_party_private_key(root_mldsa_priv).unwrap();
+        let SealedPartyKey::EcP384(o_p384) = decode_party_private_key(op_p384_priv).unwrap()
+        else {
+            panic!("expected p384");
+        };
+        let o_mldsa = decode_party_private_key(op_mldsa_priv).unwrap();
+        let message_signing::PartyPublicKey::EcP384(root_p384_spki) =
+            derive_party_public_key(&SealedPartyKey::EcP384(r_p384.clone())).unwrap()
+        else {
+            panic!("expected p384 spki");
+        };
+        let message_signing::PartyPublicKey::MlDsa65(root_mldsa65_spki) =
+            derive_party_public_key(&r_mldsa).unwrap()
+        else {
+            panic!("expected mldsa spki");
+        };
+        let sealed = SealedPartyKey::from_composite(CompositeSealedKey {
+            op_p384: o_p384,
+            op_mldsa65: Box::new(o_mldsa),
+            root_p384_spki,
+            root_mldsa65_spki,
+            root_p384: Some(r_p384),
+            root_mldsa65: Some(Box::new(r_mldsa)),
+        });
+        crate::signer::resolve_with(&sealed, &ControlEnv::default()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn view_from_distinguishes_rotated_key_from_foreign_key_r4_6() {
+        let (r_p384_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::MlDsa65)
+                .unwrap();
+        let (op1_p384_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::EcP384).unwrap();
+        let (op1_mldsa_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::MlDsa65)
+                .unwrap();
+        let (op2_p384_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::EcP384).unwrap();
+        let (op2_mldsa_priv, _) =
+            crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::MlDsa65)
+                .unwrap();
+
+        let old_signer = make_composite_signer(
+            r_p384_priv.as_str(),
+            r_mldsa_priv.as_str(),
+            op1_p384_priv.as_str(),
+            op1_mldsa_priv.as_str(),
+        );
+        let new_signer = make_composite_signer(
+            r_p384_priv.as_str(),
+            r_mldsa_priv.as_str(),
+            op2_p384_priv.as_str(),
+            op2_mldsa_priv.as_str(),
+        );
+        let old_key = old_signer.public_key();
+        let new_key = new_signer.public_key();
+        let party = PartyId::parse(&format!(
+            "comp-guard::{}",
+            agent_control::namespace_for_key(old_key.as_bytes())
+        ))
+        .unwrap();
+
+        let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
+        let controller_key = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32])
+            .verifying_key()
+            .to_bytes();
+        let controller = ControllerDescriptor::new(
+            ControllerKey::Ed25519(controller_key),
+            Label::parse("Controller").unwrap(),
+            CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
+        )
+        .unwrap();
+        let descriptor = LinkDescriptor::new(
+            Network::Devnet,
+            LinkPurpose::Link,
+            OwnerAccount::new(42).unwrap(),
+            Some(party.clone()),
+            Nonce16([0x31; 16]),
+            now.checked_add_secs(86_400).unwrap(),
+            vec![controller],
+        )
+        .unwrap();
+        let desc_bytes = descriptor.encode().unwrap();
+        let commitment = descriptor.commitment().unwrap();
+        let state0 = ControlState::empty(Network::Devnet, party.clone(), old_key.clone());
+        let link_pending = EntryBuilder::new(&state0)
+            .link(
+                &desc_bytes,
+                &commitment,
+                &RpPolicy::for_network(Network::Devnet),
+                false,
+                now,
+            )
+            .unwrap();
+        let link_signed = old_signer.sign_control_entry(&link_pending).unwrap();
+
+        let log1 = agent_control::verify_log(Network::Devnet, &party, &[link_signed.clone()])
+            .unwrap();
+        let state1 = replay(&log1, &agent_control::PolicyDocuments::default()).unwrap();
+        let rot_pending = EntryBuilder::new(&state1)
+            .rotate_agent_key(new_key.clone(), 2, now.checked_add_secs(60).unwrap())
+            .unwrap();
+        let rot_signed = old_signer
+            .sign_control_rotation_entry(&rot_pending, &new_signer)
+            .unwrap();
+
+        let mut rand_bytes = [0u8; 8];
+        let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut rand_bytes);
+        let base = std::env::temp_dir().join(format!("guard-r4-6-{}", hex::encode(rand_bytes)));
+        std::fs::create_dir_all(&base).unwrap();
+        let store = ControlStore::open(&base, Network::Devnet, &party);
+        let lock = store.lock().await.unwrap();
+        store.append(&lock, &[link_signed, rot_signed], &[]).unwrap();
+        let stored = store.load(&lock).unwrap().unwrap();
+        drop(lock);
+
+        // Current (post-rotation) key succeeds
+        assert!(view_from(&store, new_key, stored.clone(), None).is_ok());
+
+        // Pre-rotation key gets actionable restart error
+        let rotated_err = view_from(&store, old_key, stored.clone(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rotated_err.contains("rotated to a new key; restart the agent daemon to load the updated .env keys"),
+            "{rotated_err}"
+        );
+
+        // Unrelated foreign key keeps the existing error
+        let foreign_key = AgentKey::Ed25519([0x99; 32]);
+        let foreign_err = view_from(&store, foreign_key, stored, None)
+            .unwrap_err()
+            .to_string();
+        assert!(foreign_err.contains("belongs to another key"), "{foreign_err}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

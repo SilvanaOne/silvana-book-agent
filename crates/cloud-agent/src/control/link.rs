@@ -219,6 +219,23 @@ impl Planned<'_> {
     }
 }
 
+/// Rejects linking an unlinked agent whose current key no longer matches its genesis party
+/// namespace (e.g. a composite party whose root keys already rotated before `agent-control` seq 1).
+fn ensure_link_genesis_bound(
+    party: &PartyId,
+    key: &agent_control::AgentKey,
+    is_linked: bool,
+) -> Result<()> {
+    if !is_linked {
+        ensure!(
+            agent_control::verify_party_key(party, key.as_bytes()),
+            "refusing to link: composite root keys have already rotated away from {party}'s genesis namespace, \
+             and agent-control seq 1 must be anchored to the genesis root keys"
+        );
+    }
+    Ok(())
+}
+
 /// Signs, after a typed confirmation, the entry a descriptor asks for.
 /// Returns `Ok(None)` only when an onboarding invite link is explicitly skipped.
 async fn sign_descriptor(
@@ -233,6 +250,7 @@ async fn sign_descriptor(
     let prepared = sync::prepare_change(ctx, rpc, out).await?;
     let now = rpc.checked_now()?;
     if planned.purpose == LinkPurpose::Link {
+        ensure_link_genesis_bound(&ctx.party, &ctx.signer.public_key(), prepared.state.is_linked())?;
         let n = controlled(&prepared.state, now);
         ensure!(
             n == 0,
@@ -479,5 +497,60 @@ mod tests {
     fn the_delay_text_follows_the_network() {
         assert_eq!(delay_text(Network::Devnet), "1 h");
         assert_eq!(delay_text(Network::Mainnet), "24 h");
+    }
+
+    #[test]
+    fn ensure_link_genesis_bound_blocks_unlinked_rotated_composite_root_r4_2() {
+        use message_signing::{PartyKeySpec, PartyPublicKey};
+
+        let gen_spki = |spec| {
+            let (priv_k, _) = agent_logic::sign::generate_keypair_for_spec(spec).unwrap();
+            let sealed = agent_logic::config::decode_party_private_key(priv_k.as_str()).unwrap();
+            agent_logic::config::derive_party_public_key(&sealed).unwrap()
+        };
+        let PartyPublicKey::EcP384(r1_p) = gen_spki(PartyKeySpec::EcP384) else {
+            panic!("expected p384");
+        };
+        let PartyPublicKey::MlDsa65(r1_m) = gen_spki(PartyKeySpec::MlDsa65) else {
+            panic!("expected mldsa");
+        };
+        let PartyPublicKey::EcP384(r2_p) = gen_spki(PartyKeySpec::EcP384) else {
+            panic!("expected p384");
+        };
+        let PartyPublicKey::MlDsa65(r2_m) = gen_spki(PartyKeySpec::MlDsa65) else {
+            panic!("expected mldsa");
+        };
+        let PartyPublicKey::EcP384(op_p) = gen_spki(PartyKeySpec::EcP384) else {
+            panic!("expected p384");
+        };
+        let PartyPublicKey::MlDsa65(op_m) = gen_spki(PartyKeySpec::MlDsa65) else {
+            panic!("expected mldsa");
+        };
+
+        let genesis_key =
+            agent_control::AgentKey::composite_p384_mldsa65(&r1_p, &r1_m, &op_p, &op_m).unwrap();
+        let rotated_key =
+            agent_control::AgentKey::composite_p384_mldsa65(&r2_p, &r2_m, &op_p, &op_m).unwrap();
+        let party = PartyId::parse(&format!(
+            "comp-link::{}",
+            agent_control::namespace_for_key(genesis_key.as_bytes())
+        ))
+        .unwrap();
+
+        // Genesis root keys link cleanly at seq 1
+        ensure_link_genesis_bound(&party, &genesis_key, false).unwrap();
+
+        // Rotated root keys fail fast when unlinked (seq 1)
+        let err = ensure_link_genesis_bound(&party, &rotated_key, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("composite root keys have already rotated away")
+                && err.contains("genesis root keys"),
+            "{err}"
+        );
+
+        // Already-linked party re-linking at seq > 1 is allowed even after root rotation
+        ensure_link_genesis_bound(&party, &rotated_key, true).unwrap();
     }
 }

@@ -712,11 +712,33 @@ impl SessionManager {
         *crate::sync::write(&slot.composite_op_cert) = Some(bundle);
     }
 
+    /// Remove any in-memory composite operational key certificate bundle registered for `agent_key`.
+    pub fn clear_composite_op_cert(agent_key: &AgentKey) {
+        let Some(slot) = crate::sync::read(&SESSIONS).get(agent_key).cloned() else {
+            return;
+        };
+        *crate::sync::write(&slot.composite_op_cert) = None;
+    }
+
     /// Remember the on-disk path of `op-cert.json` for a composite key so long-running daemons
     /// can hot-reload an updated root-rotation delegation bundle after `PermissionDenied`.
     pub fn set_composite_op_cert_path(agent_key: &AgentKey, path: PathBuf) {
         let slot = slot_for(agent_key);
         *crate::sync::write(&slot.composite_op_cert_path) = Some(path);
+    }
+
+    /// Remove any recorded on-disk `op-cert.json` path registered for `agent_key`.
+    pub fn clear_composite_op_cert_path(agent_key: &AgentKey) {
+        let Some(slot) = crate::sync::read(&SESSIONS).get(agent_key).cloned() else {
+            return;
+        };
+        *crate::sync::write(&slot.composite_op_cert_path) = None;
+    }
+
+    /// Return the currently recorded on-disk `op-cert.json` path, if any.
+    pub fn composite_op_cert_path(agent_key: &AgentKey) -> Option<PathBuf> {
+        let slot = crate::sync::read(&SESSIONS).get(agent_key).cloned()?;
+        crate::sync::read(&slot.composite_op_cert_path).clone()
     }
 
     /// Return the currently registered composite operational key certificate bundle, if any.
@@ -762,16 +784,35 @@ impl SessionManager {
 
     /// Auto-load the op-cert.json that [`crate::control_store::op_cert_file`] finds, if any.
     fn maybe_autoload_composite_op_cert(signer: &AgentSigner, agent_key: &AgentKey) -> Result<()> {
+        let env = crate::control_store::ControlEnv::from_process();
+        Self::maybe_autoload_composite_op_cert_with_env(signer, agent_key, &env)
+    }
+
+    fn maybe_autoload_composite_op_cert_with_env(
+        signer: &AgentSigner,
+        agent_key: &AgentKey,
+        env: &crate::control_store::ControlEnv,
+    ) -> Result<()> {
         if !signer.is_composite() || Self::composite_op_cert(agent_key).is_some() {
             return Ok(());
         }
         // Without SILVANA_CONTROL_DIR and an agent folder there is nothing to look in.
-        let env = crate::control_store::ControlEnv::from_process();
         let Ok(op_cert_file) = env.op_cert_file() else {
             return Ok(());
         };
         if op_cert_file.is_file() {
             let bundle = load_op_cert_bundle(&op_cert_file)?;
+            let (cert, _, _, _) = bundle.to_parsed()?;
+            if let Some((exp_p384, exp_mldsa)) = agent_key.operational_spki_bytes()
+                && (cert.op_p384_public_key.as_bytes() != exp_p384
+                    || cert.op_mldsa65_public_key.as_bytes() != exp_mldsa)
+            {
+                warn!(
+                    path = %op_cert_file.display(),
+                    "Ignoring auto-loaded composite op-cert.json whose operational public keys do not match this signer"
+                );
+                return Ok(());
+            }
             Self::set_composite_op_cert(agent_key, bundle);
             Self::set_composite_op_cert_path(agent_key, op_cert_file);
         }
@@ -779,8 +820,15 @@ impl SessionManager {
     }
 
     /// Re-read `op-cert.json` from the slot's recorded path if present on disk and replace the
-    /// in-memory bundle when its canonical cert, root signature, or root link chain changed.
-    fn reload_composite_op_cert_from_disk(slot: &KeySessionSlot) -> Result<bool> {
+    /// in-memory bundle when its operational public keys match `agent_key` and its canonical cert,
+    /// root signature, or root link chain changed.
+    fn reload_composite_op_cert_from_disk(
+        slot: &KeySessionSlot,
+        agent_key: &AgentKey,
+    ) -> Result<bool> {
+        let Some((expected_op_p384, expected_op_mldsa)) = agent_key.operational_spki_bytes() else {
+            return Ok(false);
+        };
         let path = crate::sync::read(&slot.composite_op_cert_path).clone();
         let Some(path) = path else {
             return Ok(false);
@@ -789,7 +837,31 @@ impl SessionManager {
             return Ok(false);
         }
         let fresh = load_op_cert_bundle(&path)?;
+        let (cert, _, _, _) = fresh.to_parsed()?;
+        if cert.op_p384_public_key.as_bytes() != expected_op_p384
+            || cert.op_mldsa65_public_key.as_bytes() != expected_op_mldsa
+        {
+            warn!(
+                path = %path.display(),
+                "Ignoring composite op-cert.json on disk whose operational public keys do not match this signer"
+            );
+            return Ok(false);
+        }
         let mut guard = crate::sync::write(&slot.composite_op_cert);
+        if let Some(prev) = guard.as_ref()
+            && let Ok((prev_cert, _, _, _)) = prev.to_parsed()
+            && (cert.dnd_serial < prev_cert.dnd_serial || cert.ptp_serial < prev_cert.ptp_serial)
+        {
+            warn!(
+                path = %path.display(),
+                disk_dnd_serial = cert.dnd_serial,
+                disk_ptp_serial = cert.ptp_serial,
+                current_dnd_serial = prev_cert.dnd_serial,
+                current_ptp_serial = prev_cert.ptp_serial,
+                "Ignoring composite op-cert.json on disk with lower topology serial than active in-memory bundle"
+            );
+            return Ok(false);
+        }
         let changed = match guard.as_ref() {
             Some(prev) => {
                 prev.op_cert_canonical_b64 != fresh.op_cert_canonical_b64
@@ -919,7 +991,7 @@ impl SessionManager {
                         && !reloaded_op_cert =>
                 {
                     reloaded_op_cert = true;
-                    match Self::reload_composite_op_cert_from_disk(&slot) {
+                    match Self::reload_composite_op_cert_from_disk(&slot, &agent_key) {
                         Ok(true) => {
                             active = Arc::new(ActiveSession::mint(
                                 signer,
@@ -1454,6 +1526,16 @@ impl SessionManager {
         crate::sync::write(&SESSIONS).remove(key);
         token_cache::invalidate_for_key(key);
     }
+}
+
+/// Remove any in-memory composite operational key certificate bundle registered for `agent_key`.
+pub fn clear_composite_op_cert(agent_key: &agent_control::AgentKey) {
+    SessionManager::clear_composite_op_cert(agent_key);
+}
+
+/// Remove any recorded on-disk `op-cert.json` path registered for `agent_key`.
+pub fn clear_composite_op_cert_path(agent_key: &agent_control::AgentKey) {
+    SessionManager::clear_composite_op_cert_path(agent_key);
 }
 
 enum ReopenOutcome {
@@ -2056,9 +2138,74 @@ mod tests {
         SessionManager::clear_for_tests(&key);
     }
 
+    fn test_composite_spkis(
+        tag: u8,
+    ) -> (
+        PartyPublicKey,
+        PartyPublicKey,
+        [u8; message_signing::P384_SPKI_LEN],
+        [u8; message_signing::ML_DSA_65_SPKI_LEN],
+    ) {
+        let mut p384_scalar = [tag; 48];
+        let mut mldsa_seed = [tag; 32];
+        let p384_pk = crate::config::derive_party_public_key(
+            &crate::secret::SealedPartyKey::seal_p384(&mut p384_scalar).unwrap(),
+        )
+        .unwrap();
+        let mldsa_pk = crate::config::derive_party_public_key(
+            &crate::secret::SealedPartyKey::seal_ml_dsa_65_seed(&mut mldsa_seed).unwrap(),
+        )
+        .unwrap();
+        let p384_spki = *p384_pk.p384_spki_bytes().unwrap();
+        let mldsa_spki = *mldsa_pk.ml_dsa_65_spki_bytes().unwrap();
+        (p384_pk, mldsa_pk, p384_spki, mldsa_spki)
+    }
+
+    fn make_test_op_cert_bundle(
+        dnd_serial: u32,
+        ptp_serial: u32,
+        root_p384: &PartyPublicKey,
+        root_mldsa: &PartyPublicKey,
+        op_p384: &PartyPublicKey,
+        op_mldsa: &PartyPublicKey,
+        root_links: Vec<PersistedRootLink>,
+    ) -> OpCertBundle {
+        let cert = OperationalKeyCert {
+            network: "devnet".to_string(),
+            party_id: "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            dnd_serial,
+            ptp_serial,
+            root_p384_public_key: root_p384.clone(),
+            root_mldsa65_public_key: root_mldsa.clone(),
+            op_p384_public_key: op_p384.clone(),
+            op_mldsa65_public_key: op_mldsa.clone(),
+            issued_at: 1_700_000_000,
+        };
+        let framed_sig = message_signing::encode_composite_p384_mldsa65_signature(
+            &[0x30; 70],
+            &[0x11; message_signing::ML_DSA_65_SIGNATURE_LEN],
+        )
+        .unwrap();
+        OpCertBundle {
+            op_cert_canonical_b64: STANDARD.encode(cert.canonical_bytes().unwrap()),
+            op_cert_sig_b64: STANDARD.encode(framed_sig),
+            root_links,
+        }
+    }
+
     #[test]
     fn reload_composite_op_cert_from_disk_detects_updated_bundle() {
-        let key = AgentKey::Ed25519([0x77; 32]);
+        let (r1_p384, r1_mldsa, r1_p384_spki, r1_mldsa_spki) = test_composite_spkis(0x11);
+        let (r2_p384, r2_mldsa, _, _) = test_composite_spkis(0x22);
+        let (op_p384, op_mldsa, op_p384_spki, op_mldsa_spki) = test_composite_spkis(0x33);
+        let key = AgentKey::composite_p384_mldsa65(
+            &r1_p384_spki,
+            &r1_mldsa_spki,
+            &op_p384_spki,
+            &op_mldsa_spki,
+        )
+        .unwrap();
         SessionManager::clear_for_tests(&key);
         let tmp_dir = std::env::temp_dir().join(format!(
             "silvana-op-cert-reload-test-{}",
@@ -2068,38 +2215,144 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let path = tmp_dir.join("op-cert.json");
 
-        let b1 = OpCertBundle {
-            op_cert_canonical_b64: "Y2VydDE=".to_string(),
-            op_cert_sig_b64: "c2lnMQ==".to_string(),
-            root_links: Vec::new(),
-        };
+        let b1 = make_test_op_cert_bundle(
+            1,
+            1,
+            &r1_p384,
+            &r1_mldsa,
+            &op_p384,
+            &op_mldsa,
+            Vec::new(),
+        );
         std::fs::write(&path, serde_json::to_vec(&b1).unwrap()).unwrap();
         SessionManager::set_composite_op_cert(&key, b1.clone());
         SessionManager::set_composite_op_cert_path(&key, path.clone());
 
         let slot = slot_for(&key);
         assert!(
-            !SessionManager::reload_composite_op_cert_from_disk(&slot).unwrap(),
+            !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
             "unchanged op-cert.json must return false"
         );
 
-        let b2 = OpCertBundle {
-            op_cert_canonical_b64: "Y2VydDI=".to_string(),
-            op_cert_sig_b64: "c2lnMg==".to_string(),
-            root_links: vec![PersistedRootLink {
-                link_canonical_b64: "bGluazE=".to_string(),
-                old_root_sig_b64: "b2xk".to_string(),
-                new_root_sig_b64: "bmV3".to_string(),
-            }],
+        let link = RootRotationLink {
+            network: "devnet".to_string(),
+            party_id: "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .to_string(),
+            from_dnd_serial: 1,
+            to_dnd_serial: 2,
+            old_root_p384_public_key: r1_p384,
+            old_root_mldsa65_public_key: r1_mldsa,
+            new_root_p384_public_key: r2_p384.clone(),
+            new_root_mldsa65_public_key: r2_mldsa.clone(),
+            issued_at: 1_700_000_060,
         };
+        let framed_sig = message_signing::encode_composite_p384_mldsa65_signature(
+            &[0x30; 70],
+            &[0x22; message_signing::ML_DSA_65_SIGNATURE_LEN],
+        )
+        .unwrap();
+        let b2 = make_test_op_cert_bundle(
+            2,
+            1,
+            &r2_p384,
+            &r2_mldsa,
+            &op_p384,
+            &op_mldsa,
+            vec![PersistedRootLink {
+                link_canonical_b64: STANDARD.encode(link.canonical_bytes().unwrap()),
+                old_root_sig_b64: STANDARD.encode(&framed_sig),
+                new_root_sig_b64: STANDARD.encode(&framed_sig),
+            }],
+        );
         std::fs::write(&path, serde_json::to_vec(&b2).unwrap()).unwrap();
         assert!(
-            SessionManager::reload_composite_op_cert_from_disk(&slot).unwrap(),
-            "updated op-cert.json must reload and return true"
+            SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
+            "root-rotated op-cert.json with matching operational keys must reload and return true"
         );
         let reloaded = SessionManager::composite_op_cert(&key).unwrap();
         assert_eq!(reloaded.op_cert_canonical_b64, b2.op_cert_canonical_b64);
         assert_eq!(reloaded.root_links.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[test]
+    fn reload_composite_op_cert_from_disk_ignores_mismatched_op_keys_and_clear_removes_bundle() {
+        let (r_p384, r_mldsa, r_p384_spki, r_mldsa_spki) = test_composite_spkis(0x41);
+        let (op1_p384, op1_mldsa, op1_p384_spki, op1_mldsa_spki) = test_composite_spkis(0x42);
+        let (op2_p384, op2_mldsa, _, _) = test_composite_spkis(0x43);
+
+        let key = AgentKey::composite_p384_mldsa65(
+            &r_p384_spki,
+            &r_mldsa_spki,
+            &op1_p384_spki,
+            &op1_mldsa_spki,
+        )
+        .unwrap();
+        SessionManager::clear_for_tests(&key);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silvana-op-cert-mismatch-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("op-cert.json");
+
+        let b_old = make_test_op_cert_bundle(
+            1,
+            1,
+            &r_p384,
+            &r_mldsa,
+            &op1_p384,
+            &op1_mldsa,
+            Vec::new(),
+        );
+        SessionManager::set_composite_op_cert(&key, b_old.clone());
+        SessionManager::set_composite_op_cert_path(&key, path.clone());
+
+        // Write a post-operational-rotation op-cert.json for op2 keys onto disk.
+        let b_new_op = make_test_op_cert_bundle(
+            1,
+            2,
+            &r_p384,
+            &r_mldsa,
+            &op2_p384,
+            &op2_mldsa,
+            Vec::new(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&b_new_op).unwrap()).unwrap();
+
+        let slot = slot_for(&key);
+        assert!(
+            !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
+            "op-cert.json for rotated operational keys must not poison old_signer's slot"
+        );
+        let kept = SessionManager::composite_op_cert(&key).unwrap();
+        assert_eq!(kept.op_cert_canonical_b64, b_old.op_cert_canonical_b64);
+
+        // Non-composite AgentKey also refuses reload.
+        let non_comp = AgentKey::Ed25519([0x44; 32]);
+        assert!(
+            !SessionManager::reload_composite_op_cert_from_disk(&slot, &non_comp).unwrap(),
+            "non-composite AgentKey must ignore composite op-cert reload"
+        );
+
+        // clear_composite_op_cert removes the cached bundle without breaking the slot.
+        SessionManager::clear_composite_op_cert(&key);
+        assert!(SessionManager::composite_op_cert(&key).is_none());
+
+        // Top-level clear_composite_op_cert helper works identically and does not allocate on miss.
+        SessionManager::set_composite_op_cert(&key, b_old);
+        assert!(SessionManager::composite_op_cert(&key).is_some());
+        clear_composite_op_cert(&key);
+        assert!(SessionManager::composite_op_cert(&key).is_none());
+
+        let unknown = AgentKey::Ed25519([0x45; 32]);
+        SessionManager::clear_for_tests(&unknown);
+        clear_composite_op_cert(&unknown);
+        assert!(crate::sync::read(&SESSIONS).get(&unknown).is_none());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         SessionManager::clear_for_tests(&key);
@@ -2132,6 +2385,186 @@ mod tests {
         assert!(SessionManager::composite_op_cert(&key).is_some());
         assert!(!must_refuse_legacy_fallback(&key));
 
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[test]
+    fn reload_composite_op_cert_from_disk_refuses_serial_downgrade_and_path_clear_works() {
+        let (r1_p384, r1_mldsa, r1_p384_spki, r1_mldsa_spki) = test_composite_spkis(0x51);
+        let (r2_p384, r2_mldsa, _, _) = test_composite_spkis(0x52);
+        let (op_p384, op_mldsa, op_p384_spki, op_mldsa_spki) = test_composite_spkis(0x53);
+
+        let key = AgentKey::composite_p384_mldsa65(
+            &r1_p384_spki,
+            &r1_mldsa_spki,
+            &op_p384_spki,
+            &op_mldsa_spki,
+        )
+        .unwrap();
+        SessionManager::clear_for_tests(&key);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silvana-op-cert-downgrade-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("op-cert.json");
+
+        // In-memory bundle is at (dnd=3, ptp=4)
+        let b_high = make_test_op_cert_bundle(
+            3,
+            4,
+            &r2_p384,
+            &r2_mldsa,
+            &op_p384,
+            &op_mldsa,
+            Vec::new(),
+        );
+        SessionManager::set_composite_op_cert(&key, b_high.clone());
+        SessionManager::set_composite_op_cert_path(&key, path.clone());
+        assert_eq!(SessionManager::composite_op_cert_path(&key), Some(path.clone()));
+
+        let slot = slot_for(&key);
+
+        // Lower dnd_serial (2 < 3) with matching operational SPKIs MUST be refused
+        let b_lower_dnd = make_test_op_cert_bundle(
+            2,
+            4,
+            &r1_p384,
+            &r1_mldsa,
+            &op_p384,
+            &op_mldsa,
+            Vec::new(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&b_lower_dnd).unwrap()).unwrap();
+        assert!(
+            !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
+            "stale disk op-cert.json with lower dnd_serial must not overwrite active bundle"
+        );
+        assert_eq!(
+            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            b_high.op_cert_canonical_b64
+        );
+
+        // Lower ptp_serial (3 < 4) with matching operational SPKIs MUST be refused
+        let b_lower_ptp = make_test_op_cert_bundle(
+            3,
+            3,
+            &r2_p384,
+            &r2_mldsa,
+            &op_p384,
+            &op_mldsa,
+            Vec::new(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&b_lower_ptp).unwrap()).unwrap();
+        assert!(
+            !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
+            "stale disk op-cert.json with lower ptp_serial must not overwrite active bundle"
+        );
+        assert_eq!(
+            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            b_high.op_cert_canonical_b64
+        );
+
+        // clear_composite_op_cert_path clears path without allocating on unknown key
+        SessionManager::clear_composite_op_cert_path(&key);
+        assert!(SessionManager::composite_op_cert_path(&key).is_none());
+        SessionManager::set_composite_op_cert_path(&key, path.clone());
+        clear_composite_op_cert_path(&key);
+        assert!(SessionManager::composite_op_cert_path(&key).is_none());
+
+        let unknown = AgentKey::Ed25519([0x59; 32]);
+        SessionManager::clear_for_tests(&unknown);
+        assert!(SessionManager::composite_op_cert_path(&unknown).is_none());
+        clear_composite_op_cert_path(&unknown);
+        assert!(crate::sync::read(&SESSIONS).get(&unknown).is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        SessionManager::clear_for_tests(&key);
+    }
+
+    #[test]
+    fn maybe_autoload_composite_op_cert_refuses_mismatched_operational_spkis() {
+        let (r_p384, r_mldsa, r_p384_spki, r_mldsa_spki) = test_composite_spkis(0x61);
+        let (op1_p384, op1_mldsa, _, _) = test_composite_spkis(0x62);
+        let (op2_p384, op2_mldsa, _, _) = test_composite_spkis(0x63);
+
+        let mut op1_p384_scalar = [0x62u8; 48];
+        let mut op1_mldsa_seed = [0x62u8; 32];
+        let sealed = crate::secret::SealedPartyKey::from_composite(
+            crate::secret::CompositeSealedKey {
+                op_p384: crate::secret::Secret::seal(&mut op1_p384_scalar).unwrap(),
+                op_mldsa65: Box::new(
+                    crate::secret::SealedPartyKey::seal_ml_dsa_65_seed(&mut op1_mldsa_seed)
+                        .unwrap(),
+                ),
+                root_p384_spki: r_p384_spki,
+                root_mldsa65_spki: r_mldsa_spki,
+                root_p384: None,
+                root_mldsa65: None,
+            },
+        );
+        let signer =
+            crate::signer::resolve_with(&sealed, &crate::control_store::ControlEnv::default())
+                .unwrap();
+        let key = signer.public_key();
+        SessionManager::clear_for_tests(&key);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "silvana-op-cert-autoload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("op-cert.json");
+        let env = crate::control_store::ControlEnv {
+            control_dir: Some(tmp_dir.clone().into_os_string()),
+            ..crate::control_store::ControlEnv::default()
+        };
+
+        // Write bundle for op2 keys (mismatched with signer's op1 keys)
+        let b_mismatched = make_test_op_cert_bundle(
+            1,
+            2,
+            &r_p384,
+            &r_mldsa,
+            &op2_p384,
+            &op2_mldsa,
+            Vec::new(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&b_mismatched).unwrap()).unwrap();
+
+        SessionManager::maybe_autoload_composite_op_cert_with_env(&signer, &key, &env).unwrap();
+        assert!(
+            SessionManager::composite_op_cert(&key).is_none(),
+            "mismatched op-cert.json must not be auto-loaded into composite_op_cert"
+        );
+        assert!(
+            SessionManager::composite_op_cert_path(&key).is_none(),
+            "mismatched op-cert.json must not be recorded in composite_op_cert_path"
+        );
+
+        // Now write bundle matching signer's op1 keys -> auto-loads both bundle and path
+        let b_matching = make_test_op_cert_bundle(
+            1,
+            1,
+            &r_p384,
+            &r_mldsa,
+            &op1_p384,
+            &op1_mldsa,
+            Vec::new(),
+        );
+        std::fs::write(&path, serde_json::to_vec(&b_matching).unwrap()).unwrap();
+
+        SessionManager::maybe_autoload_composite_op_cert_with_env(&signer, &key, &env).unwrap();
+        assert_eq!(
+            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            b_matching.op_cert_canonical_b64
+        );
+        assert_eq!(SessionManager::composite_op_cert_path(&key), Some(path));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
         SessionManager::clear_for_tests(&key);
     }
 }

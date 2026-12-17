@@ -163,7 +163,7 @@ pub fn record_marker(env_file: &Path, network: Network, head: HeadRef) -> Result
             return Ok(());
         }
     }
-    crate::upsert_env_value(env_file, MARKER_ENV, &marker.to_string())
+    crate::upsert_env_value_private(env_file, MARKER_ENV, &marker.to_string())
         .with_context(|| format!("could not record {MARKER_ENV} in {}", env_file.display()))
 }
 
@@ -276,11 +276,10 @@ fn longest_valid(network: Network, party: &PartyId, mut decoded: Vec<SignedEntry
 }
 
 /// Reads the remote log for this agent; rows that fail count as missing, not as an error.
-/// A verifying prefix under another key is refused.
 pub(crate) fn verify_remote(
     network: Network,
     party: &PartyId,
-    public_key: &AgentKey,
+    _public_key: &AgentKey,
     remote: &RemoteLog,
 ) -> Result<RemoteView> {
     let mut decoded = Vec::new();
@@ -291,9 +290,6 @@ pub(crate) fn verify_remote(
         }
     }
     let prefix = longest_valid(network, party, decoded);
-    if let Some(log) = &prefix {
-        ensure!(log.agent_key() == public_key, "it is signed by another key");
-    }
     let view = RemoteView { prefix, broken_at: None };
     let broken_at = (remote.tip() > view.len()).then(|| view.len().saturating_add(1));
     Ok(RemoteView { broken_at, ..view })
@@ -650,6 +646,10 @@ impl ControlContext {
                     &signer.public_key(),
                     bundle,
                 );
+                agent_logic::signer::SessionManager::set_composite_op_cert_path(
+                    &signer.public_key(),
+                    op_cert_file,
+                );
             }
         }
         ensure!(Arc::ptr_eq(signer.guard(), &guard), "a different control guard is installed for this key");
@@ -735,6 +735,9 @@ pub enum ControlCommands {
         /// Do not ask for the typed confirmation
         #[arg(long)]
         yes: bool,
+        /// Path to cold-storage root keys `.env` file when composite root private keys were detached
+        #[arg(long)]
+        root_keys_file: Option<PathBuf>,
     },
     /// Add one controller: an add code (LNK-…) or a local Ed25519 key
     Add {
@@ -865,9 +868,67 @@ async fn connect(config: &BaseConfig) -> Result<ControlRpc> {
     ControlRpc::connect(config).await.map_err(|e| anyhow!("{e}"))
 }
 
+/// Loads detached composite root private keys from `path` and attaches them to `private_key`
+/// after verifying their derived SPKIs match the pinned root public keys.
+fn attach_root_keys_file(
+    private_key: &mut agent_logic::secret::SealedPartyKey,
+    path: &Path,
+) -> Result<()> {
+    let agent_logic::secret::SealedPartyKey::CompositeP384MlDsa65(comp) = private_key else {
+        bail!("--root-keys-file is only valid for composite (P-384 + ML-DSA-65) agents");
+    };
+    ensure!(
+        path.is_file(),
+        "root keys file {} does not exist",
+        path.display()
+    );
+    let root_vars = crate::env::FileVars::load_if_exists(path)?;
+    let r_p384_raw = root_vars
+        .get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY")
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| anyhow!("{} missing PARTY_AGENT_ROOT_P384_PRIVATE_KEY", path.display()))?;
+    let r_mldsa_raw = root_vars
+        .get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY")
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| {
+            anyhow!(
+                "{} missing PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+                path.display()
+            )
+        })?;
+    let r_p384 = match agent_logic::config::decode_party_private_key(r_p384_raw)? {
+        agent_logic::secret::SealedPartyKey::EcP384(s) => s,
+        _ => bail!(
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY in {} is not a P-384 private key",
+            path.display()
+        ),
+    };
+    let r_mldsa = match agent_logic::config::decode_party_private_key(r_mldsa_raw)? {
+        k @ (agent_logic::secret::SealedPartyKey::MlDsa65Seed(_)
+        | agent_logic::secret::SealedPartyKey::MlDsa65Expanded(_)) => k,
+        _ => bail!(
+            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY in {} is not an ML-DSA-65 private key",
+            path.display()
+        ),
+    };
+    let derived_p384 = agent_logic::config::derive_party_public_key(
+        &agent_logic::secret::SealedPartyKey::EcP384(r_p384.clone()),
+    )?;
+    let derived_mldsa = agent_logic::config::derive_party_public_key(&r_mldsa)?;
+    ensure!(
+        derived_p384 == message_signing::PartyPublicKey::EcP384(comp.root_p384_spki)
+            && derived_mldsa == message_signing::PartyPublicKey::MlDsa65(comp.root_mldsa65_spki),
+        "root private keys in {} do not match pinned root public keys in .env",
+        path.display()
+    );
+    comp.root_p384 = Some(r_p384);
+    comp.root_mldsa65 = Some(Box::new(r_mldsa));
+    Ok(())
+}
+
 /// [`run_control`] with explicit settings, answers and output.
 pub async fn run_control_with(
-    config: BaseConfig,
+    mut config: BaseConfig,
     env: &ControlEnv,
     env_file: Option<PathBuf>,
     command: ControlCommands,
@@ -878,6 +939,13 @@ pub async fn run_control_with(
         let ctx = ControlContext::open_for_restore(config, env, env_file)?;
         let rpc = connect(&ctx.config).await?;
         return Box::pin(sync::run_restore(&ctx, &rpc, prompter, out)).await;
+    }
+    if let ControlCommands::Link {
+        root_keys_file: Some(ref path),
+        ..
+    } = command
+    {
+        attach_root_keys_file(&mut config.private_key, path)?;
     }
     let ctx = ControlContext::open(config, env, env_file).await?;
     match command {
@@ -914,7 +982,11 @@ pub async fn run_control_with(
             let rpc = connect(&ctx.config).await?;
             Box::pin(commands::run_list(&ctx, &rpc, out)).await
         }
-        ControlCommands::Link { code, yes } => {
+        ControlCommands::Link {
+            code,
+            yes,
+            root_keys_file: _,
+        } => {
             let rpc = connect(&ctx.config).await?;
             Box::pin(link::run_link(&ctx, &rpc, prompter, out, &code, yes)).await.map(|_| ())
         }
@@ -969,3 +1041,118 @@ pub async fn run_control_with(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod r4_tests {
+    use super::*;
+    use agent_logic::secret::{CompositeSealedKey, SealedPartyKey};
+    use message_signing::{PartyKeySpec, PartyPublicKey};
+
+    #[test]
+    fn attach_root_keys_file_verifies_spkis_and_rejects_mismatches_r4_5() {
+        let (r_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (other_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let SealedPartyKey::EcP384(r_p384_s) =
+            agent_logic::config::decode_party_private_key(r_p384_priv.as_str()).unwrap()
+        else {
+            panic!("expected p384");
+        };
+        let r_mldsa_s =
+            agent_logic::config::decode_party_private_key(r_mldsa_priv.as_str()).unwrap();
+        let PartyPublicKey::EcP384(root_p384_spki) =
+            agent_logic::config::derive_party_public_key(&SealedPartyKey::EcP384(r_p384_s))
+                .unwrap()
+        else {
+            panic!("expected p384 spki");
+        };
+        let PartyPublicKey::MlDsa65(root_mldsa65_spki) =
+            agent_logic::config::derive_party_public_key(&r_mldsa_s).unwrap()
+        else {
+            panic!("expected mldsa spki");
+        };
+        let SealedPartyKey::EcP384(op_p384_s) =
+            agent_logic::config::decode_party_private_key(op_p384_priv.as_str()).unwrap()
+        else {
+            panic!("expected op p384");
+        };
+        let op_mldsa_s =
+            agent_logic::config::decode_party_private_key(op_mldsa_priv.as_str()).unwrap();
+
+        let cold_composite = || {
+            SealedPartyKey::from_composite(CompositeSealedKey {
+                op_p384: op_p384_s.clone(),
+                op_mldsa65: Box::new(op_mldsa_s.clone()),
+                root_p384_spki,
+                root_mldsa65_spki,
+                root_p384: None,
+                root_mldsa65: None,
+            })
+        };
+
+        let mut rand_bytes = [0u8; 8];
+        let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut rand_bytes);
+        let dir = std::env::temp_dir().join(format!("ctrl-r4-5-{}", hex::encode(rand_bytes)));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_file = dir.join("cold-root.env");
+        std::fs::write(
+            &good_file,
+            format!(
+                "PARTY_AGENT_ROOT_P384_PRIVATE_KEY={}\nPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY={}\n",
+                r_p384_priv.as_str(),
+                r_mldsa_priv.as_str()
+            ),
+        )
+        .unwrap();
+
+        // Matching cold root keys attach cleanly
+        let mut sealed = cold_composite();
+        attach_root_keys_file(&mut sealed, &good_file).unwrap();
+        let SealedPartyKey::CompositeP384MlDsa65(comp) = &sealed else {
+            panic!("expected composite");
+        };
+        assert!(comp.root_p384.is_some() && comp.root_mldsa65.is_some());
+
+        // Mismatched root keys are rejected
+        let bad_file = dir.join("wrong-root.env");
+        std::fs::write(
+            &bad_file,
+            format!(
+                "PARTY_AGENT_ROOT_P384_PRIVATE_KEY={}\nPARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY={}\n",
+                other_p384_priv.as_str(),
+                r_mldsa_priv.as_str()
+            ),
+        )
+        .unwrap();
+        let mut sealed = cold_composite();
+        let err = attach_root_keys_file(&mut sealed, &bad_file)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("do not match pinned root public keys"), "{err}");
+
+        // Non-existent file is rejected
+        let missing = dir.join("does-not-exist.env");
+        let err = attach_root_keys_file(&mut sealed, &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not exist"), "{err}");
+
+        // Single-key agent rejects --root-keys-file
+        let mut ed = SealedPartyKey::seal_ed25519(&mut [0x11; 32]).unwrap();
+        let err = attach_root_keys_file(&mut ed, &good_file)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("only valid for composite"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
