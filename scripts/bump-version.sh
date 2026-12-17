@@ -1,6 +1,7 @@
 #!/bin/sh
-# make bump VERSION=X.Y.Z: sets [workspace.package] version in Cargo.toml, and in Cargo.lock the version of
-# each crate that inherits it. Exit: 0 done, 1 refused, 2 cannot run; unless done, both files stay as they were.
+# make bump [VERSION=X.Y.Z]: sets [workspace.package] version in Cargo.toml, and in Cargo.lock the version of
+# each crate that inherits it. Without VERSION=, proposes the next patch version X.Y.(Z+1) after confirmation.
+# Exit: 0 done, 1 refused, 2 cannot run; unless done, both files stay as they were.
 set -u
 
 refuse() {
@@ -17,18 +18,61 @@ next_after() { printf '%s\n' "$1" | awk -F. '{ print $1 "." $2 "." $3 + 1 }'; }
 
 cd "$(dirname -- "$0")/.." || cannot "run: cannot enter the repository"
 new=${1:-}
+from=${2:-}
 old=$(awk '/^\[/ { on = ($0 == "[workspace.package]") } on && /^version = "/ { gsub(/^version = "|"$/, ""); print }' Cargo.toml)
 is_version "$old" || cannot "read [workspace.package] version = \"X.Y.Z\" in Cargo.toml"
-is_version "$new" ||
-	refuse "give the new version as X.Y.Z, for example: make bump VERSION=$(next_after "$old") (Cargo.toml says $old)."
 
+if [ "$from" = "command line" ]; then
+	[ -n "$new" ] ||
+		refuse "VERSION= is empty; give the new version as X.Y.Z, for example: make bump VERSION=$(next_after "$old"), or run make bump without VERSION=."
+	prompt=0
+elif [ -n "$new" ]; then
+	prompt=0
+else
+	prompt=1
+fi
+
+if [ "$prompt" = 0 ]; then
+	case $new in
+		v*) is_version "${new#v}" && refuse "give the version without the v: make bump VERSION=${new#v}" ;;
+	esac
+	is_version "$new" ||
+		refuse "give the new version as X.Y.Z, for example: make bump VERSION=$(next_after "$old") (Cargo.toml says $old)."
+fi
+
+released=
 if tags=$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs origin 'refs/tags/v*' 2>/dev/null); then
 	released=$(printf '%s\n' "$tags" | sed -n 's|^.*refs/tags/v\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' | newest_of)
-	if [ -n "$released" ] && [ "$(printf '%s\n' "$released" "$new" | newest_of)" = "$released" ]; then
-		refuse "$new is not above v$released, the newest tag on origin; for example: make bump VERSION=$(next_after "$released")."
-	fi
 else
 	echo "Not compared with the released versions: git cannot reach origin. make release-check does it later." >&2
+fi
+
+if [ "$prompt" = 1 ]; then
+	base=$old
+	if [ -n "$released" ] && [ "$(printf '%s\n' "$base" "$released" | newest_of)" = "$released" ]; then
+		base=$released
+	fi
+	new=$(next_after "$base")
+	[ -t 0 ] ||
+		refuse "no VERSION given and standard input is not a terminal; run interactively or pass make bump VERSION=$new (Cargo.toml says $old)."
+	if [ -n "$released" ] && [ "$released" != "$old" ]; then
+		printf 'Bump version %s -> %s (newest tag on origin: v%s)? [y/N]: ' "$old" "$new" "$released"
+	else
+		printf 'Bump version %s -> %s? [y/N]: ' "$old" "$new"
+	fi
+	answer=
+	IFS= read -r answer || {
+		printf '\n'
+		answer=
+	}
+	case $answer in
+		y | Y | [yY][eE][sS]) ;;
+		*) refuse "cancelled; Cargo.toml stays at $old." ;;
+	esac
+fi
+
+if [ -n "$released" ] && [ "$(printf '%s\n' "$released" "$new" | newest_of)" = "$released" ]; then
+	refuse "$new is not above v$released, the newest tag on origin; for example: make bump VERSION=$(next_after "$released")."
 fi
 
 work=$(mktemp -d) || cannot "create a temporary directory"

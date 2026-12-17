@@ -99,8 +99,8 @@ $(error Refused: make release cannot run with -i (--ignore-errors), because make
 endif
 endif
 
-bump: ## Set a new version in Cargo.toml and Cargo.lock: make bump VERSION=X.Y.Z
-	@sh "$(dir $(RELEASE_MAKEFILE))scripts/bump-version.sh" "$(if $(filter command,$(origin VERSION)),$(VERSION))"
+bump: ## Bump version in Cargo.toml and Cargo.lock (next patch after confirmation, or VERSION=X.Y.Z)
+	@sh "$(dir $(RELEASE_MAKEFILE))scripts/bump-version.sh" "$(if $(filter command,$(origin VERSION)),$(VERSION))" "$(origin VERSION)"
 
 release-check: ## Run every release check for the version in Cargo.toml, the CI test job's clippy gate and workspace tests and the deny job's crate checks included; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)" "$(SIGN)"

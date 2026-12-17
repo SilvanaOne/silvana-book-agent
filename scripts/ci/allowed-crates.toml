@@ -2,22 +2,10 @@
 # make allow and make update write this file; every build prints it.
 
 [[fresh]]
-crate = "ecdsa"
-version = "0.17.1"
-until = "2026-12-16"
-reason = "already in v0.6.6"
-
-[[fresh]]
 crate = "fips204"
 version = "0.5.1"
 until = "2026-12-20"
 reason = "fixes RUSTSEC-2026-0682"
-
-[[fresh]]
-crate = "hybrid-array"
-version = "0.4.16"
-until = "2026-12-16"
-reason = "already in v0.6.6"
 
 [[fresh]]
 crate = "mio"
