@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
+use prost::Message;
 use sha2::{Digest, Sha256};
 
 use agent_logic::config::{
@@ -33,7 +35,7 @@ use orderbook_proto::ledger::{
     HostingPermission, HostingTarget, HostingUpdateKind, MessageSignature,
     OnboardingStatus as ProtoOnboardingStatus, PartyKeySpec as ProtoPartyKeySpec,
     PublicKeyDescriptor, RegisterCompositeAgentRequest, RotationTarget, SignedTopologyTx,
-    SubmitCompositeOnboardingSignaturesRequest,
+    SubmitCompositeOnboardingSignaturesRequest, SubmitHostingProposalResponse,
     d_app_provider_service_client::DAppProviderServiceClient,
 };
 
@@ -45,7 +47,7 @@ use crate::{
     DAppProviderClient, OnboardPolling, OnboardTarget, UsdcxOnboarding, complete_ledger_onboarding,
     complete_pending_after_registration, create_onboarding_channel, fetch_agent_config,
     maybe_write_agent_toml, persist_registration_artifacts, print_onboarding_complete, print_pins,
-    skip_onboarding_invite_link, split_onboarding_invite, start_usdcx_onboarding, upsert_env_value,
+    skip_onboarding_invite_link, split_onboarding_invite, start_usdcx_onboarding,
     wait_usdcx_onboarding_confirmation, write_party_agent, write_server_config_to_env,
 };
 
@@ -53,7 +55,11 @@ use crate::{
 #[derive(Subcommand, Debug, Clone)]
 pub enum KeyCommands {
     /// Display root & operational key fingerprints, specs, DND/PTP serials, cold-root status, and session ID
-    Status,
+    Status {
+        /// Path to cold-storage root keys `.env` file when root private keys were detached
+        #[arg(long)]
+        root_keys_file: Option<PathBuf>,
+    },
     /// Zero-downtime operational 2-of-2 (P-384 + ML-DSA-65) key rotation (serial + 1)
     #[command(after_help = SIGN_SERIAL_HELP)]
     RotateOperational {
@@ -69,12 +75,36 @@ pub enum KeyCommands {
         /// New file (mode `0600`) for the new root private keys instead of `.env`; an existing file is never replaced
         #[arg(long)]
         detach_out: Option<PathBuf>,
+        /// When current root keys are detached (cold root), explicitly store the new root private keys online in `.env`
+        #[arg(long)]
+        keep_root_online: bool,
+        /// Allow rotating root keys while unlinked in `agent-control` (prevents linking `agent-control` later)
+        #[arg(long)]
+        allow_unlinked_root_rotation: bool,
     },
     /// Move PARTY_AGENT_ROOT_*_PRIVATE_KEY out of `.env` into a `0600` cold backup file
     DetachRoot {
         /// New file for the detached root private keys (mode `0600`); an existing file is never replaced
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Recover and finish an interrupted key rotation by checking live Canton blockchain state against `.env.staged-root.<ts>` or `.env.staged-op.<ts>`
+    FinishStaged {
+        /// Explicit staged key file path (auto-discovered beside `.env` when omitted)
+        #[arg(long)]
+        staged_file: Option<PathBuf>,
+        /// Path to cold-storage root keys `.env` file when previous root private keys were detached
+        #[arg(long)]
+        root_keys_file: Option<PathBuf>,
+        /// For staged root rotation: write the new root private keys into a new `0600` cold file and remove root private keys from `.env`
+        #[arg(long)]
+        detach_out: Option<PathBuf>,
+        /// For staged root rotation when root keys were detached: explicitly store the new root private keys online in `.env`
+        #[arg(long)]
+        keep_root_online: bool,
+        /// Remove the staged file ONLY after live Canton blockchain confirms the previous serial/keys are still active and >= 180s elapsed
+        #[arg(long)]
+        discard_uncommitted: bool,
     },
 }
 
@@ -178,6 +208,582 @@ fn pending_hosting_offset_path(base_dir: &Path) -> PathBuf {
     base_dir.join("control").join("pending-hosting-offset.json")
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingHostingOffset {
+    participant_uid: String,
+    serial: u32,
+    begin_offset_exclusive: i64,
+}
+
+fn parse_pending_hosting_offsets(raw: &[u8]) -> Result<BTreeMap<String, PendingHostingOffset>> {
+    let value: serde_json::Value = serde_json::from_slice(raw)?;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("invalid pending-hosting-offset.json: expected JSON object"))?;
+    let mut map = BTreeMap::new();
+    // Transparent backward-compatible deserialization of legacy single-object JSON:
+    // { "participant_uid": "...", "serial": 2, "begin_offset_exclusive": 123 }
+    if let (Some(uid_raw), Some(offset)) = (
+        obj.get("participant_uid").and_then(serde_json::Value::as_str),
+        obj.get("begin_offset_exclusive")
+            .and_then(serde_json::Value::as_i64),
+    ) {
+        let uid = normalize_participant_uid_arg(uid_raw);
+        let serial = obj
+            .get("serial")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(0);
+        if !uid.is_empty() && offset > 0 {
+            map.insert(
+                uid.clone(),
+                PendingHostingOffset {
+                    participant_uid: uid,
+                    serial,
+                    begin_offset_exclusive: offset,
+                },
+            );
+        }
+        return Ok(map);
+    }
+    for (key, entry_val) in obj {
+        let entry = entry_val.as_object().ok_or_else(|| {
+            anyhow!("invalid pending-hosting-offset.json entry for {key}: expected JSON object")
+        })?;
+        let uid_raw = entry
+            .get("participant_uid")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(key.as_str());
+        let uid = normalize_participant_uid_arg(uid_raw);
+        let serial = entry
+            .get("serial")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|s| u32::try_from(s).ok())
+            .unwrap_or(0);
+        let offset = entry
+            .get("begin_offset_exclusive")
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        if !uid.is_empty() && offset > 0 {
+            map.insert(
+                uid.clone(),
+                PendingHostingOffset {
+                    participant_uid: uid,
+                    serial,
+                    begin_offset_exclusive: offset,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+fn serialize_pending_hosting_offsets(
+    offsets: &BTreeMap<String, PendingHostingOffset>,
+) -> Result<Vec<u8>> {
+    let mut root = serde_json::Map::new();
+    for (key, record) in offsets {
+        root.insert(
+            key.clone(),
+            serde_json::json!({
+                "participant_uid": record.participant_uid,
+                "serial": record.serial,
+                "begin_offset_exclusive": record.begin_offset_exclusive,
+            }),
+        );
+    }
+    Ok(serde_json::to_vec_pretty(&serde_json::Value::Object(root))?)
+}
+
+fn save_pending_hosting_offset(base_dir: &Path, record: PendingHostingOffset) -> Result<()> {
+    let offset_path = pending_hosting_offset_path(base_dir);
+    let mut offsets = match std::fs::read(&offset_path) {
+        Ok(raw) => parse_pending_hosting_offsets(&raw).unwrap_or_default(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", offset_path.display()));
+        }
+    };
+    let key = normalize_participant_uid_arg(&record.participant_uid);
+    offsets.insert(
+        key.clone(),
+        PendingHostingOffset {
+            participant_uid: key,
+            serial: record.serial,
+            begin_offset_exclusive: record.begin_offset_exclusive,
+        },
+    );
+    let bytes = serialize_pending_hosting_offsets(&offsets)?;
+    write_file_mode_0600(&offset_path, &bytes)
+}
+
+fn load_pending_hosting_offset(
+    base_dir: &Path,
+    participant_uid: &str,
+) -> Result<PendingHostingOffset> {
+    let offset_path = pending_hosting_offset_path(base_dir);
+    let raw = std::fs::read(&offset_path).with_context(|| {
+        format!(
+            "missing --begin-offset-exclusive and could not read {} (pass the pre-activation offset printed by `cloud-agent hosting add`)",
+            offset_path.display()
+        )
+    })?;
+    let offsets = parse_pending_hosting_offsets(&raw)
+        .with_context(|| format!("failed parsing {}", offset_path.display()))?;
+    let key = normalize_participant_uid_arg(participant_uid);
+    let record = offsets.get(&key).cloned().ok_or_else(|| {
+        let saved: Vec<&str> = offsets.keys().map(String::as_str).collect();
+        anyhow!(
+            "no saved pending offset for {key} in {} (saved hosts: {}); pass --begin-offset-exclusive explicitly",
+            offset_path.display(),
+            if saved.is_empty() {
+                "none".to_string()
+            } else {
+                saved.join(", ")
+            }
+        )
+    })?;
+    ensure!(
+        record.begin_offset_exclusive > 0,
+        "saved pending offset for {key} in {} is invalid ({}); pass --begin-offset-exclusive explicitly",
+        offset_path.display(),
+        record.begin_offset_exclusive
+    );
+    Ok(record)
+}
+
+/// Ensure no pending `PartyToParticipant` proposals or in-flight `ONBOARDING` hosts exist before
+/// proposing a new hosting mutation (`add`, `set-threshold`, or `remove`).
+/// When `allow_onboarding_uid` is `Some(uid)` (used by `remove`), that specific host is allowed to
+/// be in `ONBOARDING` state so a stalled onboarding can be cancelled via `hosting remove`.
+fn ensure_no_conflicting_hosting_state(
+    state: &GetPartyTopologyStateResponse,
+    allow_onboarding_uid: Option<&str>,
+    operation: &str,
+) -> Result<()> {
+    if !state.pending_proposals.is_empty() {
+        let serials: Vec<String> = state
+            .pending_proposals
+            .iter()
+            .map(|p| format!("serial={} ({})", p.serial, hex::encode(&p.tx_hash)))
+            .collect();
+        bail!(
+            "refusing `hosting {operation}`: {} pending PartyToParticipant proposal(s) already exist \
+             on the synchronizer ({}); resolve or wait for existing proposal(s) before submitting \
+             a new hosting change (`cloud-agent hosting status`)",
+            state.pending_proposals.len(),
+            serials.join(", ")
+        );
+    }
+    let onboarding_hosts: Vec<&str> = state
+        .hosts
+        .iter()
+        .filter(|h| h.state == HostingParticipantState::Onboarding as i32)
+        .filter(|h| {
+            allow_onboarding_uid
+                .is_none_or(|allowed| normalize_participant_uid_arg(&h.participant_uid) != allowed)
+        })
+        .map(|h| h.participant_uid.as_str())
+        .collect();
+    if !onboarding_hosts.is_empty() {
+        bail!(
+            "refusing `hosting {operation}`: host(s) {} are currently in ONBOARDING state (ACS \
+             catch-up incomplete); finish onboarding or remove the stalled host before making \
+             another hosting change (`cloud-agent hosting status`)",
+            onboarding_hosts.join(", ")
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpUntypedVersionedMessage {
+    #[prost(bytes = "vec", optional, tag = "1")]
+    data: Option<Vec<u8>>,
+    #[prost(int32, tag = "2")]
+    version: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpSigningPublicKeyProto {
+    #[prost(bytes = "vec", tag = "3")]
+    public_key: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpSigningKeysWithThresholdProto {
+    #[prost(message, repeated, tag = "1")]
+    keys: Vec<PtpSigningPublicKeyProto>,
+    #[prost(uint32, tag = "2")]
+    threshold: u32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpOnboardingMarkerProto {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpHostingParticipantV30Proto {
+    #[prost(string, tag = "1")]
+    participant_uid: String,
+    #[prost(int32, tag = "2")]
+    permission: i32,
+    #[prost(message, optional, tag = "3")]
+    onboarding: Option<PtpOnboardingMarkerProto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpPartyToParticipantV30Proto {
+    #[prost(string, tag = "1")]
+    party: String,
+    #[prost(uint32, tag = "2")]
+    threshold: u32,
+    #[prost(message, repeated, tag = "3")]
+    participants: Vec<PtpHostingParticipantV30Proto>,
+    #[prost(message, optional, tag = "6")]
+    party_signing_keys: Option<PtpSigningKeysWithThresholdProto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpTopologyMappingV30Proto {
+    #[prost(message, optional, tag = "9")]
+    party_to_participant: Option<PtpPartyToParticipantV30Proto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpTopologyTransactionV30Proto {
+    #[prost(int32, tag = "1")]
+    operation: i32,
+    #[prost(uint32, tag = "2")]
+    serial: u32,
+    #[prost(message, optional, tag = "3")]
+    mapping: Option<PtpTopologyMappingV30Proto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpHostingParticipantV31Proto {
+    #[prost(string, tag = "1")]
+    participant_uid: String,
+    #[prost(int32, tag = "2")]
+    permission: i32,
+    #[prost(int32, tag = "3")]
+    state: i32,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpPartyToParticipantV31Proto {
+    #[prost(string, tag = "1")]
+    party: String,
+    #[prost(uint32, tag = "2")]
+    threshold: u32,
+    #[prost(message, repeated, tag = "3")]
+    participants: Vec<PtpHostingParticipantV31Proto>,
+    #[prost(message, optional, tag = "4")]
+    party_signing_keys: Option<PtpSigningKeysWithThresholdProto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpTopologyMappingV31Proto {
+    #[prost(message, optional, tag = "9")]
+    party_to_participant: Option<PtpPartyToParticipantV31Proto>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct PtpTopologyTransactionV31Proto {
+    #[prost(int32, tag = "1")]
+    operation: i32,
+    #[prost(uint32, tag = "2")]
+    serial: u32,
+    #[prost(message, optional, tag = "3")]
+    mapping: Option<PtpTopologyMappingV31Proto>,
+}
+
+struct DecodedPendingPtpProposal {
+    tx_hash_hex: String,
+    target_permission: String,
+    target_onboarding_flag: bool,
+    confirmation_threshold: u32,
+    other_hosts: Vec<PinnedHost>,
+    operational_key_fingerprints: Option<Vec<String>>,
+}
+
+fn canton_perm_str_from_wire(permission: i32) -> Result<&'static str> {
+    match permission {
+        2 => Ok("PARTICIPANT_PERMISSION_CONFIRMATION"),
+        3 => Ok("PARTICIPANT_PERMISSION_OBSERVATION"),
+        other => bail!(
+            "pending PartyToParticipant proposal has unsupported participant permission {other}"
+        ),
+    }
+}
+
+fn canton_fingerprint_for_proto_key(proto_key: &PtpSigningPublicKeyProto) -> Result<String> {
+    if let Ok(pk) = PartyPublicKey::from_bytes(&proto_key.public_key) {
+        return Ok(pk.canton_fingerprint());
+    }
+    const ED25519_SPKI_PREFIX: [u8; 12] = [
+        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+    ];
+    if let Some(raw) = proto_key.public_key.strip_prefix(&ED25519_SPKI_PREFIX)
+        && let Ok(pk) = PartyPublicKey::from_bytes(raw)
+    {
+        return Ok(pk.canton_fingerprint());
+    }
+    bail!(
+        "unsupported or invalid operational signing key in pending PartyToParticipant proposal ({} bytes)",
+        proto_key.public_key.len()
+    )
+}
+
+fn decode_pending_ptp_proposal(
+    serialized_tx: &[u8],
+    expected_tx_hash: &[u8],
+    expected_serial: u32,
+    expected_party_id: &str,
+    target_participant_uid: &str,
+) -> Result<DecodedPendingPtpProposal> {
+    let computed_hash = agent_logic::topology_verify::topology_transaction_hash(serialized_tx);
+    if !expected_tx_hash.is_empty() {
+        ensure!(
+            computed_hash.as_slice() == expected_tx_hash,
+            "pending PartyToParticipant proposal hash mismatch (expected {}, computed {})",
+            hex::encode(expected_tx_hash),
+            hex::encode(computed_hash)
+        );
+    }
+    let outer = PtpUntypedVersionedMessage::decode(serialized_tx)
+        .map_err(|e| anyhow!("invalid versioned pending PartyToParticipant proposal: {e}"))?;
+    let inner = outer.data.as_deref().ok_or_else(|| {
+        anyhow!("pending PartyToParticipant proposal has empty UntypedVersionedMessage data")
+    })?;
+    let (operation, tx_serial, party, threshold, hosts, signing_keys) = match outer.version {
+        30 => {
+            let tx = PtpTopologyTransactionV30Proto::decode(inner)
+                .map_err(|e| anyhow!("invalid v30 PartyToParticipant proposal: {e}"))?;
+            let p2p = tx
+                .mapping
+                .and_then(|m| m.party_to_participant)
+                .ok_or_else(|| anyhow!("pending proposal is not a v30 PartyToParticipant mapping"))?;
+            let hosts = p2p
+                .participants
+                .into_iter()
+                .map(|p| {
+                    Ok((
+                        normalize_participant_uid_arg(&p.participant_uid),
+                        canton_perm_str_from_wire(p.permission)?.to_string(),
+                        p.onboarding.is_some(),
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                tx.operation,
+                tx.serial,
+                p2p.party,
+                p2p.threshold,
+                hosts,
+                p2p.party_signing_keys,
+            )
+        }
+        31 => {
+            let tx = PtpTopologyTransactionV31Proto::decode(inner)
+                .map_err(|e| anyhow!("invalid v31 PartyToParticipant proposal: {e}"))?;
+            let p2p = tx
+                .mapping
+                .and_then(|m| m.party_to_participant)
+                .ok_or_else(|| anyhow!("pending proposal is not a v31 PartyToParticipant mapping"))?;
+            let hosts = p2p
+                .participants
+                .into_iter()
+                .map(|p| {
+                    let onboarding = match p.state {
+                        3 => true,  // HOSTING_STATE_ONBOARDING
+                        4 => false, // HOSTING_STATE_ACTIVE
+                        other => bail!(
+                            "pending v31 PartyToParticipant proposal host {} has unsupported hosting state {other}",
+                            p.participant_uid
+                        ),
+                    };
+                    Ok((
+                        normalize_participant_uid_arg(&p.participant_uid),
+                        canton_perm_str_from_wire(p.permission)?.to_string(),
+                        onboarding,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                tx.operation,
+                tx.serial,
+                p2p.party,
+                p2p.threshold,
+                hosts,
+                p2p.party_signing_keys,
+            )
+        }
+        other => bail!("unsupported Canton topology transaction version {other} in pending proposal"),
+    };
+    ensure!(
+        operation == 1,
+        "pending PartyToParticipant proposal operation {operation} is not ADD_REPLACE (1)"
+    );
+    ensure!(
+        tx_serial == expected_serial,
+        "pending PartyToParticipant proposal serial {tx_serial} != requested serial {expected_serial}"
+    );
+    if !expected_party_id.is_empty() {
+        ensure!(
+            party == expected_party_id,
+            "pending PartyToParticipant proposal party {party} != expected {expected_party_id}"
+        );
+    }
+    let mut target_info: Option<(String, bool)> = None;
+    let mut other_hosts = Vec::new();
+    for (uid, perm, onboarding) in hosts {
+        if uid == target_participant_uid {
+            ensure!(
+                target_info.is_none(),
+                "pending PartyToParticipant proposal lists target host {target_participant_uid} more than once"
+            );
+            target_info = Some((perm, onboarding));
+        } else {
+            other_hosts.push(PinnedHost {
+                uid,
+                permission: perm,
+            });
+        }
+    }
+    let (target_permission, target_onboarding_flag) = target_info.ok_or_else(|| {
+        anyhow!(
+            "pending PartyToParticipant proposal at serial {expected_serial} does not contain target host {target_participant_uid}"
+        )
+    })?;
+    let operational_key_fingerprints = match signing_keys {
+        Some(skwt) => {
+            ensure!(
+                skwt.threshold >= 1 && !skwt.keys.is_empty(),
+                "pending PartyToParticipant proposal has empty party_signing_keys"
+            );
+            Some(
+                skwt.keys
+                    .iter()
+                    .map(canton_fingerprint_for_proto_key)
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        }
+        None => None,
+    };
+    Ok(DecodedPendingPtpProposal {
+        tx_hash_hex: hex::encode(computed_hash),
+        target_permission,
+        target_onboarding_flag,
+        confirmation_threshold: threshold,
+        other_hosts,
+        operational_key_fingerprints,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_generate_script_bundle_params(
+    state: &GetPartyTopologyStateResponse,
+    serial: u32,
+    participant_uid: &str,
+    permission: &str,
+    onboarding: bool,
+    confirmation_threshold: Option<u32>,
+    signer_op_keys: &[PartyPublicKey; 2],
+    required_package_ids: Vec<String>,
+) -> Result<HostingBundleParams> {
+    let participant_uid = normalize_participant_uid_arg(participant_uid);
+    ensure!(
+        state.pending_proposals.len() <= 1,
+        "refusing `hosting generate-script`: {} conflicting pending PartyToParticipant proposals \
+         exist on the synchronizer; resolve them before regenerating a join bundle",
+        state.pending_proposals.len()
+    );
+    let other_onboarding: Vec<&str> = state
+        .hosts
+        .iter()
+        .filter(|h| h.state == HostingParticipantState::Onboarding as i32)
+        .filter(|h| normalize_participant_uid_arg(&h.participant_uid) != participant_uid)
+        .map(|h| h.participant_uid.as_str())
+        .collect();
+    ensure!(
+        other_onboarding.is_empty(),
+        "refusing `hosting generate-script`: other host(s) {} are currently in ONBOARDING state; \
+         finish or remove them before regenerating a join bundle",
+        other_onboarding.join(", ")
+    );
+    let proposal = state
+        .pending_proposals
+        .iter()
+        .find(|p| p.serial == serial)
+        .ok_or_else(|| anyhow!("no pending PartyToParticipant proposal with serial {serial}"))?;
+    let [op_p384, op_mldsa] = signer_op_keys;
+    let fallback_op_fps = vec![op_p384.canton_fingerprint(), op_mldsa.canton_fingerprint()];
+
+    if !proposal.serialized_tx.is_empty() {
+        let decoded = decode_pending_ptp_proposal(
+            &proposal.serialized_tx,
+            &proposal.tx_hash,
+            serial,
+            &state.party_id,
+            &participant_uid,
+        )?;
+        return Ok(HostingBundleParams {
+            party_id: state.party_id.clone(),
+            decentralized_ns_owners: state.root_owner_fingerprints.clone(),
+            synchronizer_id: state.synchronizer_id.clone(),
+            serial,
+            proposal_tx_hash_hex: decoded.tx_hash_hex,
+            target_participant_uid: participant_uid,
+            target_permission: decoded.target_permission,
+            target_onboarding_flag: decoded.target_onboarding_flag,
+            confirmation_threshold: decoded.confirmation_threshold,
+            other_hosts: decoded.other_hosts,
+            operational_key_fingerprints: decoded
+                .operational_key_fingerprints
+                .unwrap_or(fallback_op_fps),
+            required_package_ids,
+            acs_snapshot_sha256: String::new(),
+        });
+    }
+
+    ensure!(
+        !state.hosts.is_empty(),
+        "refusing `hosting generate-script` for serial {serial}: server omitted proposal.serialized_tx \
+         and live state.hosts is empty (serial = 1 pending onboarding), so EXPECTED_OTHER_HOSTS \
+         cannot be pinned safely"
+    );
+    let target_perm = if permission == "confirm" {
+        "PARTICIPANT_PERMISSION_CONFIRMATION"
+    } else {
+        "PARTICIPANT_PERMISSION_OBSERVATION"
+    };
+    let other_hosts: Vec<PinnedHost> = state
+        .hosts
+        .iter()
+        .filter(|h| normalize_participant_uid_arg(&h.participant_uid) != participant_uid)
+        .map(|h| PinnedHost {
+            uid: normalize_participant_uid_arg(&h.participant_uid),
+            permission: proto_perm_str(h.permission).to_string(),
+        })
+        .collect();
+    Ok(HostingBundleParams {
+        party_id: state.party_id.clone(),
+        decentralized_ns_owners: state.root_owner_fingerprints.clone(),
+        synchronizer_id: state.synchronizer_id.clone(),
+        serial,
+        proposal_tx_hash_hex: hex::encode(&proposal.tx_hash),
+        target_participant_uid: participant_uid,
+        target_permission: target_perm.to_string(),
+        target_onboarding_flag: onboarding,
+        confirmation_threshold: confirmation_threshold.unwrap_or(state.confirmation_threshold),
+        other_hosts,
+        operational_key_fingerprints: fallback_op_fps,
+        required_package_ids,
+        acs_snapshot_sha256: String::new(),
+    })
+}
+
 /// The op-cert.json that commands read, copy and rotate for the agent in `agent_dir`, with
 /// `control_dir` as `SILVANA_CONTROL_DIR`: see [`agent_logic::control_store::op_cert_file`].
 pub fn op_cert_path(control_dir: Option<&OsStr>, agent_dir: &Path) -> Result<PathBuf> {
@@ -238,20 +844,168 @@ fn is_admin_api_unavailable_err(err: &anyhow::Error) -> bool {
     })
 }
 
+/// Whether `bundle`'s operational and root public keys (and optional `party_id`) match `signer`.
+fn op_cert_bundle_matches_signer(
+    bundle: &OpCertBundle,
+    signer: &AgentSigner,
+    party_id: Option<&str>,
+) -> bool {
+    let Ok((cert, _, _, _)) = bundle.to_parsed() else {
+        return false;
+    };
+    if let Some(expected_party) = party_id
+        && !expected_party.is_empty()
+        && cert.party_id != expected_party
+    {
+        return false;
+    }
+    let Some((op_p384_pk, op_mldsa_pk)) = signer.operational_public_keys() else {
+        return false;
+    };
+    let Some((r_p384_pk, r_mldsa_pk)) = signer.root_public_keys() else {
+        return false;
+    };
+    cert.op_p384_public_key == op_p384_pk
+        && cert.op_mldsa65_public_key == op_mldsa_pk
+        && cert.root_p384_public_key == r_p384_pk
+        && cert.root_mldsa65_public_key == r_mldsa_pk
+}
+
+/// Parse `<base>.bak.<ts>` or `<base>.bak.<ts>.<n>` backup suffix into `(ts, n)`.
+fn parse_backup_suffix(base_name: &str, file_name: &str) -> Option<(u64, u64)> {
+    let prefix = format!("{base_name}.bak.");
+    let rest = file_name.strip_prefix(&prefix)?;
+    if let Some((ts_str, n_str)) = rest.split_once('.') {
+        let ts = ts_str.parse::<u64>().ok()?;
+        let n = n_str.parse::<u64>().ok()?;
+        Some((ts, n))
+    } else {
+        let ts = rest.parse::<u64>().ok()?;
+        Some((ts, 0))
+    }
+}
+
+/// Return `<path>.bak.<stage_ts>` first (when present), followed by sibling `<name>.bak.*` files
+/// ordered newest-first.
+fn discover_backup_paths(path: &Path, stage_ts: u64) -> Vec<PathBuf> {
+    let Some(base_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
+    };
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut exact: Option<PathBuf> = None;
+    let mut others: Vec<((u64, u64), PathBuf)> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        let Some(fname) = candidate.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((ts, n)) = parse_backup_suffix(base_name, fname) else {
+            continue;
+        };
+        if !std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        if stage_ts > 0 && ts == stage_ts && n == 0 {
+            exact = Some(candidate);
+        } else {
+            others.push(((ts, n), candidate));
+        }
+    }
+    others.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = Vec::with_capacity(others.len().saturating_add(usize::from(exact.is_some())));
+    if let Some(first) = exact {
+        out.push(first);
+    }
+    out.extend(others.into_iter().map(|(_, p)| p));
+    out
+}
+
+/// Load the effective pre-rotation `OpCertBundle` matching `old_signer` and `party_id`, checking
+/// `op_cert_file` first, then `<op_cert_file>.bak.<stage_ts>`, then the newest sibling
+/// `<op_cert_file>.bak.*` so `root_links` chains survive crashes after `op-cert.json` was
+/// overwritten or deleted.
+fn load_effective_old_op_cert_bundle(
+    op_cert_file: &Path,
+    stage_ts: u64,
+    old_signer: &AgentSigner,
+    party_id: &str,
+) -> Option<OpCertBundle> {
+    if op_cert_file.is_file()
+        && let Ok(bundle) = agent_logic::signer::load_op_cert_bundle(op_cert_file)
+        && op_cert_bundle_matches_signer(&bundle, old_signer, Some(party_id))
+    {
+        return Some(bundle);
+    }
+    for backup in discover_backup_paths(op_cert_file, stage_ts) {
+        if let Ok(bundle) = agent_logic::signer::load_op_cert_bundle(&backup)
+            && op_cert_bundle_matches_signer(&bundle, old_signer, Some(party_id))
+        {
+            return Some(bundle);
+        }
+    }
+    None
+}
+
+/// Load any `OpCertBundle` (from `op_cert_file` or its `.bak.*` backups) matching `party_id` and
+/// `signer`'s root public keys, used to preserve `root_links` when rebuilding an operational
+/// `op-cert.json` during crash recovery.
+fn load_op_cert_bundle_for_root_chain(
+    op_cert_file: &Path,
+    stage_ts: u64,
+    signer: &AgentSigner,
+    party_id: &str,
+) -> Option<OpCertBundle> {
+    let (r_p384_pk, r_mldsa_pk) = signer.root_public_keys()?;
+    let matches_root = |bundle: &OpCertBundle| {
+        bundle.to_parsed().ok().is_some_and(|(cert, _, _, _)| {
+            cert.party_id == party_id
+                && cert.root_p384_public_key == r_p384_pk
+                && cert.root_mldsa65_public_key == r_mldsa_pk
+        })
+    };
+    if op_cert_file.is_file()
+        && let Ok(bundle) = agent_logic::signer::load_op_cert_bundle(op_cert_file)
+        && matches_root(&bundle)
+    {
+        return Some(bundle);
+    }
+    for backup in discover_backup_paths(op_cert_file, stage_ts) {
+        if let Ok(bundle) = agent_logic::signer::load_op_cert_bundle(&backup)
+            && matches_root(&bundle)
+        {
+            return Some(bundle);
+        }
+    }
+    None
+}
+
 /// If `op_cert` exists and `signer.is_composite()`, load and register it into `SessionManager`
-/// so 1-hour `silvana.agent-session.v2` minting works automatically, and record its path for
-/// hot-reload after root rotation.
+/// only when its embedded operational and root public keys match `signer`, so a post-rotation
+/// `op-cert.json` left after a crash never poisons session minting for `old_signer`.
 pub fn try_load_op_cert_into_session_manager(op_cert: &Path, signer: &AgentSigner) -> Result<()> {
     if !signer.is_composite() {
         return Ok(());
     }
-    SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert.to_path_buf());
     if op_cert.is_file() {
         let raw = std::fs::read(op_cert)
             .with_context(|| format!("failed to read {}", op_cert.display()))?;
         let bundle: OpCertBundle = serde_json::from_slice(&raw)
             .with_context(|| format!("failed to parse {}", op_cert.display()))?;
-        SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
+        if op_cert_bundle_matches_signer(&bundle, signer, None) {
+            SessionManager::set_composite_op_cert_path(
+                &signer.public_key(),
+                op_cert.to_path_buf(),
+            );
+            SessionManager::set_composite_op_cert(&signer.public_key(), bundle);
+        }
+    } else {
+        SessionManager::set_composite_op_cert_path(&signer.public_key(), op_cert.to_path_buf());
     }
     Ok(())
 }
@@ -571,6 +1325,149 @@ fn write_new_key_file(path: &Path, body: &[u8], expected: &[(&str, &str)]) -> Re
     ensure_reads_back(path, expected)
 }
 
+/// Verifies an already-existing detached cold-root key file is a regular file (never a symlink),
+/// has strict `0600` permissions and `nlink == 1` on Unix, and reads back every `(key, value)` in
+/// `expected`.
+fn verify_existing_detached_key_file(path: &Path, expected: &[(&str, &str)]) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("cannot inspect existing {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "{} already exists and is not a regular file (refusing symlink or directory)",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o777;
+        ensure!(
+            mode == 0o600,
+            "{} already exists with mode {:04o} instead of 0600; fix permissions or choose a new file",
+            path.display(),
+            mode
+        );
+        ensure!(
+            meta.nlink() == 1,
+            "{} already exists with {} hard links; choose a new file for the keys",
+            path.display(),
+            meta.nlink()
+        );
+    }
+    ensure_reads_back(path, expected).with_context(|| {
+        format!(
+            "{} already exists with different contents; choose a new file for the keys",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Idempotent variant of [`write_new_key_file`] for `--detach-out` recovery: if `path` already
+/// exists, succeeds ONLY when `path` is a regular `0600` single-link file holding the exact
+/// `expected` keys, failing closed otherwise.
+fn write_or_verify_detached_key_file(
+    path: &Path,
+    body: &[u8],
+    expected: &[(&str, &str)],
+) -> Result<()> {
+    match crate::control::sync::write_new_private(path, body) {
+        Ok(()) => {
+            sync_parent_dir(path)?;
+            ensure_reads_back(path, expected)
+        }
+        Err(e) if is_already_exists(&e) => verify_existing_detached_key_file(path, expected),
+        Err(e) => Err(e.context(format!("cannot write {}", path.display()))),
+    }
+}
+
+/// Preflight check for `--detach-out` during recovery (`finish-staged` or retried `rotate-root`):
+/// accepts either a brand-new writable file path or an existing `0600` regular single-link file
+/// already holding the exact `expected` keys.
+fn ensure_detach_target_ready(
+    out: &Path,
+    env_file: &Path,
+    expected: &[(&str, &str)],
+    outcome: &str,
+) -> Result<()> {
+    ensure!(
+        !names_a_folder(out),
+        "{} names a folder; choose a new file for the root private keys; {outcome}",
+        out.display()
+    );
+    let same_file = match (resolved_path(out), resolved_path(env_file)) {
+        (Some(out_r), Some(env_r)) => out_r == env_r,
+        _ => std::path::absolute(out)? == std::path::absolute(env_file)?,
+    };
+    ensure!(
+        !same_file,
+        "the root private keys cannot be detached into {} itself; {outcome}",
+        env_file.display()
+    );
+    match std::fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_new_key_file(out, env_file, outcome)
+        }
+        Ok(_) => verify_existing_detached_key_file(out, expected)
+            .map_err(|e| anyhow!("{e:#}; {outcome}")),
+        Err(e) => Err(e).with_context(|| format!("cannot check {}; {outcome}", out.display())),
+    }
+}
+
+/// Atomically applies all `updates` (and optional root-private-key stripping) to `env_file` in a
+/// single `0600` write + parent directory fsync, then reads back and verifies all updated keys
+/// (and absence of root private keys when stripped).
+fn atomic_update_env_file(
+    env_file: &Path,
+    updates: &[(&str, &str)],
+    strip_root_priv_values: Option<&[&str]>,
+) -> Result<()> {
+    let existed = env_file.exists();
+    let bytes = match read_bounded(env_file, LEFTOVER_SCAN_MAX_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => bail!(
+            "{} is over {LEFTOVER_SCAN_MAX_BYTES} bytes",
+            env_file.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Zeroizing::new(Vec::new()),
+        Err(e) => {
+            return Err(e).with_context(|| format!("cannot read {}", env_file.display()));
+        }
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow!("{} is not UTF-8 text", env_file.display()))?;
+    let mut after = env_after_updates(text, updates);
+    if let Some(old_values) = strip_root_priv_values {
+        let split = split_env_keys(&after, &ROOT_PRIVATE_KEY_VARS, old_values);
+        if !split.moved.is_empty() && existed {
+            ensure_single_link(env_file).with_context(|| {
+                format!(
+                    "cannot take the root private keys out of {}",
+                    env_file.display()
+                )
+            })?;
+        }
+        ensure_root_keys_removed(&split).with_context(|| {
+            format!(
+                "cannot take the root private keys out of {}",
+                env_file.display()
+            )
+        })?;
+        after = split.kept;
+    }
+    write_file_mode_0600(env_file, after.as_bytes())?;
+    sync_parent_dir(env_file)?;
+    ensure_env_reads_back(env_file, updates)?;
+    if let Some(old_values) = strip_root_priv_values {
+        let written = Zeroizing::new(
+            std::fs::read_to_string(env_file)
+                .with_context(|| format!("cannot read {} again", env_file.display()))?,
+        );
+        ensure_no_root_private_key(&written, old_values)
+            .with_context(|| format!("{} still holds a root private key", env_file.display()))?;
+    }
+    Ok(())
+}
+
 fn is_already_exists(e: &anyhow::Error) -> bool {
     e.downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
@@ -815,6 +1712,7 @@ fn split_env_keys(text: &str, keys: &[&str], values: &[&str]) -> SplitEnv {
 }
 
 /// `text` without the lines that set any of `keys`.
+#[cfg(test)]
 fn strip_env_keys(text: &str, keys: &[&str]) -> Zeroizing<String> {
     split_env_keys(text, keys, &[]).kept
 }
@@ -1103,7 +2001,7 @@ fn hosts_from_state(hosts: &[HostingTarget]) -> Result<Vec<ExpectedHost>> {
                 ),
             };
             Ok(ExpectedHost {
-                participant_uid: h.participant_uid.clone(),
+                participant_uid: normalize_participant_uid_arg(&h.participant_uid),
                 permission,
                 onboarding,
             })
@@ -1317,10 +2215,1213 @@ fn previous_copy(name: &str, copy: Option<&Path>) -> String {
 }
 
 /// The key set a rotation replaces, and the topology serial that counts its changes.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RotationKind {
     Root,
     Operational,
+}
+
+/// Total wall-clock budget for verifying slow Canton topology transactions (`ExecuteKeyRotation`,
+/// `SubmitHostingProposal`, staged recovery) before giving up and leaving recovery to the next run.
+const ROTATION_TOTAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Per-signer attempt timeout inside `probe_live_topology_state` so a hanging old signer never
+/// starves the fallback candidate signer.
+const TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+/// Overall per-attempt budget for a single `probe_live_topology_state` call (old signer +
+/// candidate lookahead attempts).
+const TOPOLOGY_PROBE_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+/// Maximum PTP serial lookahead deltas tried by the candidate signer when probing after hosting
+/// updates may have advanced `ptp_serial`.
+const MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD: u32 = 8;
+/// Delay between consecutive `GetPartyTopologyState` refetches while Canton is still settling.
+const ROTATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+/// Always refetch live blockchain state at least this many times after an uncertain/failed topology RPC.
+const MIN_ROTATION_REFETCH_ATTEMPTS: usize = 3;
+const STAGED_DND_SERIAL_PREFIX: &str = "# SILVANA_STAGED_DND_SERIAL=";
+const STAGED_PTP_SERIAL_PREFIX: &str = "# SILVANA_STAGED_PTP_SERIAL=";
+const STAGED_DETACH_ROOT_MARKER: &str = "# SILVANA_STAGED_DETACH_ROOT=1";
+
+/// Copies `op_cert` to `<op_cert>.bak.<stage_ts>` only if that backup does not already exist
+/// (used when resuming/recovering a rotation whose initial run already created the backup).
+fn backup_op_cert_if_missing(op_cert: &Path, stage_ts: u64) -> Result<Option<PathBuf>> {
+    let mut existing = op_cert.as_os_str().to_owned();
+    existing.push(".bak.");
+    existing.push(stage_ts.to_string());
+    let existing_path = PathBuf::from(existing);
+    if existing_path.exists() {
+        return Ok(Some(existing_path));
+    }
+    backup_op_cert(op_cert, stage_ts)
+}
+
+/// Format a staged rotation file body with optional `# SILVANA_STAGED_*` metadata comments
+/// ignored by `FileVars` and `dotenvy` (fully backwards-compatible with legacy staged files).
+fn format_staged_env_body(
+    dnd_serial: u32,
+    ptp_serial: u32,
+    detach_root: bool,
+    pairs: &[(&str, &str)],
+) -> Zeroizing<String> {
+    let mut header = format!(
+        "{STAGED_DND_SERIAL_PREFIX}{dnd_serial}\n{STAGED_PTP_SERIAL_PREFIX}{ptp_serial}\n"
+    );
+    if detach_root {
+        header.push_str(STAGED_DETACH_ROOT_MARKER);
+        header.push('\n');
+    }
+    let lines = env_lines(pairs);
+    let mut out = Zeroizing::new(String::with_capacity(
+        header.len().saturating_add(lines.len()),
+    ));
+    out.push_str(&header);
+    out.push_str(&lines);
+    out
+}
+
+fn parse_staged_detach_requested(body: &str) -> bool {
+    body.lines()
+        .any(|line| line.trim() == STAGED_DETACH_ROOT_MARKER)
+}
+
+fn parse_staged_serial_hints(body: &str) -> Option<(u32, u32)> {
+    let mut dnd: Option<u32> = None;
+    let mut ptp: Option<u32> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(STAGED_DND_SERIAL_PREFIX) {
+            dnd = rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = trimmed.strip_prefix(STAGED_PTP_SERIAL_PREFIX) {
+            ptp = rest.trim().parse::<u32>().ok();
+        }
+    }
+    match (dnd, ptp) {
+        (Some(d), Some(p)) if d >= 1 && p >= 1 => Some((d, p)),
+        _ => None,
+    }
+}
+
+fn parse_staged_filename(env_name: &str, file_name: &str) -> Option<(RotationKind, u64)> {
+    let rest = file_name.strip_prefix(env_name)?;
+    if let Some(ts_str) = rest.strip_prefix(".staged-root.") {
+        return ts_str.parse::<u64>().ok().map(|ts| (RotationKind::Root, ts));
+    }
+    if let Some(ts_str) = rest.strip_prefix(".staged-op.") {
+        return ts_str
+            .parse::<u64>()
+            .ok()
+            .map(|ts| (RotationKind::Operational, ts));
+    }
+    None
+}
+
+struct StagedRotation {
+    path: PathBuf,
+    kind: RotationKind,
+    stage_ts: u64,
+    hinted_serials: Option<(u32, u32)>,
+    detach_requested: bool,
+    p384_priv: Zeroizing<String>,
+    p384_pub: String,
+    mldsa_priv: Zeroizing<String>,
+    mldsa_pub: String,
+    p384_pk: PartyPublicKey,
+    mldsa_pk: PartyPublicKey,
+}
+
+impl StagedRotation {
+    fn fingerprints(&self) -> [String; 2] {
+        [
+            self.p384_pk.canton_fingerprint(),
+            self.mldsa_pk.canton_fingerprint(),
+        ]
+    }
+
+    fn age_secs(&self) -> u64 {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        now.saturating_sub(self.stage_ts)
+    }
+
+    fn env_already_matches(&self, vars: &crate::env::FileVars) -> bool {
+        match self.kind {
+            RotationKind::Root => {
+                let pubs_match = vars.get("PARTY_AGENT_ROOT_P384_PUBLIC_KEY")
+                    == Some(self.p384_pub.as_str())
+                    && vars.get("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY")
+                        == Some(self.mldsa_pub.as_str());
+                if !pubs_match {
+                    return false;
+                }
+                let priv_p384 = vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY");
+                let priv_mldsa = vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY");
+                let both_online_match = priv_p384 == Some(self.p384_priv.as_str())
+                    && priv_mldsa == Some(self.mldsa_priv.as_str());
+                let both_detached = priv_p384.is_none() && priv_mldsa.is_none();
+                both_online_match || both_detached
+            }
+            RotationKind::Operational => {
+                vars.get("PARTY_AGENT_OP_P384_PRIVATE_KEY") == Some(self.p384_priv.as_str())
+                    && vars.get("PARTY_AGENT_OP_P384_PUBLIC_KEY") == Some(self.p384_pub.as_str())
+                    && vars.get("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY")
+                        == Some(self.mldsa_priv.as_str())
+                    && vars.get("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY")
+                        == Some(self.mldsa_pub.as_str())
+            }
+        }
+    }
+
+    fn build_candidate_signer(
+        &self,
+        vars: &crate::env::FileVars,
+        env_file: &Path,
+        old_signer: &AgentSigner,
+    ) -> Result<(SealedPartyKey, AgentSigner)> {
+        let p384_sealed = match decode_party_private_key(self.p384_priv.as_str())? {
+            SealedPartyKey::EcP384(s) => s,
+            _ => bail!(
+                "staged P-384 private key in {} is not P-384",
+                self.path.display()
+            ),
+        };
+        let mldsa_sealed = decode_party_private_key(self.mldsa_priv.as_str())?;
+        let sealed = match self.kind {
+            RotationKind::Operational => {
+                let (r_p384_pk, r_mldsa_pk) = old_signer
+                    .root_public_keys()
+                    .ok_or_else(|| anyhow!("missing root public keys"))?;
+                let PartyPublicKey::EcP384(r_p384_spki) = r_p384_pk else {
+                    bail!("invalid root P-384 key");
+                };
+                let PartyPublicKey::MlDsa65(r_mldsa_spki) = r_mldsa_pk else {
+                    bail!("invalid root ML-DSA-65 key");
+                };
+                SealedPartyKey::from_composite(CompositeSealedKey {
+                    op_p384: p384_sealed,
+                    op_mldsa65: Box::new(mldsa_sealed),
+                    root_p384_spki: r_p384_spki,
+                    root_mldsa65_spki: r_mldsa_spki,
+                    root_p384: None,
+                    root_mldsa65: None,
+                })
+            }
+            RotationKind::Root => {
+                let PartyPublicKey::EcP384(new_r_p384_spki) = self.p384_pk else {
+                    bail!("invalid staged root P-384 SPKI");
+                };
+                let PartyPublicKey::MlDsa65(new_r_mldsa_spki) = self.mldsa_pk else {
+                    bail!("invalid staged root ML-DSA-65 SPKI");
+                };
+                let op_p384_env = Zeroizing::new(
+                    lookup_from_file_vars(vars, "PARTY_AGENT_OP_P384_PRIVATE_KEY").ok_or_else(
+                        || {
+                            anyhow!(
+                                "PARTY_AGENT_OP_P384_PRIVATE_KEY missing from {}",
+                                env_file.display()
+                            )
+                        },
+                    )?,
+                );
+                let op_mldsa_env = Zeroizing::new(
+                    lookup_from_file_vars(vars, "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY").ok_or_else(
+                        || {
+                            anyhow!(
+                                "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY missing from {}",
+                                env_file.display()
+                            )
+                        },
+                    )?,
+                );
+                let op_p384_s = match decode_party_private_key(&op_p384_env)? {
+                    SealedPartyKey::EcP384(s) => s,
+                    _ => bail!("invalid operational P-384 key in {}", env_file.display()),
+                };
+                let op_mldsa_s = decode_party_private_key(&op_mldsa_env)?;
+                SealedPartyKey::from_composite(CompositeSealedKey {
+                    op_p384: op_p384_s,
+                    op_mldsa65: Box::new(op_mldsa_s),
+                    root_p384_spki: new_r_p384_spki,
+                    root_mldsa65_spki: new_r_mldsa_spki,
+                    root_p384: Some(p384_sealed),
+                    root_mldsa65: Some(Box::new(mldsa_sealed)),
+                })
+            }
+        };
+        let signer = agent_logic::signer::resolve_with(
+            &sealed,
+            &agent_logic::control_store::ControlEnv::default(),
+        )?;
+        Ok((sealed, signer))
+    }
+}
+
+fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>) -> Result<StagedRotation> {
+    let bytes = read_bounded(path, LEFTOVER_SCAN_MAX_BYTES)
+        .with_context(|| format!("cannot read staged key file {}", path.display()))?
+        .ok_or_else(|| {
+            anyhow!(
+                "staged key file {} exceeds {LEFTOVER_SCAN_MAX_BYTES} bytes",
+                path.display()
+            )
+        })?;
+    let body = std::str::from_utf8(&bytes)
+        .map_err(|_| anyhow!("staged key file {} is not UTF-8 text", path.display()))?;
+    let hinted_serials = parse_staged_serial_hints(body);
+    let detach_requested = parse_staged_detach_requested(body);
+    let vars = crate::env::FileVars::from_body(&bytes)
+        .with_context(|| format!("cannot parse staged key file {}", path.display()))?;
+
+    let (kind, stage_ts) = if let Some(pair) = explicit_kind {
+        pair
+    } else {
+        let inferred_kind = if vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY").is_some() {
+            RotationKind::Root
+        } else if vars.get("PARTY_AGENT_OP_P384_PRIVATE_KEY").is_some() {
+            RotationKind::Operational
+        } else {
+            bail!(
+                "{} does not contain staged root or operational composite keys",
+                path.display()
+            );
+        };
+        let inferred_ts = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.rsplit('.').next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&ts| ts > 0)
+            .or_else(|| {
+                std::fs::metadata(path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .filter(|&ts| ts > 0)
+            })
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs()
+                    .max(1)
+            });
+        (inferred_kind, inferred_ts)
+    };
+
+    let (p384_priv_var, p384_pub_var, mldsa_priv_var, mldsa_pub_var) = match kind {
+        RotationKind::Root => (
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_P384_PUBLIC_KEY",
+            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+            "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+        ),
+        RotationKind::Operational => (
+            "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+            "PARTY_AGENT_OP_P384_PUBLIC_KEY",
+            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+            "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY",
+        ),
+    };
+    let p384_priv = Zeroizing::new(
+        vars.get(p384_priv_var)
+            .ok_or_else(|| anyhow!("{} missing {p384_priv_var}", path.display()))?
+            .to_string(),
+    );
+    let p384_pub = vars
+        .get(p384_pub_var)
+        .ok_or_else(|| anyhow!("{} missing {p384_pub_var}", path.display()))?
+        .to_string();
+    let mldsa_priv = Zeroizing::new(
+        vars.get(mldsa_priv_var)
+            .ok_or_else(|| anyhow!("{} missing {mldsa_priv_var}", path.display()))?
+            .to_string(),
+    );
+    let mldsa_pub = vars
+        .get(mldsa_pub_var)
+        .ok_or_else(|| anyhow!("{} missing {mldsa_pub_var}", path.display()))?
+        .to_string();
+
+    let p384_sealed = match decode_party_private_key(p384_priv.as_str())? {
+        s @ SealedPartyKey::EcP384(_) => s,
+        _ => bail!("{p384_priv_var} in {} is not P-384", path.display()),
+    };
+    let mldsa_sealed = match decode_party_private_key(mldsa_priv.as_str())? {
+        k @ (SealedPartyKey::MlDsa65Seed(_) | SealedPartyKey::MlDsa65Expanded(_)) => k,
+        _ => bail!("{mldsa_priv_var} in {} is not ML-DSA-65", path.display()),
+    };
+    let p384_pk = derive_party_public_key(&p384_sealed)?;
+    let mldsa_pk = derive_party_public_key(&mldsa_sealed)?;
+    let parsed_p384_pub = agent_logic::config::parse_party_public_key_env(&p384_pub)
+        .with_context(|| format!("invalid {p384_pub_var} in {}", path.display()))?;
+    let parsed_mldsa_pub = agent_logic::config::parse_party_public_key_env(&mldsa_pub)
+        .with_context(|| format!("invalid {mldsa_pub_var} in {}", path.display()))?;
+    ensure!(
+        p384_pk == parsed_p384_pub && mldsa_pk == parsed_mldsa_pub,
+        "staged public keys in {} do not match staged private keys",
+        path.display()
+    );
+
+    Ok(StagedRotation {
+        path: path.to_path_buf(),
+        kind,
+        stage_ts,
+        hinted_serials,
+        detach_requested,
+        p384_priv,
+        p384_pub,
+        mldsa_priv,
+        mldsa_pub,
+        p384_pk,
+        mldsa_pk,
+    })
+}
+
+fn discover_staged_rotations(env_file: &Path) -> Result<Vec<StagedRotation>> {
+    let Some(env_name) = env_file.file_name().and_then(|n| n.to_str()) else {
+        return Ok(Vec::new());
+    };
+    let dir = env_file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some((kind, ts)) = parse_staged_filename(env_name, fname)
+            && std::fs::metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            found.push(load_staged_rotation(&path, Some((kind, ts)))?);
+        }
+    }
+    found.sort_by(|a, b| a.stage_ts.cmp(&b.stage_ts).then_with(|| a.path.cmp(&b.path)));
+    Ok(found)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnChainRotationState {
+    CommittedStaged {
+        dnd_serial: u32,
+        ptp_serial: u32,
+    },
+    StillCurrent {
+        dnd_serial: u32,
+        ptp_serial: u32,
+    },
+    DivergedOther {
+        dnd_serial: u32,
+        ptp_serial: u32,
+        live_fps: Vec<String>,
+    },
+}
+
+fn sorted_unique_fps(fps: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = fps.to_vec();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn live_fps_for_kind(kind: RotationKind, live: &GetPartyTopologyStateResponse) -> Vec<String> {
+    match kind {
+        RotationKind::Root => sorted_unique_fps(&live.root_owner_fingerprints),
+        RotationKind::Operational => {
+            let fps: Vec<String> = live
+                .operational_keys
+                .iter()
+                .map(|k| k.fingerprint.clone())
+                .collect();
+            sorted_unique_fps(&fps)
+        }
+    }
+}
+
+fn classify_onchain_rotation_state(
+    kind: RotationKind,
+    live: &GetPartyTopologyStateResponse,
+    current_fps: &[String; 2],
+    staged_fps: &[String; 2],
+) -> OnChainRotationState {
+    let live_fps = live_fps_for_kind(kind, live);
+    let cur = sorted_unique_fps(current_fps);
+    let staged = sorted_unique_fps(staged_fps);
+    if !staged.is_empty() && live_fps == staged {
+        OnChainRotationState::CommittedStaged {
+            dnd_serial: live.dnd_serial,
+            ptp_serial: live.ptp_serial,
+        }
+    } else if !cur.is_empty() && live_fps == cur {
+        OnChainRotationState::StillCurrent {
+            dnd_serial: live.dnd_serial,
+            ptp_serial: live.ptp_serial,
+        }
+    } else {
+        OnChainRotationState::DivergedOther {
+            dnd_serial: live.dnd_serial,
+            ptp_serial: live.ptp_serial,
+            live_fps,
+        }
+    }
+}
+
+/// Build an `OpCertBundle` (for in-memory session probing or final persistence) at
+/// `(target_dnd_serial, target_ptp_serial)`, preserving existing `root_links` and appending
+/// a `RootRotationLink` (deduplicated by `to_dnd_serial`) for root rotations.
+#[allow(clippy::too_many_arguments)]
+fn build_candidate_op_cert_bundle(
+    kind: RotationKind,
+    network: &str,
+    party_id: &str,
+    from_dnd_serial: u32,
+    target_dnd_serial: u32,
+    target_ptp_serial: u32,
+    old_bundle: Option<&OpCertBundle>,
+    old_signer: &AgentSigner,
+    candidate_signer: &AgentSigner,
+) -> Result<OpCertBundle> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut root_links = old_bundle.map(|b| b.root_links.clone()).unwrap_or_default();
+    match kind {
+        RotationKind::Operational => {
+            let (r_p384_pk, r_mldsa_pk) = old_signer
+                .root_public_keys()
+                .ok_or_else(|| anyhow!("missing root public keys"))?;
+            let (op_p384_pk, op_mldsa_pk) = candidate_signer
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing candidate operational public keys"))?;
+            let op_cert = OperationalKeyCert {
+                network: network.to_string(),
+                party_id: party_id.to_string(),
+                dnd_serial: target_dnd_serial,
+                ptp_serial: target_ptp_serial,
+                root_p384_public_key: r_p384_pk,
+                root_mldsa65_public_key: r_mldsa_pk,
+                op_p384_public_key: op_p384_pk,
+                op_mldsa65_public_key: op_mldsa_pk,
+                issued_at: now_secs,
+            };
+            let op_cert_canonical = op_cert.canonical_bytes()?;
+            let op_cert_sig = old_signer.sign_root_delegation_canonical(&op_cert_canonical)?;
+            Ok(OpCertBundle {
+                op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+                op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+                root_links,
+            })
+        }
+        RotationKind::Root => {
+            let (old_r_p384, old_r_mldsa) = old_signer
+                .root_public_keys()
+                .ok_or_else(|| anyhow!("missing old root public keys"))?;
+            let (new_r_p384, new_r_mldsa) = candidate_signer
+                .root_public_keys()
+                .ok_or_else(|| anyhow!("missing candidate root public keys"))?;
+            let (op_p384_pk, op_mldsa_pk) = old_signer
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing operational public keys"))?;
+            let already_linked = old_bundle
+                .and_then(|b| b.to_parsed().ok())
+                .is_some_and(|(_, _, _, links)| {
+                    links.last().is_some_and(|last_link| {
+                        RootRotationLink::parse_canonical(&last_link.link_canonical)
+                            .ok()
+                            .is_some_and(|parsed| parsed.to_dnd_serial == target_dnd_serial)
+                    })
+                });
+            if !already_linked {
+                // Always link from `target_dnd_serial - 1` (clamped at 1) so multi-hop `2 -> 3`
+                // root rotations never forge a bogus `from_dnd_serial = 1` link when an old
+                // `op-cert.json` was missing or overwritten before recovery.
+                let _ = from_dnd_serial;
+                let link_from_dnd_serial = target_dnd_serial.saturating_sub(1).max(1);
+                let link = RootRotationLink {
+                    network: network.to_string(),
+                    party_id: party_id.to_string(),
+                    from_dnd_serial: link_from_dnd_serial,
+                    to_dnd_serial: target_dnd_serial,
+                    old_root_p384_public_key: old_r_p384,
+                    old_root_mldsa65_public_key: old_r_mldsa,
+                    new_root_p384_public_key: new_r_p384.clone(),
+                    new_root_mldsa65_public_key: new_r_mldsa.clone(),
+                    issued_at: now_secs,
+                };
+                let link_canonical = link.canonical_bytes()?;
+                let old_root_sig = old_signer.sign_root_delegation_canonical(&link_canonical)?;
+                let new_root_sig =
+                    candidate_signer.sign_root_delegation_canonical(&link_canonical)?;
+                root_links.push(PersistedRootLink {
+                    link_canonical_b64: STANDARD.encode(&link_canonical),
+                    old_root_sig_b64: STANDARD.encode(&old_root_sig),
+                    new_root_sig_b64: STANDARD.encode(&new_root_sig),
+                });
+            }
+            let op_cert = OperationalKeyCert {
+                network: network.to_string(),
+                party_id: party_id.to_string(),
+                dnd_serial: target_dnd_serial,
+                ptp_serial: target_ptp_serial,
+                root_p384_public_key: new_r_p384,
+                root_mldsa65_public_key: new_r_mldsa,
+                op_p384_public_key: op_p384_pk,
+                op_mldsa65_public_key: op_mldsa_pk,
+                issued_at: now_secs,
+            };
+            let op_cert_canonical = op_cert.canonical_bytes()?;
+            let op_cert_sig =
+                candidate_signer.sign_root_delegation_canonical(&op_cert_canonical)?;
+            Ok(OpCertBundle {
+                op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
+                op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
+                root_links,
+            })
+        }
+    }
+}
+
+fn is_retired_serial_session_err(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("retired topology serial")
+}
+
+fn is_exceeds_serial_session_err(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    msg.contains("exceeds recorded Canton topology serial")
+}
+
+fn is_auth_or_session_rejection(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(status) = cause.downcast_ref::<crate::ledger_client::RpcStatus>() {
+            return matches!(
+                status.code,
+                tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+            );
+        }
+        if let Some(status) = cause.downcast_ref::<tonic::Status>() {
+            return matches!(
+                status.code(),
+                tonic::Code::Unauthenticated | tonic::Code::PermissionDenied
+            );
+        }
+        false
+    })
+}
+
+struct CandidateProbe<'a> {
+    kind: RotationKind,
+    candidate_signer: &'a AgentSigner,
+    from_dnd_serial: u32,
+    base_dnd_serial: u32,
+    base_ptp_serial: u32,
+    old_bundle: Option<&'a OpCertBundle>,
+}
+
+/// Generic sub-bounded dual-signer probe runner:
+/// - Bounds the `old_signer` attempt with `signer_timeout`.
+/// - Falls through to `candidate_signer` immediately on timeout or error (the caller skips any
+///   second `old_signer` retry when `is_retired_serial_session_err` is already true).
+/// - Bounds each candidate serial lookahead delta (`0..=max_lookahead`) with `signer_timeout`,
+///   advancing `delta` ONLY on `is_retired_serial_session_err` (stopping immediately on
+///   `is_exceeds_serial_session_err` or any other error).
+/// - Bounds the overall probe with `probe_timeout`.
+async fn probe_dual_signers_with<T, OldFut, CandFn, CandFut>(
+    signer_timeout: std::time::Duration,
+    probe_timeout: std::time::Duration,
+    max_lookahead: u32,
+    try_old: OldFut,
+    try_candidate: Option<CandFn>,
+) -> Result<T>
+where
+    OldFut: std::future::Future<Output = Result<T>>,
+    CandFn: FnMut(u32) -> CandFut,
+    CandFut: std::future::Future<Output = Result<T>>,
+{
+    let probe_fut = async {
+        let old_err = match tokio::time::timeout(signer_timeout, try_old).await {
+            Ok(Ok(val)) => return Ok(val),
+            Ok(Err(e)) => Some(e),
+            Err(_) => Some(anyhow!(
+                "old-signer topology probe timed out after {}s",
+                signer_timeout.as_secs()
+            )),
+        };
+
+        if let Some(mut cand_fn) = try_candidate {
+            let mut cand_err: Option<anyhow::Error> = None;
+            for delta in 0u32..=max_lookahead {
+                match tokio::time::timeout(signer_timeout, cand_fn(delta)).await {
+                    Ok(Ok(val)) => return Ok(val),
+                    Ok(Err(e)) => {
+                        let retry_next_serial =
+                            delta < max_lookahead
+                                && is_retired_serial_session_err(&e)
+                                && !is_exceeds_serial_session_err(&e);
+                        cand_err = Some(e);
+                        if !retry_next_serial {
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        cand_err = Some(anyhow!(
+                            "candidate-signer topology probe (lookahead +{delta}) timed out after {}s",
+                            signer_timeout.as_secs()
+                        ));
+                        break;
+                    }
+                }
+            }
+            return Err(cand_err
+                .or(old_err)
+                .unwrap_or_else(|| anyhow!("failed probing live Canton topology state")));
+        }
+
+        Err(old_err.unwrap_or_else(|| anyhow!("failed probing live Canton topology state")))
+    };
+
+    tokio::time::timeout(probe_timeout, probe_fut)
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "timed out after {}s probing live Canton topology state",
+                probe_timeout.as_secs()
+            )
+        })?
+}
+
+/// RAII guard that snapshots and restores `SessionManager`'s cached composite `op-cert` bundle
+/// and path on drop (including early `?` returns, errors, or timeout cancellation), unless
+/// explicitly committed.
+struct OpCertProbeRestoreGuard {
+    saved: Vec<(agent_control::AgentKey, Option<OpCertBundle>, Option<PathBuf>)>,
+    committed: bool,
+}
+
+impl OpCertProbeRestoreGuard {
+    fn snapshot(keys: impl IntoIterator<Item = agent_control::AgentKey>) -> Self {
+        let mut saved: Vec<(agent_control::AgentKey, Option<OpCertBundle>, Option<PathBuf>)> =
+            Vec::new();
+        for key in keys {
+            if saved.iter().any(|(k, _, _)| k == &key) {
+                continue;
+            }
+            let bundle = SessionManager::composite_op_cert(&key);
+            let path = SessionManager::composite_op_cert_path(&key);
+            saved.push((key, bundle, path));
+        }
+        Self {
+            saved,
+            committed: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OpCertProbeRestoreGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for (key, bundle, path) in self.saved.drain(..) {
+            match bundle {
+                Some(b) => SessionManager::set_composite_op_cert(&key, b),
+                None => SessionManager::clear_composite_op_cert(&key),
+            }
+            match path {
+                Some(p) => SessionManager::set_composite_op_cert_path(&key, p),
+                None => SessionManager::clear_composite_op_cert_path(&key),
+            }
+        }
+    }
+}
+
+/// Probe live Canton blockchain state (`GetPartyTopologyState`) under
+/// `TOPOLOGY_PROBE_ATTEMPT_TIMEOUT`, trying `old_signer` first (bounded by
+/// `TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT`) and falling back to `candidate` (each lookahead serial
+/// attempt bounded by `TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT`) when TiDB already ratcheted on-chain.
+async fn probe_live_topology_state(
+    op_cert_file: &Path,
+    vars: &crate::env::FileVars,
+    old_signer: &AgentSigner,
+    old_bundle: Option<&OpCertBundle>,
+    candidate: Option<&CandidateProbe<'_>>,
+) -> Result<GetPartyTopologyStateResponse> {
+    let mut snapshot_keys = vec![old_signer.public_key()];
+    if let Some(cand) = candidate {
+        let cand_key = cand.candidate_signer.public_key();
+        if cand_key != old_signer.public_key() {
+            snapshot_keys.push(cand_key);
+        }
+    }
+    let _restore_guard = OpCertProbeRestoreGuard::snapshot(snapshot_keys);
+
+    let party_id_opt = lookup_from_file_vars(vars, "PARTY_AGENT");
+    let old_bundle_for_old_signer = old_bundle.or_else(|| candidate.and_then(|c| c.old_bundle));
+    let try_old = async {
+        let cert_arg = if let Some(old_b) = old_bundle_for_old_signer {
+            if !op_cert_bundle_matches_signer(old_b, old_signer, party_id_opt.as_deref()) {
+                bail!("skipping old-signer probe: provided op-cert bundle does not match old signer");
+            }
+            let old_key = old_signer.public_key();
+            SessionManager::clear_composite_op_cert_path(&old_key);
+            SessionManager::set_composite_op_cert(&old_key, old_b.clone());
+            None
+        } else {
+            Some(op_cert_file)
+        };
+        let (_, _, _, mut client) = connect_topology_client_with_timeout(
+            cert_arg,
+            vars,
+            old_signer,
+            TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT.as_secs(),
+        )
+        .await?;
+        match client.get_party_topology_state().await {
+            Ok(state) => Ok(state),
+            Err(first_err) => {
+                // Only attempt a zero-quota session reopen when the RPC failed with an auth/session
+                // rejection that is not a topology serial mismatch.
+                if is_auth_or_session_rejection(&first_err)
+                    && !is_retired_serial_session_err(&first_err)
+                    && !is_exceeds_serial_session_err(&first_err)
+                    && SessionManager::reopen_for_signer(old_signer)
+                        .await
+                        .unwrap_or(false)
+                    && let Ok(state) = client.get_party_topology_state().await
+                {
+                    return Ok(state);
+                }
+                Err(first_err)
+            }
+        }
+    };
+
+    let cand_ctx = if let Some(cand) = candidate {
+        let party_id = lookup_from_file_vars(vars, "PARTY_AGENT")
+            .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
+        let grpc_url = lookup_from_file_vars(vars, "ORDERBOOK_GRPC_URL")
+            .ok_or_else(|| anyhow!("ORDERBOOK_GRPC_URL is required in .env"))?;
+        let sync_id = lookup_from_file_vars(vars, "SYNCHRONIZER_ID").unwrap_or_default();
+        let network = lookup_from_file_vars(vars, "CANTON_CHAIN")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
+            });
+        let node_name =
+            lookup_from_file_vars(vars, "NODE_NAME").filter(|s| !s.trim().is_empty());
+        let ledger_pk_raw =
+            lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
+        let ledger_pk = if ledger_pk_raw.trim().is_empty() {
+            [0u8; 32]
+        } else {
+            decode_public_key(ledger_pk_raw.trim())
+                .context("invalid LEDGER_SERVICE_PUBLIC_KEY in .env")?
+        };
+        Some((cand, party_id, grpc_url, network, node_name, ledger_pk))
+    } else {
+        None
+    };
+
+    let try_candidate = cand_ctx.as_ref().map(|(cand, party_id, grpc_url, network, node_name, ledger_pk)| {
+        let cand = *cand;
+        move |delta: u32| async move {
+            let try_ptp = cand.base_ptp_serial.saturating_add(delta);
+            let pk = cand.candidate_signer.public_key();
+            let reuse_active = agent_logic::signer::active_session_for(&pk).is_some_and(|active| {
+                let vc = active.verified_cert();
+                vc.party_id() == party_id
+                    && vc.network() == network
+                    && vc.dnd_serial() == cand.base_dnd_serial
+                    && vc.ptp_serial() == try_ptp
+            });
+            if !reuse_active {
+                let bundle = build_candidate_op_cert_bundle(
+                    cand.kind,
+                    network,
+                    party_id,
+                    cand.from_dnd_serial,
+                    cand.base_dnd_serial,
+                    try_ptp,
+                    cand.old_bundle,
+                    old_signer,
+                    cand.candidate_signer,
+                )?;
+                let prev_bundle = SessionManager::composite_op_cert(&pk);
+                let prev_path = SessionManager::composite_op_cert_path(&pk);
+                SessionManager::clear_composite_op_cert_path(&pk);
+                SessionManager::set_composite_op_cert(&pk, bundle);
+                if let Err(e) = SessionManager::open_and_activate(
+                    cand.candidate_signer,
+                    grpc_url,
+                    network,
+                    party_id,
+                    None,
+                    agent_logic::signer::AuthMode::from_env(),
+                )
+                .await
+                {
+                    match prev_bundle {
+                        Some(b) => SessionManager::set_composite_op_cert(&pk, b),
+                        None => SessionManager::clear_composite_op_cert(&pk),
+                    }
+                    match prev_path {
+                        Some(p) => SessionManager::set_composite_op_cert_path(&pk, p),
+                        None => SessionManager::clear_composite_op_cert_path(&pk),
+                    }
+                    return Err(e);
+                }
+            }
+            let mut client = DAppProviderClient::with_signer(
+                grpc_url,
+                party_id,
+                "agent",
+                cand.candidate_signer.clone(),
+                3600,
+                node_name.as_deref(),
+                ledger_pk,
+                None,
+                Some(TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT.as_secs()),
+            )
+            .await?;
+            client.get_party_topology_state().await
+        }
+    });
+
+    probe_dual_signers_with(
+        TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT,
+        TOPOLOGY_PROBE_ATTEMPT_TIMEOUT,
+        MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD,
+        try_old,
+        try_candidate,
+    )
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnChainWaitOutcome {
+    Committed {
+        dnd_serial: u32,
+        ptp_serial: u32,
+    },
+    Diverged {
+        dnd_serial: u32,
+        ptp_serial: u32,
+        live_fps: Vec<String>,
+    },
+    StillPending {
+        last_state: Option<(u32, u32)>,
+        last_error: Option<String>,
+        attempts: usize,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn await_rotation_on_chain_with<F, Fut>(
+    kind: RotationKind,
+    current_fps: &[String; 2],
+    staged_fps: &[String; 2],
+    submit_started: tokio::time::Instant,
+    total_wait: std::time::Duration,
+    poll_interval: std::time::Duration,
+    min_attempts: usize,
+    mut probe: F,
+) -> OnChainWaitOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<GetPartyTopologyStateResponse>>,
+{
+    let mut attempts = 0usize;
+    let mut last_state: Option<(u32, u32)> = None;
+    let mut last_error: Option<String> = None;
+
+    loop {
+        if attempts > 0 {
+            let elapsed = submit_started.elapsed();
+            if elapsed >= total_wait && attempts >= min_attempts {
+                break;
+            }
+            let sleep_for = if attempts < min_attempts {
+                poll_interval
+            } else {
+                poll_interval.min(total_wait.saturating_sub(elapsed))
+            };
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
+            }
+        }
+        attempts = attempts.saturating_add(1);
+        match probe().await {
+            Ok(live) => {
+                last_error = None;
+                match classify_onchain_rotation_state(kind, &live, current_fps, staged_fps) {
+                    OnChainRotationState::CommittedStaged {
+                        dnd_serial,
+                        ptp_serial,
+                    } => {
+                        return OnChainWaitOutcome::Committed {
+                            dnd_serial,
+                            ptp_serial,
+                        };
+                    }
+                    OnChainRotationState::DivergedOther {
+                        dnd_serial,
+                        ptp_serial,
+                        live_fps,
+                    } => {
+                        return OnChainWaitOutcome::Diverged {
+                            dnd_serial,
+                            ptp_serial,
+                            live_fps,
+                        };
+                    }
+                    OnChainRotationState::StillCurrent {
+                        dnd_serial,
+                        ptp_serial,
+                    } => {
+                        last_state = Some((dnd_serial, ptp_serial));
+                    }
+                }
+            }
+            Err(e) => {
+                last_error = Some(format!("{e:#}"));
+            }
+        }
+        if submit_started.elapsed() >= total_wait && attempts >= min_attempts {
+            break;
+        }
+    }
+
+    OnChainWaitOutcome::StillPending {
+        last_state,
+        last_error,
+        attempts,
+    }
+}
+
+/// Expected on-chain effect of a `SubmitHostingProposal` update, verified during uncertain-RPC
+/// recovery so an unrelated concurrent `ptp_serial` bump never falsely confirms our update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ExpectedHostingEffect {
+    AddHost {
+        participant_uid: String,
+        permission: i32,
+        confirmation_threshold: u32,
+    },
+    RemoveHost {
+        participant_uid: String,
+        confirmation_threshold: u32,
+    },
+    SetThreshold {
+        confirmation_threshold: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostingRecoveryCheck {
+    ConfirmedActive,
+    ConfirmedPendingProposal,
+    NotYetConfirmed,
+}
+
+fn classify_hosting_onchain_recovery(
+    live: &GetPartyTopologyStateResponse,
+    is_proposal: bool,
+    expected_serial: u32,
+    tx_hash: &[u8],
+    expected_effect: &ExpectedHostingEffect,
+) -> HostingRecoveryCheck {
+    if live.ptp_serial >= expected_serial {
+        let effect_matches = match expected_effect {
+            ExpectedHostingEffect::AddHost {
+                participant_uid,
+                permission,
+                confirmation_threshold,
+            } => {
+                live.confirmation_threshold == *confirmation_threshold
+                    && live.hosts.iter().any(|h| {
+                        normalize_participant_uid_arg(&h.participant_uid) == *participant_uid
+                            && h.permission == *permission
+                    })
+            }
+            ExpectedHostingEffect::RemoveHost {
+                participant_uid,
+                confirmation_threshold,
+            } => {
+                live.confirmation_threshold == *confirmation_threshold
+                    && !live.hosts.iter().any(|h| {
+                        normalize_participant_uid_arg(&h.participant_uid) == *participant_uid
+                    })
+            }
+            ExpectedHostingEffect::SetThreshold {
+                confirmation_threshold,
+            } => live.confirmation_threshold == *confirmation_threshold,
+        };
+        if effect_matches {
+            return HostingRecoveryCheck::ConfirmedActive;
+        }
+    }
+    if is_proposal && !tx_hash.is_empty() {
+        let expected_hex = hex::encode(tx_hash);
+        let exact_proposal = live.pending_proposals.iter().any(|p| {
+            p.serial == expected_serial
+                && hex::encode(&p.tx_hash).eq_ignore_ascii_case(&expected_hex)
+        });
+        if exact_proposal {
+            return HostingRecoveryCheck::ConfirmedPendingProposal;
+        }
+    }
+    HostingRecoveryCheck::NotYetConfirmed
+}
+
+/// Prefer the pre-activation `fallback_begin_offset` recorded by `PrepareHostingUpdate` (`> 0`)
+/// over `live_ledger_end_offset` (which has already advanced past the topology transaction).
+fn recovered_begin_offset_exclusive(
+    fallback_begin_offset: i64,
+    live_ledger_end_offset: i64,
+) -> i64 {
+    if fallback_begin_offset > 0 {
+        fallback_begin_offset
+    } else {
+        live_ledger_end_offset
+    }
+}
+
+/// Verify a `SubmitHostingProposal` call that failed/timed out after submission by refetching live
+/// Canton blockchain state (`GetPartyTopologyState`) every `3s` for up to `180s`.
+#[allow(clippy::too_many_arguments)]
+async fn submit_hosting_with_onchain_recovery(
+    op_cert_file: &Path,
+    vars: &crate::env::FileVars,
+    signer: &AgentSigner,
+    client: &mut DAppProviderClient,
+    is_proposal: bool,
+    expected_serial: u32,
+    tx_hash: &[u8],
+    expected_effect: &ExpectedHostingEffect,
+    serialized_tx: Vec<u8>,
+    signatures: Vec<orderbook_proto::ledger::CantonSignature>,
+    fallback_begin_offset: i64,
+) -> Result<SubmitHostingProposalResponse> {
+    let submit_started = tokio::time::Instant::now();
+    let initial = client
+        .submit_hosting_proposal(
+            is_proposal,
+            expected_serial,
+            SignedTopologyTx {
+                serialized_tx,
+                signatures,
+            },
+        )
+        .await;
+    match initial {
+        Ok(resp) if resp.success && (is_proposal || resp.effective) => Ok(resp),
+        Err(ref e) if refused_before_submission(e) => initial,
+        other => {
+            let reason = match &other {
+                Ok(r) => format!("success={}, effective={}, message={}", r.success, r.effective, r.message),
+                Err(e) => format!("{e:#}"),
+            };
+            println!(
+                "SubmitHostingProposal did not confirm immediately ({reason}); polling live Canton \
+                 blockchain state every {}s (up to {}s)...",
+                ROTATION_POLL_INTERVAL.as_secs(),
+                ROTATION_TOTAL_WAIT_TIMEOUT.as_secs()
+            );
+            let mut attempts = 0usize;
+            loop {
+                if attempts > 0 {
+                    let elapsed = submit_started.elapsed();
+                    if elapsed >= ROTATION_TOTAL_WAIT_TIMEOUT
+                        && attempts >= MIN_ROTATION_REFETCH_ATTEMPTS
+                    {
+                        break;
+                    }
+                    let sleep_for = if attempts < MIN_ROTATION_REFETCH_ATTEMPTS {
+                        ROTATION_POLL_INTERVAL
+                    } else {
+                        ROTATION_POLL_INTERVAL
+                            .min(ROTATION_TOTAL_WAIT_TIMEOUT.saturating_sub(elapsed))
+                    };
+                    if !sleep_for.is_zero() {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                }
+                attempts = attempts.saturating_add(1);
+                if let Ok(live) =
+                    probe_live_topology_state(op_cert_file, vars, signer, None, None).await
+                {
+                    match classify_hosting_onchain_recovery(
+                        &live,
+                        is_proposal,
+                        expected_serial,
+                        tx_hash,
+                        expected_effect,
+                    ) {
+                        HostingRecoveryCheck::ConfirmedActive => {
+                            println!(
+                                "Confirmed on Canton blockchain: PartyToParticipant serial {expected_serial} \
+                                 is active (live ptp_serial={}).",
+                                live.ptp_serial
+                            );
+                            return Ok(SubmitHostingProposalResponse {
+                                success: true,
+                                effective: true,
+                                serial: expected_serial,
+                                tx_hash: tx_hash.to_vec(),
+                                begin_offset_exclusive: recovered_begin_offset_exclusive(
+                                    fallback_begin_offset,
+                                    live.ledger_end_offset,
+                                ),
+                                message: "Recovered from live Canton topology state".to_string(),
+                            });
+                        }
+                        HostingRecoveryCheck::ConfirmedPendingProposal => {
+                            println!(
+                                "Confirmed on Canton blockchain: PartyToParticipant serial {expected_serial} \
+                                 is pending authorization (live ptp_serial={}).",
+                                live.ptp_serial
+                            );
+                            return Ok(SubmitHostingProposalResponse {
+                                success: true,
+                                effective: false,
+                                serial: expected_serial,
+                                tx_hash: tx_hash.to_vec(),
+                                begin_offset_exclusive: recovered_begin_offset_exclusive(
+                                    fallback_begin_offset,
+                                    live.ledger_end_offset,
+                                ),
+                                message: "Recovered from live Canton topology state".to_string(),
+                            });
+                        }
+                        HostingRecoveryCheck::NotYetConfirmed => {}
+                    }
+                }
+                if submit_started.elapsed() >= ROTATION_TOTAL_WAIT_TIMEOUT
+                    && attempts >= MIN_ROTATION_REFETCH_ATTEMPTS
+                {
+                    break;
+                }
+            }
+            match other {
+                Ok(resp) => Ok(resp),
+                Err(e) => Err(crate::pending(format!(
+                    "SubmitHostingProposal failed and Canton did not show serial {expected_serial} \
+                     within {}s: {e:#}; check `cloud-agent hosting status`",
+                    ROTATION_TOTAL_WAIT_TIMEOUT.as_secs()
+                ))),
+            }
+        }
+    }
 }
 
 impl RotationKind {
@@ -1461,9 +3562,9 @@ fn local_entry_context(seq: u64, dir: &Path, definite: Option<u16>) -> String {
     });
     format!(
         "the rotate_agent_key control entry (seq {seq}) is in the local control log {}: keep that \
-         folder. While the rpc lacks it, no command uploads it (`cloud-agent control sync` and \
-         `control restore` refuse, as the rpc's log ends under the previous key), and the agent \
-         does not start if AGENT_CONTROL_HEAD is set{refused}",
+         folder. Re-run `cloud-agent key finish-staged` or `cloud-agent control sync` to upload it \
+         to the rpc (the agent will not start if AGENT_CONTROL_HEAD is set before the rpc accepts \
+         it){refused}",
         dir.display()
     )
 }
@@ -1492,20 +3593,34 @@ fn rotation_done_notes(
     notes
 }
 
-/// Removes the root private key lines from `env_file`, then reads it again and requires no
-/// root private key there, by name or by one of `values`.
-fn remove_root_private_keys(env_file: &Path, values: &[&str]) -> Result<()> {
-    if !env_file.exists() {
-        return Ok(());
+const COMPOSITE_KEY_ENV_VARS: [&str; 6] = [
+    "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+    "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_P384_PUBLIC_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+];
+
+fn ensure_composite_env_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Result<bool> {
+    if let Some(raw) = lookup("PARTY_AGENT_KEY_SPEC").filter(|s| !s.trim().is_empty()) {
+        let mode = message_signing::AgentKeyMode::parse(raw.trim())
+            .with_context(|| format!("invalid PARTY_AGENT_KEY_SPEC={raw:?}"))?;
+        return Ok(matches!(
+            mode,
+            message_signing::AgentKeyMode::CompositeP384MlDsa65
+        ));
     }
-    let env_text = Zeroizing::new(std::fs::read_to_string(env_file)?);
-    write_file_mode_0600(
-        env_file,
-        strip_env_keys(&env_text, &ROOT_PRIVATE_KEY_VARS).as_bytes(),
-    )?;
-    let written = Zeroizing::new(std::fs::read_to_string(env_file)?);
-    ensure_no_root_private_key(&written, values)
-        .with_context(|| format!("{} still holds a root private key", env_file.display()))
+    Ok(COMPOSITE_KEY_ENV_VARS
+        .iter()
+        .any(|var| lookup(var).is_some_and(|v| !v.trim().is_empty())))
+}
+
+/// Returns `Ok(true)` when `vars` configures a composite 2-of-2 agent — either via any
+/// [`message_signing::AgentKeyMode::parse`] composite alias in `PARTY_AGENT_KEY_SPEC`, or with
+/// `PARTY_AGENT_KEY_SPEC` omitted when composite key variables are present.
+fn ensure_composite_env(vars: &crate::env::FileVars) -> Result<bool> {
+    ensure_composite_env_lookup(&|name| vars.get(name).map(str::to_string))
 }
 
 fn lookup_from_file_vars(vars: &crate::env::FileVars, name: &str) -> Option<String> {
@@ -1514,64 +3629,212 @@ fn lookup_from_file_vars(vars: &crate::env::FileVars, name: &str) -> Option<Stri
         .or_else(|| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
 }
 
+fn load_composite_sealed_from_lookup(
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<SealedPartyKey>> {
+    if !ensure_composite_env_lookup(lookup)? {
+        return Ok(None);
+    }
+    load_composite_party_key_from_lookup(&|name| {
+        if name == "PARTY_AGENT_KEY_SPEC" {
+            Some("composite".to_string())
+        } else {
+            lookup(name)
+        }
+    })
+}
+
+fn composite_needs_root_private_keys(sealed: &SealedPartyKey) -> bool {
+    matches!(
+        sealed,
+        SealedPartyKey::CompositeP384MlDsa65(comp)
+            if comp.root_p384.is_none() || comp.root_mldsa65.is_none()
+    )
+}
+
+fn merge_root_keys_into_sealed(
+    sealed: &mut SealedPartyKey,
+    r_p384_raw: &str,
+    r_mldsa_raw: &str,
+    source_label: &str,
+) -> Result<()> {
+    let r_p384 = match decode_party_private_key(r_p384_raw)? {
+        SealedPartyKey::EcP384(s) => s,
+        _ => bail!("PARTY_AGENT_ROOT_P384_PRIVATE_KEY in {source_label} is not P-384"),
+    };
+    let r_mldsa = match decode_party_private_key(r_mldsa_raw)? {
+        k @ (SealedPartyKey::MlDsa65Seed(_) | SealedPartyKey::MlDsa65Expanded(_)) => k,
+        _ => bail!("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY in {source_label} is not ML-DSA-65"),
+    };
+    if let SealedPartyKey::CompositeP384MlDsa65(comp) = sealed {
+        let derived_p384 = derive_party_public_key(&SealedPartyKey::EcP384(r_p384.clone()))?;
+        let derived_mldsa = derive_party_public_key(&r_mldsa)?;
+        ensure!(
+            derived_p384 == PartyPublicKey::EcP384(comp.root_p384_spki)
+                && derived_mldsa == PartyPublicKey::MlDsa65(comp.root_mldsa65_spki),
+            "root private keys in {source_label} do not match pinned root public keys in .env"
+        );
+        comp.root_p384 = Some(r_p384);
+        comp.root_mldsa65 = Some(Box::new(r_mldsa));
+    }
+    Ok(())
+}
+
+fn merge_root_keys_file_into_sealed(sealed: &mut SealedPartyKey, path: &Path) -> Result<()> {
+    let root_vars = crate::env::FileVars::load_if_exists(path)?;
+    let r_p384_raw = root_vars
+        .get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY")
+        .ok_or_else(|| anyhow!("{} missing PARTY_AGENT_ROOT_P384_PRIVATE_KEY", path.display()))?;
+    let r_mldsa_raw = root_vars
+        .get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY")
+        .ok_or_else(|| {
+            anyhow!(
+                "{} missing PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+                path.display()
+            )
+        })?;
+    merge_root_keys_into_sealed(sealed, r_p384_raw, r_mldsa_raw, &path.display().to_string())
+}
+
+fn load_composite_sealed_from_env_file(
+    env_file: &Path,
+    root_keys_file: Option<&Path>,
+) -> Result<(SealedPartyKey, crate::env::FileVars)> {
+    let vars = crate::env::FileVars::load_if_exists(env_file)?;
+    let mut sealed = load_composite_sealed_from_lookup(&|name| lookup_from_file_vars(&vars, name))?
+        .ok_or_else(|| {
+            anyhow!("current agent is not configured with composite keys (PARTY_AGENT_KEY_SPEC=composite)")
+        })?;
+    if let Some(path) = root_keys_file {
+        merge_root_keys_file_into_sealed(&mut sealed, path)?;
+    }
+    Ok((sealed, vars))
+}
+
 fn load_composite_signer_from_env_file(
     env_file: &Path,
     root_keys_file: Option<&Path>,
 ) -> Result<(AgentSigner, crate::env::FileVars)> {
-    let vars = crate::env::FileVars::load_if_exists(env_file)?;
-    let mut sealed = load_composite_party_key_from_lookup(&|name| lookup_from_file_vars(&vars, name))?
-        .ok_or_else(|| {
-            anyhow!("current agent is not configured with PARTY_AGENT_KEY_SPEC=composite")
-        })?;
-    if let Some(path) = root_keys_file {
-        let root_vars = crate::env::FileVars::load_if_exists(path)?;
-        let r_p384_raw = root_vars
-            .get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY")
-            .ok_or_else(|| anyhow!("{} missing PARTY_AGENT_ROOT_P384_PRIVATE_KEY", path.display()))?;
-        let r_mldsa_raw = root_vars
-            .get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY")
-            .ok_or_else(|| {
-                anyhow!(
-                    "{} missing PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
-                    path.display()
-                )
-            })?;
-        let r_p384 = match decode_party_private_key(r_p384_raw)? {
-            SealedPartyKey::EcP384(s) => s,
-            _ => bail!(
-                "PARTY_AGENT_ROOT_P384_PRIVATE_KEY in {} is not P-384",
-                path.display()
-            ),
-        };
-        let r_mldsa = match decode_party_private_key(r_mldsa_raw)? {
-            k @ (SealedPartyKey::MlDsa65Seed(_) | SealedPartyKey::MlDsa65Expanded(_)) => k,
-            _ => bail!(
-                "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY in {} is not ML-DSA-65",
-                path.display()
-            ),
-        };
-        if let SealedPartyKey::CompositeP384MlDsa65(ref mut comp) = sealed {
-            let derived_p384 = derive_party_public_key(&SealedPartyKey::EcP384(r_p384.clone()))?;
-            let derived_mldsa = derive_party_public_key(&r_mldsa)?;
-            ensure!(
-                derived_p384 == PartyPublicKey::EcP384(comp.root_p384_spki)
-                    && derived_mldsa == PartyPublicKey::MlDsa65(comp.root_mldsa65_spki),
-                "root private keys in {} do not match pinned root public keys in .env",
-                path.display()
-            );
-            comp.root_p384 = Some(r_p384);
-            comp.root_mldsa65 = Some(Box::new(r_mldsa));
-        }
-    }
+    let (sealed, vars) = load_composite_sealed_from_env_file(env_file, root_keys_file)?;
     let signer = agent_logic::signer::resolve(&sealed)?;
     Ok((signer, vars))
 }
 
-/// Opens the topology client of the party in `vars`; `op_cert` is the op-cert.json to load.
-async fn connect_topology_client(
-    op_cert: &Path,
+/// Unguarded composite signer loader (`ControlEnv::default()`) for key rotation & crash-recovery
+/// flows so a pre-rotation `control/log.json` never blocks loading signers.
+fn load_composite_signer_unguarded(
+    env_file: &Path,
+    root_keys_file: Option<&Path>,
+) -> Result<(AgentSigner, crate::env::FileVars)> {
+    let (sealed, vars) = load_composite_sealed_from_env_file(env_file, root_keys_file)?;
+    let signer = agent_logic::signer::resolve_with(
+        &sealed,
+        &agent_logic::control_store::ControlEnv::default(),
+    )?;
+    Ok((signer, vars))
+}
+
+/// Reconstruct the pre-rotation composite `AgentSigner` from `<env_file>.bak.<stage_ts>` (or the
+/// newest sibling `<env_name>.bak.*` backup), optionally merging `root_keys_file` when root
+/// private keys were detached. Uses pure `FileVars` without `std::env` fallback so process env
+/// never leaks into backup loading.
+fn reconstruct_old_signer_from_backups(
+    env_file: &Path,
+    stage_ts: u64,
+    root_keys_file: Option<&Path>,
+    expected_agent_key: Option<&agent_control::AgentKey>,
+    exclude_agent_key: Option<&agent_control::AgentKey>,
+    require_root_priv: bool,
+) -> Result<AgentSigner> {
+    let backups = discover_backup_paths(env_file, stage_ts);
+    let mut saw_matching_detached = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for backup in &backups {
+        let backup_vars = match crate::env::FileVars::load_if_exists(backup) {
+            Ok(v) => v,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        let sealed_opt =
+            match load_composite_sealed_from_lookup(&|name| backup_vars.get(name).map(str::to_string)) {
+                Ok(s) => s,
+                Err(e) => {
+                    last_err = Some(e);
+                    continue;
+                }
+            };
+        let Some(mut sealed) = sealed_opt else {
+            continue;
+        };
+        let signer = match agent_logic::signer::resolve_with(
+            &sealed,
+            &agent_logic::control_store::ControlEnv::default(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e);
+                continue;
+            }
+        };
+        if let Some(excluded) = exclude_agent_key
+            && signer.public_key() == *excluded
+        {
+            continue;
+        }
+        if let Some(expected) = expected_agent_key
+            && signer.public_key() != *expected
+        {
+            continue;
+        }
+        if require_root_priv && !signer.has_root_private_keys() {
+            if let Some(rkf) = root_keys_file {
+                if let Err(e) = merge_root_keys_file_into_sealed(&mut sealed, rkf) {
+                    last_err = Some(e);
+                    break;
+                }
+                match agent_logic::signer::resolve_with(
+                    &sealed,
+                    &agent_logic::control_store::ControlEnv::default(),
+                ) {
+                    Ok(merged) => return Ok(merged),
+                    Err(e) => {
+                        last_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            saw_matching_detached = true;
+            break;
+        }
+        return Ok(signer);
+    }
+
+    if saw_matching_detached {
+        bail!(
+            "found a pre-rotation .env backup matching the previous key, but its root private \
+             keys were detached; pass --root-keys-file <OLD_ROOT_KEYS_FILE> to complete recovery"
+        );
+    }
+    let detail = last_err
+        .map(|e| format!(" (last error: {e:#})"))
+        .unwrap_or_default();
+    bail!(
+        "could not reconstruct the pre-rotation composite signer from {}.bak.* backups{detail}; \
+         restore the previous .env backup or pass --root-keys-file <OLD_ROOT_KEYS_FILE>",
+        env_file.display()
+    )
+}
+
+/// Opens the topology client of the party in `vars` with an explicit gRPC request timeout;
+/// `op_cert` is loaded into `SessionManager` when provided.
+async fn connect_topology_client_with_timeout(
+    op_cert: Option<&Path>,
     vars: &crate::env::FileVars,
     signer: &AgentSigner,
+    request_timeout_secs: u64,
 ) -> Result<(String, String, String, DAppProviderClient)> {
     let party_id = lookup_from_file_vars(vars, "PARTY_AGENT")
         .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
@@ -1584,7 +3847,9 @@ async fn connect_topology_client(
             agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
         });
     let node_name = lookup_from_file_vars(vars, "NODE_NAME").filter(|s| !s.trim().is_empty());
-    try_load_op_cert_into_session_manager(op_cert, signer)?;
+    if let Some(op_cert_path) = op_cert {
+        try_load_op_cert_into_session_manager(op_cert_path, signer)?;
+    }
     let ledger_pk_raw = lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
     let ledger_pk = if ledger_pk_raw.trim().is_empty() {
         [0u8; 32]
@@ -1601,28 +3866,57 @@ async fn connect_topology_client(
         node_name.as_deref(),
         &ledger_pk,
         None,
-        None,
+        Some(request_timeout_secs),
     )
     .await?;
     Ok((party_id, network, grpc_url, client))
 }
 
-/// A rotate_agent_key entry for `new_key` at `serial`, with its store and network, when this
-/// composite agent is linked in `agent-control`; `None` when it is not.
-fn control_rotation_entry(
+/// Opens the topology client of the party in `vars` with the 120s topology/onboarding timeout;
+/// `op_cert` is the op-cert.json to load.
+async fn connect_topology_client(
+    op_cert: &Path,
+    vars: &crate::env::FileVars,
+    signer: &AgentSigner,
+) -> Result<(String, String, String, DAppProviderClient)> {
+    connect_topology_client_with_timeout(
+        Some(op_cert),
+        vars,
+        signer,
+        crate::ONBOARDING_RPC_TIMEOUT.as_secs(),
+    )
+    .await
+}
+
+enum ControlRotationPlan {
+    Unlinked,
+    AlreadyAppendedLocally {
+        store: agent_logic::control_store::ControlStore,
+        ctrl_net: agent_control::Network,
+        signed_entry: Box<agent_control::SignedEntry>,
+    },
+    NeedsAppend {
+        store: agent_logic::control_store::ControlStore,
+        ctrl_net: agent_control::Network,
+        pending: Box<agent_control::PendingEntry>,
+        expected_old_agent_key: Box<agent_control::AgentKey>,
+    },
+}
+
+struct LinkedControlState {
+    store: agent_logic::control_store::ControlStore,
+    ctrl_net: agent_control::Network,
+    snapshot: agent_logic::control_store::StoredLog,
+    state: agent_control::ControlState,
+}
+
+/// Load the local linked `agent-control` store, network, snapshot, and replayed state if linked.
+fn load_linked_control_state(
     base_dir: &Path,
     vars: &crate::env::FileVars,
     party_id_str: &str,
     network_str: &str,
-    new_key: agent_control::AgentKey,
-    serial: u32,
-) -> Result<
-    Option<(
-        agent_logic::control_store::ControlStore,
-        agent_control::Network,
-        agent_control::PendingEntry,
-    )>,
-> {
+) -> Result<Option<LinkedControlState>> {
     use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
 
     let cenv = ControlEnv {
@@ -1653,6 +3947,47 @@ fn control_rotation_entry(
     };
     let state = agent_control::replay(&snapshot.log, &snapshot.documents)
         .map_err(|e| anyhow!("local control log replay failed: {}", e.code_name()))?;
+    Ok(Some(LinkedControlState {
+        store,
+        ctrl_net,
+        snapshot,
+        state,
+    }))
+}
+
+/// Inspect local `agent-control` state for rotating to `new_key` at `serial`:
+/// returns `Unlinked` if not linked, `AlreadyAppendedLocally` if the local control log tip
+/// already rotated to `new_key` (idempotent upload resume), or `NeedsAppend` otherwise.
+fn control_rotation_plan(
+    base_dir: &Path,
+    vars: &crate::env::FileVars,
+    party_id_str: &str,
+    network_str: &str,
+    new_key: agent_control::AgentKey,
+    serial: u32,
+) -> Result<ControlRotationPlan> {
+    let Some(LinkedControlState {
+        store,
+        ctrl_net,
+        snapshot,
+        state,
+    }) = load_linked_control_state(base_dir, vars, party_id_str, network_str)?
+    else {
+        return Ok(ControlRotationPlan::Unlinked);
+    };
+    if state.agent_key() == &new_key {
+        let signed_entry = snapshot
+            .log
+            .entries()
+            .last()
+            .cloned()
+            .ok_or_else(|| anyhow!("local control log is unexpectedly empty"))?;
+        return Ok(ControlRotationPlan::AlreadyAppendedLocally {
+            store,
+            ctrl_net,
+            signed_entry: Box::new(signed_entry),
+        });
+    }
     let now_secs = i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1662,10 +3997,47 @@ fn control_rotation_entry(
     .unwrap_or(0);
     let now = agent_control::UtcTime::from_unix_secs(now_secs)
         .ok_or_else(|| anyhow!("invalid system clock for control rotation entry"))?;
+    let expected_old_agent_key = state.agent_key().clone();
     let pending = agent_control::EntryBuilder::new(&state)
         .rotate_agent_key(new_key, u64::from(serial), now)
         .map_err(|e| anyhow!("failed building rotate_agent_key control entry: {}", e.code_name()))?;
-    Ok(Some((store, ctrl_net, pending)))
+    Ok(ControlRotationPlan::NeedsAppend {
+        store,
+        ctrl_net,
+        pending: Box::new(pending),
+        expected_old_agent_key: Box::new(expected_old_agent_key),
+    })
+}
+
+/// Guard against rotating root keys before `agent-control` `seq = 1` is linked on a control
+/// network (`devnet`/`mainnet`). Once root keys rotate away from the genesis namespace,
+/// `seq = 1` can no longer be anchored to the genesis root keys.
+fn ensure_linked_or_allowed_for_root_rotation(
+    base_dir: &Path,
+    vars: &crate::env::FileVars,
+    party_id_str: &str,
+    network_str: &str,
+    allow_unlinked_root_rotation: bool,
+) -> Result<()> {
+    if allow_unlinked_root_rotation {
+        return Ok(());
+    }
+    if !matches!(
+        agent_logic::control_store::chain_network(Some(network_str)),
+        agent_logic::control_store::ChainNetwork::Mapped(_)
+    ) {
+        return Ok(());
+    }
+    if load_linked_control_state(base_dir, vars, party_id_str, network_str)?.is_some() {
+        return Ok(());
+    }
+    bail!(
+        "refusing to rotate root keys while this agent is unlinked in agent-control on {network_str}: \
+         agent-control seq 1 must be anchored to the genesis root keys before the first root rotation. \
+         Link this agent first with `cloud-agent control link --code LNK-<code>` (pass \
+         `--root-keys-file <PATH>` if root keys are detached), or pass \
+         `--allow-unlinked-root-rotation` if you will never use agent-control for this party"
+    );
 }
 
 /// Before any signature: the control checks of the rotation to `serial`, so that a control state
@@ -1678,13 +4050,13 @@ fn control_rotation_preflight(
     new_signer: &AgentSigner,
     serial: u32,
 ) -> Result<()> {
-    control_rotation_entry(base_dir, vars, party_id, network, new_signer.public_key(), serial)
+    control_rotation_plan(base_dir, vars, party_id, network, new_signer.public_key(), serial)
         .map(|_| ())
         .map_err(|e| anyhow!("{e:#}; nothing was signed"))
 }
 
-/// If this composite agent is linked in `agent-control`, append and upload a `RotateAgentKey`
-/// entry signed by `old_signer` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
+/// If this composite agent is linked in `agent-control`, append (idempotently) and upload a
+/// `RotateAgentKey` entry signed by `old_signer` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
 #[allow(clippy::too_many_arguments)]
 async fn maybe_append_control_rotation(
     base_dir: &Path,
@@ -1693,30 +4065,48 @@ async fn maybe_append_control_rotation(
     party_id_str: &str,
     network_str: &str,
     grpc_url: &str,
-    old_signer: &AgentSigner,
+    old_signer: Option<&AgentSigner>,
     new_signer: &AgentSigner,
     new_sealed_key: SealedPartyKey,
     new_bundle: OpCertBundle,
     active_serial: u32,
 ) -> Result<()> {
-    let Some((store, ctrl_net, pending)) = control_rotation_entry(
+    let (store, ctrl_net, signed_entry, already_appended) = match control_rotation_plan(
         base_dir,
         vars,
         party_id_str,
         network_str,
         new_signer.public_key(),
         active_serial,
-    )?
-    else {
-        return Ok(());
+    )? {
+        ControlRotationPlan::Unlinked => return Ok(()),
+        ControlRotationPlan::AlreadyAppendedLocally {
+            store,
+            ctrl_net,
+            signed_entry,
+        } => (store, ctrl_net, *signed_entry, true),
+        ControlRotationPlan::NeedsAppend {
+            store,
+            ctrl_net,
+            pending,
+            expected_old_agent_key: _,
+        } => {
+            let old = old_signer.ok_or_else(|| {
+                anyhow!(
+                    "previous composite keys are required to sign rotate_agent_key for agent-control; \
+                     pass --root-keys-file or keep the previous .env backup"
+                )
+            })?;
+            let signed_entry = old.sign_control_rotation_entry(&pending, new_signer)?;
+            (store, ctrl_net, signed_entry, false)
+        }
     };
-    let signed_entry = old_signer.sign_control_rotation_entry(&pending, new_signer)?;
     let new_head = agent_control::HeadRef {
         seq: signed_entry.entry().seq(),
         hash: *signed_entry.hash(),
     };
 
-    {
+    if !already_appended {
         let lock = store.lock().await?;
         store.append(&lock, std::slice::from_ref(&signed_entry), &[])?;
     }
@@ -1747,6 +4137,7 @@ async fn maybe_append_control_rotation(
         let node_name = lookup_from_file_vars(vars, "NODE_NAME").unwrap_or_default();
         let ledger_pk =
             lookup_from_file_vars(vars, "LEDGER_SERVICE_PUBLIC_KEY").unwrap_or_default();
+        let ledger_pk_arg = normalize_ledger_service_pk_arg(&ledger_pk);
         let mut ctrl_cfg = BaseConfig::for_sealed_party(
             party_id_str,
             new_sealed_key,
@@ -1755,7 +4146,7 @@ async fn maybe_append_control_rotation(
             "",
             "",
             &node_name,
-            &ledger_pk,
+            ledger_pk_arg,
         )?;
         ctrl_cfg.canton_chain = Some(network_str.to_string());
         let ctrl_rpc = crate::control::ControlRpc::connect(&ctrl_cfg)
@@ -1781,6 +4172,17 @@ async fn maybe_append_control_rotation(
         new_head.seq, new_head.hash
     );
     Ok(())
+}
+
+/// Normalize an optional/blank `LEDGER_SERVICE_PUBLIC_KEY` string for `BaseConfig::for_sealed_party`
+/// (32 `'1'`s in Base58 decodes to `[0u8; 32]`, matching `connect_topology_client_with_timeout`).
+fn normalize_ledger_service_pk_arg(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "11111111111111111111111111111111"
+    } else {
+        trimmed
+    }
 }
 
 /// Onboard a new composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) agent party, optionally
@@ -1819,9 +4221,7 @@ pub async fn run_onboard_composite(
         .map(str::to_string)
         .or_else(|| existing_vars.get("PARTY_AGENT").map(str::to_string))
         .filter(|s| !s.trim().is_empty());
-    let has_existing_composite = existing_vars
-        .get("PARTY_AGENT_KEY_SPEC")
-        .is_some_and(|s| s.eq_ignore_ascii_case("composite"));
+    let has_existing_composite = ensure_composite_env(&existing_vars)?;
     let (register_code, link_commitment) = split_onboarding_invite(invite_code)?;
 
     if has_existing_composite && let Some(party_id) = existing_party {
@@ -1912,10 +4312,14 @@ pub async fn run_onboard_composite(
             env_file.display(),
             env_file.display()
         );
-        let composite_key = agent_logic::config::load_composite_party_key_from_lookup(&|k| {
-            lookup_from_file_vars(&existing_vars, k)
-        })?
-        .ok_or_else(|| anyhow!("failed loading existing composite keys from {}", env_file.display()))?;
+        let composite_key =
+            load_composite_sealed_from_lookup(&|k| lookup_from_file_vars(&existing_vars, k))?
+                .ok_or_else(|| {
+                    anyhow!(
+                        "failed loading existing composite keys from {}",
+                        env_file.display()
+                    )
+                })?;
         let signer = agent_logic::signer::resolve_with(
             &composite_key,
             &agent_logic::control_store::ControlEnv::default(),
@@ -1963,29 +4367,28 @@ pub async fn run_onboard_composite(
         let root_p384_pk = PartyPublicKey::EcP384(root_p384_spki);
         let root_mldsa_pk = PartyPublicKey::MlDsa65(root_mldsa_spki);
 
-        // Persist keys to .env (mode 0600)
-        upsert_env_value(env_file, "PARTY_AGENT_KEY_SPEC", "composite")?;
-        upsert_env_value(env_file, "PARTY_AGENT_ROOT_P384_PRIVATE_KEY", root_p384_priv.as_str())?;
-        upsert_env_value(env_file, "PARTY_AGENT_ROOT_P384_PUBLIC_KEY", &root_p384_pub)?;
-        upsert_env_value(
-            env_file,
-            "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
-            root_mldsa_priv.as_str(),
-        )?;
-        upsert_env_value(env_file, "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", &root_mldsa_pub)?;
-        upsert_env_value(env_file, "PARTY_AGENT_OP_P384_PRIVATE_KEY", op_p384_priv.as_str())?;
-        upsert_env_value(env_file, "PARTY_AGENT_OP_P384_PUBLIC_KEY", &op_p384_pub)?;
-        upsert_env_value(
-            env_file,
-            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
-            op_mldsa_priv.as_str(),
-        )?;
-        upsert_env_value(env_file, "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", &op_mldsa_pub)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(env_file, std::fs::Permissions::from_mode(0o600));
-        }
+        // Persist keys to .env atomically (mode 0600)
+        let init_pairs = [
+            ("PARTY_AGENT_KEY_SPEC", "composite"),
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", root_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", root_p384_pub.as_str()),
+            (
+                "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+                root_mldsa_priv.as_str(),
+            ),
+            (
+                "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+                root_mldsa_pub.as_str(),
+            ),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", op_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", op_p384_pub.as_str()),
+            (
+                "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+                op_mldsa_priv.as_str(),
+            ),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", op_mldsa_pub.as_str()),
+        ];
+        atomic_update_env_file(env_file, &init_pairs, None)?;
 
         let composite_key = SealedPartyKey::from_composite(CompositeSealedKey {
             op_p384: op_p384_sealed,
@@ -2135,9 +4538,11 @@ pub async fn run_onboard_composite(
         }
         RegisterCompositeOutcome::NeedsSignatures(reg_resp) => {
             let reg_resp = *reg_resp;
+            let silvana_participant_uid =
+                normalize_participant_uid_arg(&reg_resp.silvana_participant_uid);
                 // Locally verify ALL 4 Canton topology transactions before signing a single byte!
                 let mut expected_hosts = vec![ExpectedHost {
-                    participant_uid: reg_resp.silvana_participant_uid.clone(),
+                    participant_uid: silvana_participant_uid.clone(),
                     permission: 2,
                     onboarding: false,
                 }];
@@ -2222,7 +4627,7 @@ pub async fn run_onboard_composite(
                             awaiting_external_hosts: submit_resp.awaiting_external_hosts,
                             ptp_proposal_tx_hash: submit_resp.ptp_proposal_tx_hash,
                             synchronizer_id: reg_resp.synchronizer_id,
-                            silvana_participant_uid: reg_resp.silvana_participant_uid,
+                            silvana_participant_uid,
                         }
                     }
                     Err(status) if status.code() == tonic::Code::AlreadyExists => {
@@ -2437,22 +4842,119 @@ pub async fn run_key_command(
     // One op-cert.json per command: the session loads, the copy and the rewrite use it.
     let op_cert_file = process_op_cert_path(base_dir)?;
     match cmd {
-        KeyCommands::Status => {
-            let (signer, vars) = load_composite_signer_from_env_file(&env_file, None)?;
+        KeyCommands::Status { root_keys_file } => {
+            let (signer, vars) =
+                load_composite_signer_unguarded(&env_file, root_keys_file.as_deref())?;
             let (r_p384, r_mldsa) = signer
                 .root_public_keys()
                 .ok_or_else(|| anyhow!("missing composite root public keys"))?;
             let (op_p384, op_mldsa) = signer
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
-            let (party_id, _net, _grpc_url, mut client) =
-                connect_topology_client(&op_cert_file, &vars, &signer).await?;
-            let state = client.get_party_topology_state().await?;
+            let party_id = lookup_from_file_vars(&vars, "PARTY_AGENT")
+                .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
+            let env_has_root_priv = vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY").is_some()
+                && vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY").is_some();
+
+            // If a single sibling staged rotation file exists and .env's session was retired on
+            // TiDB after an on-chain rotation, fall back read-only to the staged keys so
+            // `cloud-agent key status` still reports real blockchain state.
+            let staged_list = discover_staged_rotations(&env_file).unwrap_or_default();
+            let single_staged = if staged_list.len() == 1 {
+                staged_list.first()
+            } else {
+                None
+            };
+            let old_bundle = load_effective_old_op_cert_bundle(
+                &op_cert_file,
+                single_staged.map_or(0, |s| s.stage_ts),
+                &signer,
+                &party_id,
+            );
+            let (old_dnd, old_ptp) = old_bundle
+                .as_ref()
+                .and_then(|b| b.to_parsed().ok())
+                .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+                .unwrap_or((1, 1));
+            let staged_candidate = single_staged.and_then(|st| {
+                if !signer.has_root_private_keys() || st.env_already_matches(&vars) {
+                    return None;
+                }
+                let (_, cand_signer) = st.build_candidate_signer(&vars, &env_file, &signer).ok()?;
+                let (base_dnd, base_ptp) = st.hinted_serials.unwrap_or_else(|| match st.kind {
+                    RotationKind::Root => (old_dnd.saturating_add(1), old_ptp),
+                    RotationKind::Operational => (old_dnd, old_ptp.saturating_add(1)),
+                });
+                Some((st.kind, cand_signer, base_dnd, base_ptp))
+            });
+            let cand_probe = staged_candidate
+                .as_ref()
+                .map(|(kind, cand_signer, base_dnd, base_ptp)| CandidateProbe {
+                    kind: *kind,
+                    candidate_signer: cand_signer,
+                    from_dnd_serial: base_dnd.saturating_sub(1).max(1),
+                    base_dnd_serial: *base_dnd,
+                    base_ptp_serial: *base_ptp,
+                    old_bundle: old_bundle.as_ref(),
+                });
+
+            let state = match probe_live_topology_state(
+                &op_cert_file,
+                &vars,
+                &signer,
+                old_bundle.as_ref(),
+                cand_probe.as_ref(),
+            )
+            .await
+            {
+                Ok(state) => state,
+                Err(err) if is_retired_serial_session_err(&err) && !staged_list.is_empty() => {
+                    if let Some(st) = single_staged {
+                        let cmd_hint = format_finish_staged_hint(
+                            st,
+                            !env_has_root_priv,
+                        );
+                        return Err(err.context(format!(
+                            "OpenSession rejected the local keys as retired on-chain and an \
+                             unfinished staged {} rotation file exists at {}. Recover by running:\n  \
+                             {cmd_hint}",
+                            st.kind.keys(),
+                            st.path.display(),
+                        )));
+                    }
+                    let paths: Vec<String> = staged_list
+                        .iter()
+                        .map(|s| s.path.display().to_string())
+                        .collect();
+                    return Err(err.context(format!(
+                        "OpenSession rejected the local keys as retired on-chain and multiple \
+                         unfinished staged rotation files exist ({}). Recover by running:\n  \
+                         cloud-agent key finish-staged --staged-file <PATH>{}",
+                        paths.join(", "),
+                        if !env_has_root_priv {
+                            " --root-keys-file <OLD_ROOT_KEYS_FILE>"
+                        } else {
+                            ""
+                        }
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
+
+            let env_root_fps = [r_p384.canton_fingerprint(), r_mldsa.canton_fingerprint()];
+            let env_op_fps = [op_p384.canton_fingerprint(), op_mldsa.canton_fingerprint()];
+            let live_root_fps = sorted_unique_fps(&state.root_owner_fingerprints);
+            let live_op_fps = live_fps_for_kind(RotationKind::Operational, &state);
+            let root_drifted =
+                !live_root_fps.is_empty() && live_root_fps != sorted_unique_fps(&env_root_fps);
+            let op_drifted =
+                !live_op_fps.is_empty() && live_op_fps != sorted_unique_fps(&env_op_fps);
+
             println!("Party ID:             {party_id}");
             println!("Key Mode:             composite-p384-mldsa65 (2-of-2)");
             println!(
                 "Root Keys in .env:    {}",
-                if signer.has_root_private_keys() {
+                if env_has_root_priv {
                     "online (run `cloud-agent key detach-root` to move to cold storage)"
                 } else {
                     "DETACHED (cold root mode)"
@@ -2461,9 +4963,21 @@ pub async fn run_key_command(
             println!("DND Serial:           {}", state.dnd_serial);
             println!("Root P-384 FP:        {}", r_p384.canton_fingerprint());
             println!("Root ML-DSA-65 FP:    {}", r_mldsa.canton_fingerprint());
+            if root_drifted {
+                println!(
+                    "On-Chain Root FPs:    {} (DIFFERS FROM .env!)",
+                    live_root_fps.join(", ")
+                );
+            }
             println!("PTP Serial:           {}", state.ptp_serial);
             println!("Op P-384 FP:          {}", op_p384.canton_fingerprint());
             println!("Op ML-DSA-65 FP:      {}", op_mldsa.canton_fingerprint());
+            if op_drifted {
+                println!(
+                    "On-Chain Op FPs:      {} (DIFFERS FROM .env!)",
+                    live_op_fps.join(", ")
+                );
+            }
             if let Some(active) = agent_logic::signer::active_session_for(&signer.public_key()) {
                 println!(
                     "Active 1h Session:    {} (expires_at={})",
@@ -2471,26 +4985,266 @@ pub async fn run_key_command(
                     active.expires_at()
                 );
             }
-            print_root_key_leftovers(&mut std::io::stdout(), &root_key_leftovers(&env_file, &[]));
+            if root_drifted || op_drifted {
+                if let Some(st) = single_staged {
+                    let cmd_hint = format_finish_staged_hint(st, !env_has_root_priv);
+                    println!(
+                        "WARNING: On-chain keys rotated ahead of .env and staged keys exist in {}. \
+                         Run `{cmd_hint}` to sync .env, op-cert.json, and agent-control.",
+                        st.path.display()
+                    );
+                } else {
+                    println!(
+                        "WARNING: Live Canton blockchain keys differ from .env! \
+                         If a staged rotation file exists, run `cloud-agent key finish-staged`."
+                    );
+                }
+            }
+            let leftovers = root_key_leftovers(&env_file, &[]);
+            if !leftovers.is_empty() {
+                if env_has_root_priv {
+                    println!(
+                        "Note: root private keys are currently online in {}; backup/staged files beside it also hold root private keys:",
+                        env_file.display()
+                    );
+                } else {
+                    println!(
+                        "WARNING: root keys are detached (cold root mode), but leftover files beside {} still hold root private keys:",
+                        env_file.display()
+                    );
+                }
+                print_root_key_leftovers(&mut std::io::stdout(), &leftovers);
+            }
             Ok(())
         }
         KeyCommands::DetachRoot { out } => run_detach_root(&env_file, &out, &mut std::io::stdout()),
+        KeyCommands::FinishStaged {
+            staged_file,
+            root_keys_file,
+            detach_out,
+            keep_root_online,
+            discard_uncommitted,
+        } => {
+            finish_staged_rotation(
+                base_dir,
+                &env_file,
+                &op_cert_file,
+                staged_file.as_deref(),
+                root_keys_file.as_deref(),
+                detach_out.as_deref(),
+                keep_root_online,
+                discard_uncommitted,
+            )
+            .await
+        }
         KeyCommands::RotateOperational { root_keys_file } => {
             let (signer, vars) =
-                load_composite_signer_from_env_file(&env_file, root_keys_file.as_deref())?;
+                load_composite_signer_unguarded(&env_file, root_keys_file.as_deref())?;
             ensure!(
                 signer.has_root_private_keys(),
                 "root private keys are required for key rotation; pass --root-keys-file <PATH>"
             );
+            let existing_staged = discover_staged_rotations(&env_file)?;
+            let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
+            let reused_staged = match existing_staged.as_slice() {
+                [] => None,
+                [st] if st.kind != RotationKind::Operational => {
+                    bail!(
+                        "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
+                         first so local keys match on-chain state before rotating operational keys",
+                        st.kind.keys(),
+                        st.path.display()
+                    );
+                }
+                [st] => {
+                    if st.env_already_matches(&vars) {
+                        println!(
+                            "Found staged operational rotation {} already written to .env — finishing cleanup...",
+                            st.path.display()
+                        );
+                        return finish_staged_rotation(
+                            base_dir,
+                            &env_file,
+                            &op_cert_file,
+                            Some(&st.path),
+                            root_keys_file.as_deref(),
+                            None,
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                    let (old_op_p384, old_op_mldsa) = signer
+                        .operational_public_keys()
+                        .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
+                    let current_fps = [
+                        old_op_p384.canton_fingerprint(),
+                        old_op_mldsa.canton_fingerprint(),
+                    ];
+                    let staged_fps = st.fingerprints();
+                    let old_bundle = load_effective_old_op_cert_bundle(
+                        &op_cert_file,
+                        st.stage_ts,
+                        &signer,
+                        &party_id_hint,
+                    );
+                    let (old_dnd, old_ptp) = old_bundle
+                        .as_ref()
+                        .and_then(|b| b.to_parsed().ok())
+                        .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+                        .unwrap_or((1, 1));
+                    let (base_dnd, base_ptp) = st
+                        .hinted_serials
+                        .unwrap_or((old_dnd, old_ptp.saturating_add(1)));
+                    let (_, cand_signer) = st.build_candidate_signer(&vars, &env_file, &signer)?;
+                    let cand_probe = CandidateProbe {
+                        kind: RotationKind::Operational,
+                        candidate_signer: &cand_signer,
+                        from_dnd_serial: old_dnd,
+                        base_dnd_serial: base_dnd,
+                        base_ptp_serial: base_ptp,
+                        old_bundle: old_bundle.as_ref(),
+                    };
+                    let live = probe_live_topology_state(
+                        &op_cert_file,
+                        &vars,
+                        &signer,
+                        old_bundle.as_ref(),
+                        Some(&cand_probe),
+                    )
+                    .await?;
+                    match classify_onchain_rotation_state(
+                        RotationKind::Operational,
+                        &live,
+                        &current_fps,
+                        &staged_fps,
+                    ) {
+                        OnChainRotationState::CommittedStaged {
+                            dnd_serial,
+                            ptp_serial,
+                        } => {
+                            println!(
+                                "Detected on Canton blockchain that previously staged operational keys \
+                                 in {} are already live (DND serial {dnd_serial}, PTP serial {ptp_serial}) — \
+                                 completing local recovery...",
+                                st.path.display()
+                            );
+                            return finish_staged_rotation(
+                                base_dir,
+                                &env_file,
+                                &op_cert_file,
+                                Some(&st.path),
+                                root_keys_file.as_deref(),
+                                None,
+                                false,
+                                false,
+                            )
+                            .await;
+                        }
+                        OnChainRotationState::DivergedOther {
+                            dnd_serial,
+                            ptp_serial,
+                            live_fps,
+                        } => {
+                            return Err(crate::pending(format!(
+                                "Live Canton blockchain operational keys at DND serial {dnd_serial}, \
+                                 PTP serial {ptp_serial} ({}) match neither .env nor {}; refusing to overwrite",
+                                live_fps.join(", "),
+                                st.path.display()
+                            )));
+                        }
+                        OnChainRotationState::StillCurrent { .. } => {
+                            println!(
+                                "Found uncommitted staged operational keys in {} (on-chain state still \
+                                 at previous keys) — reusing staged keys to retry rotation without \
+                                 generating a competing keypair...",
+                                st.path.display()
+                            );
+                            existing_staged.into_iter().next()
+                        }
+                    }
+                }
+                _ => {
+                    bail!(
+                        "multiple staged rotation files found beside {}; run \
+                         `cloud-agent key finish-staged --staged-file <PATH>` first",
+                        env_file.display()
+                    );
+                }
+            };
+
             let (party_id, network, grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            if let Some(ref st) = reused_staged {
+                let (old_op_p384, old_op_mldsa) = signer
+                    .operational_public_keys()
+                    .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
+                let current_fps = [
+                    old_op_p384.canton_fingerprint(),
+                    old_op_mldsa.canton_fingerprint(),
+                ];
+                match classify_onchain_rotation_state(
+                    RotationKind::Operational,
+                    &state,
+                    &current_fps,
+                    &st.fingerprints(),
+                ) {
+                    OnChainRotationState::CommittedStaged {
+                        dnd_serial,
+                        ptp_serial,
+                    } => {
+                        println!(
+                            "Detected on Canton blockchain that previously staged operational keys \
+                             in {} are now live (DND serial {dnd_serial}, PTP serial {ptp_serial}) — \
+                             completing local recovery...",
+                            st.path.display()
+                        );
+                        return finish_staged_rotation(
+                            base_dir,
+                            &env_file,
+                            &op_cert_file,
+                            Some(&st.path),
+                            root_keys_file.as_deref(),
+                            None,
+                            false,
+                            false,
+                        )
+                        .await;
+                    }
+                    OnChainRotationState::DivergedOther {
+                        dnd_serial,
+                        ptp_serial,
+                        live_fps,
+                    } => {
+                        return Err(crate::pending(format!(
+                            "Live Canton blockchain operational keys at DND serial {dnd_serial}, \
+                             PTP serial {ptp_serial} ({}) match neither .env nor {}; refusing to overwrite",
+                            live_fps.join(", "),
+                            st.path.display()
+                        )));
+                    }
+                    OnChainRotationState::StillCurrent { .. } => {}
+                }
+            }
             let current = current_ptp(&state)?;
 
-            let (new_op_p384_priv, new_op_p384_pub) =
-                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
-            let (new_op_mldsa_priv, new_op_mldsa_pub) =
-                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65)?;
+            let (new_op_p384_priv, new_op_p384_pub, new_op_mldsa_priv, new_op_mldsa_pub) =
+                match reused_staged.as_ref() {
+                    Some(st) => (
+                        st.p384_priv.clone(),
+                        st.p384_pub.clone(),
+                        st.mldsa_priv.clone(),
+                        st.mldsa_pub.clone(),
+                    ),
+                    None => {
+                        let (p_priv, p_pub) =
+                            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
+                        let (m_priv, m_pub) =
+                            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65)?;
+                        (p_priv, p_pub, m_priv, m_pub)
+                    }
+                };
             let new_op_pairs = [
                 ("PARTY_AGENT_OP_P384_PRIVATE_KEY", new_op_p384_priv.as_str()),
                 ("PARTY_AGENT_OP_P384_PUBLIC_KEY", new_op_p384_pub.as_str()),
@@ -2577,17 +5331,61 @@ pub async fn run_key_command(
             sigs.extend(new_op_signer.sign_topology_tx_hash(&tx.tx_hash, false, true)?);
 
             // The old op-cert.json is copied and the new keys staged (0600) right before the submit
-            let stage_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let op_cert_backup = backup_op_cert(&op_cert_file, stage_ts)?;
-            let staged_path =
-                PathBuf::from(format!("{}.staged-op.{stage_ts}", env_file.display()));
-            let staged_body = env_lines(&new_op_pairs);
-            write_new_key_file(&staged_path, staged_body.as_bytes(), &new_op_pairs)?;
             let kind = RotationKind::Operational;
-            println!("{}", staged_note(kind, &staged_path));
+            let (stage_ts, staged_path, op_cert_backup) = match reused_staged {
+                Some(st) => {
+                    let backup = backup_op_cert_if_missing(&op_cert_file, st.stage_ts)?;
+                    if st.hinted_serials != Some((state.dnd_serial, prep.next_serial)) {
+                        let updated_body = format_staged_env_body(
+                            state.dnd_serial,
+                            prep.next_serial,
+                            false,
+                            &new_op_pairs,
+                        );
+                        write_file_mode_0600(&st.path, updated_body.as_bytes())?;
+                        sync_parent_dir(&st.path)?;
+                        ensure_reads_back(&st.path, &new_op_pairs)?;
+                    }
+                    println!("{}", staged_note(kind, &st.path));
+                    (st.stage_ts, st.path, backup)
+                }
+                None => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let backup = backup_op_cert(&op_cert_file, ts)?;
+                    let path = PathBuf::from(format!("{}.staged-op.{ts}", env_file.display()));
+                    let staged_body = format_staged_env_body(
+                        state.dnd_serial,
+                        prep.next_serial,
+                        false,
+                        &new_op_pairs,
+                    );
+                    write_new_key_file(&path, staged_body.as_bytes(), &new_op_pairs)?;
+                    println!("{}", staged_note(kind, &path));
+                    (ts, path, backup)
+                }
+            };
+
+            let old_bundle = SessionManager::composite_op_cert(&signer.public_key())
+                .filter(|b| op_cert_bundle_matches_signer(b, &signer, Some(&party_id)))
+                .or_else(|| {
+                    load_effective_old_op_cert_bundle(&op_cert_file, stage_ts, &signer, &party_id)
+                });
+            let (old_op_p384_pk, old_op_mldsa_pk) = signer
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing old operational public keys"))?;
+            let current_op_fps = [
+                old_op_p384_pk.canton_fingerprint(),
+                old_op_mldsa_pk.canton_fingerprint(),
+            ];
+            let new_op_fps = [
+                new_op_p384_pk.canton_fingerprint(),
+                new_op_mldsa_pk.canton_fingerprint(),
+            ];
+
+            let submit_started = tokio::time::Instant::now();
             let executed = client
                 .execute_key_rotation(
                     RotationTarget::Operational,
@@ -2600,101 +5398,257 @@ pub async fn run_key_command(
                     }],
                 )
                 .await;
-            let exec = execute_outcome(executed, kind, prep.next_serial, &staged_path)?;
-
-            let mut env_backup = None;
-            let finish = async {
-                // Update the op-cert.json in use (preserving existing root_links)
-                let prev_links = SessionManager::composite_op_cert(&signer.public_key())
-                    .map(|b| b.root_links)
-                    .unwrap_or_default();
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let op_cert = OperationalKeyCert {
-                    network: network.clone(),
-                    party_id: party_id.clone(),
-                    dnd_serial: exec.active_dnd_serial,
-                    ptp_serial: exec.active_ptp_serial,
-                    root_p384_public_key: r_p384_pk,
-                    root_mldsa65_public_key: r_mldsa_pk,
-                    op_p384_public_key: new_op_p384_pk,
-                    op_mldsa65_public_key: new_op_mldsa_pk,
-                    issued_at: now_secs,
-                };
-                let op_cert_canonical = op_cert.canonical_bytes()?;
-                let op_cert_sig = signer.sign_root_delegation_canonical(&op_cert_canonical)?;
-                let new_bundle = OpCertBundle {
-                    op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
-                    op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
-                    root_links: prev_links,
-                };
-                save_op_cert_bundle(&op_cert_file, &new_bundle)?;
-
-                // Rotate the operational keys in .env, after copying the old file
-                env_backup = backup_env_file(&env_file)?;
-                for (key, value) in &new_op_pairs {
-                    upsert_env_value(&env_file, key, value)?;
+            let exec = match executed {
+                Ok(exec) if exec.success && kind.reported(&exec) == prep.next_serial => exec,
+                Err(e) if refused_before_submission(&e) => {
+                    execute_outcome(Err(e), kind, prep.next_serial, &staged_path)?
                 }
-
-                // If this agent is linked in agent-control, append + upload RotateAgentKey and advance marker
-                maybe_append_control_rotation(
-                    base_dir,
-                    &env_file,
-                    &vars,
-                    &party_id,
-                    &network,
-                    &grpc_url,
-                    &signer,
-                    &new_op_signer,
-                    new_comp,
-                    new_bundle,
-                    exec.active_ptp_serial,
-                )
-                .await?;
-                // The staged copy is deleted only once .env holds the new keys
-                ensure_env_reads_back(&env_file, &new_op_pairs)?;
-                Ok::<(), anyhow::Error>(())
-            };
-            let finished = finish.await;
-            finished.map_err(|e| {
-                committed_error(
-                    e,
-                    committed_context(
+                uncertain => {
+                    let reason = match &uncertain {
+                        Ok(r) => format!(
+                            "success={}, ptp_serial={}, message={}",
+                            r.success, r.active_ptp_serial, r.message
+                        ),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    println!(
+                        "ExecuteKeyRotation did not confirm immediately ({reason}); polling live \
+                         Canton blockchain state every {}s (up to {}s) because topology \
+                         transactions can finish asynchronously...",
+                        ROTATION_POLL_INTERVAL.as_secs(),
+                        ROTATION_TOTAL_WAIT_TIMEOUT.as_secs()
+                    );
+                    let cand_probe = CandidateProbe {
                         kind,
-                        prep.next_serial,
-                        &staged_path,
-                        op_cert_backup.as_deref(),
-                        env_backup.as_deref(),
-                    ),
-                )
-            })?;
-            let removed = std::fs::remove_file(&staged_path);
-            println!(
-                "Operational keys rotated to PTP serial {} (DND serial {}). Restart running agent daemon to load the new .env keys.",
-                exec.active_ptp_serial, exec.active_dnd_serial
-            );
-            for note in rotation_done_notes(
-                op_cert_backup.as_deref(),
-                env_backup.as_deref(),
+                        candidate_signer: &new_op_signer,
+                        from_dnd_serial: state.dnd_serial,
+                        base_dnd_serial: state.dnd_serial,
+                        base_ptp_serial: prep.next_serial,
+                        old_bundle: old_bundle.as_ref(),
+                    };
+                    match await_rotation_on_chain_with(
+                        kind,
+                        &current_op_fps,
+                        &new_op_fps,
+                        submit_started,
+                        ROTATION_TOTAL_WAIT_TIMEOUT,
+                        ROTATION_POLL_INTERVAL,
+                        MIN_ROTATION_REFETCH_ATTEMPTS,
+                        || {
+                            probe_live_topology_state(
+                                &op_cert_file,
+                                &vars,
+                                &signer,
+                                old_bundle.as_ref(),
+                                Some(&cand_probe),
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        OnChainWaitOutcome::Committed {
+                            dnd_serial,
+                            ptp_serial,
+                        } => {
+                            println!(
+                                "Confirmed on Canton blockchain: operational keys rotated to \
+                                 PTP serial {ptp_serial} (DND serial {dnd_serial})."
+                            );
+                            ExecuteKeyRotationResponse {
+                                success: true,
+                                active_dnd_serial: dnd_serial,
+                                active_ptp_serial: ptp_serial,
+                                message: "Confirmed via live Canton topology query".to_string(),
+                            }
+                        }
+                        OnChainWaitOutcome::Diverged {
+                            dnd_serial,
+                            ptp_serial,
+                            live_fps,
+                        } => {
+                            return Err(crate::pending(format!(
+                                "Live Canton blockchain operational keys at DND serial {dnd_serial}, \
+                                 PTP serial {ptp_serial} ({}) match neither .env nor {}. {}",
+                                live_fps.join(", "),
+                                staged_path.display(),
+                                keep_both_keys(kind, &staged_path)
+                            )));
+                        }
+                        OnChainWaitOutcome::StillPending { .. } => {
+                            execute_outcome(uncertain, kind, prep.next_serial, &staged_path)?
+                        }
+                    }
+                }
+            };
+
+            finalize_operational_rotation(
+                base_dir,
+                &env_file,
+                &op_cert_file,
+                &vars,
+                &party_id,
+                &network,
+                &grpc_url,
+                &signer,
+                &new_op_signer,
+                new_comp,
+                old_bundle.as_ref(),
+                &new_op_pairs,
                 &staged_path,
-                removed,
-            ) {
-                println!("{note}");
-            }
-            Ok(())
+                op_cert_backup.as_deref(),
+                exec.active_dnd_serial,
+                exec.active_ptp_serial,
+            )
+            .await
         }
         KeyCommands::RotateRoot {
             root_keys_file,
             detach_out,
+            keep_root_online,
+            allow_unlinked_root_rotation,
         } => {
+            let pre_vars = crate::env::FileVars::load_if_exists(&env_file)?;
+            let existing_staged = discover_staged_rotations(&env_file)?;
+            if let [st] = existing_staged.as_slice()
+                && st.kind == RotationKind::Root
+                && st.env_already_matches(&pre_vars)
+            {
+                println!(
+                    "Found staged root rotation {} already written to .env — finishing cleanup...",
+                    st.path.display()
+                );
+                return finish_staged_rotation(
+                    base_dir,
+                    &env_file,
+                    &op_cert_file,
+                    Some(&st.path),
+                    root_keys_file.as_deref(),
+                    detach_out.as_deref(),
+                    keep_root_online,
+                    false,
+                )
+                .await;
+            }
             let (signer, vars) =
-                load_composite_signer_from_env_file(&env_file, root_keys_file.as_deref())?;
+                load_composite_signer_unguarded(&env_file, root_keys_file.as_deref())?;
             ensure!(
                 signer.has_root_private_keys(),
                 "current root private keys are required; pass --root-keys-file <PATH>"
             );
+            let env_has_root_priv = vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY").is_some()
+                && vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY").is_some();
+            validate_rotate_root_flags(env_has_root_priv, detach_out.as_deref(), keep_root_online)?;
+            let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
+            let reused_staged = match existing_staged.as_slice() {
+                [] => None,
+                [st] if st.kind != RotationKind::Root => {
+                    bail!(
+                        "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
+                         first so local keys match on-chain state before rotating root keys",
+                        st.kind.keys(),
+                        st.path.display()
+                    );
+                }
+                [st] => {
+                    let (old_r_p384, old_r_mldsa) = signer
+                        .root_public_keys()
+                        .ok_or_else(|| anyhow!("missing composite root public keys"))?;
+                    let current_fps = [
+                        old_r_p384.canton_fingerprint(),
+                        old_r_mldsa.canton_fingerprint(),
+                    ];
+                    let staged_fps = st.fingerprints();
+                    let old_bundle = load_effective_old_op_cert_bundle(
+                        &op_cert_file,
+                        st.stage_ts,
+                        &signer,
+                        &party_id_hint,
+                    );
+                    let (old_dnd, old_ptp) = old_bundle
+                        .as_ref()
+                        .and_then(|b| b.to_parsed().ok())
+                        .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+                        .unwrap_or((1, 1));
+                    let (base_dnd, base_ptp) = st
+                        .hinted_serials
+                        .unwrap_or((old_dnd.saturating_add(1), old_ptp));
+                    let (_, cand_signer) = st.build_candidate_signer(&vars, &env_file, &signer)?;
+                    let cand_probe = CandidateProbe {
+                        kind: RotationKind::Root,
+                        candidate_signer: &cand_signer,
+                        from_dnd_serial: base_dnd.saturating_sub(1).max(1),
+                        base_dnd_serial: base_dnd,
+                        base_ptp_serial: base_ptp,
+                        old_bundle: old_bundle.as_ref(),
+                    };
+                    let live = probe_live_topology_state(
+                        &op_cert_file,
+                        &vars,
+                        &signer,
+                        old_bundle.as_ref(),
+                        Some(&cand_probe),
+                    )
+                    .await?;
+                    match classify_onchain_rotation_state(
+                        RotationKind::Root,
+                        &live,
+                        &current_fps,
+                        &staged_fps,
+                    ) {
+                        OnChainRotationState::CommittedStaged {
+                            dnd_serial,
+                            ptp_serial,
+                        } => {
+                            println!(
+                                "Detected on Canton blockchain that previously staged root keys \
+                                 in {} are already live (DND serial {dnd_serial}, PTP serial {ptp_serial}) — \
+                                 completing local recovery...",
+                                st.path.display()
+                            );
+                            return finish_staged_rotation(
+                                base_dir,
+                                &env_file,
+                                &op_cert_file,
+                                Some(&st.path),
+                                root_keys_file.as_deref(),
+                                detach_out.as_deref(),
+                                keep_root_online,
+                                false,
+                            )
+                            .await;
+                        }
+                        OnChainRotationState::DivergedOther {
+                            dnd_serial,
+                            ptp_serial,
+                            live_fps,
+                        } => {
+                            return Err(crate::pending(format!(
+                                "Live Canton blockchain root keys at DND serial {dnd_serial}, \
+                                 PTP serial {ptp_serial} ({}) match neither .env nor {}; refusing to overwrite",
+                                live_fps.join(", "),
+                                st.path.display()
+                            )));
+                        }
+                        OnChainRotationState::StillCurrent { .. } => {
+                            println!(
+                                "Found uncommitted staged root keys in {} (on-chain state still at \
+                                 previous keys) — reusing staged keys to retry rotation without \
+                                 generating a competing keypair...",
+                                st.path.display()
+                            );
+                            existing_staged.into_iter().next()
+                        }
+                    }
+                }
+                _ => {
+                    bail!(
+                        "multiple staged rotation files found beside {}; run \
+                         `cloud-agent key finish-staged --staged-file <PATH>` first",
+                        env_file.display()
+                    );
+                }
+            };
+
             let [p384_var, mldsa_var] = ROOT_PRIVATE_KEY_VARS;
             let old_root_values: Vec<&str> = ROOT_PRIVATE_KEY_VARS
                 .iter()
@@ -2706,15 +5660,85 @@ pub async fn run_key_command(
             let (party_id, network, grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            if let Some(ref st) = reused_staged {
+                let (old_r_p384, old_r_mldsa) = signer
+                    .root_public_keys()
+                    .ok_or_else(|| anyhow!("missing composite root public keys"))?;
+                let current_fps = [
+                    old_r_p384.canton_fingerprint(),
+                    old_r_mldsa.canton_fingerprint(),
+                ];
+                match classify_onchain_rotation_state(
+                    RotationKind::Root,
+                    &state,
+                    &current_fps,
+                    &st.fingerprints(),
+                ) {
+                    OnChainRotationState::CommittedStaged {
+                        dnd_serial,
+                        ptp_serial,
+                    } => {
+                        println!(
+                            "Detected on Canton blockchain that previously staged root keys \
+                             in {} are now live (DND serial {dnd_serial}, PTP serial {ptp_serial}) — \
+                             completing local recovery...",
+                            st.path.display()
+                        );
+                        return finish_staged_rotation(
+                            base_dir,
+                            &env_file,
+                            &op_cert_file,
+                            Some(&st.path),
+                            root_keys_file.as_deref(),
+                            detach_out.as_deref(),
+                            keep_root_online,
+                            false,
+                        )
+                        .await;
+                    }
+                    OnChainRotationState::DivergedOther {
+                        dnd_serial,
+                        ptp_serial,
+                        live_fps,
+                    } => {
+                        return Err(crate::pending(format!(
+                            "Live Canton blockchain root keys at DND serial {dnd_serial}, \
+                             PTP serial {ptp_serial} ({}) match neither .env nor {}; refusing to overwrite",
+                            live_fps.join(", "),
+                            st.path.display()
+                        )));
+                    }
+                    OnChainRotationState::StillCurrent { .. } => {}
+                }
+            }
             ensure!(
                 party_id.contains("::"),
                 "invalid PARTY_AGENT '{party_id}'"
             );
+            ensure_linked_or_allowed_for_root_rotation(
+                base_dir,
+                &vars,
+                &party_id,
+                &network,
+                allow_unlinked_root_rotation,
+            )?;
 
-            let (new_r_p384_priv, new_r_p384_pub) =
-                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
-            let (new_r_mldsa_priv, new_r_mldsa_pub) =
-                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65)?;
+            let (new_r_p384_priv, new_r_p384_pub, new_r_mldsa_priv, new_r_mldsa_pub) =
+                match reused_staged.as_ref() {
+                    Some(st) => (
+                        st.p384_priv.clone(),
+                        st.p384_pub.clone(),
+                        st.mldsa_priv.clone(),
+                        st.mldsa_pub.clone(),
+                    ),
+                    None => {
+                        let (p_priv, p_pub) =
+                            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
+                        let (m_priv, m_pub) =
+                            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65)?;
+                        (p_priv, p_pub, m_priv, m_pub)
+                    }
+                };
             let new_r_p384_sealed = match decode_party_private_key(new_r_p384_priv.as_str())? {
                 SealedPartyKey::EcP384(s) => s,
                 _ => bail!("failed decoding new root P-384 key"),
@@ -2758,7 +5782,16 @@ pub async fn run_key_command(
             )?;
             // This creates the --detach-out folder, so it runs after the .env checks above
             if let Some(detach) = detach_out.as_deref() {
-                ensure_new_key_file(detach, &env_file, "nothing was signed")?;
+                if reused_staged.is_some() {
+                    ensure_detach_target_ready(
+                        detach,
+                        &env_file,
+                        &new_root_private,
+                        "nothing was signed",
+                    )?;
+                } else {
+                    ensure_new_key_file(detach, &env_file, "nothing was signed")?;
+                }
             }
 
             let prep = client
@@ -2836,17 +5869,63 @@ pub async fn run_key_command(
             }
 
             // The old op-cert.json is copied and the new keys staged (0600) right before the submit
-            let stage_ts = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let op_cert_backup = backup_op_cert(&op_cert_file, stage_ts)?;
-            let staged_path =
-                PathBuf::from(format!("{}.staged-root.{stage_ts}", env_file.display()));
-            let staged_body = env_lines(&new_root_pairs);
-            write_new_key_file(&staged_path, staged_body.as_bytes(), &new_root_pairs)?;
             let kind = RotationKind::Root;
-            println!("{}", staged_note(kind, &staged_path));
+            let (stage_ts, staged_path, op_cert_backup) = match reused_staged {
+                Some(st) => {
+                    let backup = backup_op_cert_if_missing(&op_cert_file, st.stage_ts)?;
+                    if st.hinted_serials != Some((prep.next_serial, state.ptp_serial))
+                        || st.detach_requested != detach_out.is_some()
+                    {
+                        let updated_body = format_staged_env_body(
+                            prep.next_serial,
+                            state.ptp_serial,
+                            detach_out.is_some(),
+                            &new_root_pairs,
+                        );
+                        write_file_mode_0600(&st.path, updated_body.as_bytes())?;
+                        sync_parent_dir(&st.path)?;
+                        ensure_reads_back(&st.path, &new_root_pairs)?;
+                    }
+                    println!("{}", staged_note(kind, &st.path));
+                    (st.stage_ts, st.path, backup)
+                }
+                None => {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let backup = backup_op_cert(&op_cert_file, ts)?;
+                    let path = PathBuf::from(format!("{}.staged-root.{ts}", env_file.display()));
+                    let staged_body = format_staged_env_body(
+                        prep.next_serial,
+                        state.ptp_serial,
+                        detach_out.is_some(),
+                        &new_root_pairs,
+                    );
+                    write_new_key_file(&path, staged_body.as_bytes(), &new_root_pairs)?;
+                    println!("{}", staged_note(kind, &path));
+                    (ts, path, backup)
+                }
+            };
+
+            let old_bundle = SessionManager::composite_op_cert(&signer.public_key())
+                .filter(|b| op_cert_bundle_matches_signer(b, &signer, Some(&party_id)))
+                .or_else(|| {
+                    load_effective_old_op_cert_bundle(&op_cert_file, stage_ts, &signer, &party_id)
+                });
+            let (old_r_p384_pk, old_r_mldsa_pk) = signer
+                .root_public_keys()
+                .ok_or_else(|| anyhow!("missing old root public keys"))?;
+            let current_root_fps = [
+                old_r_p384_pk.canton_fingerprint(),
+                old_r_mldsa_pk.canton_fingerprint(),
+            ];
+            let new_root_fps = [
+                new_r_p384_pk.canton_fingerprint(),
+                new_r_mldsa_pk.canton_fingerprint(),
+            ];
+
+            let submit_started = tokio::time::Instant::now();
             let executed = client
                 .execute_key_rotation(
                     RotationTarget::Root,
@@ -2856,135 +5935,1316 @@ pub async fn run_key_command(
                     signed_txs,
                 )
                 .await;
-            let exec = execute_outcome(executed, kind, prep.next_serial, &staged_path)?;
-
-            let mut env_backup = None;
-            let finish = async {
-                // Append RootRotationLink and re-sign op-cert.json under new root quorum
-                let (old_r_p384, old_r_mldsa) = signer
-                    .root_public_keys()
-                    .ok_or_else(|| anyhow!("missing old root keys"))?;
-                let (op_p384_pk, op_mldsa_pk) = signer
-                    .operational_public_keys()
-                    .ok_or_else(|| anyhow!("missing operational keys"))?;
-                let now_secs = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let link = RootRotationLink {
-                    network: network.clone(),
-                    party_id: party_id.clone(),
-                    from_dnd_serial: state.dnd_serial,
-                    to_dnd_serial: exec.active_dnd_serial,
-                    old_root_p384_public_key: old_r_p384,
-                    old_root_mldsa65_public_key: old_r_mldsa,
-                    new_root_p384_public_key: new_r_p384_pk.clone(),
-                    new_root_mldsa65_public_key: new_r_mldsa_pk.clone(),
-                    issued_at: now_secs,
-                };
-                let link_canonical = link.canonical_bytes()?;
-                let old_root_sig = signer.sign_root_delegation_canonical(&link_canonical)?;
-                let new_root_sig = new_root_signer.sign_root_delegation_canonical(&link_canonical)?;
-                let mut root_links = SessionManager::composite_op_cert(&signer.public_key())
-                    .map(|b| b.root_links)
-                    .unwrap_or_default();
-                root_links.push(PersistedRootLink {
-                    link_canonical_b64: STANDARD.encode(&link_canonical),
-                    old_root_sig_b64: STANDARD.encode(&old_root_sig),
-                    new_root_sig_b64: STANDARD.encode(&new_root_sig),
-                });
-                let op_cert = OperationalKeyCert {
-                    network: network.clone(),
-                    party_id: party_id.clone(),
-                    dnd_serial: exec.active_dnd_serial,
-                    ptp_serial: exec.active_ptp_serial,
-                    root_p384_public_key: new_r_p384_pk,
-                    root_mldsa65_public_key: new_r_mldsa_pk,
-                    op_p384_public_key: op_p384_pk,
-                    op_mldsa65_public_key: op_mldsa_pk,
-                    issued_at: now_secs,
-                };
-                let op_cert_canonical = op_cert.canonical_bytes()?;
-                let op_cert_sig =
-                    new_root_signer.sign_root_delegation_canonical(&op_cert_canonical)?;
-                let new_bundle = OpCertBundle {
-                    op_cert_canonical_b64: STANDARD.encode(&op_cert_canonical),
-                    op_cert_sig_b64: STANDARD.encode(&op_cert_sig),
-                    root_links,
-                };
-                save_op_cert_bundle(&op_cert_file, &new_bundle)?;
-
-                // The cold copy of the new root keys is written before .env changes
-                if let Some(detach) = detach_out.as_deref() {
-                    let body = env_lines(&new_root_private);
-                    write_new_key_file(detach, body.as_bytes(), &new_root_private)?;
+            let exec = match executed {
+                Ok(exec) if exec.success && kind.reported(&exec) == prep.next_serial => exec,
+                Err(e) if refused_before_submission(&e) => {
+                    execute_outcome(Err(e), kind, prep.next_serial, &staged_path)?
                 }
-                // The backup keeps every line, the old root private keys included
-                env_backup = backup_env_file(&env_file)?;
-                for (key, value) in &env_updates {
-                    upsert_env_value(&env_file, key, value)?;
-                }
-                if detach_out.is_some() {
-                    // Remove any prior root private keys from .env so startup never hits pub/priv mismatch
-                    remove_root_private_keys(&env_file, &old_root_values)?;
-                }
-
-                // If this agent is linked in agent-control, append + upload RotateAgentKey (old_root + new_root PoP)
-                maybe_append_control_rotation(
-                    base_dir,
-                    &env_file,
-                    &vars,
-                    &party_id,
-                    &network,
-                    &grpc_url,
-                    &signer,
-                    &new_root_signer,
-                    new_root_sealed,
-                    new_bundle,
-                    exec.active_dnd_serial,
-                )
-                .await?;
-                // The staged copy is deleted only once the new keys are where they belong
-                if let Some(detach) = detach_out.as_deref() {
-                    ensure_reads_back(detach, &new_root_private)?;
-                }
-                ensure_env_reads_back(&env_file, &env_updates)?;
-                Ok::<(), anyhow::Error>(())
-            };
-            let finished = finish.await;
-            finished.map_err(|e| {
-                committed_error(
-                    e,
-                    committed_context(
+                uncertain => {
+                    let reason = match &uncertain {
+                        Ok(r) => format!(
+                            "success={}, dnd_serial={}, message={}",
+                            r.success, r.active_dnd_serial, r.message
+                        ),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    println!(
+                        "ExecuteKeyRotation did not confirm immediately ({reason}); polling live \
+                         Canton blockchain state every {}s (up to {}s) because topology \
+                         transactions can finish asynchronously...",
+                        ROTATION_POLL_INTERVAL.as_secs(),
+                        ROTATION_TOTAL_WAIT_TIMEOUT.as_secs()
+                    );
+                    let cand_probe = CandidateProbe {
                         kind,
-                        prep.next_serial,
-                        &staged_path,
-                        op_cert_backup.as_deref(),
-                        env_backup.as_deref(),
-                    ),
-                )
-            })?;
-            let removed = std::fs::remove_file(&staged_path);
-            println!(
-                "Root keys rotated to DND serial {} (permanent PartyId unchanged: {}).",
-                exec.active_dnd_serial, party_id
-            );
-            for note in rotation_done_notes(
-                op_cert_backup.as_deref(),
-                env_backup.as_deref(),
+                        candidate_signer: &new_root_signer,
+                        from_dnd_serial: state.dnd_serial,
+                        base_dnd_serial: prep.next_serial,
+                        base_ptp_serial: state.ptp_serial,
+                        old_bundle: old_bundle.as_ref(),
+                    };
+                    match await_rotation_on_chain_with(
+                        kind,
+                        &current_root_fps,
+                        &new_root_fps,
+                        submit_started,
+                        ROTATION_TOTAL_WAIT_TIMEOUT,
+                        ROTATION_POLL_INTERVAL,
+                        MIN_ROTATION_REFETCH_ATTEMPTS,
+                        || {
+                            probe_live_topology_state(
+                                &op_cert_file,
+                                &vars,
+                                &signer,
+                                old_bundle.as_ref(),
+                                Some(&cand_probe),
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        OnChainWaitOutcome::Committed {
+                            dnd_serial,
+                            ptp_serial,
+                        } => {
+                            println!(
+                                "Confirmed on Canton blockchain: root keys rotated to DND serial \
+                                 {dnd_serial} (PTP serial {ptp_serial})."
+                            );
+                            ExecuteKeyRotationResponse {
+                                success: true,
+                                active_dnd_serial: dnd_serial,
+                                active_ptp_serial: ptp_serial,
+                                message: "Confirmed via live Canton topology query".to_string(),
+                            }
+                        }
+                        OnChainWaitOutcome::Diverged {
+                            dnd_serial,
+                            ptp_serial,
+                            live_fps,
+                        } => {
+                            return Err(crate::pending(format!(
+                                "Live Canton blockchain root keys at DND serial {dnd_serial}, \
+                                 PTP serial {ptp_serial} ({}) match neither .env nor {}. {}",
+                                live_fps.join(", "),
+                                staged_path.display(),
+                                keep_both_keys(kind, &staged_path)
+                            )));
+                        }
+                        OnChainWaitOutcome::StillPending { .. } => {
+                            execute_outcome(uncertain, kind, prep.next_serial, &staged_path)?
+                        }
+                    }
+                }
+            };
+
+            finalize_root_rotation(
+                base_dir,
+                &env_file,
+                &op_cert_file,
+                &vars,
+                &party_id,
+                &network,
+                &grpc_url,
+                &signer,
+                &new_root_signer,
+                new_root_sealed,
+                old_bundle.as_ref(),
+                state.dnd_serial,
+                exec.active_dnd_serial,
+                exec.active_ptp_serial,
+                &new_root_private,
+                &env_updates,
+                &old_root_values,
+                detach_out.as_deref(),
                 &staged_path,
-                removed,
-            ) {
-                println!("{note}");
+                op_cert_backup.as_deref(),
+            )
+            .await
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_operational_rotation(
+    base_dir: &Path,
+    env_file: &Path,
+    op_cert_file: &Path,
+    vars: &crate::env::FileVars,
+    party_id: &str,
+    network: &str,
+    grpc_url: &str,
+    old_signer: &AgentSigner,
+    new_op_signer: &AgentSigner,
+    new_comp: SealedPartyKey,
+    old_bundle: Option<&OpCertBundle>,
+    new_op_pairs: &[(&str, &str); 4],
+    staged_path: &Path,
+    op_cert_backup: Option<&Path>,
+    active_dnd_serial: u32,
+    active_ptp_serial: u32,
+) -> Result<()> {
+    let kind = RotationKind::Operational;
+    let mut env_backup = None;
+    let finish = async {
+        let new_bundle = build_candidate_op_cert_bundle(
+            kind,
+            network,
+            party_id,
+            active_dnd_serial,
+            active_dnd_serial,
+            active_ptp_serial,
+            old_bundle,
+            old_signer,
+            new_op_signer,
+        )?;
+        save_op_cert_bundle(op_cert_file, &new_bundle)?;
+
+        // Rotate the operational keys in .env atomically (mode 0600), after copying the old file
+        env_backup = backup_env_file(env_file)?;
+        atomic_update_env_file(env_file, new_op_pairs, None)?;
+
+        // If this agent is linked in agent-control, append + upload RotateAgentKey and advance marker
+        maybe_append_control_rotation(
+            base_dir,
+            env_file,
+            vars,
+            party_id,
+            network,
+            grpc_url,
+            Some(old_signer),
+            new_op_signer,
+            new_comp,
+            new_bundle,
+            active_ptp_serial,
+        )
+        .await?;
+        // The staged copy is deleted only once .env holds the new keys
+        ensure_env_reads_back(env_file, new_op_pairs)?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let finished = finish.await;
+    finished.map_err(|e| {
+        committed_error(
+            e,
+            committed_context(
+                kind,
+                active_ptp_serial,
+                staged_path,
+                op_cert_backup,
+                env_backup.as_deref(),
+            ),
+        )
+    })?;
+    let removed = std::fs::remove_file(staged_path);
+    println!(
+        "Operational keys rotated to PTP serial {active_ptp_serial} (DND serial {active_dnd_serial}). \
+         Restart running agent daemon to load the new .env keys."
+    );
+    for note in rotation_done_notes(op_cert_backup, env_backup.as_deref(), staged_path, removed) {
+        println!("{note}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finalize_root_rotation(
+    base_dir: &Path,
+    env_file: &Path,
+    op_cert_file: &Path,
+    vars: &crate::env::FileVars,
+    party_id: &str,
+    network: &str,
+    grpc_url: &str,
+    old_signer: &AgentSigner,
+    new_root_signer: &AgentSigner,
+    new_root_sealed: SealedPartyKey,
+    old_bundle: Option<&OpCertBundle>,
+    from_dnd_serial: u32,
+    active_dnd_serial: u32,
+    active_ptp_serial: u32,
+    new_root_private: &[(&str, &str); 2],
+    env_updates: &[(&str, &str)],
+    old_root_values: &[&str],
+    detach_out: Option<&Path>,
+    staged_path: &Path,
+    op_cert_backup: Option<&Path>,
+) -> Result<()> {
+    let kind = RotationKind::Root;
+    let mut env_backup = None;
+    let finish = async {
+        let new_bundle = build_candidate_op_cert_bundle(
+            kind,
+            network,
+            party_id,
+            from_dnd_serial,
+            active_dnd_serial,
+            active_ptp_serial,
+            old_bundle,
+            old_signer,
+            new_root_signer,
+        )?;
+        save_op_cert_bundle(op_cert_file, &new_bundle)?;
+
+        // The cold copy of the new root keys is written (or idempotently verified) before .env changes
+        if let Some(detach) = detach_out {
+            let body = format_cold_key_file_body(new_root_private);
+            write_or_verify_detached_key_file(detach, body.as_bytes(), new_root_private)?;
+        }
+        // The backup keeps every line, the old root private keys included
+        env_backup = backup_env_file(env_file)?;
+        atomic_update_env_file(
+            env_file,
+            env_updates,
+            detach_out.is_some().then_some(old_root_values),
+        )?;
+
+        // If this agent is linked in agent-control, append + upload RotateAgentKey (old_root + new_root PoP)
+        maybe_append_control_rotation(
+            base_dir,
+            env_file,
+            vars,
+            party_id,
+            network,
+            grpc_url,
+            Some(old_signer),
+            new_root_signer,
+            new_root_sealed,
+            new_bundle,
+            active_dnd_serial,
+        )
+        .await?;
+        // The staged copy is deleted only once the new keys are where they belong
+        if let Some(detach) = detach_out {
+            ensure_reads_back(detach, new_root_private)?;
+        }
+        ensure_env_reads_back(env_file, env_updates)?;
+        Ok::<(), anyhow::Error>(())
+    };
+    let finished = finish.await;
+    finished.map_err(|e| {
+        committed_error(
+            e,
+            committed_context(
+                kind,
+                active_dnd_serial,
+                staged_path,
+                op_cert_backup,
+                env_backup.as_deref(),
+            ),
+        )
+    })?;
+    let removed = std::fs::remove_file(staged_path);
+    println!(
+        "Root keys rotated to DND serial {active_dnd_serial} (permanent PartyId unchanged: {party_id}). \
+         Restart running agent daemon to load the new .env keys."
+    );
+    for note in rotation_done_notes(op_cert_backup, env_backup.as_deref(), staged_path, removed) {
+        println!("{note}");
+    }
+    // The staged file is left out: a note above already names it when it is still there.
+    if let Some(detach) = detach_out {
+        print_root_key_leftovers(
+            &mut std::io::stdout(),
+            &root_key_leftovers(env_file, &[detach, staged_path]),
+        );
+    }
+    Ok(())
+}
+
+fn format_finish_staged_hint(staged: &StagedRotation, root_is_detached: bool) -> String {
+    let mut cmd = format!(
+        "cloud-agent key finish-staged --staged-file {}",
+        staged.path.display()
+    );
+    if root_is_detached {
+        cmd.push_str(" --root-keys-file <OLD_ROOT_KEYS_FILE>");
+    }
+    if staged.kind == RotationKind::Root && (root_is_detached || staged.detach_requested) {
+        cmd.push_str(" --detach-out <NEW_COLD_FILE>");
+    }
+    cmd
+}
+
+fn format_cold_key_file_body(pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let lines = env_lines(pairs);
+    let mut cold = Zeroizing::new(String::with_capacity(
+        COLD_KEY_FILE_HEADER.len().saturating_add(lines.len()),
+    ));
+    cold.push_str(COLD_KEY_FILE_HEADER);
+    cold.push_str(&lines);
+    cold
+}
+
+fn collect_case1_strip_root_values(
+    vars: &crate::env::FileVars,
+    new_root_priv_pairs: &[(&str, &str); 2],
+) -> Vec<Zeroizing<String>> {
+    let mut vals: Vec<Zeroizing<String>> = Vec::new();
+    for key in ROOT_PRIVATE_KEY_VARS {
+        if let Some(v) = vars.get(key)
+            && !v.is_empty()
+            && !vals.iter().any(|existing| existing.as_str() == v)
+        {
+            vals.push(Zeroizing::new(v.to_string()));
+        }
+    }
+    for (_, v) in new_root_priv_pairs {
+        if !v.is_empty() && !vals.iter().any(|existing| existing.as_str() == *v) {
+            vals.push(Zeroizing::new((*v).to_string()));
+        }
+    }
+    vals
+}
+
+/// Persist staged root private keys during Case 1 (`env_already_matches`) recovery before
+/// deleting the staged file:
+/// - `--detach-out`: writes/verifies the `0600` cold key file with `COLD_KEY_FILE_HEADER`,
+///   verifies read-back, and when `env_has_root_priv` (and `env_file` exists) backs up `env_file`
+///   and atomically strips root private keys from `env_file`.
+/// - `--keep-root-online` (when `.env` has no root private keys): writes both root private keys
+///   atomically into `env_file` and verifies read-back.
+fn persist_case1_root_keys(
+    env_file: &Path,
+    env_has_root_priv: bool,
+    detach_out: Option<&Path>,
+    keep_root_online: bool,
+    new_root_priv_pairs: &[(&str, &str); 2],
+    strip_root_priv_values: &[&str],
+) -> Result<Option<PathBuf>> {
+    let mut env_backup = None;
+    if let Some(detach) = detach_out {
+        ensure_detach_target_ready(detach, env_file, new_root_priv_pairs, "nothing was changed")?;
+        if env_has_root_priv && env_file.exists() {
+            split_root_keys(env_file, strip_root_priv_values, "nothing was changed")?;
+        }
+        let cold_body = format_cold_key_file_body(new_root_priv_pairs);
+        write_or_verify_detached_key_file(detach, cold_body.as_bytes(), new_root_priv_pairs)?;
+        ensure_reads_back(detach, new_root_priv_pairs)?;
+        if env_has_root_priv && env_file.exists() {
+            env_backup = backup_env_file(env_file)?;
+            atomic_update_env_file(
+                env_file,
+                &[("PARTY_AGENT_ROOT_ROTATED", "1")],
+                Some(strip_root_priv_values),
+            )?;
+            let written = Zeroizing::new(std::fs::read_to_string(env_file).with_context(|| {
+                format!(
+                    "cannot read {} after detaching root keys",
+                    env_file.display()
+                )
+            })?);
+            ensure_no_root_private_key(&written, strip_root_priv_values).with_context(|| {
+                format!("{} still holds a root private key", env_file.display())
+            })?;
+        }
+    } else if keep_root_online && !env_has_root_priv {
+        ensure_env_update_reads_back(env_file, new_root_priv_pairs, None)?;
+        atomic_update_env_file(env_file, new_root_priv_pairs, None)?;
+    }
+    Ok(env_backup)
+}
+
+/// Enforce `rotate-root` CLI flag invariants and the cold-root downgrade guard before preparing
+/// a root rotation.
+fn validate_rotate_root_flags(
+    env_has_root_priv: bool,
+    detach_out: Option<&Path>,
+    keep_root_online: bool,
+) -> Result<()> {
+    ensure!(
+        !(detach_out.is_some() && keep_root_online),
+        "--detach-out and --keep-root-online cannot be used together"
+    );
+    if !env_has_root_priv && detach_out.is_none() && !keep_root_online {
+        bail!(
+            "Root keys are detached (cold root); pass --detach-out <NEW_COLD_FILE> to keep the \
+             new root keys offline, or pass --keep-root-online to store them in .env"
+        );
+    }
+    Ok(())
+}
+
+/// Emit one combined actionable error when finishing a detached-root rotation without both
+/// `--root-keys-file` and `--detach-out`/`--keep-root-online`.
+fn validate_finish_staged_detached_root_combo(
+    kind: RotationKind,
+    discard_uncommitted: bool,
+    env_has_root_priv: bool,
+    root_keys_file: Option<&Path>,
+    detach_out: Option<&Path>,
+    keep_root_online: bool,
+) -> Result<()> {
+    if !discard_uncommitted
+        && kind == RotationKind::Root
+        && !env_has_root_priv
+        && root_keys_file.is_none()
+        && detach_out.is_none()
+        && !keep_root_online
+    {
+        bail!(
+            "Root keys were detached (cold root); pass BOTH --root-keys-file <OLD_COLD_ROOT_KEYS> \
+             (to co-sign RootRotationLink for op-cert.json and rotate_agent_key for agent-control) \
+             AND --detach-out <NEW_COLD_ROOT_KEYS> (or --keep-root-online to store the new root \
+             keys in .env)"
+        );
+    }
+    Ok(())
+}
+
+/// Enforce `finish-staged` CLI flag invariants and the cold-root downgrade guard.
+fn validate_finish_staged_flags(
+    kind: RotationKind,
+    discard_uncommitted: bool,
+    env_already_matches: bool,
+    env_has_root_priv: bool,
+    staged_detach_requested: bool,
+    detach_out: Option<&Path>,
+    keep_root_online: bool,
+) -> Result<()> {
+    ensure!(
+        !(detach_out.is_some() && keep_root_online),
+        "--detach-out and --keep-root-online cannot be used together"
+    );
+    if kind == RotationKind::Operational {
+        ensure!(
+            detach_out.is_none(),
+            "--detach-out is only valid for staged root rotations, not operational rotations"
+        );
+        ensure!(
+            !keep_root_online,
+            "--keep-root-online is only valid for staged root rotations, not operational rotations"
+        );
+        return Ok(());
+    }
+    if !discard_uncommitted
+        && detach_out.is_none()
+        && !keep_root_online
+        && (!env_has_root_priv || (!env_already_matches && staged_detach_requested))
+    {
+        bail!(
+            "Root keys were detached (cold root); pass --detach-out <NEW_COLD_FILE> to keep the \
+             new root keys offline, or pass --keep-root-online to store them in .env"
+        );
+    }
+    Ok(())
+}
+
+/// Inspect live Canton blockchain state against a staged rotation file and finish local
+/// `op-cert.json`, `.env`, and `agent-control` updates (or confirm/discard an uncommitted file).
+#[allow(clippy::too_many_arguments)]
+async fn finish_staged_rotation(
+    base_dir: &Path,
+    env_file: &Path,
+    op_cert_file: &Path,
+    explicit_staged: Option<&Path>,
+    root_keys_file: Option<&Path>,
+    detach_out: Option<&Path>,
+    keep_root_online: bool,
+    discard_uncommitted: bool,
+) -> Result<()> {
+    let staged = match explicit_staged {
+        Some(path) => load_staged_rotation(path, None)?,
+        None => {
+            let mut found = discover_staged_rotations(env_file)?;
+            match found.len() {
+                0 => bail!(
+                    "no staged rotation file (.staged-root.<ts> or .staged-op.<ts>) found beside {}",
+                    env_file.display()
+                ),
+                1 => found
+                    .pop()
+                    .ok_or_else(|| anyhow!("missing staged rotation file"))?,
+                _ => {
+                    let list: Vec<String> = found
+                        .iter()
+                        .map(|s| s.path.display().to_string())
+                        .collect();
+                    bail!(
+                        "multiple staged rotation files found ({}); pass --staged-file <PATH>",
+                        list.join(", ")
+                    );
+                }
             }
-            // The staged file is left out: a note above already names it when it is still there.
-            if let Some(detach) = detach_out.as_deref() {
-                print_root_key_leftovers(
-                    &mut std::io::stdout(),
-                    &root_key_leftovers(&env_file, &[detach, &staged_path]),
+        }
+    };
+
+    let vars = crate::env::FileVars::load_if_exists(env_file)?;
+    let env_already_matches = staged.env_already_matches(&vars);
+    let env_has_root_priv = vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY").is_some()
+        && vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY").is_some();
+    validate_finish_staged_detached_root_combo(
+        staged.kind,
+        discard_uncommitted,
+        env_has_root_priv,
+        root_keys_file,
+        detach_out,
+        keep_root_online,
+    )?;
+    validate_finish_staged_flags(
+        staged.kind,
+        discard_uncommitted,
+        env_already_matches,
+        env_has_root_priv,
+        staged.detach_requested,
+        detach_out,
+        keep_root_online,
+    )?;
+
+    let party_id = lookup_from_file_vars(&vars, "PARTY_AGENT")
+        .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
+    let grpc_url = lookup_from_file_vars(&vars, "ORDERBOOK_GRPC_URL")
+        .ok_or_else(|| anyhow!("ORDERBOOK_GRPC_URL is required in .env"))?;
+    let sync_id = lookup_from_file_vars(&vars, "SYNCHRONIZER_ID").unwrap_or_default();
+    let network = lookup_from_file_vars(&vars, "CANTON_CHAIN")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
+        });
+
+    // Case 1: `.env` already holds the staged keys (e.g. crash occurred while writing
+    // `op-cert.json`, appending/uploading `rotate_agent_key` to orderbook-rpc, or right before
+    // removing the staged file).
+    if env_already_matches {
+        ensure!(
+            !discard_uncommitted,
+            "Refusing --discard-uncommitted: {} already holds the staged {} keys from {}; \
+             re-run without --discard-uncommitted to finish cleanup",
+            env_file.display(),
+            staged.kind.keys(),
+            staged.path.display()
+        );
+        let mut current_sealed =
+            load_composite_sealed_from_lookup(&|name| lookup_from_file_vars(&vars, name))?
+                .ok_or_else(|| {
+                    anyhow!("failed loading composite keys from {}", env_file.display())
+                })?;
+        let [p384_var, mldsa_var] = ROOT_PRIVATE_KEY_VARS;
+        let new_root_priv_pairs = [
+            (p384_var, staged.p384_priv.as_str()),
+            (mldsa_var, staged.mldsa_priv.as_str()),
+        ];
+        let strip_root_priv_vals =
+            if staged.kind == RotationKind::Root && detach_out.is_some() && env_file.exists() {
+                collect_case1_strip_root_values(&vars, &new_root_priv_pairs)
+            } else {
+                Vec::new()
+            };
+        let strip_root_priv_refs: Vec<&str> =
+            strip_root_priv_vals.iter().map(|v| v.as_str()).collect();
+        match staged.kind {
+            RotationKind::Root => {
+                // When root private keys were detached from `.env`, inject the staged new root
+                // private keys in memory so 4-of-4 `sign_control_rotation_entry` and op-cert
+                // rebuilding have the new root PoP keys.
+                if composite_needs_root_private_keys(&current_sealed) {
+                    merge_root_keys_into_sealed(
+                        &mut current_sealed,
+                        staged.p384_priv.as_str(),
+                        staged.mldsa_priv.as_str(),
+                        &staged.path.display().to_string(),
+                    )?;
+                }
+                if let Some(detach) = detach_out {
+                    ensure_detach_target_ready(
+                        detach,
+                        env_file,
+                        &new_root_priv_pairs,
+                        "nothing was changed",
+                    )?;
+                    if env_has_root_priv && env_file.exists() {
+                        split_root_keys(env_file, &strip_root_priv_refs, "nothing was changed")?;
+                        ensure_env_update_reads_back(
+                            env_file,
+                            &[("PARTY_AGENT_ROOT_ROTATED", "1")],
+                            Some(&strip_root_priv_refs),
+                        )?;
+                    }
+                } else if keep_root_online && !env_has_root_priv {
+                    ensure_env_update_reads_back(env_file, &new_root_priv_pairs, None)?;
+                }
+            }
+            RotationKind::Operational => {
+                if let Some(rkf) = root_keys_file
+                    && composite_needs_root_private_keys(&current_sealed)
+                {
+                    merge_root_keys_file_into_sealed(&mut current_sealed, rkf)?;
+                }
+            }
+        }
+        let current_signer = agent_logic::signer::resolve_with(
+            &current_sealed,
+            &agent_logic::control_store::ControlEnv::default(),
+        )?;
+
+        let expected_old_from_control =
+            load_linked_control_state(base_dir, &vars, &party_id, &network)?.and_then(|linked| {
+                (linked.state.agent_key() != &current_signer.public_key())
+                    .then(|| linked.state.agent_key().clone())
+            });
+
+        // Check existing `op-cert.json`; if missing or mismatched against `current_signer` /
+        // hinted serials, always probe live Canton blockchain state and verify keys before
+        // rebuilding `op-cert.json` or updating `agent-control`.
+        let mut reconstructed_old_signer: Option<AgentSigner> = None;
+        let existing_valid_bundle = op_cert_file
+            .is_file()
+            .then(|| agent_logic::signer::load_op_cert_bundle(op_cert_file).ok())
+            .flatten()
+            .and_then(|bundle| {
+                if !op_cert_bundle_matches_signer(&bundle, &current_signer, Some(&party_id)) {
+                    return None;
+                }
+                let (cert, _, _, _) = bundle.to_parsed().ok()?;
+                if let Some((hd, hp)) = staged.hinted_serials
+                    && (cert.dnd_serial < hd || cert.ptp_serial < hp)
+                {
+                    return None;
+                }
+                Some((bundle, cert.dnd_serial, cert.ptp_serial))
+            });
+
+        let (bundle, active_dnd_serial, active_ptp_serial) =
+            if let Some(valid) = existing_valid_bundle {
+                valid
+            } else {
+                let (live, old_b) = match staged.kind {
+                    RotationKind::Root => {
+                        let old_for_probe = reconstruct_old_signer_from_backups(
+                            env_file,
+                            staged.stage_ts,
+                            root_keys_file,
+                            expected_old_from_control.as_ref(),
+                            Some(&current_signer.public_key()),
+                            true,
+                        )?;
+                        let old_b = load_effective_old_op_cert_bundle(
+                            op_cert_file,
+                            staged.stage_ts,
+                            &old_for_probe,
+                            &party_id,
+                        );
+                        let (old_dnd, old_ptp) = old_b
+                            .as_ref()
+                            .and_then(|b| b.to_parsed().ok())
+                            .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+                            .unwrap_or((1, 1));
+                        let (base_dnd, base_ptp) = staged
+                            .hinted_serials
+                            .unwrap_or((old_dnd.saturating_add(1), old_ptp));
+                        let cand_probe = CandidateProbe {
+                            kind: RotationKind::Root,
+                            candidate_signer: &current_signer,
+                            from_dnd_serial: base_dnd.saturating_sub(1).max(1),
+                            base_dnd_serial: base_dnd,
+                            base_ptp_serial: base_ptp,
+                            old_bundle: old_b.as_ref(),
+                        };
+                        let live = probe_live_topology_state(
+                            op_cert_file,
+                            &vars,
+                            &old_for_probe,
+                            old_b.as_ref(),
+                            Some(&cand_probe),
+                        )
+                        .await?;
+                        reconstructed_old_signer = Some(old_for_probe);
+                        (live, old_b)
+                    }
+                    RotationKind::Operational => {
+                        ensure!(
+                            current_signer.has_root_private_keys(),
+                            "{} is missing or mismatched and root private keys are detached; pass \
+                             --root-keys-file <PATH> to rebuild op-cert.json",
+                            op_cert_file.display()
+                        );
+                        if let Ok(old_for_probe) = reconstruct_old_signer_from_backups(
+                            env_file,
+                            staged.stage_ts,
+                            root_keys_file,
+                            expected_old_from_control.as_ref(),
+                            Some(&current_signer.public_key()),
+                            true,
+                        ) {
+                            reconstructed_old_signer = Some(old_for_probe);
+                        }
+                        let probe_old_signer =
+                            reconstructed_old_signer.as_ref().unwrap_or(&current_signer);
+                        let old_b = load_effective_old_op_cert_bundle(
+                            op_cert_file,
+                            staged.stage_ts,
+                            probe_old_signer,
+                            &party_id,
+                        )
+                        .or_else(|| {
+                            load_op_cert_bundle_for_root_chain(
+                                op_cert_file,
+                                staged.stage_ts,
+                                &current_signer,
+                                &party_id,
+                            )
+                        });
+                        let (old_dnd, old_ptp) = old_b
+                            .as_ref()
+                            .and_then(|b| b.to_parsed().ok())
+                            .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+                            .unwrap_or((1, 1));
+                        let (base_dnd, base_ptp) = staged
+                            .hinted_serials
+                            .unwrap_or((old_dnd, old_ptp.saturating_add(1)));
+                        let cand_probe = CandidateProbe {
+                            kind: RotationKind::Operational,
+                            candidate_signer: &current_signer,
+                            from_dnd_serial: base_dnd.saturating_sub(1).max(1),
+                            base_dnd_serial: base_dnd,
+                            base_ptp_serial: base_ptp,
+                            old_bundle: old_b.as_ref(),
+                        };
+                        let live = probe_live_topology_state(
+                            op_cert_file,
+                            &vars,
+                            probe_old_signer,
+                            old_b.as_ref(),
+                            Some(&cand_probe),
+                        )
+                        .await?;
+                        (live, old_b)
+                    }
+                };
+
+                let expected_fps = staged.fingerprints();
+                let live_fps = live_fps_for_kind(staged.kind, &live);
+                if live_fps != sorted_unique_fps(&expected_fps) {
+                    return Err(crate::pending(format!(
+                        "Live Canton blockchain {} keys at DND serial {}, PTP serial {} ({}) do \
+                         not match the staged keys in {}; refusing to write op-cert.json or \
+                         update agent-control",
+                        staged.kind.keys(),
+                        live.dnd_serial,
+                        live.ptp_serial,
+                        live_fps.join(", "),
+                        staged.path.display()
+                    )));
+                }
+                let (target_dnd, target_ptp) = (live.dnd_serial, live.ptp_serial);
+
+                let _ = backup_op_cert_if_missing(op_cert_file, staged.stage_ts)?;
+                let rebuilt = match staged.kind {
+                    RotationKind::Root => {
+                        let old_s = reconstructed_old_signer
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("missing reconstructed old signer"))?;
+                        build_candidate_op_cert_bundle(
+                            RotationKind::Root,
+                            &network,
+                            &party_id,
+                            target_dnd.saturating_sub(1).max(1),
+                            target_dnd,
+                            target_ptp,
+                            old_b.as_ref(),
+                            old_s,
+                            &current_signer,
+                        )?
+                    }
+                    RotationKind::Operational => {
+                        let root_chain_bundle = old_b.or_else(|| {
+                            load_op_cert_bundle_for_root_chain(
+                                op_cert_file,
+                                staged.stage_ts,
+                                &current_signer,
+                                &party_id,
+                            )
+                        });
+                        build_candidate_op_cert_bundle(
+                            RotationKind::Operational,
+                            &network,
+                            &party_id,
+                            target_dnd,
+                            target_dnd,
+                            target_ptp,
+                            root_chain_bundle.as_ref(),
+                            &current_signer,
+                            &current_signer,
+                        )?
+                    }
+                };
+                save_op_cert_bundle(op_cert_file, &rebuilt)?;
+                (rebuilt, target_dnd, target_ptp)
+            };
+
+        let env_backup = if staged.kind == RotationKind::Root {
+            persist_case1_root_keys(
+                env_file,
+                env_has_root_priv,
+                detach_out,
+                keep_root_online,
+                &new_root_priv_pairs,
+                &strip_root_priv_refs,
+            )?
+        } else {
+            None
+        };
+
+        let active_serial = match staged.kind {
+            RotationKind::Root => active_dnd_serial,
+            RotationKind::Operational => active_ptp_serial,
+        };
+        let old_for_control: Option<AgentSigner> = match control_rotation_plan(
+            base_dir,
+            &vars,
+            &party_id,
+            &network,
+            current_signer.public_key(),
+            active_serial,
+        )? {
+            ControlRotationPlan::NeedsAppend {
+                expected_old_agent_key,
+                ..
+            } => {
+                let candidate_old = match reconstructed_old_signer.take() {
+                    Some(s)
+                        if s.public_key() == *expected_old_agent_key
+                            && s.has_root_private_keys() =>
+                    {
+                        s
+                    }
+                    _ => reconstruct_old_signer_from_backups(
+                        env_file,
+                        staged.stage_ts,
+                        root_keys_file,
+                        Some(&expected_old_agent_key),
+                        None,
+                        true,
+                    )?,
+                };
+                ensure!(
+                    candidate_old.public_key() == *expected_old_agent_key,
+                    "reconstructed previous signer does not match agent-control log key"
+                );
+                Some(candidate_old)
+            }
+            ControlRotationPlan::AlreadyAppendedLocally { .. } | ControlRotationPlan::Unlinked => {
+                None
+            }
+        };
+
+        maybe_append_control_rotation(
+            base_dir,
+            env_file,
+            &vars,
+            &party_id,
+            &network,
+            &grpc_url,
+            old_for_control.as_ref(),
+            &current_signer,
+            current_sealed,
+            bundle,
+            active_serial,
+        )
+        .await?;
+        if staged.kind == RotationKind::Root {
+            if let Some(detach) = detach_out {
+                ensure_reads_back(detach, &new_root_priv_pairs)?;
+            } else if keep_root_online && !env_has_root_priv {
+                ensure_env_reads_back(env_file, &new_root_priv_pairs)?;
+            }
+        }
+        let removed = std::fs::remove_file(&staged.path);
+        println!(
+            "Staged {} rotation was already in {}; op-cert.json and control state verified and cleanup completed. \
+             Restart running agent daemon to load the new .env keys.",
+            staged.kind.keys(),
+            env_file.display()
+        );
+        for note in rotation_done_notes(None, env_backup.as_deref(), &staged.path, removed) {
+            println!("{note}");
+        }
+        let env_now_has_root_priv = (env_has_root_priv && detach_out.is_none())
+            || (staged.kind == RotationKind::Root && keep_root_online);
+        if !env_now_has_root_priv || detach_out.is_some() {
+            let mut keep: Vec<&Path> = vec![staged.path.as_path()];
+            if let Some(detach) = detach_out {
+                keep.push(detach);
+            }
+            print_root_key_leftovers(
+                &mut std::io::stdout(),
+                &root_key_leftovers(env_file, &keep),
+            );
+        }
+        return Ok(());
+    }
+
+    // Case 2: `.env` still holds previous (or partially written) keys — query live Canton
+    // blockchain state using unguarded signers!
+    let (old_signer, vars) = match load_composite_signer_unguarded(env_file, root_keys_file) {
+        Ok(pair) => pair,
+        Err(load_err) => {
+            let expected_old_from_control =
+                load_linked_control_state(base_dir, &vars, &party_id, &network)?
+                    .map(|linked| linked.state.agent_key().clone());
+            let recovered_old = reconstruct_old_signer_from_backups(
+                env_file,
+                staged.stage_ts,
+                root_keys_file,
+                expected_old_from_control.as_ref(),
+                None,
+                !discard_uncommitted,
+            )
+            .map_err(|_| load_err)?;
+            (recovered_old, vars)
+        }
+    };
+    ensure!(
+        old_signer.has_root_private_keys() || discard_uncommitted,
+        "previous root private keys are required to finalize {}; pass --root-keys-file <PATH>",
+        staged.path.display()
+    );
+    let old_bundle =
+        load_effective_old_op_cert_bundle(op_cert_file, staged.stage_ts, &old_signer, &party_id);
+    let (old_dnd, old_ptp) = old_bundle
+        .as_ref()
+        .and_then(|b| b.to_parsed().ok())
+        .map(|(c, _, _, _)| (c.dnd_serial, c.ptp_serial))
+        .unwrap_or((1, 1));
+    let (base_dnd, base_ptp) = staged.hinted_serials.unwrap_or_else(|| match staged.kind {
+        RotationKind::Root => (old_dnd.saturating_add(1), old_ptp),
+        RotationKind::Operational => (old_dnd, old_ptp.saturating_add(1)),
+    });
+    let candidate_pair = if old_signer.has_root_private_keys() {
+        Some(staged.build_candidate_signer(&vars, env_file, &old_signer)?)
+    } else {
+        None
+    };
+
+    let current_fps = match staged.kind {
+        RotationKind::Root => {
+            let (r_p384, r_mldsa) = old_signer
+                .root_public_keys()
+                .ok_or_else(|| anyhow!("missing old root public keys"))?;
+            [r_p384.canton_fingerprint(), r_mldsa.canton_fingerprint()]
+        }
+        RotationKind::Operational => {
+            let (o_p384, o_mldsa) = old_signer
+                .operational_public_keys()
+                .ok_or_else(|| anyhow!("missing old operational public keys"))?;
+            [o_p384.canton_fingerprint(), o_mldsa.canton_fingerprint()]
+        }
+    };
+    let staged_fps = staged.fingerprints();
+
+    let cand_probe = candidate_pair
+        .as_ref()
+        .map(|(_, candidate_signer)| CandidateProbe {
+            kind: staged.kind,
+            candidate_signer,
+            from_dnd_serial: base_dnd.saturating_sub(1).max(1),
+            base_dnd_serial: base_dnd,
+            base_ptp_serial: base_ptp,
+            old_bundle: old_bundle.as_ref(),
+        });
+
+    // If the staged file is younger than 180s, wait up to the remaining 180s window for slow
+    // Canton topology propagation; if >= 180s old, retry transient RPC errors up to 60s but stop
+    // on the first authoritative on-chain read.
+    let age = staged.age_secs();
+    let total_wait_secs = ROTATION_TOTAL_WAIT_TIMEOUT.as_secs();
+    let outcome = if age < total_wait_secs {
+        let remaining = std::time::Duration::from_secs(total_wait_secs.saturating_sub(age));
+        println!(
+            "Checking live Canton blockchain state for {} (staged {}s ago; waiting up to {}s if still propagating)...",
+            staged.path.display(),
+            age,
+            remaining.as_secs()
+        );
+        await_rotation_on_chain_with(
+            staged.kind,
+            &current_fps,
+            &staged_fps,
+            tokio::time::Instant::now(),
+            remaining,
+            ROTATION_POLL_INTERVAL,
+            1,
+            || {
+                probe_live_topology_state(
+                    op_cert_file,
+                    &vars,
+                    &old_signer,
+                    old_bundle.as_ref(),
+                    cand_probe.as_ref(),
+                )
+            },
+        )
+        .await
+    } else {
+        println!(
+            "Checking live Canton blockchain state for {} (staged {}s ago)...",
+            staged.path.display(),
+            age
+        );
+        let probe_started = tokio::time::Instant::now();
+        let probe_budget = std::time::Duration::from_secs(60);
+        let mut last_err: Option<String> = None;
+        let mut attempts = 0usize;
+        let mut resolved = None;
+        while attempts < MIN_ROTATION_REFETCH_ATTEMPTS || probe_started.elapsed() < probe_budget {
+            if attempts > 0 {
+                tokio::time::sleep(ROTATION_POLL_INTERVAL).await;
+            }
+            attempts = attempts.saturating_add(1);
+            match probe_live_topology_state(
+                op_cert_file,
+                &vars,
+                &old_signer,
+                old_bundle.as_ref(),
+                cand_probe.as_ref(),
+            )
+            .await
+            {
+                Ok(live) => {
+                    resolved = Some(classify_onchain_rotation_state(
+                        staged.kind,
+                        &live,
+                        &current_fps,
+                        &staged_fps,
+                    ));
+                    break;
+                }
+                Err(e) => {
+                    let stop_retired =
+                        cand_probe.is_none() && is_retired_serial_session_err(&e);
+                    last_err = Some(format!("{e:#}"));
+                    if stop_retired {
+                        break;
+                    }
+                }
+            }
+        }
+        match resolved {
+            Some(OnChainRotationState::CommittedStaged {
+                dnd_serial,
+                ptp_serial,
+            }) => OnChainWaitOutcome::Committed {
+                dnd_serial,
+                ptp_serial,
+            },
+            Some(OnChainRotationState::DivergedOther {
+                dnd_serial,
+                ptp_serial,
+                live_fps,
+            }) => OnChainWaitOutcome::Diverged {
+                dnd_serial,
+                ptp_serial,
+                live_fps,
+            },
+            Some(OnChainRotationState::StillCurrent {
+                dnd_serial,
+                ptp_serial,
+            }) => OnChainWaitOutcome::StillPending {
+                last_state: Some((dnd_serial, ptp_serial)),
+                last_error: None,
+                attempts,
+            },
+            None => OnChainWaitOutcome::StillPending {
+                last_state: None,
+                last_error: last_err,
+                attempts,
+            },
+        }
+    };
+    let had_cand_probe = cand_probe.is_some();
+
+    match outcome {
+        OnChainWaitOutcome::Committed {
+            dnd_serial,
+            ptp_serial,
+        } => {
+            if discard_uncommitted {
+                let hint = format_finish_staged_hint(&staged, !env_has_root_priv);
+                bail!(
+                    "Live Canton blockchain confirmed staged {} keys in {} are LIVE (DND serial \
+                     {dnd_serial}, PTP serial {ptp_serial}); refusing --discard-uncommitted. \
+                     Finalize the rotation by running:\n  {hint}",
+                    staged.kind.keys(),
+                    staged.path.display(),
                 );
             }
-            Ok(())
+            let (candidate_sealed, candidate_signer) = candidate_pair.ok_or_else(|| {
+                anyhow!(
+                    "previous root private keys are required to finalize {}; pass --root-keys-file <PATH>",
+                    staged.path.display()
+                )
+            })?;
+            println!(
+                "Confirmed on Canton blockchain: staged {} keys in {} are LIVE (DND serial \
+                 {dnd_serial}, PTP serial {ptp_serial}) — updating op-cert.json, .env, and agent-control...",
+                staged.kind.keys(),
+                staged.path.display()
+            );
+            let op_cert_backup = backup_op_cert_if_missing(op_cert_file, staged.stage_ts)?;
+            match staged.kind {
+                RotationKind::Operational => {
+                    let new_op_pairs = [
+                        ("PARTY_AGENT_OP_P384_PRIVATE_KEY", staged.p384_priv.as_str()),
+                        ("PARTY_AGENT_OP_P384_PUBLIC_KEY", staged.p384_pub.as_str()),
+                        (
+                            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+                            staged.mldsa_priv.as_str(),
+                        ),
+                        (
+                            "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY",
+                            staged.mldsa_pub.as_str(),
+                        ),
+                    ];
+                    ensure_env_update_reads_back(env_file, &new_op_pairs, None)?;
+                    finalize_operational_rotation(
+                        base_dir,
+                        env_file,
+                        op_cert_file,
+                        &vars,
+                        &party_id,
+                        &network,
+                        &grpc_url,
+                        &old_signer,
+                        &candidate_signer,
+                        candidate_sealed,
+                        old_bundle.as_ref(),
+                        &new_op_pairs,
+                        &staged.path,
+                        op_cert_backup.as_deref(),
+                        dnd_serial,
+                        ptp_serial,
+                    )
+                    .await
+                }
+                RotationKind::Root => {
+                    let [p384_var, mldsa_var] = ROOT_PRIVATE_KEY_VARS;
+                    let old_root_values: Vec<&str> = ROOT_PRIVATE_KEY_VARS
+                        .iter()
+                        .filter_map(|key| vars.get(key))
+                        .collect();
+                    if detach_out.is_some() && env_file.exists() {
+                        split_root_keys(env_file, &old_root_values, "nothing was changed")?;
+                    }
+                    let new_root_private = [
+                        (p384_var, staged.p384_priv.as_str()),
+                        (mldsa_var, staged.mldsa_priv.as_str()),
+                    ];
+                    let [p384_private, mldsa_private] = new_root_private;
+                    let p384_public =
+                        ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", staged.p384_pub.as_str());
+                    let mldsa_public = (
+                        "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY",
+                        staged.mldsa_pub.as_str(),
+                    );
+                    let rotated = ("PARTY_AGENT_ROOT_ROTATED", "1");
+                    let env_updates: Vec<(&str, &str)> = if detach_out.is_some() {
+                        vec![rotated, p384_public, mldsa_public]
+                    } else {
+                        vec![
+                            rotated,
+                            p384_public,
+                            mldsa_public,
+                            p384_private,
+                            mldsa_private,
+                        ]
+                    };
+                    ensure_env_update_reads_back(
+                        env_file,
+                        &env_updates,
+                        detach_out.is_some().then_some(old_root_values.as_slice()),
+                    )?;
+                    if let Some(detach) = detach_out {
+                        ensure_detach_target_ready(
+                            detach,
+                            env_file,
+                            &new_root_private,
+                            "nothing was changed",
+                        )?;
+                    }
+                    finalize_root_rotation(
+                        base_dir,
+                        env_file,
+                        op_cert_file,
+                        &vars,
+                        &party_id,
+                        &network,
+                        &grpc_url,
+                        &old_signer,
+                        &candidate_signer,
+                        candidate_sealed,
+                        old_bundle.as_ref(),
+                        dnd_serial.saturating_sub(1).max(1),
+                        dnd_serial,
+                        ptp_serial,
+                        &new_root_private,
+                        &env_updates,
+                        &old_root_values,
+                        detach_out,
+                        &staged.path,
+                        op_cert_backup.as_deref(),
+                    )
+                    .await
+                }
+            }
+        }
+        OnChainWaitOutcome::Diverged {
+            dnd_serial,
+            ptp_serial,
+            live_fps,
+        } => Err(crate::pending(format!(
+            "Live Canton blockchain {} keys at DND serial {dnd_serial}, PTP serial {ptp_serial} \
+             ({}) match neither .env nor {}; left all files untouched",
+            staged.kind.keys(),
+            live_fps.join(", "),
+            staged.path.display()
+        ))),
+        OnChainWaitOutcome::StillPending {
+            last_state: Some((dnd_serial, ptp_serial)),
+            ..
+        } => {
+            let current_age = staged.age_secs();
+            if discard_uncommitted {
+                if current_age < total_wait_secs {
+                    return Err(crate::pending(format!(
+                        "Refusing --discard-uncommitted while {} is only {current_age}s old \
+                         (< {total_wait_secs}s): Canton may still be propagating the transaction",
+                        staged.path.display()
+                    )));
+                }
+                std::fs::remove_file(&staged.path).with_context(|| {
+                    format!("failed removing uncommitted {}", staged.path.display())
+                })?;
+                println!(
+                    "Live Canton blockchain confirmed {} keys remained at DND serial {dnd_serial}, \
+                     PTP serial {ptp_serial} ({current_age}s elapsed); removed uncommitted staged file {}.",
+                    staged.kind.keys(),
+                    staged.path.display()
+                );
+                Ok(())
+            } else {
+                Err(crate::pending(format!(
+                    "Live Canton blockchain is still at DND serial {dnd_serial}, PTP serial \
+                     {ptp_serial} with the current .env keys; staged {} keys in {} are NOT active \
+                     on-chain. Re-run `cloud-agent key rotate-{}` to retry with those staged keys, \
+                     or run `cloud-agent key finish-staged --discard-uncommitted` (after 180s) to \
+                     delete the unused staged file",
+                    staged.kind.keys(),
+                    staged.path.display(),
+                    if staged.kind == RotationKind::Root {
+                        "root"
+                    } else {
+                        "operational"
+                    }
+                )))
+            }
+        }
+        OnChainWaitOutcome::StillPending {
+            last_state: None,
+            last_error,
+            attempts,
+        } => {
+            if discard_uncommitted
+                && !had_cand_probe
+                && last_error
+                    .as_deref()
+                    .is_some_and(|m| m.contains("retired topology serial"))
+            {
+                let hint = format_finish_staged_hint(&staged, !env_has_root_priv);
+                return Err(anyhow!(
+                    "OpenSession rejected the previous keys as retired on-chain while running \
+                     --discard-uncommitted without --root-keys-file ({}); the staged {} rotation \
+                     may have committed on Canton. Re-run with --root-keys-file to verify or \
+                     finalize:\n  {hint}",
+                    last_error.unwrap_or_default(),
+                    staged.kind.keys(),
+                ));
+            }
+            Err(crate::pending(format!(
+                "Could not reach live Canton blockchain state after {attempts} attempt(s) ({}); \
+                 kept {} untouched — retry `cloud-agent key finish-staged` once connectivity recovers",
+                last_error.unwrap_or_else(|| "unknown error".to_string()),
+                staged.path.display()
+            )))
         }
     }
 }
@@ -3051,6 +7311,7 @@ pub async fn run_hosting_command(
             let (party_id, _net, _grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            ensure_no_conflicting_hosting_state(&state, None, "add")?;
             let current = current_ptp(&state)?;
             let is_confirm = permission == "confirm";
             let proto_perm = if is_confirm {
@@ -3115,16 +7376,25 @@ pub async fn run_hosting_command(
             .await?;
 
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
-            let resp = client
-                .submit_hosting_proposal(
-                    true,
-                    prep.next_serial,
-                    SignedTopologyTx {
-                        serialized_tx: tx.serialized_tx,
-                        signatures: sigs,
-                    },
-                )
-                .await?;
+            let expected_effect = ExpectedHostingEffect::AddHost {
+                participant_uid: participant_uid.clone(),
+                permission: proto_perm,
+                confirmation_threshold: state.confirmation_threshold,
+            };
+            let resp = submit_hosting_with_onchain_recovery(
+                &op_cert_file,
+                &vars,
+                &signer,
+                &mut client,
+                true,
+                prep.next_serial,
+                &tx.tx_hash,
+                &expected_effect,
+                tx.serialized_tx,
+                sigs,
+                prep.begin_offset_exclusive,
+            )
+            .await?;
             ensure!(resp.success, "SubmitHostingProposal failed: {}", resp.message);
 
             let bundle_dir = out_dir
@@ -3133,7 +7403,7 @@ pub async fn run_hosting_command(
                 .hosts
                 .iter()
                 .map(|h| PinnedHost {
-                    uid: h.participant_uid.clone(),
+                    uid: normalize_participant_uid_arg(&h.participant_uid),
                     permission: proto_perm_str(h.permission).to_string(),
                 })
                 .collect();
@@ -3158,23 +7428,25 @@ pub async fn run_hosting_command(
                     acs_snapshot_sha256: String::new(),
                 },
             )?;
-            if is_confirm && prep.begin_offset_exclusive > 0 {
-                let offset_record = serde_json::json!({
-                    "participant_uid": participant_uid,
-                    "serial": resp.serial,
-                    "begin_offset_exclusive": prep.begin_offset_exclusive,
-                });
-                let offset_path = pending_hosting_offset_path(base_dir);
-                if let Some(parent) = offset_path.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                std::fs::write(&offset_path, serde_json::to_vec_pretty(&offset_record)?)?;
+            let saved_begin_offset = recovered_begin_offset_exclusive(
+                prep.begin_offset_exclusive,
+                resp.begin_offset_exclusive,
+            );
+            if is_confirm && saved_begin_offset > 0 {
+                save_pending_hosting_offset(
+                    base_dir,
+                    PendingHostingOffset {
+                        participant_uid: participant_uid.clone(),
+                        serial: resp.serial,
+                        begin_offset_exclusive: saved_begin_offset,
+                    },
+                )?;
             }
             println!(
                 "Hosting proposal submitted (serial={}, tx_hash={}, pre_activation_begin_offset={}).\nAuditable bundle written to {}",
                 resp.serial,
                 hex::encode(&resp.tx_hash),
-                prep.begin_offset_exclusive,
+                saved_begin_offset,
                 bundle_dir.display()
             );
             Ok(())
@@ -3196,34 +7468,8 @@ pub async fn run_hosting_command(
                     );
                     o
                 }
-                None => {
-                    let offset_path = pending_hosting_offset_path(base_dir);
-                    let raw = std::fs::read(&offset_path).with_context(|| {
-                        format!(
-                            "missing --begin-offset-exclusive and could not read {} (pass the pre-activation offset printed by `cloud-agent hosting add`)",
-                            offset_path.display()
-                        )
-                    })?;
-                    let saved: serde_json::Value = serde_json::from_slice(&raw)?;
-                    let saved_uid = saved
-                        .get("participant_uid")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or_default();
-                    let saved_offset = saved
-                        .get("begin_offset_exclusive")
-                        .and_then(|v| v.as_i64())
-                        .unwrap_or(0);
-                    ensure!(
-                        normalize_participant_uid_arg(saved_uid) == participant_uid
-                            && saved_offset > 0,
-                        "saved pending offset in {} is for {} (offset={}), not {}; pass --begin-offset-exclusive explicitly",
-                        offset_path.display(),
-                        saved_uid,
-                        saved_offset,
-                        participant_uid
-                    );
-                    saved_offset
-                }
+                None => load_pending_hosting_offset(base_dir, &participant_uid)?
+                    .begin_offset_exclusive,
             };
             let resp = client.export_hosting_acs(&participant_uid, offset).await?;
             let actual_sha = hex::encode(Sha256::digest(&resp.acs_snapshot_gzip));
@@ -3234,7 +7480,7 @@ pub async fn run_hosting_command(
             );
             std::fs::create_dir_all(&out_dir)?;
             let acs_path = out_dir.join("acs-snapshot.gz");
-            std::fs::write(&acs_path, &resp.acs_snapshot_gzip)?;
+            write_file_mode_0600(&acs_path, &resp.acs_snapshot_gzip)?;
             if out_dir.join("join-hosting.ts").is_file() {
                 update_acs_snapshot_sha256(&out_dir, &actual_sha)?;
             }
@@ -3258,6 +7504,7 @@ pub async fn run_hosting_command(
             let (party_id, _net, _grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            ensure_no_conflicting_hosting_state(&state, None, "set-threshold")?;
             let current = current_ptp(&state)?;
             let prep = client
                 .prepare_hosting_update(
@@ -3298,16 +7545,23 @@ pub async fn run_hosting_command(
             )
             .await?;
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
-            let resp = client
-                .submit_hosting_proposal(
-                    false,
-                    prep.next_serial,
-                    SignedTopologyTx {
-                        serialized_tx: tx.serialized_tx,
-                        signatures: sigs,
-                    },
-                )
-                .await?;
+            let expected_effect = ExpectedHostingEffect::SetThreshold {
+                confirmation_threshold,
+            };
+            let resp = submit_hosting_with_onchain_recovery(
+                &op_cert_file,
+                &vars,
+                &signer,
+                &mut client,
+                false,
+                prep.next_serial,
+                &tx.tx_hash,
+                &expected_effect,
+                tx.serialized_tx,
+                sigs,
+                prep.begin_offset_exclusive,
+            )
+            .await?;
             ensure!(resp.success, "SubmitHostingProposal failed: {}", resp.message);
             println!(
                 "Confirmation threshold updated to {confirmation_threshold} (serial={}, effective={}).",
@@ -3330,6 +7584,7 @@ pub async fn run_hosting_command(
             let (party_id, _net, _grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
+            ensure_no_conflicting_hosting_state(&state, Some(&participant_uid), "remove")?;
             let current = current_ptp(&state)?;
             let remaining = hosts_after_remove(&current.hosts, &participant_uid)?;
             let remaining_confirmers = u32::try_from(
@@ -3382,16 +7637,24 @@ pub async fn run_hosting_command(
             )
             .await?;
             let sigs = signer.sign_topology_tx_hash(&tx.tx_hash, true, false)?;
-            let resp = client
-                .submit_hosting_proposal(
-                    false,
-                    prep.next_serial,
-                    SignedTopologyTx {
-                        serialized_tx: tx.serialized_tx,
-                        signatures: sigs,
-                    },
-                )
-                .await?;
+            let expected_effect = ExpectedHostingEffect::RemoveHost {
+                participant_uid: participant_uid.clone(),
+                confirmation_threshold: new_threshold,
+            };
+            let resp = submit_hosting_with_onchain_recovery(
+                &op_cert_file,
+                &vars,
+                &signer,
+                &mut client,
+                false,
+                prep.next_serial,
+                &tx.tx_hash,
+                &expected_effect,
+                tx.serialized_tx,
+                sigs,
+                prep.begin_offset_exclusive,
+            )
+            .await?;
             ensure!(resp.success, "SubmitHostingProposal failed: {}", resp.message);
             println!(
                 "Removed host {participant_uid} unilaterally (serial={}, threshold={new_threshold}).",
@@ -3412,52 +7675,20 @@ pub async fn run_hosting_command(
             let (_party_id, _net, _grpc_url, mut client) =
                 connect_topology_client(&op_cert_file, &vars, &signer).await?;
             let state = client.get_party_topology_state().await?;
-            let proposal = state
-                .pending_proposals
-                .iter()
-                .find(|p| p.serial == serial)
-                .ok_or_else(|| {
-                    anyhow!("no pending PartyToParticipant proposal with serial {serial}")
-                })?;
             let (op_p384, op_mldsa) = signer
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational keys"))?;
-            let target_perm = if permission == "confirm" {
-                "PARTICIPANT_PERMISSION_CONFIRMATION"
-            } else {
-                "PARTICIPANT_PERMISSION_OBSERVATION"
-            };
-            let other_hosts: Vec<PinnedHost> = state
-                .hosts
-                .iter()
-                .filter(|h| h.participant_uid != participant_uid)
-                .map(|h| PinnedHost {
-                    uid: h.participant_uid.clone(),
-                    permission: proto_perm_str(h.permission).to_string(),
-                })
-                .collect();
-            write_hosting_bundle(
-                &out_dir,
-                &HostingBundleParams {
-                    party_id: state.party_id,
-                    decentralized_ns_owners: state.root_owner_fingerprints,
-                    synchronizer_id: state.synchronizer_id,
-                    serial,
-                    proposal_tx_hash_hex: hex::encode(&proposal.tx_hash),
-                    target_participant_uid: participant_uid,
-                    target_permission: target_perm.to_string(),
-                    target_onboarding_flag: onboarding,
-                    confirmation_threshold: confirmation_threshold
-                        .unwrap_or(state.confirmation_threshold),
-                    other_hosts,
-                    operational_key_fingerprints: vec![
-                        op_p384.canton_fingerprint(),
-                        op_mldsa.canton_fingerprint(),
-                    ],
-                    required_package_ids,
-                    acs_snapshot_sha256: String::new(),
-                },
+            let params = build_generate_script_bundle_params(
+                &state,
+                serial,
+                &participant_uid,
+                &permission,
+                onboarding,
+                confirmation_threshold,
+                &[op_p384, op_mldsa],
+                required_package_ids,
             )?;
+            write_hosting_bundle(&out_dir, &params)?;
             println!(
                 "Regenerated auditable bundle for serial {serial} at {}",
                 out_dir.display()
@@ -4109,13 +8340,13 @@ mod tests {
         assert_eq!(
             local_entry_context(7, Path::new("/k/control"), None),
             "the rotate_agent_key control entry (seq 7) is in the local control log /k/control: keep \
-             that folder. While the rpc lacks it, no command uploads it (`cloud-agent control sync` \
-             and `control restore` refuse, as the rpc's log ends under the previous key), and the \
-             agent does not start if AGENT_CONTROL_HEAD is set"
+             that folder. Re-run `cloud-agent key finish-staged` or `cloud-agent control sync` to \
+             upload it to the rpc (the agent will not start if AGENT_CONTROL_HEAD is set before the \
+             rpc accepts it)"
         );
         assert!(
             local_entry_context(7, Path::new("/k/control"), Some(4091))
-                .ends_with("is set; the rpc refused this entry (code 4091) and refuses it again")
+                .ends_with("accepts it); the rpc refused this entry (code 4091) and refuses it again")
         );
     }
 
@@ -4446,9 +8677,17 @@ mod tests {
         let hosts = hosts_from_state(&[
             target("PAR::a::1220aa", HostingPermission::Confirmation, HostingParticipantState::Onboarding),
             target("PAR::b::1220bb", HostingPermission::Observation, HostingParticipantState::Active),
+            target("bare::1220cc", HostingPermission::Observation, HostingParticipantState::Active),
         ])
         .unwrap();
-        assert_eq!(hosts, vec![host("PAR::a::1220aa", 2, true), host("PAR::b::1220bb", 3, false)]);
+        assert_eq!(
+            hosts,
+            vec![
+                host("a::1220aa", 2, true),
+                host("b::1220bb", 3, false),
+                host("bare::1220cc", 3, false),
+            ]
+        );
 
         for state in [
             HostingParticipantState::Nominated,
@@ -4748,5 +8987,1764 @@ mod tests {
             format!("{err:#}").contains("is for party"),
             "unexpected error: {err:#}"
         );
+    }
+
+    #[test]
+    fn staged_rotation_discovery_parses_legacy_and_annotated_files() {
+        let dir = TempDir::new("staged-discovery");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "PARTY_AGENT_KEY_SPEC=composite\n").unwrap();
+
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let root_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+        ];
+
+        // Legacy staged file without `# SILVANA_STAGED_*_SERIAL` comments (like agent-devnet-control-6)
+        let legacy_path = dir.0.join(".env.staged-root.1797450691");
+        std::fs::write(&legacy_path, env_lines(&root_pairs).as_bytes()).unwrap();
+
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let op_pairs = [
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.as_str()),
+        ];
+        // Annotated staged file with serial hints
+        let annotated_path = dir.0.join(".env.staged-op.1797450700");
+        let body = format_staged_env_body(2, 3, false, &op_pairs);
+        std::fs::write(&annotated_path, body.as_bytes()).unwrap();
+
+        let found = discover_staged_rotations(&env).unwrap();
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].kind, RotationKind::Root);
+        assert_eq!(found[0].stage_ts, 1797450691);
+        assert_eq!(found[0].hinted_serials, None);
+        assert!(!found[0].detach_requested);
+        assert_eq!(found[1].kind, RotationKind::Operational);
+        assert_eq!(found[1].stage_ts, 1797450700);
+        assert_eq!(found[1].hinted_serials, Some((2, 3)));
+        assert!(!found[1].detach_requested);
+    }
+
+    #[test]
+    fn classify_onchain_rotation_state_detects_committed_current_and_diverged() {
+        let cur = ["1220aaa".to_string(), "1220bbb".to_string()];
+        let staged = ["1220ccc".to_string(), "1220ddd".to_string()];
+        let other = ["1220eee".to_string(), "1220fff".to_string()];
+
+        let make_state = |dnd: u32, ptp: u32, roots: &[String], ops: &[String]| {
+            GetPartyTopologyStateResponse {
+                party_id: "p::1220".to_string(),
+                synchronizer_id: "sync".to_string(),
+                silvana_participant_uid: "PAR::s::1220".to_string(),
+                dnd_serial: dnd,
+                root_owner_fingerprints: roots.to_vec(),
+                root_threshold: 2,
+                ptp_serial: ptp,
+                confirmation_threshold: 1,
+                hosts: Vec::new(),
+                operational_keys: ops
+                    .iter()
+                    .map(|fp| PublicKeyDescriptor {
+                        key_spec: ProtoPartyKeySpec::EcP384 as i32,
+                        spki_der: Vec::new(),
+                        fingerprint: fp.clone(),
+                    })
+                    .collect(),
+                operational_threshold: 2,
+                pending_proposals: Vec::new(),
+                ledger_end_offset: 10,
+            }
+        };
+
+        assert_eq!(
+            classify_onchain_rotation_state(
+                RotationKind::Root,
+                &make_state(2, 2, &[staged[1].clone(), staged[0].clone()], &cur),
+                &cur,
+                &staged,
+            ),
+            OnChainRotationState::CommittedStaged {
+                dnd_serial: 2,
+                ptp_serial: 2
+            }
+        );
+        assert_eq!(
+            classify_onchain_rotation_state(
+                RotationKind::Root,
+                &make_state(1, 2, &cur, &cur),
+                &cur,
+                &staged,
+            ),
+            OnChainRotationState::StillCurrent {
+                dnd_serial: 1,
+                ptp_serial: 2
+            }
+        );
+        assert_eq!(
+            classify_onchain_rotation_state(
+                RotationKind::Operational,
+                &make_state(2, 3, &cur, &other),
+                &cur,
+                &staged,
+            ),
+            OnChainRotationState::DivergedOther {
+                dnd_serial: 2,
+                ptp_serial: 3,
+                live_fps: other.to_vec(),
+            }
+        );
+    }
+
+    #[test]
+    fn build_candidate_op_cert_bundle_produces_verifiable_root_link_chain_and_deduplicates() {
+        let (old_signer, party_id) = fresh_composite_signer();
+        let (new_root_signer, _) = fresh_composite_signer();
+
+        let bundle1 = build_candidate_op_cert_bundle(
+            RotationKind::Root,
+            "devnet",
+            &party_id,
+            1,
+            2,
+            2,
+            None,
+            &old_signer,
+            &new_root_signer,
+        )
+        .unwrap();
+        let (cert, _, _, links) = bundle1.to_parsed().unwrap();
+        assert_eq!((cert.dnd_serial, cert.ptp_serial), (2, 2));
+        assert_eq!(links.len(), 1);
+        let parsed_link = RootRotationLink::parse_canonical(&links[0].link_canonical).unwrap();
+        assert_eq!((parsed_link.from_dnd_serial, parsed_link.to_dnd_serial), (1, 2));
+
+        // Re-building with bundle1 as old_bundle must not duplicate the 1->2 link
+        let bundle2 = build_candidate_op_cert_bundle(
+            RotationKind::Root,
+            "devnet",
+            &party_id,
+            1,
+            2,
+            2,
+            Some(&bundle1),
+            &old_signer,
+            &new_root_signer,
+        )
+        .unwrap();
+        let (_, _, _, links2) = bundle2.to_parsed().unwrap();
+        assert_eq!(links2.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn await_rotation_on_chain_retries_after_errors_and_recovers_committed_state() {
+        let cur = ["1220aaa".to_string(), "1220bbb".to_string()];
+        let staged = ["1220ccc".to_string(), "1220ddd".to_string()];
+        let call_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = call_count.clone();
+        let cur_c = cur.clone();
+        let staged_c = staged.clone();
+
+        // Attempt 1: transient timeout error; Attempt 2: Canton still at old DND=1;
+        // Attempt 3: Canton commits DND=2 with staged root keys!
+        let outcome = await_rotation_on_chain_with(
+            RotationKind::Root,
+            &cur,
+            &staged,
+            tokio::time::Instant::now(),
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_millis(5),
+            3,
+            move || {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let cur_in = cur_c.clone();
+                let staged_in = staged_c.clone();
+                async move {
+                    if n == 1 {
+                        bail!("transient probe timeout");
+                    }
+                    let (dnd, roots) = if n == 2 {
+                        (1, cur_in.to_vec())
+                    } else {
+                        (2, staged_in.to_vec())
+                    };
+                    Ok(GetPartyTopologyStateResponse {
+                        party_id: "p::1220".to_string(),
+                        synchronizer_id: "sync".to_string(),
+                        silvana_participant_uid: "PAR::s::1220".to_string(),
+                        dnd_serial: dnd,
+                        root_owner_fingerprints: roots,
+                        root_threshold: 2,
+                        ptp_serial: 2,
+                        confirmation_threshold: 1,
+                        hosts: Vec::new(),
+                        operational_keys: Vec::new(),
+                        operational_threshold: 2,
+                        pending_proposals: Vec::new(),
+                        ledger_end_offset: 10,
+                    })
+                }
+            },
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            OnChainWaitOutcome::Committed {
+                dnd_serial: 2,
+                ptp_serial: 2
+            }
+        );
+        assert_eq!(call_count.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // Always runs at least `min_attempts` even when `total_wait` already elapsed
+        let min_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let min_calls_c = min_calls.clone();
+        let cur_c2 = cur.clone();
+        let pending = await_rotation_on_chain_with(
+            RotationKind::Root,
+            &cur,
+            &staged,
+            tokio::time::Instant::now(),
+            std::time::Duration::from_millis(1),
+            std::time::Duration::from_millis(5),
+            3,
+            move || {
+                min_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let roots = cur_c2.to_vec();
+                async move {
+                    Ok(GetPartyTopologyStateResponse {
+                        party_id: "p::1220".to_string(),
+                        synchronizer_id: "sync".to_string(),
+                        silvana_participant_uid: "PAR::s::1220".to_string(),
+                        dnd_serial: 1,
+                        root_owner_fingerprints: roots,
+                        root_threshold: 2,
+                        ptp_serial: 2,
+                        confirmation_threshold: 1,
+                        hosts: Vec::new(),
+                        operational_keys: Vec::new(),
+                        operational_threshold: 2,
+                        pending_proposals: Vec::new(),
+                        ledger_end_offset: 10,
+                    })
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            pending,
+            OnChainWaitOutcome::StillPending {
+                last_state: Some((1, 2)),
+                attempts: 3,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ensure_composite_env_accepts_omitted_spec_and_all_aliases() {
+        let vars_omitted = crate::env::FileVars::from_body(
+            b"PARTY_AGENT_OP_P384_PRIVATE_KEY=abc\nPARTY_AGENT_ROOT_P384_PUBLIC_KEY=def\n",
+        )
+        .unwrap();
+        assert!(ensure_composite_env(&vars_omitted).unwrap());
+
+        for alias in [
+            "composite",
+            "p384+ml-dsa-65",
+            "p384+mldsa65",
+            "p-384+ml-dsa-65",
+            "composite-p384-mldsa65",
+            "composite_p384_mldsa65",
+        ] {
+            let body = format!("PARTY_AGENT_KEY_SPEC={alias}\n");
+            let vars = crate::env::FileVars::from_body(body.as_bytes()).unwrap();
+            assert!(ensure_composite_env(&vars).unwrap(), "alias={alias}");
+        }
+
+        let single = crate::env::FileVars::from_body(b"PARTY_AGENT_KEY_SPEC=ed25519\n").unwrap();
+        assert!(!ensure_composite_env(&single).unwrap());
+
+        let empty = crate::env::FileVars::from_body(b"NODE_NAME=foo\n").unwrap();
+        assert!(!ensure_composite_env(&empty).unwrap());
+
+        let invalid = crate::env::FileVars::from_body(b"PARTY_AGENT_KEY_SPEC=bogus-spec\n").unwrap();
+        assert!(ensure_composite_env(&invalid).is_err());
+    }
+
+    #[tokio::test]
+    async fn probe_dual_signers_bounds_hanging_old_signer_and_falls_through_to_candidate() {
+        let cand_deltas = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let deltas_c = cand_deltas.clone();
+
+        // Hanging old signer times out at 40ms and falls through to candidate signer, which
+        // hits a serial mismatch on delta=0 and succeeds on delta=1 well within 500ms.
+        let started = tokio::time::Instant::now();
+        let res = probe_dual_signers_with(
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_millis(500),
+            MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD,
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                Ok::<u32, anyhow::Error>(100)
+            },
+            Some(move |delta: u32| {
+                let deltas_in = deltas_c.clone();
+                async move {
+                    deltas_in.lock().unwrap().push(delta);
+                    if delta == 0 {
+                        bail!("OpenSession failed: bound to a retired topology serial");
+                    }
+                    Ok(200 + delta)
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res, 201);
+        assert_eq!(*cand_deltas.lock().unwrap(), vec![0, 1]);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "probe took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn atomic_update_env_file_replaces_in_one_0600_write_and_env_already_matches_checks_priv_keys() {
+        let dir = TempDir::new("atomic-env");
+        let env = dir.0.join(".env");
+
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        std::fs::write(
+            &env,
+            "PARTY_AGENT_KEY_SPEC=composite\n\
+             PARTY_AGENT_ROOT_P384_PRIVATE_KEY=old-r-p384\n\
+             PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=old-r-mldsa\n\
+             PARTY_AGENT_ROOT_P384_PUBLIC_KEY=old-r-p384-pub\n\
+             PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY=old-r-mldsa-pub\n",
+        )
+        .unwrap();
+
+        // Atomic update with root-private-key stripping (detached root rotation)
+        let updates = [
+            ("PARTY_AGENT_ROOT_ROTATED", "1"),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+        ];
+        atomic_update_env_file(&env, &updates, Some(&["old-r-p384", "old-r-mldsa"])).unwrap();
+        #[cfg(unix)]
+        assert_eq!(mode(&env), 0o600);
+        let vars = crate::env::FileVars::load_if_exists(&env).unwrap();
+        assert_eq!(vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY"), None);
+        assert_eq!(vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"), None);
+        assert_eq!(
+            vars.get("PARTY_AGENT_ROOT_P384_PUBLIC_KEY"),
+            Some(r_p384_pub.as_str())
+        );
+
+        // Staged root file matches when detached (both root priv absent)
+        let staged_root_path = dir.0.join(".env.staged-root.1700000100");
+        let root_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+        ];
+        std::fs::write(
+            &staged_root_path,
+            format_staged_env_body(2, 1, true, &root_pairs).as_bytes(),
+        )
+        .unwrap();
+        let staged_root = load_staged_rotation(&staged_root_path, None).unwrap();
+        assert!(staged_root.detach_requested);
+        assert!(staged_root.env_already_matches(&vars));
+
+        // Partial/stale root private key in .env must NOT count as matching!
+        let partial_root_vars = crate::env::FileVars::from_body(
+            format!(
+                "PARTY_AGENT_ROOT_P384_PUBLIC_KEY={r_p384_pub}\n\
+                 PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY={r_mldsa_pub}\n\
+                 PARTY_AGENT_ROOT_P384_PRIVATE_KEY=stale-old-priv\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(!staged_root.env_already_matches(&partial_root_vars));
+
+        // Operational staged file must require all 4 operational vars (priv + pub)
+        let staged_op_path = dir.0.join(".env.staged-op.1700000200");
+        let op_pairs = [
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.as_str()),
+        ];
+        std::fs::write(
+            &staged_op_path,
+            format_staged_env_body(2, 2, false, &op_pairs).as_bytes(),
+        )
+        .unwrap();
+        let staged_op = load_staged_rotation(&staged_op_path, None).unwrap();
+        let pub_only_op = crate::env::FileVars::from_body(
+            format!(
+                "PARTY_AGENT_OP_P384_PUBLIC_KEY={o_p384_pub}\n\
+                 PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY={o_mldsa_pub}\n\
+                 PARTY_AGENT_OP_P384_PRIVATE_KEY=stale\n\
+                 PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY={}\n",
+                o_mldsa_priv.as_str()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert!(!staged_op.env_already_matches(&pub_only_op));
+        let full_op = crate::env::FileVars::from_body(env_lines(&op_pairs).as_bytes()).unwrap();
+        assert!(staged_op.env_already_matches(&full_op));
+    }
+
+    #[test]
+    fn op_cert_backup_recovery_preserves_root_chain_and_link_from_serial_uses_target_minus_one() {
+        let dir = TempDir::new("op-cert-backup-recovery");
+        let op_cert = dir.0.join("control").join("op-cert.json");
+        let (op_p384_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op_mldsa_priv, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let make_signer_with_shared_ops = || {
+            let (root_p384_priv, _) =
+                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+            let (root_mldsa_priv, _) =
+                agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+            let root_p384_sealed =
+                match decode_party_private_key(root_p384_priv.as_str()).unwrap() {
+                    SealedPartyKey::EcP384(s) => s,
+                    _ => panic!("expected P-384 root"),
+                };
+            let root_mldsa_sealed = decode_party_private_key(root_mldsa_priv.as_str()).unwrap();
+            let op_p384_sealed = match decode_party_private_key(op_p384_priv.as_str()).unwrap() {
+                SealedPartyKey::EcP384(s) => s,
+                _ => panic!("expected P-384 op"),
+            };
+            let op_mldsa_sealed = decode_party_private_key(op_mldsa_priv.as_str()).unwrap();
+            let PartyPublicKey::EcP384(root_p384_spki) =
+                derive_party_public_key(&SealedPartyKey::EcP384(root_p384_sealed.clone())).unwrap()
+            else {
+                panic!("expected P-384 root spki");
+            };
+            let PartyPublicKey::MlDsa65(root_mldsa_spki) =
+                derive_party_public_key(&root_mldsa_sealed).unwrap()
+            else {
+                panic!("expected ML-DSA-65 root spki");
+            };
+            let composite_key = SealedPartyKey::from_composite(CompositeSealedKey {
+                op_p384: op_p384_sealed,
+                op_mldsa65: Box::new(op_mldsa_sealed),
+                root_p384_spki,
+                root_mldsa65_spki: root_mldsa_spki,
+                root_p384: Some(root_p384_sealed),
+                root_mldsa65: Some(Box::new(root_mldsa_sealed)),
+            });
+            agent_logic::signer::resolve_with(
+                &composite_key,
+                &agent_logic::control_store::ControlEnv::default(),
+            )
+            .unwrap()
+        };
+        let signer1 = make_signer_with_shared_ops();
+        let party_id = format!("composite-test::{}", signer1.public_key().namespace());
+        let signer2 = make_signer_with_shared_ops();
+        let signer3 = make_signer_with_shared_ops();
+
+        // Genesis cert (serial 1 -> 2 root link)
+        let bundle_s2 = build_candidate_op_cert_bundle(
+            RotationKind::Root,
+            "devnet",
+            &party_id,
+            1,
+            2,
+            2,
+            None,
+            &signer1,
+            &signer2,
+        )
+        .unwrap();
+        save_op_cert_bundle(&op_cert, &bundle_s2).unwrap();
+        let _ = backup_op_cert(&op_cert, 1700000500).unwrap();
+
+        // Simulate crash after overwriting op-cert.json with signer3's post-rotation cert
+        let bundle_s3 = build_candidate_op_cert_bundle(
+            RotationKind::Root,
+            "devnet",
+            &party_id,
+            // Even if caller mistakenly passed from_dnd_serial=1, 2->3 must record from=2!
+            1,
+            3,
+            2,
+            Some(&bundle_s2),
+            &signer2,
+            &signer3,
+        )
+        .unwrap();
+        let (_, _, _, links_s3) = bundle_s3.to_parsed().unwrap();
+        assert_eq!(links_s3.len(), 2);
+        let second_link = RootRotationLink::parse_canonical(&links_s3[1].link_canonical).unwrap();
+        assert_eq!((second_link.from_dnd_serial, second_link.to_dnd_serial), (2, 3));
+
+        save_op_cert_bundle(&op_cert, &bundle_s3).unwrap();
+
+        // try_load_op_cert_into_session_manager must NOT register signer3's cert for signer2
+        try_load_op_cert_into_session_manager(&op_cert, &signer2).unwrap();
+        assert!(SessionManager::composite_op_cert(&signer2.public_key()).is_none());
+
+        // load_effective_old_op_cert_bundle recovers signer2's pre-rotation bundle from .bak.<ts>
+        let recovered =
+            load_effective_old_op_cert_bundle(&op_cert, 1700000500, &signer2, &party_id).unwrap();
+        let (cert, _, _, links) = recovered.to_parsed().unwrap();
+        assert_eq!(cert.dnd_serial, 2);
+        assert_eq!(links.len(), 1);
+    }
+
+    #[test]
+    fn detached_key_file_is_idempotent_and_cold_root_downgrade_guard_enforces_flags() {
+        let dir = TempDir::new("detach-idempotent");
+        let cold = dir.0.join("cold-root.env");
+        let expected = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", "p384-secret-value"),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", "mldsa-secret-value"),
+        ];
+        let body = env_lines(&expected);
+
+        // First write creates 0600 file
+        write_or_verify_detached_key_file(&cold, body.as_bytes(), &expected).unwrap();
+        // Second write with identical keys succeeds idempotently
+        write_or_verify_detached_key_file(&cold, body.as_bytes(), &expected).unwrap();
+
+        // Different expected keys must fail closed
+        let other = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", "different-p384"),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", "mldsa-secret-value"),
+        ];
+        assert!(write_or_verify_detached_key_file(&cold, body.as_bytes(), &other).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Symlink must fail closed
+            let sym = dir.0.join("cold-link.env");
+            std::os::unix::fs::symlink(&cold, &sym).unwrap();
+            assert!(write_or_verify_detached_key_file(&sym, body.as_bytes(), &expected).is_err());
+
+            // Non-0600 permissions must fail closed
+            std::fs::set_permissions(&cold, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(write_or_verify_detached_key_file(&cold, body.as_bytes(), &expected).is_err());
+            std::fs::set_permissions(&cold, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Hard link (nlink > 1) must fail closed
+            let hard = dir.0.join("cold-hard.env");
+            std::fs::hard_link(&cold, &hard).unwrap();
+            assert!(write_or_verify_detached_key_file(&cold, body.as_bytes(), &expected).is_err());
+            std::fs::remove_file(&hard).unwrap();
+        }
+
+        // Cold-root downgrade guard & operational flag rejection (F-05)
+        assert!(
+            validate_finish_staged_flags(
+                RotationKind::Operational,
+                false,
+                false,
+                true,
+                false,
+                Some(&cold),
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_finish_staged_flags(
+                RotationKind::Operational,
+                false,
+                false,
+                true,
+                false,
+                None,
+                true,
+            )
+            .is_err()
+        );
+        let guard_err = validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            false,
+            false,
+            false,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{guard_err:#}").contains(
+                "Root keys were detached (cold root); pass --detach-out <NEW_COLD_FILE>"
+            ),
+            "{guard_err:#}"
+        );
+        let marker_err = validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            false,
+            true,
+            true,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{marker_err:#}").contains("--keep-root-online"),
+            "{marker_err:#}"
+        );
+        validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            false,
+            false,
+            true,
+            Some(&cold),
+            false,
+        )
+        .unwrap();
+        validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            false,
+            false,
+            true,
+            None,
+            true,
+        )
+        .unwrap();
+
+        // F-13: explicit staged file without `.<unix_ts>` gets non-zero stage_ts
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let custom_path = dir.0.join("custom-staged-root.env");
+        let root_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+        ];
+        std::fs::write(&custom_path, env_lines(&root_pairs).as_bytes()).unwrap();
+        let loaded = load_staged_rotation(&custom_path, None).unwrap();
+        assert!(loaded.stage_ts > 0);
+    }
+
+    #[test]
+    fn hosting_onchain_recovery_verifies_exact_tx_hash_and_expected_effect() {
+        let base_state = |ptp_serial: u32,
+                          threshold: u32,
+                          hosts: Vec<HostingTarget>,
+                          pending: Vec<orderbook_proto::ledger::PreparedTopologyTx>| {
+            GetPartyTopologyStateResponse {
+                party_id: "p::1220".to_string(),
+                synchronizer_id: "sync".to_string(),
+                silvana_participant_uid: "silvana::1220".to_string(),
+                dnd_serial: 1,
+                root_owner_fingerprints: vec!["1220a".to_string(), "1220b".to_string()],
+                root_threshold: 2,
+                ptp_serial,
+                confirmation_threshold: threshold,
+                hosts,
+                operational_keys: Vec::new(),
+                operational_threshold: 2,
+                pending_proposals: pending,
+                ledger_end_offset: 100,
+            }
+        };
+
+        let silvana_host = HostingTarget {
+            participant_uid: "silvana::1220".to_string(),
+            permission: HostingPermission::Confirmation as i32,
+            state: HostingParticipantState::Active as i32,
+        };
+        let ext_host = HostingTarget {
+            participant_uid: "ext::1220".to_string(),
+            permission: HostingPermission::Observation as i32,
+            state: HostingParticipantState::Active as i32,
+        };
+        let tx_hash = vec![0xab, 0xcd, 0xef];
+        let wrong_hash = vec![0x11, 0x22, 0x33];
+
+        // 1. AddHost: unrelated serial bump without ext_host must NOT confirm
+        let add_effect = ExpectedHostingEffect::AddHost {
+            participant_uid: "ext::1220".to_string(),
+            permission: HostingPermission::Observation as i32,
+            confirmation_threshold: 1,
+        };
+        let unrelated_serial_bump = base_state(2, 1, vec![silvana_host.clone()], Vec::new());
+        assert_eq!(
+            classify_hosting_onchain_recovery(&unrelated_serial_bump, true, 2, &tx_hash, &add_effect),
+            HostingRecoveryCheck::NotYetConfirmed
+        );
+
+        // 2. Pending proposal at same serial with DIFFERENT tx_hash must NOT confirm
+        let wrong_pending = base_state(
+            1,
+            1,
+            vec![silvana_host.clone()],
+            vec![orderbook_proto::ledger::PreparedTopologyTx {
+                tx_kind: "party_to_participant".to_string(),
+                serial: 2,
+                serialized_tx: Vec::new(),
+                tx_hash: wrong_hash,
+                required_signer_fingerprints: Vec::new(),
+            }],
+        );
+        assert_eq!(
+            classify_hosting_onchain_recovery(&wrong_pending, true, 2, &tx_hash, &add_effect),
+            HostingRecoveryCheck::NotYetConfirmed
+        );
+
+        // 3. Pending proposal with EXACT tx_hash & serial confirms pending
+        let exact_pending = base_state(
+            1,
+            1,
+            vec![silvana_host.clone()],
+            vec![orderbook_proto::ledger::PreparedTopologyTx {
+                tx_kind: "party_to_participant".to_string(),
+                serial: 2,
+                serialized_tx: Vec::new(),
+                tx_hash: tx_hash.clone(),
+                required_signer_fingerprints: Vec::new(),
+            }],
+        );
+        assert_eq!(
+            classify_hosting_onchain_recovery(&exact_pending, true, 2, &tx_hash, &add_effect),
+            HostingRecoveryCheck::ConfirmedPendingProposal
+        );
+
+        // 4. Active state with ext_host + matching permission + threshold confirms active
+        let active_added = base_state(2, 1, vec![silvana_host.clone(), ext_host.clone()], Vec::new());
+        assert_eq!(
+            classify_hosting_onchain_recovery(&active_added, true, 2, &tx_hash, &add_effect),
+            HostingRecoveryCheck::ConfirmedActive
+        );
+
+        // 5. RemoveHost: requires ext_host absent AND expected confirmation_threshold
+        let remove_effect = ExpectedHostingEffect::RemoveHost {
+            participant_uid: "ext::1220".to_string(),
+            confirmation_threshold: 1,
+        };
+        assert_eq!(
+            classify_hosting_onchain_recovery(&active_added, false, 2, &tx_hash, &remove_effect),
+            HostingRecoveryCheck::NotYetConfirmed
+        );
+        assert_eq!(
+            classify_hosting_onchain_recovery(
+                &unrelated_serial_bump,
+                false,
+                2,
+                &tx_hash,
+                &remove_effect,
+            ),
+            HostingRecoveryCheck::ConfirmedActive
+        );
+
+        // 6. SetThreshold: requires exact confirmation_threshold
+        let threshold_effect = ExpectedHostingEffect::SetThreshold {
+            confirmation_threshold: 2,
+        };
+        assert_eq!(
+            classify_hosting_onchain_recovery(&active_added, false, 2, &tx_hash, &threshold_effect),
+            HostingRecoveryCheck::NotYetConfirmed
+        );
+        let threshold_updated = base_state(2, 2, vec![silvana_host, ext_host], Vec::new());
+        assert_eq!(
+            classify_hosting_onchain_recovery(
+                &threshold_updated,
+                false,
+                2,
+                &tx_hash,
+                &threshold_effect,
+            ),
+            HostingRecoveryCheck::ConfirmedActive
+        );
+    }
+
+    #[test]
+    fn reconstruct_old_signer_from_backups_handles_online_and_detached_root_keys() {
+        let dir = TempDir::new("backup-old-signer");
+        let env = dir.0.join(".env");
+
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        // Detached backup (no root private keys in .env.bak.<ts>)
+        let backup = dir.0.join(".env.bak.1700000900");
+        let detached_pairs = [
+            ("PARTY_AGENT_KEY_SPEC", "composite"),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.as_str()),
+        ];
+        std::fs::write(&backup, env_lines(&detached_pairs).as_bytes()).unwrap();
+
+        let cold_root = dir.0.join("old-root.env");
+        let root_priv_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str()),
+        ];
+        std::fs::write(&cold_root, env_lines(&root_priv_pairs).as_bytes()).unwrap();
+
+        // Without --root-keys-file when root private keys are required, returns helpful error
+        let err = reconstruct_old_signer_from_backups(&env, 1700000900, None, None, None, true)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--root-keys-file"), "{err:#}");
+
+        // With --root-keys-file, reconstructs full old signer with root private keys
+        let signer = reconstruct_old_signer_from_backups(
+            &env,
+            1700000900,
+            Some(&cold_root),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(signer.has_root_private_keys());
+
+        // Matching expected_agent_key succeeds; non-matching fails
+        let expected_key = signer.public_key();
+        let matched = reconstruct_old_signer_from_backups(
+            &env,
+            1700000900,
+            Some(&cold_root),
+            Some(&expected_key),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(matched.public_key(), expected_key);
+
+        let (other_signer, _) = fresh_composite_signer();
+        assert!(
+            reconstruct_old_signer_from_backups(
+                &env,
+                1700000900,
+                Some(&cold_root),
+                Some(&other_signer.public_key()),
+                None,
+                true,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn case1_detached_root_guard_and_key_persistence_f2_1() {
+        let dir = TempDir::new("f2-1-case1-root");
+        let env = dir.0.join(".env");
+        let cold = dir.0.join("new-cold-root.env");
+        let pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", "new-root-p384-priv"),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", "new-root-mldsa-priv"),
+        ];
+
+        // Case 1 (env_already_matches = true) with detached root keys (!env_has_root_priv)
+        // MUST reject missing --detach-out / --keep-root-online so the staged file cannot be
+        // deleted without saving the new root private keys.
+        let err = validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            true,
+            false,
+            false,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--detach-out"), "{err:#}");
+
+        // Case 1 with online root keys already in .env succeeds even if staged_detach_requested=true
+        validate_finish_staged_flags(
+            RotationKind::Root,
+            false,
+            true,
+            true,
+            true,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // --detach-out writes COLD_KEY_FILE_HEADER + keys at mode 0600 and is idempotent
+        std::fs::write(&env, "PARTY_AGENT_KEY_SPEC=composite\n").unwrap();
+        persist_case1_root_keys(&env, false, Some(&cold), false, &pairs, &[]).unwrap();
+        let cold_body = std::fs::read_to_string(&cold).unwrap();
+        assert!(cold_body.starts_with(COLD_KEY_FILE_HEADER), "{cold_body}");
+        assert!(cold_body.contains("PARTY_AGENT_ROOT_P384_PRIVATE_KEY=new-root-p384-priv"));
+        assert!(cold_body.contains("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=new-root-mldsa-priv"));
+        #[cfg(unix)]
+        assert_eq!(mode(&cold), 0o600);
+        // Re-running with identical keys succeeds idempotently
+        persist_case1_root_keys(&env, false, Some(&cold), false, &pairs, &[]).unwrap();
+
+        // --keep-root-online writes both root private keys into .env when !env_has_root_priv
+        persist_case1_root_keys(&env, false, None, true, &pairs, &[]).unwrap();
+        let vars = crate::env::FileVars::load_if_exists(&env).unwrap();
+        assert_eq!(
+            vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY"),
+            Some("new-root-p384-priv")
+        );
+        assert_eq!(
+            vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"),
+            Some("new-root-mldsa-priv")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_dual_signers_stops_lookahead_on_exceeds_serial_and_classifies_auth_rejections_f2_2() {
+        let retired = anyhow!("OpenSession failed: bound to a retired topology serial");
+        let exceeds = anyhow!("OpenSession failed: exceeds recorded Canton topology serial");
+        assert!(is_retired_serial_session_err(&retired));
+        assert!(!is_exceeds_serial_session_err(&retired));
+        assert!(!is_retired_serial_session_err(&exceeds));
+        assert!(is_exceeds_serial_session_err(&exceeds));
+
+        // Auth/session rejection classifier covers both RpcStatus and tonic::Status
+        let unauth_rpc = crate::ledger_client::status_error(
+            "GetPartyTopologyState",
+            &tonic::Status::unauthenticated("expired"),
+        );
+        let perm_tonic = anyhow::Error::new(tonic::Status::permission_denied("revoked"));
+        let unavail_rpc = crate::ledger_client::status_error(
+            "GetPartyTopologyState",
+            &tonic::Status::unavailable("network"),
+        );
+        assert!(is_auth_or_session_rejection(&unauth_rpc));
+        assert!(is_auth_or_session_rejection(&perm_tonic));
+        assert!(!is_auth_or_session_rejection(&unavail_rpc));
+
+        // Candidate lookahead MUST stop immediately on `exceeds recorded Canton topology serial`
+        // without burning quota on deltas 1..=8.
+        let tried = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tried_c = tried.clone();
+        let err = probe_dual_signers_with(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(500),
+            MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD,
+            async { Err::<u32, anyhow::Error>(anyhow!("old failed")) },
+            Some(move |delta: u32| {
+                let tried_in = tried_c.clone();
+                async move {
+                    tried_in.lock().unwrap().push(delta);
+                    bail!("OpenSession failed: exceeds recorded Canton topology serial")
+                }
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(is_exceeds_serial_session_err(&err));
+        assert_eq!(*tried.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn reconstruct_old_signer_never_falls_through_to_older_retired_generation_f2_4() {
+        let dir = TempDir::new("f2-4-single-gen");
+        let env = dir.0.join(".env");
+
+        // Generation 1 (older backup): has online root private keys
+        let (r1_p384_priv, r1_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r1_mldsa_priv, r1_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (o_p384_priv, o_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (o_mldsa_priv, o_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let gen1_backup = dir.0.join(".env.bak.1700000100");
+        let gen1_pairs = [
+            ("PARTY_AGENT_KEY_SPEC", "composite"),
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r1_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r1_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r1_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r1_mldsa_pub.as_str()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.as_str()),
+        ];
+        std::fs::write(&gen1_backup, env_lines(&gen1_pairs).as_bytes()).unwrap();
+
+        // Generation 2 (newer backup): detached root keys (no root private keys in .env.bak)
+        let (_, r2_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (_, r2_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let gen2_backup = dir.0.join(".env.bak.1700000200");
+        let gen2_pairs = [
+            ("PARTY_AGENT_KEY_SPEC", "composite"),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r2_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r2_mldsa_pub.as_str()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", o_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", o_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", o_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", o_mldsa_pub.as_str()),
+        ];
+        std::fs::write(&gen2_backup, env_lines(&gen2_pairs).as_bytes()).unwrap();
+
+        // Must stop at gen 2 and ask for --root-keys-file rather than silently returning gen 1!
+        let err = reconstruct_old_signer_from_backups(&env, 1700000300, None, None, None, true)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--root-keys-file"), "{err:#}");
+    }
+
+    #[test]
+    fn rotate_root_cold_root_guard_and_finish_staged_combined_ux_f2_8_f2_9() {
+        let cold = Path::new("/tmp/new-cold.env");
+        let old_cold = Path::new("/tmp/old-cold.env");
+
+        // F2-8: rotate-root cold-root downgrade guard
+        let err = validate_rotate_root_flags(false, None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("--detach-out"), "{err:#}");
+        assert!(format!("{err:#}").contains("--keep-root-online"), "{err:#}");
+        let err = validate_rotate_root_flags(false, Some(cold), true).unwrap_err();
+        assert!(format!("{err:#}").contains("cannot be used together"), "{err:#}");
+        validate_rotate_root_flags(false, Some(cold), false).unwrap();
+        validate_rotate_root_flags(false, None, true).unwrap();
+        validate_rotate_root_flags(true, None, false).unwrap();
+
+        // F2-9: combined error when finishing detached root rotation missing both flags
+        let combo = validate_finish_staged_detached_root_combo(
+            RotationKind::Root,
+            false,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap_err();
+        let msg = format!("{combo:#}");
+        assert!(msg.contains("--root-keys-file"), "{msg}");
+        assert!(msg.contains("--detach-out"), "{msg}");
+        assert!(msg.contains("--keep-root-online"), "{msg}");
+
+        // Does NOT trigger when --discard-uncommitted is set or when either flag is provided
+        validate_finish_staged_detached_root_combo(
+            RotationKind::Root,
+            true,
+            false,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        validate_finish_staged_detached_root_combo(
+            RotationKind::Root,
+            false,
+            false,
+            Some(old_cold),
+            None,
+            false,
+        )
+        .unwrap();
+        validate_finish_staged_detached_root_combo(
+            RotationKind::Root,
+            false,
+            false,
+            None,
+            Some(cold),
+            false,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn cold_root_operational_backup_reconstruction_requires_root_priv_f3_1() {
+        let dir = TempDir::new("f3-1-cold-op-reconstruct");
+        let env = dir.0.join(".env");
+
+        let (r_p384_priv, r_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa_priv, r_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (old_op_p384_priv, old_op_p384_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (old_op_mldsa_priv, old_op_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        // Pre-operational-rotation backup in cold-root mode (root private keys detached)
+        let backup = dir.0.join(".env.bak.1700001100");
+        let backup_pairs = [
+            ("PARTY_AGENT_KEY_SPEC", "composite"),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", r_p384_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", r_mldsa_pub.as_str()),
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", old_op_p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", old_op_p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", old_op_mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", old_op_mldsa_pub.as_str()),
+        ];
+        std::fs::write(&backup, env_lines(&backup_pairs).as_bytes()).unwrap();
+
+        let cold_root = dir.0.join("cold-root.env");
+        let root_priv_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", r_p384_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", r_mldsa_priv.as_str()),
+        ];
+        std::fs::write(&cold_root, env_lines(&root_priv_pairs).as_bytes()).unwrap();
+
+        // Determine expected old AgentKey from the backup
+        let expected_old_key =
+            reconstruct_old_signer_from_backups(&env, 1700001100, None, None, None, false)
+                .unwrap()
+                .public_key();
+
+        // With require_root_priv = true and no --root-keys-file, fails cleanly asking for --root-keys-file
+        let err = reconstruct_old_signer_from_backups(
+            &env,
+            1700001100,
+            None,
+            Some(&expected_old_key),
+            None,
+            true,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--root-keys-file"), "{err:#}");
+
+        // With require_root_priv = true and --root-keys-file, merges root private keys for 4-of-4 control signing
+        let old_signer = reconstruct_old_signer_from_backups(
+            &env,
+            1700001100,
+            Some(&cold_root),
+            Some(&expected_old_key),
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(old_signer.public_key(), expected_old_key);
+        assert!(old_signer.has_root_private_keys());
+    }
+
+    #[tokio::test]
+    async fn op_cert_probe_restore_guard_restores_bundle_and_path_on_drop_and_timeout_f3_2() {
+        let (s1, _) = fresh_composite_signer();
+        let (s2, _) = fresh_composite_signer();
+        let k1 = s1.public_key();
+        let k2 = s2.public_key();
+
+        let b_orig = OpCertBundle {
+            op_cert_canonical_b64: "b3JpZw==".to_string(),
+            op_cert_sig_b64: "c2lnX29yaWc=".to_string(),
+            root_links: Vec::new(),
+        };
+        let b_probe = OpCertBundle {
+            op_cert_canonical_b64: "cHJvYmU=".to_string(),
+            op_cert_sig_b64: "c2lnX3Byb2Jl".to_string(),
+            root_links: Vec::new(),
+        };
+        let orig_path = PathBuf::from("/tmp/f3-2-orig-op-cert.json");
+        let probe_path = PathBuf::from("/tmp/f3-2-probe-op-cert.json");
+
+        // Pre-probe state: k1 has (Some(b_orig), Some(orig_path)); k2 has (None, None)
+        SessionManager::set_composite_op_cert(&k1, b_orig.clone());
+        SessionManager::set_composite_op_cert_path(&k1, orig_path.clone());
+        SessionManager::clear_composite_op_cert(&k2);
+        SessionManager::clear_composite_op_cert_path(&k2);
+
+        // 1. Timeout cancellation drops the guard and restores both keys' bundle + path
+        let timed_out = tokio::time::timeout(std::time::Duration::from_millis(15), async {
+            let _guard = OpCertProbeRestoreGuard::snapshot([k1.clone(), k2.clone()]);
+            SessionManager::clear_composite_op_cert_path(&k1);
+            SessionManager::set_composite_op_cert(&k1, b_probe.clone());
+            SessionManager::set_composite_op_cert(&k2, b_probe.clone());
+            SessionManager::set_composite_op_cert_path(&k2, probe_path.clone());
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        })
+        .await;
+        assert!(timed_out.is_err());
+
+        assert_eq!(
+            SessionManager::composite_op_cert(&k1).unwrap().op_cert_canonical_b64,
+            b_orig.op_cert_canonical_b64
+        );
+        assert_eq!(SessionManager::composite_op_cert_path(&k1), Some(orig_path.clone()));
+        assert!(SessionManager::composite_op_cert(&k2).is_none());
+        assert!(SessionManager::composite_op_cert_path(&k2).is_none());
+
+        // 2. Explicit commit() preserves updated state on drop
+        {
+            let mut guard = OpCertProbeRestoreGuard::snapshot([k2.clone()]);
+            SessionManager::set_composite_op_cert(&k2, b_probe.clone());
+            SessionManager::set_composite_op_cert_path(&k2, probe_path.clone());
+            guard.commit();
+        }
+        assert_eq!(
+            SessionManager::composite_op_cert(&k2).unwrap().op_cert_canonical_b64,
+            b_probe.op_cert_canonical_b64
+        );
+        assert_eq!(SessionManager::composite_op_cert_path(&k2), Some(probe_path));
+
+        // Cleanup global SessionManager slots
+        SessionManager::clear_composite_op_cert(&k1);
+        SessionManager::clear_composite_op_cert_path(&k1);
+        SessionManager::clear_composite_op_cert(&k2);
+        SessionManager::clear_composite_op_cert_path(&k2);
+    }
+
+    #[test]
+    fn persist_case1_root_keys_strips_online_root_private_keys_on_detach_out_f3_3() {
+        let dir = TempDir::new("f3-3-case1-detach-strip");
+        let env = dir.0.join(".env");
+        let cold = dir.0.join("cold-new-root.env");
+        let pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", "new-root-p384-secret"),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", "new-root-mldsa-secret"),
+        ];
+
+        // Online .env already holds the new root keys (e.g., crash after writing online .env)
+        std::fs::write(
+            &env,
+            "PARTY_AGENT_KEY_SPEC=composite\n\
+             PARTY_AGENT_ROOT_P384_PUBLIC_KEY=new-root-p384-pub\n\
+             PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY=new-root-mldsa-pub\n\
+             PARTY_AGENT_ROOT_P384_PRIVATE_KEY=new-root-p384-secret\n\
+             PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=new-root-mldsa-secret\n\
+             PARTY_AGENT_OP_P384_PRIVATE_KEY=op-p384-secret\n",
+        )
+        .unwrap();
+        let vars = crate::env::FileVars::load_if_exists(&env).unwrap();
+        let strip_vals = collect_case1_strip_root_values(&vars, &pairs);
+        let strip_refs: Vec<&str> = strip_vals.iter().map(|v| v.as_str()).collect();
+        assert_eq!(strip_refs.len(), 2);
+
+        let backup =
+            persist_case1_root_keys(&env, true, Some(&cold), false, &pairs, &strip_refs).unwrap();
+        assert!(backup.is_some(), "expected pre-strip .env backup to be created");
+        assert!(backup.as_ref().unwrap().is_file());
+
+        // Cold file holds both root private keys with COLD_KEY_FILE_HEADER and 0600 permissions
+        let cold_body = std::fs::read_to_string(&cold).unwrap();
+        assert!(cold_body.starts_with(COLD_KEY_FILE_HEADER), "{cold_body}");
+        assert!(cold_body.contains("PARTY_AGENT_ROOT_P384_PRIVATE_KEY=new-root-p384-secret"));
+        assert!(cold_body.contains("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=new-root-mldsa-secret"));
+        #[cfg(unix)]
+        assert_eq!(mode(&cold), 0o600);
+
+        // .env has root private keys stripped, PARTY_AGENT_ROOT_ROTATED=1 set, and public/op keys intact
+        let after_env = std::fs::read_to_string(&env).unwrap();
+        ensure_no_root_private_key(&after_env, &strip_refs).unwrap();
+        let after_vars = crate::env::FileVars::load_if_exists(&env).unwrap();
+        assert_eq!(after_vars.get("PARTY_AGENT_ROOT_ROTATED"), Some("1"));
+        assert_eq!(
+            after_vars.get("PARTY_AGENT_ROOT_P384_PUBLIC_KEY"),
+            Some("new-root-p384-pub")
+        );
+        assert_eq!(
+            after_vars.get("PARTY_AGENT_OP_P384_PRIVATE_KEY"),
+            Some("op-p384-secret")
+        );
+        assert!(after_vars.get("PARTY_AGENT_ROOT_P384_PRIVATE_KEY").is_none());
+        assert!(after_vars.get("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY").is_none());
+
+        // Preflight refuses before writing cold file if a root secret leaks on another line
+        let env_leak = dir.0.join("leak.env");
+        let cold_leak = dir.0.join("cold-leak.env");
+        std::fs::write(
+            &env_leak,
+            "PARTY_AGENT_ROOT_P384_PRIVATE_KEY=new-root-p384-secret\n\
+             PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY=new-root-mldsa-secret\n\
+             LEAKED_COPY=new-root-p384-secret\n",
+        )
+        .unwrap();
+        let err = persist_case1_root_keys(
+            &env_leak,
+            true,
+            Some(&cold_leak),
+            false,
+            &pairs,
+            &strip_refs,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("nothing was changed"), "{err:#}");
+        assert!(!cold_leak.exists());
+    }
+
+    #[test]
+    fn normalize_ledger_service_pk_arg_handles_empty_whitespace_and_valid_keys_f3_5() {
+        assert_eq!(
+            normalize_ledger_service_pk_arg(""),
+            "11111111111111111111111111111111"
+        );
+        assert_eq!(
+            normalize_ledger_service_pk_arg("   \t\n "),
+            "11111111111111111111111111111111"
+        );
+        let valid_b58 = bs58::encode([0x42u8; 32]).into_string();
+        assert_eq!(
+            normalize_ledger_service_pk_arg(&format!("  {valid_b58}  ")),
+            valid_b58.as_str()
+        );
+
+        let mut seed = [0x11u8; 32];
+        let sealed = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
+        let cfg_empty = BaseConfig::for_sealed_party(
+            "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            sealed.clone(),
+            "https://example.invalid",
+            "",
+            "",
+            "",
+            "node-1",
+            normalize_ledger_service_pk_arg("   "),
+        )
+        .unwrap();
+        assert_eq!(cfg_empty.ledger_service_public_key, [0u8; 32]);
+
+        let cfg_real = BaseConfig::for_sealed_party(
+            "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            sealed,
+            "https://example.invalid",
+            "",
+            "",
+            "",
+            "node-1",
+            normalize_ledger_service_pk_arg(&format!(" {valid_b58}\n")),
+        )
+        .unwrap();
+        assert_eq!(cfg_real.ledger_service_public_key, [0x42u8; 32]);
+    }
+
+    #[tokio::test]
+    async fn rotate_root_unlinked_guard_blocks_until_linked_or_opted_in_r4_2() {
+        let dir = TempDir::new("r4-2-unlinked-rotate-root");
+        let (signer, _) = fresh_composite_signer();
+        let party = agent_control::PartyId::parse(&format!(
+            "comp-rot::{}",
+            agent_control::namespace_for_key(signer.public_key().as_bytes())
+        ))
+        .unwrap();
+        let vars = crate::env::FileVars::from_body(b"CANTON_CHAIN=devnet\n").unwrap();
+
+        // Unlinked on devnet/mainnet is refused without --allow-unlinked-root-rotation
+        for net in ["devnet", "mainnet"] {
+            let err = ensure_linked_or_allowed_for_root_rotation(
+                &dir.0,
+                &vars,
+                party.as_str(),
+                net,
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                err.contains("cloud-agent control link")
+                    && err.contains("--allow-unlinked-root-rotation"),
+                "{net}: {err}"
+            );
+            // Explicitly opting in succeeds
+            ensure_linked_or_allowed_for_root_rotation(&dir.0, &vars, party.as_str(), net, true)
+                .unwrap();
+        }
+        // Unmapped non-control network (e.g. localnet) is allowed without the flag
+        ensure_linked_or_allowed_for_root_rotation(
+            &dir.0,
+            &vars,
+            party.as_str(),
+            "localnet",
+            false,
+        )
+        .unwrap();
+
+        // Once a local linked control store exists, rotation is allowed without the flag
+        let now = agent_control::UtcTime::from_unix_secs(1_700_000_000).unwrap();
+        let ctrl_pk = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32])
+            .verifying_key()
+            .to_bytes();
+        let controller = agent_control::ControllerDescriptor::new(
+            agent_control::ControllerKey::Ed25519(ctrl_pk),
+            agent_control::Label::parse("Owner").unwrap(),
+            agent_control::CapabilitySet::of(&[
+                agent_control::Capability::Policy,
+                agent_control::Capability::Direct,
+                agent_control::Capability::Read,
+            ]),
+        )
+        .unwrap();
+        let desc = agent_control::LinkDescriptor::new(
+            agent_control::Network::Devnet,
+            agent_control::LinkPurpose::Link,
+            agent_control::OwnerAccount::new(1).unwrap(),
+            Some(party.clone()),
+            agent_control::Nonce16([0x52; 16]),
+            now.checked_add_secs(86_400).unwrap(),
+            vec![controller],
+        )
+        .unwrap();
+        let state0 = agent_control::ControlState::empty(
+            agent_control::Network::Devnet,
+            party.clone(),
+            signer.public_key(),
+        );
+        let pending = agent_control::EntryBuilder::new(&state0)
+            .link(
+                &desc.encode().unwrap(),
+                &desc.commitment().unwrap(),
+                &agent_control::RpPolicy::for_network(agent_control::Network::Devnet),
+                false,
+                now,
+            )
+            .unwrap();
+        let signed = signer.sign_control_entry(&pending).unwrap();
+        let store = agent_logic::control_store::ControlStore::open(
+            &dir.0,
+            agent_control::Network::Devnet,
+            &party,
+        );
+        let lock = store.lock().await.unwrap();
+        store.append(&lock, &[signed], &[]).unwrap();
+        drop(lock);
+
+        ensure_linked_or_allowed_for_root_rotation(&dir.0, &vars, party.as_str(), "devnet", false)
+            .unwrap();
+    }
+
+    #[test]
+    fn pending_hosting_offset_map_and_legacy_fallback_r4_3() {
+        let dir = TempDir::new("r4-3-pending-offset");
+
+        // Legacy single-object JSON is loaded transparently
+        let offset_path = pending_hosting_offset_path(&dir.0);
+        let legacy = serde_json::json!({
+            "participant_uid": "PAR::ext1::1220aaaa",
+            "serial": 2,
+            "begin_offset_exclusive": 420
+        });
+        write_file_mode_0600(&offset_path, &serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let loaded = load_pending_hosting_offset(&dir.0, "ext1::1220aaaa").unwrap();
+        assert_eq!(loaded.participant_uid, "ext1::1220aaaa");
+        assert_eq!(loaded.serial, 2);
+        assert_eq!(loaded.begin_offset_exclusive, 420);
+
+        // Saving a second host migrates to map-keyed storage while preserving the first host
+        save_pending_hosting_offset(
+            &dir.0,
+            PendingHostingOffset {
+                participant_uid: "PAR::ext2::1220bbbb".to_string(),
+                serial: 3,
+                begin_offset_exclusive: 999,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            load_pending_hosting_offset(&dir.0, "PAR::ext1::1220aaaa")
+                .unwrap()
+                .begin_offset_exclusive,
+            420
+        );
+        assert_eq!(
+            load_pending_hosting_offset(&dir.0, "ext2::1220bbbb")
+                .unwrap()
+                .begin_offset_exclusive,
+            999
+        );
+        let err = load_pending_hosting_offset(&dir.0, "ext3::1220cccc")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no saved pending offset for ext3::1220cccc"), "{err}");
+    }
+
+    #[test]
+    fn hosting_state_guards_and_generate_script_decode_serialized_tx_r4_3() {
+        let (signer, _) = fresh_composite_signer();
+        let (op_p384, op_mldsa) = signer.operational_public_keys().unwrap();
+        let op_keys = [op_p384.clone(), op_mldsa.clone()];
+        let party_id = "comp-host::1220111111111111111111111111111111111111111111111111111111111111";
+
+        let active_silvana = HostingTarget {
+            participant_uid: "silvana::1220aaa".to_string(),
+            permission: HostingPermission::Confirmation as i32,
+            state: HostingParticipantState::Active as i32,
+        };
+        let onboarding_ext1 = HostingTarget {
+            participant_uid: "ext1::1220bbb".to_string(),
+            permission: HostingPermission::Confirmation as i32,
+            state: HostingParticipantState::Onboarding as i32,
+        };
+        let dummy_prop = |serial: u32, serialized_tx: Vec<u8>, tx_hash: Vec<u8>| {
+            orderbook_proto::ledger::PreparedTopologyTx {
+                tx_kind: "party_to_participant".to_string(),
+                serial,
+                serialized_tx,
+                tx_hash,
+                required_signer_fingerprints: Vec::new(),
+            }
+        };
+
+        // 1. Pending proposal blocks Add, SetThreshold, and Remove
+        let state_with_pending = GetPartyTopologyStateResponse {
+            party_id: party_id.to_string(),
+            synchronizer_id: "sync::1220".to_string(),
+            silvana_participant_uid: "silvana::1220aaa".to_string(),
+            dnd_serial: 1,
+            root_owner_fingerprints: vec!["1220r1".to_string(), "1220r2".to_string()],
+            root_threshold: 2,
+            ptp_serial: 1,
+            confirmation_threshold: 1,
+            hosts: vec![active_silvana.clone()],
+            operational_keys: Vec::new(),
+            operational_threshold: 2,
+            pending_proposals: vec![dummy_prop(2, Vec::new(), vec![0xaa; 34])],
+            ledger_end_offset: 100,
+        };
+        assert!(ensure_no_conflicting_hosting_state(&state_with_pending, None, "add").is_err());
+        assert!(
+            ensure_no_conflicting_hosting_state(&state_with_pending, None, "set-threshold")
+                .is_err()
+        );
+        assert!(
+            ensure_no_conflicting_hosting_state(
+                &state_with_pending,
+                Some("ext1::1220bbb"),
+                "remove"
+            )
+            .is_err()
+        );
+
+        // 2. Onboarding host blocks Add, SetThreshold, and Remove of another host,
+        //    but Remove of the onboarding host itself is allowed!
+        let state_with_onboarding = GetPartyTopologyStateResponse {
+            hosts: vec![active_silvana.clone(), onboarding_ext1.clone()],
+            pending_proposals: Vec::new(),
+            ..state_with_pending.clone()
+        };
+        assert!(ensure_no_conflicting_hosting_state(&state_with_onboarding, None, "add").is_err());
+        assert!(
+            ensure_no_conflicting_hosting_state(&state_with_onboarding, None, "set-threshold")
+                .is_err()
+        );
+        assert!(
+            ensure_no_conflicting_hosting_state(
+                &state_with_onboarding,
+                Some("silvana::1220aaa"),
+                "remove"
+            )
+            .is_err()
+        );
+        ensure_no_conflicting_hosting_state(
+            &state_with_onboarding,
+            Some("ext1::1220bbb"),
+            "remove",
+        )
+        .unwrap();
+
+        // 3. generate-script at serial=1 decodes Canton v31 serialized_tx even when state.hosts is empty!
+        let inner_v31 = PtpTopologyTransactionV31Proto {
+            operation: 1,
+            serial: 1,
+            mapping: Some(PtpTopologyMappingV31Proto {
+                party_to_participant: Some(PtpPartyToParticipantV31Proto {
+                    party: party_id.to_string(),
+                    threshold: 2,
+                    participants: vec![
+                        PtpHostingParticipantV31Proto {
+                            participant_uid: "PAR::silvana::1220aaa".to_string(),
+                            permission: 2,
+                            state: 4, // ACTIVE
+                        },
+                        PtpHostingParticipantV31Proto {
+                            participant_uid: "PAR::ext1::1220bbb".to_string(),
+                            permission: 2,
+                            state: 4, // ACTIVE
+                        },
+                        PtpHostingParticipantV31Proto {
+                            participant_uid: "PAR::ext2::1220ccc".to_string(),
+                            permission: 3,
+                            state: 4, // ACTIVE
+                        },
+                    ],
+                    party_signing_keys: Some(PtpSigningKeysWithThresholdProto {
+                        keys: vec![
+                            PtpSigningPublicKeyProto {
+                                public_key: op_p384.as_bytes().to_vec(),
+                            },
+                            PtpSigningPublicKeyProto {
+                                public_key: op_mldsa.as_bytes().to_vec(),
+                            },
+                        ],
+                        threshold: 2,
+                    }),
+                }),
+            }),
+        }
+        .encode_to_vec();
+        let serialized_v31 = PtpUntypedVersionedMessage {
+            data: Some(inner_v31),
+            version: 31,
+        }
+        .encode_to_vec();
+        let hash_v31 = agent_logic::topology_verify::topology_transaction_hash(&serialized_v31);
+
+        let state_serial1 = GetPartyTopologyStateResponse {
+            ptp_serial: 0,
+            confirmation_threshold: 1,
+            hosts: Vec::new(),
+            pending_proposals: vec![dummy_prop(1, serialized_v31.clone(), hash_v31.to_vec())],
+            ..state_with_pending.clone()
+        };
+        let params = build_generate_script_bundle_params(
+            &state_serial1,
+            1,
+            "PAR::ext1::1220bbb",
+            "observe", // decoded tx takes precedence (CONFIRMATION)
+            true,      // decoded tx takes precedence (onboarding=false)
+            Some(1),   // decoded tx takes precedence (threshold=2)
+            &op_keys,
+            vec!["pkg-1".to_string()],
+        )
+        .unwrap();
+        assert_eq!(params.serial, 1);
+        assert_eq!(params.proposal_tx_hash_hex, hex::encode(hash_v31));
+        assert_eq!(params.target_participant_uid, "ext1::1220bbb");
+        assert_eq!(params.target_permission, "PARTICIPANT_PERMISSION_CONFIRMATION");
+        assert!(!params.target_onboarding_flag);
+        assert_eq!(params.confirmation_threshold, 2);
+        assert_eq!(
+            params.other_hosts,
+            vec![
+                PinnedHost {
+                    uid: "silvana::1220aaa".to_string(),
+                    permission: "PARTICIPANT_PERMISSION_CONFIRMATION".to_string(),
+                },
+                PinnedHost {
+                    uid: "ext2::1220ccc".to_string(),
+                    permission: "PARTICIPANT_PERMISSION_OBSERVATION".to_string(),
+                },
+            ]
+        );
+        assert_eq!(
+            params.operational_key_fingerprints,
+            vec![op_p384.canton_fingerprint(), op_mldsa.canton_fingerprint()]
+        );
+
+        // 4. Hash mismatch on serialized_tx is rejected
+        let mut wrong_hash = hash_v31;
+        wrong_hash[33] ^= 0xff;
+        let state_bad_hash = GetPartyTopologyStateResponse {
+            pending_proposals: vec![dummy_prop(1, serialized_v31.clone(), wrong_hash.to_vec())],
+            ..state_serial1.clone()
+        };
+        let err = build_generate_script_bundle_params(
+            &state_bad_hash,
+            1,
+            "ext1::1220bbb",
+            "confirm",
+            false,
+            None,
+            &op_keys,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("hash mismatch"), "{err}");
+
+        // 5. Empty serialized_tx with empty state.hosts (serial=1) is refused cleanly
+        let state_empty_s1 = GetPartyTopologyStateResponse {
+            pending_proposals: vec![dummy_prop(1, Vec::new(), hash_v31.to_vec())],
+            ..state_serial1.clone()
+        };
+        let err = build_generate_script_bundle_params(
+            &state_empty_s1,
+            1,
+            "ext1::1220bbb",
+            "confirm",
+            false,
+            None,
+            &op_keys,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("EXPECTED_OTHER_HOSTS"), "{err}");
+
+        // 6. Conflicting pending proposals (>1) and other Onboarding host are refused
+        let state_conflicting = GetPartyTopologyStateResponse {
+            pending_proposals: vec![
+                dummy_prop(1, serialized_v31.clone(), hash_v31.to_vec()),
+                dummy_prop(2, Vec::new(), vec![0xbb; 34]),
+            ],
+            ..state_serial1.clone()
+        };
+        let err = build_generate_script_bundle_params(
+            &state_conflicting,
+            1,
+            "ext1::1220bbb",
+            "confirm",
+            false,
+            None,
+            &op_keys,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("conflicting pending"), "{err}");
+
+        let state_other_onboarding = GetPartyTopologyStateResponse {
+            hosts: vec![active_silvana, onboarding_ext1],
+            pending_proposals: vec![dummy_prop(1, serialized_v31, hash_v31.to_vec())],
+            ..state_serial1
+        };
+        let err = build_generate_script_bundle_params(
+            &state_other_onboarding,
+            1,
+            "ext2::1220ccc",
+            "observe",
+            false,
+            None,
+            &op_keys,
+            Vec::new(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("ONBOARDING"), "{err}");
+    }
+
+    #[test]
+    fn recovered_begin_offset_prefers_pre_activation_fallback_r4_7() {
+        // Pre-activation fallback (> 0) MUST win even when live ledger_end_offset advanced past it
+        assert_eq!(recovered_begin_offset_exclusive(150, 220), 150);
+        assert_eq!(recovered_begin_offset_exclusive(150, 150), 150);
+        assert_eq!(recovered_begin_offset_exclusive(150, 100), 150);
+        // When fallback is 0 or negative, fall back to live ledger_end_offset
+        assert_eq!(recovered_begin_offset_exclusive(0, 220), 220);
+        assert_eq!(recovered_begin_offset_exclusive(-1, 220), 220);
     }
 }

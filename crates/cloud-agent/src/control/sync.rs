@@ -637,6 +637,19 @@ pub async fn run_sync<W: Write + ?Sized>(ctx: &ControlContext, rpc: &ControlRpc,
     Ok(())
 }
 
+/// Refuses restoring a remote log whose tip key does not match the current `.env` key.
+fn ensure_restore_key_matches(
+    remote_log: &agent_control::VerifiedLog,
+    current_key: &agent_control::AgentKey,
+) -> Result<()> {
+    ensure!(
+        remote_log.agent_key() == current_key,
+        "refusing to restore: the rpc's control log ends at seq {} under a different/older agent key than the current .env key",
+        remote_log.head().seq
+    );
+    Ok(())
+}
+
 /// `control restore`: rebuilds the local copy from the rpc's verified log. A remote
 /// log behind the marker, diverging from it or from the local copy is refused.
 pub async fn run_restore(
@@ -651,6 +664,7 @@ pub async fn run_restore(
         .prefix
         .clone()
         .ok_or_else(|| anyhow!("the rpc holds no valid control log for this agent: nothing to restore"))?;
+    ensure_restore_key_matches(&remote_log, &ctx.signer.public_key())?;
     let docs = remote.policy_documents();
     replay(&remote_log, &docs).map_err(|e| {
         anyhow!("the rpc's control log does not replay at seq {} ({}): it cannot be restored", e.seq, e.code_name())
@@ -849,5 +863,173 @@ mod tests {
         assert_eq!(reverified_tip(&[5], 5, 95, 90), 90);
         assert_eq!(reverified_tip(&[50, 151, 152], 152, 150, 152), 152);
         assert_eq!(reverified_tip(&[], 7, 0, 7), 7);
+    }
+
+    #[test]
+    fn verify_remote_allows_rotated_logs_while_restore_rejects_key_mismatch_r4_1() {
+        use agent_control::{
+            Capability, CapabilitySet, ControlState, ControllerDescriptor, ControllerKey,
+            EntryBuilder, Label, LinkDescriptor, LinkPurpose, Network, Nonce16, OwnerAccount,
+            PartyId, RpPolicy, UtcTime,
+        };
+        use agent_logic::secret::{CompositeSealedKey, SealedPartyKey};
+        use message_signing::{PartyKeySpec, PartyPublicKey};
+
+        let make_signer = |r_p384: &str, r_mldsa: &str, o_p384: &str, o_mldsa: &str| {
+            let SealedPartyKey::EcP384(r_p) =
+                agent_logic::config::decode_party_private_key(r_p384).unwrap()
+            else {
+                panic!("expected p384");
+            };
+            let r_m = agent_logic::config::decode_party_private_key(r_mldsa).unwrap();
+            let SealedPartyKey::EcP384(o_p) =
+                agent_logic::config::decode_party_private_key(o_p384).unwrap()
+            else {
+                panic!("expected p384");
+            };
+            let o_m = agent_logic::config::decode_party_private_key(o_mldsa).unwrap();
+            let PartyPublicKey::EcP384(root_p384_spki) =
+                agent_logic::config::derive_party_public_key(&SealedPartyKey::EcP384(r_p.clone()))
+                    .unwrap()
+            else {
+                panic!("expected p384 spki");
+            };
+            let PartyPublicKey::MlDsa65(root_mldsa65_spki) =
+                agent_logic::config::derive_party_public_key(&r_m).unwrap()
+            else {
+                panic!("expected mldsa spki");
+            };
+            let sealed = SealedPartyKey::from_composite(CompositeSealedKey {
+                op_p384: o_p,
+                op_mldsa65: Box::new(o_m),
+                root_p384_spki,
+                root_mldsa65_spki,
+                root_p384: Some(r_p),
+                root_mldsa65: Some(Box::new(r_m)),
+            });
+            agent_logic::signer::resolve_with(
+                &sealed,
+                &agent_logic::control_store::ControlEnv::default(),
+            )
+            .unwrap()
+        };
+
+        let (r_p384, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (r_mldsa, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (op1_p384, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op1_mldsa, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let (op2_p384, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (op2_mldsa, _) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+
+        let old_signer = make_signer(
+            r_p384.as_str(),
+            r_mldsa.as_str(),
+            op1_p384.as_str(),
+            op1_mldsa.as_str(),
+        );
+        let new_signer = make_signer(
+            r_p384.as_str(),
+            r_mldsa.as_str(),
+            op2_p384.as_str(),
+            op2_mldsa.as_str(),
+        );
+        let old_key = old_signer.public_key();
+        let new_key = new_signer.public_key();
+        let party = PartyId::parse(&format!(
+            "comp-sync::{}",
+            agent_control::namespace_for_key(old_key.as_bytes())
+        ))
+        .unwrap();
+
+        let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
+        let ctrl_pk = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
+            .verifying_key()
+            .to_bytes();
+        let controller = ControllerDescriptor::new(
+            ControllerKey::Ed25519(ctrl_pk),
+            Label::parse("Owner").unwrap(),
+            CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
+        )
+        .unwrap();
+        let desc = LinkDescriptor::new(
+            Network::Devnet,
+            LinkPurpose::Link,
+            OwnerAccount::new(1).unwrap(),
+            Some(party.clone()),
+            Nonce16([0x41; 16]),
+            now.checked_add_secs(86_400).unwrap(),
+            vec![controller],
+        )
+        .unwrap();
+        let state0 = ControlState::empty(Network::Devnet, party.clone(), old_key.clone());
+        let link_pending = EntryBuilder::new(&state0)
+            .link(
+                &desc.encode().unwrap(),
+                &desc.commitment().unwrap(),
+                &RpPolicy::for_network(Network::Devnet),
+                false,
+                now,
+            )
+            .unwrap();
+        let seq1 = old_signer.sign_control_entry(&link_pending).unwrap();
+
+        let log1 =
+            agent_control::verify_log(Network::Devnet, &party, std::slice::from_ref(&seq1))
+                .unwrap();
+        let state1 = agent_control::replay(&log1, &agent_control::PolicyDocuments::default()).unwrap();
+        let rot_pending = EntryBuilder::new(&state1)
+            .rotate_agent_key(new_key.clone(), 2, now.checked_add_secs(60).unwrap())
+            .unwrap();
+        let seq2 = old_signer
+            .sign_control_rotation_entry(&rot_pending, &new_signer)
+            .unwrap();
+
+        let remote_pre = super::RemoteLog {
+            entries: vec![(seq1.bytes().to_vec(), seq1.signature().to_vec())],
+            ..Default::default()
+        };
+        let remote_post = super::RemoteLog {
+            entries: vec![
+                (seq1.bytes().to_vec(), seq1.signature().to_vec()),
+                (seq2.bytes().to_vec(), seq2.signature().to_vec()),
+            ],
+            ..Default::default()
+        };
+
+        // verify_remote accepts valid pre-rotation remote log when local key is already rotated
+        let view_pre = super::verify_remote(Network::Devnet, &party, &new_key, &remote_pre).unwrap();
+        let prefix_pre = view_pre.prefix.expect("pre-rotation prefix should verify");
+        assert_eq!(prefix_pre.head().seq, 1);
+
+        // verify_remote accepts valid post-rotation remote log when checked with pre-rotation key
+        let view_post =
+            super::verify_remote(Network::Devnet, &party, &old_key, &remote_post).unwrap();
+        let prefix_post = view_post.prefix.expect("post-rotation prefix should verify");
+        assert_eq!(prefix_post.head().seq, 2);
+
+        // run_restore refuses restoring a remote log whose head key differs from current .env key
+        let err = super::ensure_restore_key_matches(&prefix_pre, &new_key)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing to restore") && err.contains("ends at seq 1"),
+            "{err}"
+        );
+        let err = super::ensure_restore_key_matches(&prefix_post, &old_key)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("refusing to restore") && err.contains("ends at seq 2"),
+            "{err}"
+        );
+        // Matching keys succeed
+        super::ensure_restore_key_matches(&prefix_pre, &old_key).unwrap();
+        super::ensure_restore_key_matches(&prefix_post, &new_key).unwrap();
     }
 }

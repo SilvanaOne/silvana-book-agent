@@ -1011,7 +1011,7 @@ pub(crate) fn offer_of(
 }
 
 pub(crate) fn link_cmd(code: &str) -> ControlCommands {
-    ControlCommands::Link { code: code.to_string(), yes: false }
+    ControlCommands::Link { code: code.to_string(), yes: false, root_keys_file: None }
 }
 
 /// USDCx burns in the shape the bridge builds them: the agent's agreement root, the registry's

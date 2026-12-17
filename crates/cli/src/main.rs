@@ -11,15 +11,14 @@ use std::time::Duration;
 use agent_logic::config::{BaseConfig, ConfigOverrides};
 use agent_logic::secret::Zeroizing;
 use cloud_agent::{
-    AtomicCommands, AtomicVenueCommands, CompositeOnboardOptions, FaucetCommands, HostingCommands,
-    InfoCommands, KeyCommands, LockCommands, OnboardPolling, OnboardTarget, PartyKeySpec,
-    PreapprovalCommands, SignCommands, SubscriptionCommands, TransferCommands, UsdcxOnboarding,
-    UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments, read_env_secret,
-    read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet, run_fill,
-    run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
-    run_info_network_anonymous, run_info_party_from_env, run_key_command, run_lock,
-    run_onboard_composite, run_onboard_with_link, run_preapproval, run_sign, run_sign_standalone,
-    run_subscription,
+    AgentKeyMode, AtomicCommands, AtomicVenueCommands, CompositeOnboardOptions, FaucetCommands,
+    HostingCommands, InfoCommands, KeyCommands, LockCommands, OnboardPolling, OnboardTarget,
+    PartyKeySpec, PreapprovalCommands, SignCommands, SubscriptionCommands, TransferCommands,
+    UsdcxOnboarding, UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments,
+    read_env_secret, read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet,
+    run_fill, run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
+    run_info_network_anonymous, run_key_command, run_lock, run_onboard_composite,
+    run_onboard_with_link, run_preapproval, run_sign, run_sign_standalone, run_subscription,
     run_transfer, run_user_service,
     usdcx::{UsdcxCommands, UsdcxOptions},
 };
@@ -712,6 +711,7 @@ impl Job {
 /// the key prompt, config load and the env scrub.
 fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     let nonblank = |s: String| (!s.trim().is_empty()).then_some(s);
+    let top_party_was_blank = cli.party.as_ref().is_some_and(|s| s.trim().is_empty());
     let top_party = cli.party.take().and_then(nonblank);
     let top_key_was_blank = cli.private_key.as_ref().is_some_and(|s| s.trim().is_empty());
     let top_key = cli.private_key.take().and_then(nonblank).map(Zeroizing::new);
@@ -891,8 +891,28 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
             return run_atomic_keygen(top_quote.as_ref().map(|k| k.as_str())).map(|()| None);
         }
         Commands::Info { command: InfoCommands::Party } => {
-            return run_info_party_from_env(top_party.as_deref(), top_key.as_ref().map(|k| k.as_str()))
-                .map(|()| None);
+            if top_key_was_blank {
+                scrub_private_key_env();
+                bail!("Private key is empty");
+            }
+            if top_party_was_blank {
+                scrub_private_key_env();
+                bail!("Party ID is empty");
+            }
+            let explicit_env = cli.env_file.is_some() || cli.config_dir.is_some();
+            let info_env_file = match (&cli.env_file, &cli.config_dir) {
+                (env, Some(dir)) => Some(config_env_file(env.as_deref(), dir)),
+                (Some(path), None) => Some(path.clone()),
+                (None, None) => None,
+            };
+            let result = cloud_agent::run_info_party(
+                info_env_file.as_deref(),
+                explicit_env,
+                top_party.as_deref(),
+                top_key.as_ref().map(|k| k.as_str()),
+            );
+            scrub_private_key_env();
+            return result.map(|()| None);
         }
         Commands::Info { command: InfoCommands::Network } => {
             let grpc_url = std::env::var("ORDERBOOK_GRPC_URL")
@@ -1349,6 +1369,39 @@ fn short_sha(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
+fn is_composite_env_from_lookup(get: &dyn Fn(&str) -> Option<String>) -> bool {
+    let env_has = |name: &str| get(name).is_some_and(|v| !v.trim().is_empty());
+    get("PARTY_AGENT_KEY_SPEC")
+        .and_then(|v| AgentKeyMode::parse(&v).ok())
+        .is_some_and(|mode| mode == AgentKeyMode::CompositeP384MlDsa65)
+        || env_has("PARTY_AGENT_OP_P384_PRIVATE_KEY")
+        || env_has("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY")
+}
+
+fn resolve_key_overrides_with(
+    party: Option<String>,
+    private_key: Option<Zeroizing<String>>,
+    quote_private_key: Option<Zeroizing<String>>,
+    get: &dyn Fn(&str) -> Option<String>,
+    prompt: impl FnOnce() -> Result<Zeroizing<String>>,
+) -> Result<ConfigOverrides> {
+    let env_has = |name: &str| get(name).is_some_and(|v| !v.trim().is_empty());
+    let is_composite_env = is_composite_env_from_lookup(get);
+    let mut private_key = private_key;
+    if private_key.is_none()
+        && !is_composite_env
+        && (party.is_some() || env_has("PARTY_AGENT"))
+        && !env_has("PARTY_AGENT_PRIVATE_KEY")
+    {
+        private_key = Some(prompt()?);
+    }
+    Ok(ConfigOverrides {
+        party,
+        private_key,
+        quote_private_key,
+    })
+}
+
 /// Identity overrides: flags win, then env; the private key is prompted for
 /// when a party is known but no key is configured.
 fn resolve_key_overrides(
@@ -1356,33 +1409,13 @@ fn resolve_key_overrides(
     private_key: Option<Zeroizing<String>>,
     quote_private_key: Option<Zeroizing<String>>,
 ) -> Result<ConfigOverrides> {
-    let env_has = |name: &str| {
-        std::env::var(name)
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-    };
-    let is_composite_env = std::env::var("PARTY_AGENT_KEY_SPEC")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "composite" | "p384+ml-dsa-65" | "composite-p384-mldsa65"
-            )
-        })
-        .unwrap_or(false)
-        || env_has("PARTY_AGENT_OP_P384_PRIVATE_KEY");
-    let mut private_key = private_key;
-    if private_key.is_none()
-        && !is_composite_env
-        && (party.is_some() || env_has("PARTY_AGENT"))
-        && !env_has("PARTY_AGENT_PRIVATE_KEY")
-    {
-        private_key = Some(prompt_private_key()?);
-    }
-    Ok(ConfigOverrides {
+    resolve_key_overrides_with(
         party,
         private_key,
         quote_private_key,
-    })
+        &|name| std::env::var(name).ok(),
+        prompt_private_key,
+    )
 }
 
 /// Read the party private key without echo from the controlling terminal.
@@ -2605,5 +2638,99 @@ mod tests {
         let signer = agent_logic::signer::AgentSigner::from_private_key(&priv_b64).unwrap();
         assert_eq!(signer.key_spec(), PartyKeySpec::MlDsa65);
         assert_eq!(signer.public_key().as_bytes().len(), 1974);
+    }
+
+    #[test]
+    fn info_party_rejects_blank_private_key_and_blank_party_flags() {
+        for args in [
+            &["--private-key", "", "info", "party"][..],
+            &["--private-key", "   ", "info", "party"],
+            &["info", "party", "--private-key", ""],
+        ] {
+            let cli = parse(args).unwrap();
+            let err = prepare(cli).err().unwrap();
+            assert_eq!(err.to_string(), "Private key is empty", "{args:?}");
+        }
+        for args in [
+            &["--party", "", "info", "party"][..],
+            &["--party", "   ", "info", "party"],
+            &["info", "party", "--party", ""],
+        ] {
+            let cli = parse(args).unwrap();
+            let err = prepare(cli).err().unwrap();
+            assert_eq!(err.to_string(), "Party ID is empty", "{args:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_key_overrides_recognizes_mldsa_op_key_and_composite_spec_aliases() {
+        use std::collections::HashMap;
+
+        // Every AgentKeyMode::parse composite alias skips the single-key prompt.
+        for alias in [
+            "composite",
+            "p384+ml-dsa-65",
+            "p384+mldsa65",
+            "p-384+ml-dsa-65",
+            "composite-p384-mldsa65",
+            "composite_p384_mldsa65",
+            "  P-384+ML-DSA-65  ",
+        ] {
+            let env_map: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "comp::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", alias.to_string()),
+            ]);
+            let overrides = resolve_key_overrides_with(
+                None,
+                None,
+                None,
+                &|k| env_map.get(k).cloned(),
+                || panic!("must not prompt for composite spec {alias:?}"),
+            )
+            .unwrap();
+            assert!(overrides.private_key.is_none(), "{alias:?}");
+        }
+
+        // Either operational composite private key alone skips the single-key prompt.
+        for op_var in [
+            "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+            "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+        ] {
+            let env_map: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "comp::1220".to_string()),
+                (op_var, "some-key-material".to_string()),
+            ]);
+            let overrides = resolve_key_overrides_with(
+                None,
+                None,
+                None,
+                &|k| env_map.get(k).cloned(),
+                || panic!("must not prompt when {op_var} is set"),
+            )
+            .unwrap();
+            assert!(overrides.private_key.is_none(), "{op_var}");
+        }
+
+        // Single-key specs with a known party and no private key still prompt.
+        for spec in ["ed25519", "p384", "ml-dsa-65"] {
+            let env_map: HashMap<&str, String> = HashMap::from([
+                ("PARTY_AGENT", "single::1220".to_string()),
+                ("PARTY_AGENT_KEY_SPEC", spec.to_string()),
+            ]);
+            let mut prompted = false;
+            let overrides = resolve_key_overrides_with(
+                None,
+                None,
+                None,
+                &|k| env_map.get(k).cloned(),
+                || {
+                    prompted = true;
+                    Ok(Zeroizing::new(KEY.to_string()))
+                },
+            )
+            .unwrap();
+            assert!(prompted, "expected prompt for single-key spec {spec}");
+            assert_eq!(overrides.private_key.as_deref().map(String::as_str), Some(KEY));
+        }
     }
 }
