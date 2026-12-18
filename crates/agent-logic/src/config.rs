@@ -286,7 +286,13 @@ pub struct BaseConfig {
 pub struct AtomicQuoteKey {
     /// X.509 SPKI DER with uncompressed point, lowercase hex
     pub pub_spki_hex: String,
-    scalar: Secret<32>,
+    source: QuoteKeySource,
+}
+
+#[derive(Clone)]
+enum QuoteKeySource {
+    Local(Secret<32>),
+    Remote(std::sync::Arc<crate::signer::RemoteComposite>),
 }
 
 impl AtomicQuoteKey {
@@ -302,18 +308,42 @@ impl AtomicQuoteKey {
             .map_err(|_| anyhow!("quote scalar must be 32 bytes"))?;
         Ok(Self {
             pub_spki_hex: kf.pub_spki_hex,
-            scalar: Secret::seal(&mut bytes)?,
+            source: QuoteKeySource::Local(Secret::seal(&mut bytes)?),
         })
+    }
+
+    /// The quote key the operational signer holds.
+    pub fn remote(remote: std::sync::Arc<crate::signer::RemoteComposite>) -> Result<Self> {
+        let pub_spki_hex = remote
+            .keys()
+            .quote_spki_hex
+            .clone()
+            .ok_or_else(|| anyhow!("the operational signer holds no quote key"))?;
+        Ok(Self {
+            pub_spki_hex,
+            source: QuoteKeySource::Remote(remote),
+        })
+    }
+
+    /// The operational signer holding the key, if it is remote.
+    pub fn remote_signer(&self) -> Option<&std::sync::Arc<crate::signer::RemoteComposite>> {
+        match &self.source {
+            QuoteKeySource::Local(_) => None,
+            QuoteKeySource::Remote(remote) => Some(remote),
+        }
     }
 
     /// Sealed scalar, exposed briefly for signing.
     pub fn scalar(&self) -> Result<crate::secret::Exposed<32>, crate::secret::SecretError> {
-        self.scalar.expose()
+        match &self.source {
+            QuoteKeySource::Local(scalar) => scalar.expose(),
+            QuoteKeySource::Remote(_) => Err(crate::secret::SecretError::Remote),
+        }
     }
 
     /// Lowercase hex of the scalar; the returned string is zeroed on drop.
     pub fn scalar_hex(&self) -> Result<Zeroizing<String>, crate::secret::SecretError> {
-        Ok(Zeroizing::new(hex::encode(self.scalar.expose()?.as_slice())))
+        Ok(Zeroizing::new(hex::encode(self.scalar()?.as_slice())))
     }
 }
 
@@ -749,6 +779,7 @@ impl BaseConfig {
                 .map_err(|e| anyhow!("invalid composite key: {e:?}"))?;
                 agent_key.to_hex()
             }
+            SealedPartyKey::RemoteCompositeP384MlDsa65(remote) => remote.agent_key()?.to_hex(),
             other => hex::encode(derive_party_public_key(other)?.as_bytes()),
         };
         let ledger_service_public_key = decode_public_key(ledger_service_public_key_base58)?;
@@ -995,10 +1026,19 @@ impl BaseConfig {
         }
 
         let env_lookup = |name: &str| std::env::var(name).ok();
-        let private_key = resolve_party_private_key_from_lookup(
-            overrides.private_key.as_deref().map(String::as_str),
-            &env_lookup,
-        )?;
+        let private_key = match crate::signer::SignerMode::from_lookup(&env_lookup)? {
+            crate::signer::SignerMode::Local => resolve_party_private_key_from_lookup(
+                overrides.private_key.as_deref().map(String::as_str),
+                &env_lookup,
+            )?,
+            crate::signer::SignerMode::Remote { socket } => {
+                let set = |v: &Option<Zeroizing<String>>| v.as_deref().is_some_and(|k| !k.trim().is_empty());
+                if set(&overrides.private_key) || set(&overrides.quote_private_key) {
+                    bail!("--private-key and --quote-private-key cannot be used when the operational signer holds the keys");
+                }
+                remote_party_key(&socket, party_id.trim(), &env_lookup)?
+            }
+        };
         let agent_key = derive_agent_key(&private_key)?;
         let public_key_hex = hex::encode(agent_key.as_bytes());
         // A mismatched pair is only rejected once the server sees the token, so
@@ -1183,6 +1223,14 @@ impl BaseConfig {
             let ticket_batch_env: Option<usize> = std::env::var("TICKET_BATCH_SIZE")
                 .ok()
                 .and_then(|v| v.parse().ok());
+            let ticket_amounts_env = std::env::var(TICKET_THRESHOLD_AMOUNTS_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty());
+            if let Some(amounts) = ticket_amounts_env {
+                lp.rfq_v2
+                    .get_or_insert_with(RfqV2Config::default)
+                    .ticket_threshold_amounts = Some(amounts);
+            }
             if rfq_v2_env.is_some() || ticket_threshold_env.is_some() || ticket_batch_env.is_some()
             {
                 let v2 = lp.rfq_v2.get_or_insert_with(RfqV2Config::default);
@@ -1212,6 +1260,10 @@ impl BaseConfig {
         }
 
         // --- RFQ V2 validation + quote-key loading ---
+        if let Some(v2) = agent.liquidity_provider.as_ref().and_then(|lp| lp.rfq_v2.as_ref()) {
+            v2.ticket_thresholds()
+                .with_context(|| format!("{TICKET_THRESHOLD_AMOUNTS_ENV} (or ticket_threshold_amounts) is malformed"))?;
+        }
         let rfq_v2_enabled = agent
             .liquidity_provider
             .as_ref()
@@ -1424,7 +1476,13 @@ impl BaseConfig {
 
         // Quote key: required iff RFQ V2 is enabled — `--quote-private-key`,
         // else ATOMIC_QUOTE_PRIVATE_KEY (raw 32-byte scalar hex).
-        let atomic_quote_key = if rfq_v2_enabled {
+        let atomic_quote_key = if let SealedPartyKey::RemoteCompositeP384MlDsa65(remote) = &private_key {
+            if rfq_v2_enabled {
+                Some(AtomicQuoteKey::remote(std::sync::Arc::clone(remote))?)
+            } else {
+                None
+            }
+        } else if rfq_v2_enabled {
             let (scalar, source): (Zeroizing<String>, &str) = match overrides
                 .quote_private_key
                 .filter(|s| !s.trim().is_empty())
@@ -2140,6 +2198,9 @@ pub fn derive_party_public_key(key: &SealedPartyKey) -> Result<message_signing::
             message_signing::PartyPublicKey::from_ml_dsa_65_raw(&sk.get_public_key().into_bytes())
         }
         SealedPartyKey::CompositeP384MlDsa65(comp) => derive_party_public_key(&comp.op_mldsa65),
+        SealedPartyKey::RemoteCompositeP384MlDsa65(remote) => {
+            Ok(message_signing::PartyPublicKey::MlDsa65(remote.keys().op_mldsa65))
+        }
     }
 }
 
@@ -2163,6 +2224,7 @@ pub fn derive_agent_key(key: &SealedPartyKey) -> Result<agent_control::AgentKey>
             )
             .map_err(|e| anyhow!("invalid composite agent key: {}", e.code_name()))
         }
+        SealedPartyKey::RemoteCompositeP384MlDsa65(remote) => remote.agent_key(),
         other => match derive_party_public_key(other)? {
             message_signing::PartyPublicKey::Ed25519(raw) => {
                 Ok(agent_control::AgentKey::Ed25519(raw))
@@ -2329,6 +2391,52 @@ fn resolve_party_private_key_from_lookup(
             decode_party_private_key(&private_key_b58)
         }
     }
+}
+
+/// The env var both the agent and the operational signer read the ticket thresholds from.
+pub const TICKET_THRESHOLD_AMOUNTS_ENV: &str = "TICKET_THRESHOLD_AMOUNTS";
+
+/// The party key held by the operational signer at `socket`, under the pinned root keys.
+fn remote_party_key(
+    socket: &Path,
+    party_id: &str,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<SealedPartyKey> {
+    crate::signer::remote_composite::refuse_private_keys(get)?;
+    if let Some(spec) = non_blank_env(get, "PARTY_AGENT_KEY_SPEC") {
+        anyhow::ensure!(
+            matches!(
+                message_signing::AgentKeyMode::parse(&spec)?,
+                message_signing::AgentKeyMode::CompositeP384MlDsa65
+            ),
+            "the operational signer holds composite keys only; PARTY_AGENT_KEY_SPEC is {spec}"
+        );
+    }
+    let network = match crate::control_store::chain_network(
+        non_blank_env(get, crate::control_store::CHAIN_ENV).as_deref(),
+    ) {
+        crate::control_store::ChainNetwork::Mapped(network) => network,
+        _ => bail!(
+            "{} must name devnet or mainnet when the operational signer holds the keys",
+            crate::control_store::CHAIN_ENV
+        ),
+    };
+    let root = |name: &str| {
+        non_blank_env(get, name)
+            .ok_or_else(|| anyhow!("{name} is required when the operational signer holds the keys"))
+            .and_then(|v| parse_party_public_key_env(&v))
+    };
+    let message_signing::PartyPublicKey::EcP384(root_p384) = root("PARTY_AGENT_ROOT_P384_PUBLIC_KEY")?
+    else {
+        bail!("PARTY_AGENT_ROOT_P384_PUBLIC_KEY must be a P-384 SPKI public key");
+    };
+    let message_signing::PartyPublicKey::MlDsa65(root_mldsa65) =
+        root("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY")?
+    else {
+        bail!("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY must be an ML-DSA-65 SPKI public key");
+    };
+    let remote = crate::signer::RemoteComposite::connect(socket, network, party_id, root_p384, root_mldsa65)?;
+    Ok(SealedPartyKey::RemoteCompositeP384MlDsa65(remote))
 }
 
 /// Decode a composite 2-of-2 (`ECDSA P-384 + ML-DSA-65`) party keyset from environment variables
@@ -3027,6 +3135,10 @@ pub struct RfqV2Config {
     /// Rate unavailable at confirm = fail CLOSED to ticketed.
     #[serde(default, deserialize_with = "de_opt_f64_or_string")]
     pub ticket_threshold_usd: Option<f64>,
+    /// `id=amount,…`: a quote whose quote leg exceeds its instrument's amount, or whose
+    /// instrument is not listed, takes a ticket. Shared with the operational signer.
+    #[serde(default)]
+    pub ticket_threshold_amounts: Option<String>,
     #[serde(default = "default_ticket_batch_size")]
     pub ticket_batch_size: usize,
     #[serde(default = "default_ticket_low_water")]
@@ -3064,6 +3176,14 @@ pub struct RfqV2Config {
 }
 
 impl RfqV2Config {
+    /// The parsed `ticket_threshold_amounts`; `None` when it is not set.
+    pub fn ticket_thresholds(&self) -> Result<Option<signing_gate::policy::tickets::TicketThresholds>> {
+        self.ticket_threshold_amounts
+            .as_deref()
+            .map(signing_gate::policy::tickets::TicketThresholds::parse)
+            .transpose()
+    }
+
     /// How long a confirmed quote's count may stand before it is a leak.
     /// DERIVED from the quote lifetime — a shorter backstop would reverse it.
     pub fn stale_pending_after(&self) -> std::time::Duration {
@@ -3084,6 +3204,7 @@ impl Default for RfqV2Config {
             atomic_quote_valid_secs: default_atomic_quote_valid_secs(),
             settle_grace_secs: default_settle_grace_secs(),
             ticket_threshold_usd: None,
+            ticket_threshold_amounts: None,
             ticket_batch_size: default_ticket_batch_size(),
             ticket_low_water: default_ticket_low_water(),
             split_poll_interval_secs: default_split_poll_interval_secs(),
@@ -4811,7 +4932,10 @@ max_quantity = "0"
     // A quote key that cannot be opened is an error, not a panic
     #[test]
     fn a_quote_key_that_cannot_be_opened_is_an_error() {
-        let key = AtomicQuoteKey { pub_spki_hex: String::new(), scalar: Secret::corrupt_for_tests() };
+        let key = AtomicQuoteKey {
+            pub_spki_hex: String::new(),
+            source: QuoteKeySource::Local(Secret::corrupt_for_tests()),
+        };
         assert!(key.scalar().is_err());
         assert_eq!(key.scalar_hex().unwrap_err(), crate::secret::SecretError::Corrupt);
     }

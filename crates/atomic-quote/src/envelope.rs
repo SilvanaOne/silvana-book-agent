@@ -87,12 +87,22 @@ pub struct QuoteEnvelope {
 /// Rebuild the canonical message exactly as the on-ledger choice does — from the
 /// AtomicDVP contract payload (venue lines 2-8) + the quote (lines 9-16).
 pub fn canonical_from_dvp(dvp_payload: &Value, quote: &QuoteJson) -> Result<String> {
-    let s = |ptr: &str| {
-        dvp_payload
-            .pointer(ptr)
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow!("AtomicDVP payload missing {ptr}"))
-    };
+    build_canonical_message(&fields_from_dvp(dvp_payload, quote)?)
+}
+
+fn payload_str<'a>(dvp_payload: &'a Value, ptr: &str) -> Result<&'a str> {
+    dvp_payload
+        .pointer(ptr)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow!("AtomicDVP payload missing {ptr}"))
+}
+
+/// The canonical message's fields: the venue's from the AtomicDVP payload, the rest from the quote.
+pub fn fields_from_dvp<'a>(
+    dvp_payload: &'a Value,
+    quote: &'a QuoteJson,
+) -> Result<CanonicalQuoteFields<'a>> {
+    let s = |ptr: &str| payload_str(dvp_payload, ptr);
     let lp_fees = match &quote.lp_fees {
         None => None,
         Some(fees) => Some(
@@ -108,7 +118,7 @@ pub fn canonical_from_dvp(dvp_payload: &Value, quote: &QuoteJson) -> Result<Stri
                 .collect::<Result<Vec<_>>>()?,
         ),
     };
-    let fields = CanonicalQuoteFields {
+    Ok(CanonicalQuoteFields {
         lp: s("/lp")?,
         provider: s("/provider")?,
         pair: s("/pairName")?,
@@ -125,8 +135,7 @@ pub fn canonical_from_dvp(dvp_payload: &Value, quote: &QuoteJson) -> Result<Stri
         valid_until_micros: quote.valid_until_micros.parse()?,
         ticket_id: &quote.ticket_id,
         lp_fees,
-    };
-    build_canonical_message(&fields)
+    })
 }
 
 /// H14 client pre-check: signature, message reconstruction, addressee, expiry,

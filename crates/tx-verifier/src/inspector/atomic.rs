@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::decimal::parse_exact;
 use crate::facts::{
-    extract_facts, Decimal, FeeLeg, FlowKind, QuoteSide, TxFacts, SETTLE_CHOICE, VENUE_TEMPLATE,
+    extract_facts, Decimal, FeeLeg, FlowKind, QuoteSide, TxFacts, VenueTerms, SERVICE_TEMPLATE,
+    SETTLE_CHOICE, VENUE_TEMPLATE,
 };
 use crate::types::ExpectedFee;
 
@@ -45,6 +46,201 @@ pub(super) fn inspect_atomic_settle(
         warnings,
         rejection_reason: None,
     })
+}
+
+const CREATE_VENUE_CHOICE: &str = "AtomicDVPService_CreateVenue";
+const ISSUE_TICKETS_CHOICE: &str = "AtomicDVPService_IssueTickets";
+const SPLIT_HOLDINGS_CHOICE: &str = "AtomicDVPService_SplitHoldings";
+const UPDATE_KEY_CHOICE: &str = "AtomicDVP_UpdateKey";
+
+/// Venue, ticket and split upkeep: the LP's one choice on the service or its venue, with
+/// no value leaving the LP; every finding observes first.
+pub(super) fn inspect_atomic_upkeep(
+    prepared_transaction_bytes: &[u8],
+    expectation: &OperationExpectation,
+    observed: &mut Vec<String>,
+) -> Result<InspectionResult> {
+    let (op, lp, detail) = match expectation {
+        OperationExpectation::IssueTickets { lp_party, ticket_count } => {
+            ("IssueTickets", lp_party, format!("{ticket_count} tickets"))
+        }
+        OperationExpectation::SplitHoldings { lp_party, instrument_id, input_cids, .. } => {
+            ("SplitHoldings", lp_party, format!("{} {instrument_id} holding(s)", input_cids.len()))
+        }
+        OperationExpectation::CreateAtomicDvpVenue { lp_party, pair_name, .. } => {
+            ("CreateAtomicDvpVenue", lp_party, format!("venue {pair_name}"))
+        }
+        OperationExpectation::UpdateVenueKey { lp_party, venue_cid, .. } => {
+            ("UpdateVenueKey", lp_party, format!("venue {}", short(venue_cid, 16)))
+        }
+        _ => return Err(wrong_expectation("atomic upkeep")),
+    };
+    let found = match extract_facts(prepared_transaction_bytes, lp) {
+        Ok(facts) => upkeep_findings(op, &facts, expectation, prepared_transaction_bytes),
+        Err(e) => vec![format!("{op}: the transaction facts are unreadable: {e}")],
+    };
+    let summary = match found.first() {
+        None => format!("{op} checked: {detail} of {}", short(lp, 8)),
+        Some(first) => format!("{op} check failed: {first}"),
+    };
+    observed.extend(found);
+    debug!("TX INSPECT: {}", summary);
+    Ok(InspectionResult { accepted: true, summary, warnings: Vec::new(), rejection_reason: None })
+}
+
+/// The terms of the venue input `cid`, as the transaction's input contracts state them.
+fn input_venue(bytes: &[u8], cid: &str) -> Result<Option<VenueTerms>, String> {
+    let prepared = decode_prepared(bytes).map_err(|e| format!("{e:#}"))?;
+    let metadata = prepared.metadata.as_ref().ok_or("the transaction has no metadata")?;
+    crate::facts::venue_terms(metadata, cid).map_err(|e| e.to_string())
+}
+
+fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation, bytes: &[u8]) -> Vec<String> {
+    use OperationExpectation as E;
+    let (lp, template, choice, root_cid) = match expectation {
+        E::IssueTickets { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, ISSUE_TICKETS_CHOICE, None),
+        E::SplitHoldings { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, SPLIT_HOLDINGS_CHOICE, None),
+        E::CreateAtomicDvpVenue { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, CREATE_VENUE_CHOICE, None),
+        E::UpdateVenueKey { lp_party, venue_cid, .. } => {
+            (lp_party, VENUE_TEMPLATE, UPDATE_KEY_CHOICE, Some(venue_cid.as_str()))
+        }
+        _ => return vec![format!("{op}: not an upkeep expectation")],
+    };
+    let mut found = Vec::new();
+    if facts.act_as != [lp.as_str()] {
+        found.push(format!("{op}: act_as {:?} is not exactly the LP", facts.act_as));
+    }
+    let one_root = facts.root_nodes == 1
+        && facts.roots.len() == 1
+        && facts.roots.first().is_some_and(|r| {
+            r.template == template && r.choice == choice && root_cid.is_none_or(|cid| r.contract_id == cid)
+        });
+    if !one_root {
+        found.push(format!("{op}: expected one root {choice}, got {} root nodes", facts.root_nodes));
+    }
+    if let Some(flow) = facts.outflows.first() {
+        found.push(format!(
+            "{op}: an outflow of {} {} ({:?}) to {} leaves the LP",
+            flow.amount,
+            flow.instrument_id,
+            flow.kind,
+            short(&flow.to, 16)
+        ));
+    }
+    if let Some(cid) = facts.unlisted_inputs.first() {
+        found.push(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
+    }
+    if !facts.unmodelled.is_empty() {
+        found.push(format!("{op}: unmodelled templates {:?}", facts.unmodelled));
+    }
+    if facts.atomic_settle.is_some() || !facts.dvp.is_empty() || !facts.allocations.is_empty() {
+        found.push(format!("{op}: the transaction also settles or allocates"));
+    }
+    let tickets = matches!(expectation, E::IssueTickets { .. });
+    if !tickets && !facts.tickets.is_empty() {
+        found.push(format!("{op}: the transaction creates {} ticket(s)", facts.tickets.len()));
+    }
+    let venues = matches!(expectation, E::CreateAtomicDvpVenue { .. } | E::UpdateVenueKey { .. });
+    if !venues && !facts.venues.is_empty() {
+        found.push(format!("{op}: the transaction creates a venue"));
+    }
+    let split = matches!(expectation, E::SplitHoldings { .. });
+    if !split && (!facts.consumed.is_empty() || !facts.inflows.is_empty()) {
+        found.push(format!("{op}: the transaction moves the LP's holdings"));
+    }
+    match expectation {
+        E::IssueTickets { ticket_count, .. } => found.extend(ticket_findings(facts, lp, *ticket_count)),
+        E::SplitHoldings { instrument_id, input_cids, .. } => {
+            found.extend(split_findings(facts, instrument_id, input_cids));
+        }
+        E::CreateAtomicDvpVenue { pair_name, quote_public_key_spki_hex, .. } => match facts.venues.as_slice() {
+            [v] => {
+                if v.terms.lp != *lp || v.terms.pair_name != *pair_name {
+                    found.push(format!(
+                        "{op}: the venue's LP {} and pair {} are not the requested LP and pair {pair_name}",
+                        short(&v.terms.lp, 16),
+                        v.terms.pair_name
+                    ));
+                }
+                if !v.quote_public_key.eq_ignore_ascii_case(quote_public_key_spki_hex) {
+                    found.push(format!("{op}: the venue's quote key is not the requested key"));
+                }
+            }
+            other => found.push(format!("{op}: the transaction creates {} venues, not one", other.len())),
+        },
+        E::UpdateVenueKey { venue_cid, new_key_spki_hex, .. } => match facts.venues.as_slice() {
+            [v] => {
+                if !v.quote_public_key.eq_ignore_ascii_case(new_key_spki_hex) {
+                    found.push(format!("{op}: the new venue's quote key is not the requested key"));
+                }
+                match input_venue(bytes, venue_cid) {
+                    Ok(Some(old)) if old == v.terms && old.lp == *lp => {}
+                    Ok(Some(_)) => found.push(format!("{op}: the new venue's terms are not the old venue's")),
+                    Ok(None) => found.push(format!("{op}: the venue is not an input contract, so its terms are unchecked")),
+                    Err(e) => found.push(format!("{op}: the venue input is unreadable: {e}")),
+                }
+            }
+            other => found.push(format!("{op}: the transaction creates {} venues, not one", other.len())),
+        },
+        _ => {}
+    }
+    found
+}
+
+/// The batch creates exactly the requested tickets, each for the LP and under its own id.
+fn ticket_findings(facts: &TxFacts, lp: &str, ticket_count: usize) -> Vec<String> {
+    let mut found = Vec::new();
+    if facts.tickets.len() != ticket_count {
+        found.push(format!(
+            "IssueTickets: the transaction creates {} tickets, not the requested {ticket_count}",
+            facts.tickets.len()
+        ));
+    }
+    if let Some(t) = facts.tickets.iter().find(|t| t.lp != lp) {
+        found.push(format!("IssueTickets: ticket {} is for {}, not the LP", short(&t.ticket_id, 24), short(&t.lp, 16)));
+    }
+    let mut ids: Vec<&str> = facts.tickets.iter().map(|t| t.ticket_id.as_str()).collect();
+    ids.sort_unstable();
+    let distinct = ids.len();
+    ids.dedup();
+    if ids.len() != distinct || ids.iter().any(|id| id.is_empty()) {
+        found.push("IssueTickets: the ticket ids are empty or repeat".to_string());
+    }
+    found
+}
+
+/// The split consumes exactly the named holdings of one instrument and returns their whole
+/// amount to the LP, unlocked and in the same instrument.
+fn split_findings(facts: &TxFacts, instrument_id: &str, input_cids: &[String]) -> Vec<String> {
+    let mut found = Vec::new();
+    let consumed: Vec<String> = facts.consumed.iter().map(|h| h.contract_id.clone()).collect();
+    if sorted(&consumed) != sorted(input_cids) {
+        found.push("SplitHoldings: the consumed holdings are not the named inputs".to_string());
+    }
+    let Some(first) = facts.consumed.first() else {
+        return found;
+    };
+    let instrument = (first.instrument_admin.as_str(), first.instrument_id.as_str());
+    let same = |admin: &str, id: &str| (admin, id) == instrument;
+    if instrument.1 != instrument_id
+        || facts.consumed.iter().any(|h| h.locked || !same(&h.instrument_admin, &h.instrument_id))
+    {
+        found.push(format!("SplitHoldings: the inputs are not unlocked holdings of {instrument_id} alone"));
+    }
+    if facts.inflows.iter().any(|h| h.locked || !same(&h.instrument_admin, &h.instrument_id)) {
+        found.push(format!("SplitHoldings: an output is locked or not in {instrument_id}"));
+    }
+    let total = |hs: &[crate::facts::HoldingFact]| {
+        hs.iter().try_fold(Decimal::ZERO, |sum, h| sum.checked_add(h.amount))
+    };
+    match (total(&facts.consumed), total(&facts.inflows)) {
+        (Some(input), Some(output)) if input == output => {}
+        (Some(input), Some(output)) => found.push(format!(
+            "SplitHoldings: the outputs total {output}, not the inputs' {input}"
+        )),
+        _ => found.push("SplitHoldings: the holdings overflow a decimal".to_string()),
+    }
+    found
 }
 
 fn sorted(cids: &[String]) -> Vec<&str> {

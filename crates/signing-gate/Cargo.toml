@@ -1,0 +1,35 @@
+[package]
+name = "signing-gate"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "The checks run before a party's operational or quote key signs"
+
+[features]
+# Keys and a store in memory, for the reference signer.
+local = []
+
+[dependencies]
+agent-control = { path = "../agent-control", features = ["facts"] }
+anyhow.workspace = true
+atomic-quote = { path = "../atomic-quote" }
+base64.workspace = true
+fips204.workspace = true
+hex.workspace = true
+k256 = { version = "0.14", features = ["ecdsa"] }
+message-signing = { path = "../message-signing" }
+orderbook-proto = { path = "../orderbook-proto" }
+p384.workspace = true
+prost.workspace = true
+rust_decimal = { version = "1.36", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3 = "0.11"
+tokio = { version = "1", default-features = false, features = ["macros", "time"] }
+tx-verifier = { path = "../tx-verifier" }
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+tokio.workspace = true

@@ -178,12 +178,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &ledger_proto_includes
         )?;
 
+    // The operational signer: its server only for crates that implement one.
+    let signer_proto = "../../proto/silvana/signer/v1/signer.proto";
+    let signer_server = std::env::var_os("CARGO_FEATURE_SIGNER_SERVER").is_some();
+    tonic_prost_build::configure()
+        .protoc_arg("--experimental_allow_proto3_optional")
+        .build_server(signer_server)
+        .build_client(true)
+        .compile_protos(&[signer_proto], &proto_includes)?;
+
     // Tell cargo to recompile if any .proto files change
     println!("cargo:rerun-if-changed=../../proto/silvana/orderbook/");
     println!("cargo:rerun-if-changed=../../proto/silvana/settlement/");
     println!("cargo:rerun-if-changed=../../proto/silvana/pricing/");
     println!("cargo:rerun-if-changed=../../proto/silvana/ledger/");
     println!("cargo:rerun-if-changed=../../proto/silvana/rfqv2/");
+    println!("cargo:rerun-if-changed=../../proto/silvana/signer/");
 
     Ok(())
 }

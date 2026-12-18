@@ -357,7 +357,7 @@ fn load_pending_hosting_offset(
 /// proposing a new hosting mutation (`add`, `set-threshold`, or `remove`).
 /// When `allow_onboarding_uid` is `Some(uid)` (used by `remove`), that specific host is allowed to
 /// be in `ONBOARDING` state so a stalled onboarding can be cancelled via `hosting remove`.
-fn ensure_no_conflicting_hosting_state(
+pub(crate) fn ensure_no_conflicting_hosting_state(
     state: &GetPartyTopologyStateResponse,
     allow_onboarding_uid: Option<&str>,
     operation: &str,
@@ -822,7 +822,7 @@ fn ensure_no_op_cert(op_cert: &Path) -> Result<()> {
 
 /// Strip an optional `PAR::` prefix from a participant UID CLI argument so Canton protobuf
 /// fields and expected-host checks match regardless of whether the operator pasted `PAR::...`.
-fn normalize_participant_uid_arg(raw: &str) -> String {
+pub(crate) fn normalize_participant_uid_arg(raw: &str) -> String {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix("PAR::")
@@ -1212,7 +1212,7 @@ pub fn run_generate_composite_key() -> Result<()> {
     Ok(())
 }
 
-fn descriptor_for(pk: &PartyPublicKey) -> PublicKeyDescriptor {
+pub(crate) fn descriptor_for(pk: &PartyPublicKey) -> PublicKeyDescriptor {
     let key_spec = match pk.key_spec() {
         PartyKeySpec::Ed25519 => ProtoPartyKeySpec::Ed25519 as i32,
         PartyKeySpec::EcP384 => ProtoPartyKeySpec::EcP384 as i32,
@@ -1233,7 +1233,7 @@ fn proto_perm_str(permission: i32) -> &'static str {
     }
 }
 
-fn canton_perm_i32(permission: i32) -> i32 {
+pub(crate) fn canton_perm_i32(permission: i32) -> i32 {
     if permission == HostingPermission::Confirmation as i32 {
         2
     } else {
@@ -2010,7 +2010,7 @@ fn hosts_from_state(hosts: &[HostingTarget]) -> Result<Vec<ExpectedHost>> {
 }
 
 /// The server's current PartyToParticipant mapping.
-fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipantSummary> {
+pub(crate) fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipantSummary> {
     Ok(PartyToParticipantSummary {
         party: state.party_id.clone(),
         serial: state.ptp_serial,
@@ -2020,7 +2020,7 @@ fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipa
 }
 
 /// Refuses a prepared transaction whose serials are not the live serial and the one after it.
-fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()> {
+pub(crate) fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()> {
     let (current, next) = prepared;
     ensure!(
         current == live && live.checked_add(1) == Some(next),
@@ -2031,7 +2031,7 @@ fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()>
 }
 
 /// The hosts after adding `added`; refused when it already hosts the party.
-fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<ExpectedHost>> {
+pub(crate) fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<ExpectedHost>> {
     ensure!(
         !current
             .iter()
@@ -2045,7 +2045,7 @@ fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<
 }
 
 /// The hosts after removing `uid`; refused when it does not host the party.
-fn hosts_after_remove(current: &[ExpectedHost], uid: &str) -> Result<Vec<ExpectedHost>> {
+pub(crate) fn hosts_after_remove(current: &[ExpectedHost], uid: &str) -> Result<Vec<ExpectedHost>> {
     ensure!(
         current.iter().any(|h| h.participant_uid == uid),
         "{uid} is not a host of this party; `cloud-agent hosting status` lists the hosts"
@@ -2223,7 +2223,7 @@ enum RotationKind {
 
 /// Total wall-clock budget for verifying slow Canton topology transactions (`ExecuteKeyRotation`,
 /// `SubmitHostingProposal`, staged recovery) before giving up and leaving recovery to the next run.
-const ROTATION_TOTAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(crate) const ROTATION_TOTAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Per-signer attempt timeout inside `probe_live_topology_state` so a hanging old signer never
 /// starves the fallback candidate signer.
 const TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -2234,7 +2234,7 @@ const TOPOLOGY_PROBE_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration:
 /// updates may have advanced `ptp_serial`.
 const MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD: u32 = 8;
 /// Delay between consecutive `GetPartyTopologyState` refetches while Canton is still settling.
-const ROTATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const ROTATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 /// Always refetch live blockchain state at least this many times after an uncertain/failed topology RPC.
 const MIN_ROTATION_REFETCH_ATTEMPTS: usize = 3;
 const STAGED_DND_SERIAL_PREFIX: &str = "# SILVANA_STAGED_DND_SERIAL=";
@@ -3460,7 +3460,7 @@ fn keep_both_keys(kind: RotationKind, staged: &Path) -> String {
 }
 
 /// A status the server gives before it submits anything: a request, key or session it refuses.
-fn refused_before_submission(e: &anyhow::Error) -> bool {
+pub(crate) fn refused_before_submission(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::ledger_client::RpcStatus>().is_some_and(|status| {
         matches!(
             status.code,

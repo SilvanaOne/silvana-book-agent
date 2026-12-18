@@ -1,0 +1,40 @@
+[package]
+name = "local-operational-signer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Reference operational signer: the signing gate with file keys, served on a Unix socket"
+
+[[bin]]
+name = "local-operational-signer"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap = { workspace = true, features = ["derive", "env"] }
+hex.workspace = true
+orderbook-proto = { path = "../orderbook-proto", features = ["signer-server"] }
+prost.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signing-gate = { path = "../signing-gate", features = ["local"] }
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+agent-control = { path = "../agent-control" }
+agent-logic = { path = "../agent-logic" }
+atomic-quote = { path = "../atomic-quote" }
+base64.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
+message-signing = { path = "../message-signing" }
+rust_decimal = "1.36"
+sha2.workspace = true
+tower = { version = "0.5", features = ["util"] }
+tx-verifier = { path = "../tx-verifier" }

@@ -8,6 +8,7 @@ orderbook-proto = { path = "../orderbook-proto" }
 atomic-quote = { path = "../atomic-quote" }
 message-signing = { path = "../message-signing" }
 agent-control = { path = "../agent-control" }
+signing-gate = { path = "../signing-gate" }
 aes-gcm = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
@@ -18,6 +19,7 @@ futures = "0.3"
 ed25519-dalek = { workspace = true }
 fips204 = { workspace = true }
 hex = { workspace = true }
+hyper-util = { version = "0.1", features = ["tokio"] }
 indexmap = { version = "2", features = ["serde"] }
 p384 = { workspace = true }
 prost = { workspace = true }
@@ -32,6 +34,7 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 toml = "1"
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
+tower = { version = "0.5", features = ["util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"

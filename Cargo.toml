@@ -10,6 +10,8 @@ members = [
     "crates/message-signing",
     "crates/agent-control",
     "crates/agent-controller",
+    "crates/signing-gate",
+    "crates/local-operational-signer",
     "examples/buy_cc",
 ]
 default-members = [
@@ -22,6 +24,8 @@ default-members = [
     "crates/message-signing",
     "crates/agent-control",
     "crates/agent-controller",
+    "crates/signing-gate",
+    "crates/local-operational-signer",
 ]
 
 [workspace.package]

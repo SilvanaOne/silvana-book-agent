@@ -39,7 +39,7 @@ use crate::control::commands::{
 };
 use crate::control::prompt::Scripted;
 use crate::control::test_support::{FakeRpc, TestAgent};
-use crate::control::{ControlCommands, ControlOptions, RpcError};
+use crate::control::{ControlCommands, ControlOptions, FromAgentConfig, RpcError};
 use crate::holdings_cache::{CC_INSTRUMENT, CachedHolding, instrument_key};
 use crate::ledger_client::{ATOMIC_EXECUTE_AMBIGUOUS, CommandSearch};
 

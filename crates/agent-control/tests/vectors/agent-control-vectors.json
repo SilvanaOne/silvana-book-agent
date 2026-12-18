@@ -8438,6 +8438,251 @@
       "now": "2026-11-22T12:00:00Z",
       "platform": "pinned",
       "rules": "default"
+    },
+    {
+      "expect": {
+        "allowed": true,
+        "class": "trading",
+        "reason": "allowed",
+        "reasonCode": 0,
+        "usage": []
+      },
+      "intent": {
+        "instruments": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "id": "Amulet"
+          },
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "id": "USDCx"
+          }
+        ],
+        "kind": "propose_dvp",
+        "market": "CC/USDCx",
+        "outgoing": []
+      },
+      "name": "lp: a DvP proposal in a listed market",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.markets"
+    },
+    {
+      "expect": {
+        "allowed": false,
+        "class": "trading",
+        "reason": "market_not_allowed",
+        "reasonCode": 9,
+        "usage": []
+      },
+      "intent": {
+        "instruments": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "id": "Amulet"
+          },
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "id": "USDCx"
+          }
+        ],
+        "kind": "accept_dvp",
+        "market": "cETH/USDCx",
+        "outgoing": []
+      },
+      "name": "lp: an accepted DvP in an unlisted market",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.markets"
+    },
+    {
+      "expect": {
+        "allowed": true,
+        "class": "maintenance",
+        "reason": "allowed",
+        "reasonCode": 0,
+        "usage": []
+      },
+      "intent": {
+        "kind": "issue_tickets",
+        "outgoing": []
+      },
+      "name": "lp: issuing tickets is maintenance",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "default"
+    },
+    {
+      "expect": {
+        "allowed": false,
+        "class": "maintenance",
+        "reason": "lp_disabled",
+        "reasonCode": 3,
+        "usage": []
+      },
+      "intent": {
+        "kind": "issue_tickets",
+        "outgoing": []
+      },
+      "name": "lp: issuing tickets needs lp",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.lp_off"
+    },
+    {
+      "expect": {
+        "allowed": true,
+        "class": "maintenance",
+        "reason": "allowed",
+        "reasonCode": 0,
+        "usage": []
+      },
+      "intent": {
+        "kind": "split_holdings",
+        "outgoing": [
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "amount": "50",
+            "id": "USDCx",
+            "toParty": "agent-1::1220133628fcf469de1c1726313351f2729e6dd6f47b6c1989b76099d363754a39b6"
+          }
+        ]
+      },
+      "name": "lp: a split back to the party is maintenance",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "default"
+    },
+    {
+      "expect": {
+        "allowed": false,
+        "class": "transfers",
+        "reason": "directed_only",
+        "reasonCode": 4,
+        "usage": []
+      },
+      "intent": {
+        "kind": "split_holdings",
+        "outgoing": [
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "amount": "50",
+            "id": "USDCx",
+            "toParty": "agent-1::1220133628fcf469de1c1726313351f2729e6dd6f47b6c1989b76099d363754a39b6"
+          },
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "amount": "1",
+            "id": "USDCx",
+            "toParty": "bob::12200f1253ca9a4a915b9f1750051c8945ba0d99f9d44d27c1965be98c8854d26675"
+          }
+        ]
+      },
+      "name": "lp: a split that pays another party is a transfer",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "default"
+    },
+    {
+      "expect": {
+        "allowed": true,
+        "class": "trading",
+        "reason": "allowed",
+        "reasonCode": 0,
+        "usage": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "amount": "5",
+            "bucket": "trading",
+            "id": "Amulet"
+          }
+        ]
+      },
+      "intent": {
+        "instruments": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "id": "Amulet"
+          },
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "id": "USDCx"
+          }
+        ],
+        "kind": "atomic_quote",
+        "market": "CC/USDCx",
+        "outgoing": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "amount": "5",
+            "id": "Amulet",
+            "toParty": "alice::1220e948f288b45571fd032575920f2ca91fe215d7d244d1bc4070b4b0524c2ce10a"
+          }
+        ]
+      },
+      "name": "lp: a quote delivers its base to the user",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.cc_cap_10"
+    },
+    {
+      "expect": {
+        "allowed": false,
+        "class": "trading",
+        "reason": "per_operation_cap",
+        "reasonCode": 10,
+        "usage": []
+      },
+      "intent": {
+        "instruments": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "id": "Amulet"
+          },
+          {
+            "admin": "Bank::1220d990467358d96ed953299fd37578db770bd3c3d593e4d32f79c192b7461ecc08",
+            "id": "USDCx"
+          }
+        ],
+        "kind": "atomic_quote",
+        "market": "CC/USDCx",
+        "outgoing": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "amount": "100",
+            "id": "Amulet",
+            "toParty": "alice::1220e948f288b45571fd032575920f2ca91fe215d7d244d1bc4070b4b0524c2ce10a"
+          }
+        ]
+      },
+      "name": "lp: a quote over the per-trade cap",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.cc_cap_10"
+    },
+    {
+      "expect": {
+        "allowed": true,
+        "class": "fee_consents",
+        "reason": "allowed",
+        "reasonCode": 0,
+        "usage": [
+          {
+            "admin": "DSO::1220974cb80e78f2fea077628a02faa4c57d68a65036eea27fb3463088a1c8527a99",
+            "amount": "0.5",
+            "bucket": "fees",
+            "id": "Amulet"
+          }
+        ]
+      },
+      "intent": {
+        "feeTotalCc": "0.5",
+        "kind": "pay_fee_authorization"
+      },
+      "name": "lp: a pay-fee consent within the caps",
+      "now": "2026-11-22T12:00:00Z",
+      "platform": "pinned",
+      "rules": "rules.fees"
     }
   ],
   "documents": [

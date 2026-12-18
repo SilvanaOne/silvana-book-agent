@@ -103,7 +103,7 @@ pub use error::{
 pub use link::{LinkDescriptor, LinkPurpose, RpPolicy, commitment_of, verify_link_descriptor};
 pub use log::{
     ForkEvidence, HeadCheck, HeadRef, LogComparison, MAX_LOG_ENTRIES, VerifiedLog, check_head,
-    compare_logs, decode_entries, verify_extension, verify_log,
+    compare_logs, decode_entries, is_root_signed, verify_extension, verify_log,
 };
 pub use party::{
     AgentKey, COMPOSITE_P384_MLDSA65_KEY_LEN, MAX_AGENT_SIGNATURE_BYTES,
@@ -156,6 +156,8 @@ pub const SCHEME_CONTROL: &str = "silvana.agent.control.v1";
 pub const SCHEME_LINK: &str = "silvana.agent.link.v1";
 /// First-line scheme of a policy document.
 pub const SCHEME_POLICY: &str = "silvana.agent.policy.v1";
+/// First-line scheme of a rules document: a policy's rules alone.
+pub const SCHEME_RULES: &str = "silvana.agent.rules.v1";
 /// First-line scheme of a command.
 pub const SCHEME_COMMAND: &str = "silvana.agent.command.v1";
 /// First-line scheme of a read-session request.
@@ -198,3 +200,5 @@ pub const MAX_APPEND_DOCUMENTS: usize = 16;
 pub const CONTROL_TOKEN_AUDIENCE_PREFIX: &str = "silvana.agent.control.";
 /// Control-service refusal codes the server repeats for the same upload bytes.
 pub const DEFINITE_UPLOAD_REFUSALS: [u16; 6] = [4084, 4085, 4089, 4090, 4091, 4092];
+/// How old an [`is_root_signed`] entry may be when the control service receives it.
+pub const ROOT_SIGNED_ENTRY_MAX_AGE_SECS: u64 = 86_400;

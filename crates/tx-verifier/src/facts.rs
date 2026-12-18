@@ -64,6 +64,8 @@ pub struct TxFacts {
     pub atomic_settle: Option<SettleFacts>,
     /// Every venue the transaction creates outside rolled-back nodes, in node order.
     pub venues: Vec<CreatedVenue>,
+    /// Every settlement ticket the transaction creates outside rolled-back nodes, in node order.
+    pub tickets: Vec<CreatedTicket>,
     /// Created or exercised templates outside the model, as `module:entity`, sorted.
     pub unmodelled: Vec<String>,
     /// The non-empty memos of root transfers, in root order: a `TransferFactory_Transfer`
@@ -210,6 +212,14 @@ pub struct CreatedVenue {
     pub terms: VenueTerms,
     /// The quote key as the venue states it.
     pub quote_public_key: String,
+}
+
+/// A settlement ticket the transaction creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedTicket {
+    pub contract_id: String,
+    pub lp: String,
+    pub ticket_id: String,
 }
 
 /// A CIP-56 instrument id.
@@ -449,6 +459,14 @@ pub fn extract_facts(
                 });
                 None
             }
+            Model::Ticket => {
+                facts.tickets.push(CreatedTicket {
+                    contract_id: c.contract_id.clone(),
+                    lp: party_field(arg, "lp")?.to_string(),
+                    ticket_id: text_field(arg, "ticketId")?.to_string(),
+                });
+                None
+            }
             _ => None,
         };
         facts.outflows.extend(flow);
@@ -615,6 +633,8 @@ enum Model {
     DvpProposal,
     Dvp,
     Venue,
+    /// A settlement ticket, which moves no value.
+    Ticket,
     /// Moves value only through the contracts it creates.
     Neutral,
     /// Activity markers and reward coupons.
@@ -676,7 +696,7 @@ const MODELS: &[(&str, &str, Model)] = &[
         "UserServiceRequest",
         Model::Neutral,
     ),
-    ("AtomicDVP", "SettlementTicket", Model::Neutral),
+    ("AtomicDVP", "SettlementTicket", Model::Ticket),
     ("AtomicDVP", "AtomicDVPService", Model::Neutral),
     (
         "Splice.ExternalPartyAmuletRules",
@@ -1055,7 +1075,8 @@ fn fee_legs(chosen: &Record) -> Result<Vec<FeeLeg>, FactsError> {
         .collect()
 }
 
-fn venue_terms(metadata: &Metadata, cid: &str) -> Result<Option<VenueTerms>, FactsError> {
+/// The terms of the venue input contract `cid`; `None` when the transaction does not carry it.
+pub(crate) fn venue_terms(metadata: &Metadata, cid: &str) -> Result<Option<VenueTerms>, FactsError> {
     let mut found = metadata
         .input_contracts
         .iter()
@@ -1071,7 +1092,7 @@ fn venue_terms(metadata: &Metadata, cid: &str) -> Result<Option<VenueTerms>, Fac
     }
     let (id, name) = template(venue.template_id.as_ref())?;
     if model_of(id) != Some(Model::Venue) {
-        return Err(malformed(format!("the settled venue is a {name}")));
+        return Err(malformed(format!("the venue input is a {name}")));
     }
     venue_of(argument(venue)?).map(Some)
 }
@@ -2937,10 +2958,11 @@ mod tests {
             vec![],
             &[P],
         );
-        for (p, choice, venues) in [
-            (issue, "AtomicDVPService_IssueTickets", vec![]),
-            (with_input_contract(cancel, ticket("tk1")), "AtomicDVPService_CancelTickets", vec![]),
-            (create_venue, "AtomicDVPService_CreateVenue", vec![created_venue("v1", "30aa")]),
+        let issued = |cid: &str| CreatedTicket { contract_id: cid.into(), lp: P.into(), ticket_id: cid.into() };
+        for (p, choice, venues, tickets) in [
+            (issue, "AtomicDVPService_IssueTickets", vec![], vec![issued("tk1"), issued("tk2")]),
+            (with_input_contract(cancel, ticket("tk1")), "AtomicDVPService_CancelTickets", vec![], vec![]),
+            (create_venue, "AtomicDVPService_CreateVenue", vec![created_venue("v1", "30aa")], vec![]),
         ] {
             let f = facts(&p);
             assert!(f.unmodelled.is_empty(), "{choice}: {f:?}");
@@ -2949,6 +2971,7 @@ mod tests {
             assert_eq!(f.roots.len(), 1, "{choice}");
             assert_eq!(f.roots[0].choice, choice);
             assert_eq!(f.venues, venues, "{choice}");
+            assert_eq!(f.tickets, tickets, "{choice}");
         }
     }
 

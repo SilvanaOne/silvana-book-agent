@@ -744,6 +744,6 @@ mod tests {
                 assert_eq!(r.coverage, exp.coverage(), "{exp:?}");
             }
         }
-        assert_eq!(unverified, 11);
+        assert_eq!(unverified, 7);
     }
 }

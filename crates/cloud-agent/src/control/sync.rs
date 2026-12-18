@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 use std::io::Write;
 
 use agent_control::{
-    ControlState, EntryBody, Hash32, HeadRef, LogComparison, MAX_APPEND_DOCUMENTS, MAX_APPEND_ENTRIES,
-    PendingEntry, SignedEntry, compare_logs, replay,
+    ControlState, EntryBody, EntryKind, Hash32, HeadRef, LogComparison, LogEntry, MAX_APPEND_DOCUMENTS,
+    MAX_APPEND_ENTRIES, PendingEntry, ROOT_SIGNED_ENTRY_MAX_AGE_SECS, SignedEntry, UtcTime, compare_logs,
+    is_root_signed, replay,
 };
 use agent_logic::control_store::{
     ControlLock, ControlMarker, EVIDENCE_DIR, HEAD_FILE, LOG_FILE, PENDING_FILE, PendingRecord,
@@ -22,6 +23,8 @@ use super::{ControlContext, RemoteView, Standing, standing, verify_remote};
 
 /// The rpc's skew refusal: a re-uploaded entry is older than it accepts.
 const REFUSED_SKEW: u16 = 4090;
+/// Seconds of a root-signed entry's day kept for its upload.
+pub const ROOT_SIGNED_MARGIN_SECS: u64 = signing_gate::ceremony::ENTRY_UPLOAD_MARGIN_SECS;
 /// Refusals the rpc gives a documents-only upload whose documents it still stores
 /// (a failing log reads as a gap, missing documents as malformed).
 const DOCUMENTS_KEPT: [u16; 2] = [4084, 4091];
@@ -45,6 +48,39 @@ fn head_text(head: Option<HeadRef>) -> String {
 
 fn head_of(entry: &SignedEntry) -> HeadRef {
     HeadRef { seq: entry.seq(), hash: *entry.hash() }
+}
+
+fn root_signed_hours() -> u64 {
+    ROOT_SIGNED_ENTRY_MAX_AGE_SECS.checked_div(3_600).unwrap_or_default()
+}
+
+/// When a root-signed entry made at `made` (unix seconds) must reach the rpc.
+fn root_signed_deadline(made: i64) -> i64 {
+    made.saturating_add_unsigned(ROOT_SIGNED_ENTRY_MAX_AGE_SECS)
+}
+
+fn utc_text(secs: i64) -> String {
+    UtcTime::from_unix_secs(secs).map_or_else(|| format!("{secs} (unix seconds)"), |time| time.to_string())
+}
+
+/// Refuses a root-signed entry dated ahead of `now` (the rpc's clock) or with less than
+/// [`ROOT_SIGNED_MARGIN_SECS`] of its day left.
+pub fn ensure_root_signed_time_left(entry: &LogEntry, now: i64) -> Result<()> {
+    let seq = entry.seq();
+    let made = entry.created_at().unix_secs();
+    ensure!(
+        made <= now.saturating_add(super::rpc::MAX_CLOCK_SKEW_SECS),
+        "refusing to upload: the entry at seq {seq} is dated ahead of the rpc's clock; prepare the ceremony again"
+    );
+    let deadline = root_signed_deadline(made);
+    ensure!(
+        now.saturating_add_unsigned(ROOT_SIGNED_MARGIN_SECS) <= deadline,
+        "refusing to upload: the entry at seq {seq} had to reach the rpc by {} with {} minutes to spare; \
+         prepare the ceremony again",
+        utc_text(deadline),
+        ROOT_SIGNED_MARGIN_SECS.checked_div(60).unwrap_or_default()
+    );
+    Ok(())
 }
 
 /// The local and remote logs agree, under the lock: changes may be signed.
@@ -119,12 +155,24 @@ fn runs_of(seqs: &[u64]) -> Vec<(u64, u64)> {
 fn upload_failed(ctx: &ControlContext, stored: &StoredLog, error: &RpcError, from: u64) -> anyhow::Error {
     if error.definite_code() == Some(REFUSED_SKEW) {
         let head = stored.log.head();
+        let now = agent_logic::clock::now_secs_i64();
+        let late_root_signed = stored.log.entry(from).is_some_and(|entry| {
+            is_root_signed(entry.entry()) && root_signed_deadline(entry.entry().created_at().unix_secs()) < now
+        });
+        let cause = if late_root_signed {
+            format!(
+                "Seq {from} is an entry the roots signed more than {} h ago, which the rpc takes only within that \
+                 time unless its heads row vouches for it",
+                root_signed_hours()
+            )
+        } else {
+            "Its control log and heads row look restored from a backup".to_string()
+        };
         return anyhow!(
             "uploading the control log failed: the rpc refused the entries from seq {from} as too old \
-             (request refused (code {REFUSED_SKEW})). Its control log and heads row look restored from a \
-             backup: ask the rpc operator to re-seed agent_control_heads for {} (head_seq/head_hash from \
-             claimed_seq/claimed_hash) after confirming the head {} with you, then run \
-             `cloud-agent control sync` again",
+             (request refused (code {REFUSED_SKEW})). {cause}: ask the rpc operator to re-seed \
+             agent_control_heads for {} (head_seq/head_hash from claimed_seq/claimed_hash) after confirming \
+             the head {} with you, then run `cloud-agent control sync` again",
             ctx.party,
             head_text(Some(head))
         );
@@ -322,8 +370,24 @@ fn accept_pending_locked<W: Write + ?Sized>(ctx: &ControlContext, lock: &Control
 }
 
 /// What a definite refusal of the pending entry means; anything else leaves it pending.
-fn pending_refused(ctx: &ControlContext, lock: &ControlLock, error: &RpcError, seq: u64, now: i64) -> Result<anyhow::Error> {
+fn pending_refused(
+    ctx: &ControlContext,
+    lock: &ControlLock,
+    error: &RpcError,
+    entry: &SignedEntry,
+    now: i64,
+) -> Result<anyhow::Error> {
+    let seq = entry.seq();
     match error.definite_code() {
+        Some(REFUSED_SKEW) if is_root_signed(entry.entry()) => {
+            ctx.store.refuse_pending(lock, Some(REFUSED_SKEW), now)?;
+            Ok(anyhow!(
+                "the rpc refused the entry at seq {seq} the roots signed: it is more than {} h old or dated \
+                 ahead of the rpc's clock (request refused (code {REFUSED_SKEW})). Drop it with \
+                 `cloud-agent control discard-pending`, then run the ceremony again",
+                root_signed_hours()
+            ))
+        }
         Some(code) => {
             ctx.store.refuse_pending(lock, Some(code), now)?;
             Ok(anyhow!(
@@ -353,7 +417,7 @@ async fn upload_pending<W: Write + ?Sized>(
             head_text(Some(head)),
             expected.seq
         ),
-        Err(e) => Err(pending_refused(ctx, lock, &e, expected.seq, agent_logic::clock::now_secs_i64())?),
+        Err(e) => Err(pending_refused(ctx, lock, &e, &pending.entry, agent_logic::clock::now_secs_i64())?),
     }
 }
 
@@ -615,9 +679,54 @@ pub async fn sign_and_upload(
             head_text(Some(head)),
             expected.seq
         ),
-        Err(e) => return Err(pending_refused(ctx, &lock, &e, expected.seq, now)?),
+        Err(e) => return Err(pending_refused(ctx, &lock, &e, &signed, now)?),
     }
     let head = super::accept_and_mark_locked(&ctx.store, lock, &expected, &ctx.guard, ctx.require_env_file()?).await?;
+    let _ = writeln!(out, "Accepted by the rpc: control log head {}.", head_text(Some(head)));
+    Ok(head)
+}
+
+/// Uploads an entry the roots co-signed offline, as it is: the rpc takes it up to a day after it was
+/// made, so it must have [`ROOT_SIGNED_MARGIN_SECS`] of that left. Appended locally once accepted;
+/// a re-run resumes the same entry left pending.
+pub async fn upload_root_signed(
+    ctx: &ControlContext,
+    rpc: &ControlRpc,
+    lock: ControlLock,
+    signed: &SignedEntry,
+    out: &mut dyn Write,
+) -> Result<HeadRef> {
+    let seq = signed.seq();
+    ensure!(is_root_signed(signed.entry()), "the entry at seq {seq} is not one the roots sign");
+    let env_file = ctx.require_env_file()?;
+    let now = rpc.checked_now()?.unix_secs();
+    let resumed = ctx
+        .store
+        .pending(&lock)?
+        .is_some_and(|p| p.entry.hash() == signed.hash() && p.status == PendingStatus::Uploading);
+    if !resumed {
+        ctx.store.check_can_sign(&lock)?;
+        ensure_root_signed_time_left(signed.entry(), now)?;
+        ctx.store.record_pending(&lock, signed, None, now)?;
+    }
+    let expected = head_of(signed);
+    match rpc.append_retrying(&ctx.store, &lock, std::slice::from_ref(signed), &[]).await {
+        Ok(head) if head == expected => {}
+        Ok(head) => bail!(
+            "the rpc reports head {} instead of the entry at seq {seq}; it stays pending: run \
+             `cloud-agent control sync`",
+            head_text(Some(head))
+        ),
+        Err(e) => return Err(pending_refused(ctx, &lock, &e, signed, now)?),
+    }
+    let head = ctx.store.accept_pending(&lock, &expected)?;
+    let marked = super::record_marker(env_file, ctx.network, head);
+    drop(lock);
+    marked?;
+    // A rotated key is loaded when the agent starts again.
+    if signed.kind() != EntryKind::RotateAgentKey {
+        ctx.guard.reload_from(&ctx.store, None).await?;
+    }
     let _ = writeln!(out, "Accepted by the rpc: control log head {}.", head_text(Some(head)));
     Ok(head)
 }

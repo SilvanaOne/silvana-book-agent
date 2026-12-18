@@ -568,7 +568,12 @@ fn append(state: &mut FakeState, caller: Caller, request: AppendControlEntriesRe
         .map(|head| head.seq)
         .fold(tip, u64::max);
     let now = server_now(state);
-    if new.iter().any(|entry| entry.seq() > vouched && entry.created_at().unix_secs().abs_diff(now) > 120) {
+    let skewed = |entry: &SignedEntry| {
+        let created = entry.created_at().unix_secs();
+        let oldest = if agent_control::is_root_signed(entry.entry()) { 86_400 } else { 120 };
+        created > now + 120 || created < now - oldest
+    };
+    if new.iter().any(|entry| entry.seq() > vouched && skewed(entry)) {
         return Err(refused(4090));
     }
     let missing = log.entries().iter().filter_map(accepted_hash).any(|hash| {
