@@ -214,6 +214,25 @@ fn check_rotation_entry(bytes: &[u8], current: &AgentKey, scope: Scope<'_>, next
     Ok(())
 }
 
+/// The two halves of an op recovery: the roots certify the new pair, then sign the change under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStage {
+    /// The op-cert alone, so that the new pair can open a session.
+    OpCert,
+    /// The hosting transaction and the rotation entry, as an op rotation carries them.
+    Change,
+}
+
+/// Which half of an op recovery `request` is; `None` for another kind.
+pub fn recovery_stage(request: &CeremonyRequest) -> Option<RecoveryStage> {
+    let stage = if request.topology_transactions_b64.is_empty() {
+        RecoveryStage::OpCert
+    } else {
+        RecoveryStage::Change
+    };
+    (request.kind == CeremonyKind::OpRecovery).then_some(stage)
+}
+
 /// Checks what a request asks the roots to sign: the transactions, certificates and entry must be
 /// the ones its kind produces for the request's party, keys, hosts and serials.
 pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
@@ -229,7 +248,10 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
         _ => bail!("the request names half of a new operational pair"),
     };
     let new_roots = request.keys.new_root.as_ref().map(RootKeys::public_keys).transpose()?;
-    ensure!(new_ops.is_some() == (request.kind == K::OpRotation), "only an op rotation names new op keys");
+    ensure!(
+        new_ops.is_some() == matches!(request.kind, K::OpRotation | K::OpRecovery),
+        "only an op rotation or recovery names new op keys"
+    );
     ensure!(new_roots.is_some() == (request.kind == K::RootRotation), "only a root rotation names new roots");
     let transactions = request.topology_transactions()?;
     let hashed: Vec<(Vec<u8>, Vec<u8>)> = transactions
@@ -250,7 +272,16 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
             check_op_cert(request, &roots, &ops, 1, 1)?;
             ensure!(!carries_link && entry.is_none(), "onboarding carries no root link or entry");
         }
-        (K::OpRotation, Some(new_ops), _) => {
+        (K::OpRecovery, Some(new_ops), _) if hashed.is_empty() => {
+            check_serials(request, None, Some(next_ptp))?;
+            check_op_cert(request, &roots, &new_ops, request.dnd_serial, next_ptp)?;
+            ensure!(!carries_link && entry.is_none(), "a recovery's first stage carries only its op-cert");
+            ensure!(
+                request.hosting.hosts.is_empty() && request.hosting.confirmation_threshold == 0,
+                "a recovery's first stage names no hosts"
+            );
+        }
+        (K::OpRotation | K::OpRecovery, Some(new_ops), _) => {
             let [(tx, hash)] = hashed.as_slice() else {
                 bail!("an op rotation has one transaction");
             };
@@ -391,7 +422,7 @@ pub fn check_against_record(request: &CeremonyRequest, record: &PartyRecord) -> 
         "the request names another operational pair"
     );
     let pending_op = match request.kind {
-        CeremonyKind::OpRotation => record.op_keys.pending.as_ref(),
+        CeremonyKind::OpRotation | CeremonyKind::OpRecovery => record.op_keys.pending.as_ref(),
         _ => None,
     };
     let op_match = match (&keys.new_op_p384_spki, &keys.new_op_mldsa65_spki, pending_op) {
@@ -408,10 +439,19 @@ pub fn check_against_record(request: &CeremonyRequest, record: &PartyRecord) -> 
             "the request starts from other serials"
         );
     }
-    if !is_hosting(request.kind) {
+    let names_hosts = !is_hosting(request.kind) && recovery_stage(request) != Some(RecoveryStage::OpCert);
+    if names_hosts {
         ensure!(same_hosting(&request.hosting, &record.hosting), "the request names other hosts");
     }
     Ok(())
+}
+
+/// Checks a response the record may hold while its ceremony stays open: one that answers a request
+/// of the ordered ceremony. Only a recovery's first stage is held without closing.
+pub fn check_held(record: &PartyRecord, request_json: &[u8], response: &CeremonyResponse) -> Result<CeremonyRequest> {
+    let request = check_response(request_json, response)?;
+    check_against_record(&request, record)?;
+    Ok(request)
 }
 
 /// The same hosts, in any order, and the same threshold.
@@ -466,8 +506,11 @@ fn next_serial(serial: u32) -> Result<u32> {
 
 /// The record once its ordered ceremony is done: promoted keys and certificates, and no open order.
 pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyResponse) -> Result<PartyRecord> {
-    let request = check_response(request_json, response)?;
-    check_against_record(&request, record)?;
+    let request = check_held(record, request_json, response)?;
+    ensure!(
+        recovery_stage(&request) != Some(RecoveryStage::OpCert),
+        "the first stage of a recovery is held, not closed: the second stage closes it"
+    );
     let mut next = record.clone();
     match request.kind {
         CeremonyKind::Onboarding => {
@@ -477,7 +520,7 @@ pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyRespo
             next.dnd_serial = 1;
             next.ptp_serial = 1;
         }
-        CeremonyKind::OpRotation => {
+        CeremonyKind::OpRotation | CeremonyKind::OpRecovery => {
             let pending = record
                 .op_keys
                 .pending

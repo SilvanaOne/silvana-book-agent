@@ -4,5 +4,6 @@
 pub mod airgap;
 pub mod entry;
 pub mod flow;
+pub mod recovery;
 #[cfg(test)]
 mod test_support;

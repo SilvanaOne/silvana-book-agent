@@ -67,6 +67,20 @@ pub enum KeyCommands {
         #[arg(long)]
         root_keys_file: Option<PathBuf>,
     },
+    /// Replace lost or exposed operational keys using only the root keys (PTP serial + 1); the old
+    /// operational keys take no part. Run it again to resume
+    #[command(after_help = SIGN_SERIAL_HELP)]
+    RecoverOperational {
+        /// Path to cold-storage root keys `.env` file when root private keys were detached
+        #[arg(long)]
+        root_keys_file: Option<PathBuf>,
+        /// The ledger's current DND serial, when no op-cert.json names it
+        #[arg(long, requires = "ptp_serial")]
+        dnd_serial: Option<u32>,
+        /// The ledger's current PTP serial, when no op-cert.json names it
+        #[arg(long, requires = "dnd_serial")]
+        ptp_serial: Option<u32>,
+    },
     /// Root 2-of-2 (P-384 + ML-DSA-65) key rotation (DND serial + 1; PartyId stays permanent)
     RotateRoot {
         /// Path to current cold-storage root keys `.env` file when root private keys were detached
@@ -3828,14 +3842,8 @@ fn reconstruct_old_signer_from_backups(
     )
 }
 
-/// Opens the topology client of the party in `vars` with an explicit gRPC request timeout;
-/// `op_cert` is loaded into `SessionManager` when provided.
-async fn connect_topology_client_with_timeout(
-    op_cert: Option<&Path>,
-    vars: &crate::env::FileVars,
-    signer: &AgentSigner,
-    request_timeout_secs: u64,
-) -> Result<(String, String, String, DAppProviderClient)> {
+/// The party, gRPC URL and network that `vars` name, as the topology client uses them.
+fn topology_target(vars: &crate::env::FileVars) -> Result<(String, String, String)> {
     let party_id = lookup_from_file_vars(vars, "PARTY_AGENT")
         .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
     let grpc_url = lookup_from_file_vars(vars, "ORDERBOOK_GRPC_URL")
@@ -3846,6 +3854,18 @@ async fn connect_topology_client_with_timeout(
         .unwrap_or_else(|| {
             agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
         });
+    Ok((party_id, grpc_url, network))
+}
+
+/// Opens the topology client of the party in `vars` with an explicit gRPC request timeout;
+/// `op_cert` is loaded into `SessionManager` when provided.
+async fn connect_topology_client_with_timeout(
+    op_cert: Option<&Path>,
+    vars: &crate::env::FileVars,
+    signer: &AgentSigner,
+    request_timeout_secs: u64,
+) -> Result<(String, String, String, DAppProviderClient)> {
+    let (party_id, grpc_url, network) = topology_target(vars)?;
     let node_name = lookup_from_file_vars(vars, "NODE_NAME").filter(|s| !s.trim().is_empty());
     if let Some(op_cert_path) = op_cert {
         try_load_op_cert_into_session_manager(op_cert_path, signer)?;
@@ -4055,8 +4075,17 @@ fn control_rotation_preflight(
         .map_err(|e| anyhow!("{e:#}; nothing was signed"))
 }
 
+/// Who signs a `RotateAgentKey` entry beside the new key.
+#[derive(Clone, Copy)]
+enum EntryCosigner<'a> {
+    /// The previous composite keys, if at hand.
+    Old(Option<&'a AgentSigner>),
+    /// The roots alone, which the new signer holds: a recovery of lost operational keys.
+    Roots,
+}
+
 /// If this composite agent is linked in `agent-control`, append (idempotently) and upload a
-/// `RotateAgentKey` entry signed by `old_signer` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
+/// `RotateAgentKey` entry signed by `cosigner` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
 #[allow(clippy::too_many_arguments)]
 async fn maybe_append_control_rotation(
     base_dir: &Path,
@@ -4065,7 +4094,7 @@ async fn maybe_append_control_rotation(
     party_id_str: &str,
     network_str: &str,
     grpc_url: &str,
-    old_signer: Option<&AgentSigner>,
+    cosigner: EntryCosigner<'_>,
     new_signer: &AgentSigner,
     new_sealed_key: SealedPartyKey,
     new_bundle: OpCertBundle,
@@ -4091,13 +4120,17 @@ async fn maybe_append_control_rotation(
             pending,
             expected_old_agent_key: _,
         } => {
-            let old = old_signer.ok_or_else(|| {
-                anyhow!(
-                    "previous composite keys are required to sign rotate_agent_key for agent-control; \
-                     pass --root-keys-file or keep the previous .env backup"
-                )
-            })?;
-            let signed_entry = old.sign_control_rotation_entry(&pending, new_signer)?;
+            let signed_entry = match cosigner {
+                EntryCosigner::Old(old) => old
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "previous composite keys are required to sign rotate_agent_key for agent-control; \
+                             pass --root-keys-file or keep the previous .env backup"
+                        )
+                    })?
+                    .sign_control_rotation_entry(&pending, new_signer)?,
+                EntryCosigner::Roots => new_signer.sign_control_recovery_entry(&pending)?,
+            };
             (store, ctrl_net, signed_entry, false)
         }
     };
@@ -5018,6 +5051,20 @@ pub async fn run_key_command(
             Ok(())
         }
         KeyCommands::DetachRoot { out } => run_detach_root(&env_file, &out, &mut std::io::stdout()),
+        KeyCommands::RecoverOperational {
+            root_keys_file,
+            dnd_serial,
+            ptp_serial,
+        } => {
+            recover::run(
+                base_dir,
+                &env_file,
+                &op_cert_file,
+                root_keys_file.as_deref(),
+                dnd_serial.zip(ptp_serial),
+            )
+            .await
+        }
         KeyCommands::FinishStaged {
             staged_file,
             root_keys_file,
@@ -5492,6 +5539,7 @@ pub async fn run_key_command(
                 &signer,
                 &new_op_signer,
                 new_comp,
+                EntryCosigner::Old(Some(&signer)),
                 old_bundle.as_ref(),
                 &new_op_pairs,
                 &staged_path,
@@ -6057,6 +6105,7 @@ async fn finalize_operational_rotation(
     old_signer: &AgentSigner,
     new_op_signer: &AgentSigner,
     new_comp: SealedPartyKey,
+    cosigner: EntryCosigner<'_>,
     old_bundle: Option<&OpCertBundle>,
     new_op_pairs: &[(&str, &str); 4],
     staged_path: &Path,
@@ -6092,7 +6141,7 @@ async fn finalize_operational_rotation(
             party_id,
             network,
             grpc_url,
-            Some(old_signer),
+            cosigner,
             new_op_signer,
             new_comp,
             new_bundle,
@@ -6187,7 +6236,7 @@ async fn finalize_root_rotation(
             party_id,
             network,
             grpc_url,
-            Some(old_signer),
+            EntryCosigner::Old(Some(old_signer)),
             new_root_signer,
             new_root_sealed,
             new_bundle,
@@ -6815,7 +6864,7 @@ async fn finish_staged_rotation(
             &party_id,
             &network,
             &grpc_url,
-            old_for_control.as_ref(),
+            EntryCosigner::Old(old_for_control.as_ref()),
             &current_signer,
             current_sealed,
             bundle,
@@ -7087,6 +7136,7 @@ async fn finish_staged_rotation(
                         &old_signer,
                         &candidate_signer,
                         candidate_sealed,
+                        EntryCosigner::Old(Some(&old_signer)),
                         old_bundle.as_ref(),
                         &new_op_pairs,
                         &staged.path,
@@ -7697,6 +7747,8 @@ pub async fn run_hosting_command(
         }
     }
 }
+
+mod recover;
 
 #[cfg(test)]
 mod tests {

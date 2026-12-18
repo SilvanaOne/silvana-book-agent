@@ -41,7 +41,7 @@ use crate::composite_ops::{
 /// How often the signer is asked whether the roots have answered.
 const RESPONSE_POLL: Duration = Duration::from_secs(30);
 /// Most hours `ceremony run` waits for the roots.
-const MAX_WAIT_HOURS: u64 = 24 * 7;
+pub(crate) const MAX_WAIT_HOURS: u64 = 24 * 7;
 /// Where requests are kept, under the agent folder.
 const CEREMONY_FOLDER: &str = "ceremonies";
 
@@ -167,19 +167,10 @@ fn encoded(transactions: &[Vec<u8>]) -> Vec<String> {
 
 /// The record's order as a ceremony kind.
 pub fn kind_of(order: &str) -> Result<CeremonyKind> {
-    use CeremonyKind as K;
-    [
-        K::Onboarding,
-        K::OpRotation,
-        K::RootRotation,
-        K::Genesis,
-        K::HostingAdd,
-        K::HostingRemove,
-        K::HostingThreshold,
-    ]
-    .into_iter()
-    .find(|kind| kind.as_str() == order)
-    .ok_or_else(|| anyhow!("the signer's record orders an unknown ceremony {order:?}"))
+    CeremonyKind::ALL
+        .into_iter()
+        .find(|kind| kind.as_str() == order)
+        .ok_or_else(|| anyhow!("the signer's record orders an unknown ceremony {order:?}"))
 }
 
 /// Hosts as a request names them.
@@ -260,6 +251,40 @@ pub fn op_rotation_request(
     request.topology_transactions_b64 = encoded(&[transaction.to_vec()]);
     request.op_cert_canonical_b64 = Some(op_cert_b64(start, start.roots.public_keys()?, new_ops, start.dnd_serial, ptp)?);
     request.control_entry_b64 = entry.map(|bytes| STANDARD.encode(bytes));
+    ceremony::verify_request(&request)?;
+    Ok(request)
+}
+
+/// The first stage of an op recovery: the op-cert of `new_ops` at the next hosting serial, alone, so
+/// that the new pair can open a session; it names no hosts.
+pub fn op_recovery_op_cert_request(start: &Start<'_>, new_ops: &[PartyPublicKey; 2]) -> Result<CeremonyRequest> {
+    let ptp = next(start.ptp_serial)?;
+    let [p384, mldsa65] = new_ops;
+    let mut request = base_request(start, CeremonyKind::OpRecovery);
+    request.hosting = Hosting {
+        hosts: Vec::new(),
+        confirmation_threshold: 0,
+    };
+    request.new_ptp_serial = Some(ptp);
+    request.keys.new_op_p384_spki = Some(spki_hex(p384));
+    request.keys.new_op_mldsa65_spki = Some(spki_hex(mldsa65));
+    request.op_cert_canonical_b64 = Some(op_cert_b64(start, start.roots.public_keys()?, new_ops, start.dnd_serial, ptp)?);
+    ceremony::verify_request(&request)?;
+    Ok(request)
+}
+
+/// The second stage of an op recovery: what an op rotation carries, with the op-cert `op_cert_b64`
+/// the first stage certified; checked as the roots check it.
+pub fn op_recovery_change_request(
+    start: &Start<'_>,
+    new_ops: &[PartyPublicKey; 2],
+    transaction: &[u8],
+    entry: Option<&[u8]>,
+    op_cert_b64: &str,
+) -> Result<CeremonyRequest> {
+    let mut request = op_rotation_request(start, new_ops, transaction, entry)?;
+    request.kind = CeremonyKind::OpRecovery;
+    request.op_cert_canonical_b64 = Some(op_cert_b64.to_owned());
     ceremony::verify_request(&request)?;
     Ok(request)
 }
@@ -403,7 +428,7 @@ fn op_canton_signatures(pair: &Pair, p384_der: &[u8], mldsa65: &[u8]) -> [Canton
     ]
 }
 
-fn keys_of(pair: &Pair) -> [PartyPublicKey; 2] {
+pub(crate) fn keys_of(pair: &Pair) -> [PartyPublicKey; 2] {
     let (p384, mldsa65) = pair;
     [PartyPublicKey::EcP384(*p384), PartyPublicKey::MlDsa65(*mldsa65)]
 }
@@ -443,7 +468,7 @@ fn sorted<T: Ord>(mut items: Vec<T>) -> Vec<T> {
 /// Whether the ledger shows the change `request` makes.
 pub fn shows(state: &GetPartyTopologyStateResponse, request: &CeremonyRequest) -> Result<bool> {
     match request.kind {
-        CeremonyKind::OpRotation => {
+        CeremonyKind::OpRotation | CeremonyKind::OpRecovery => {
             let ptp = new_serial(request.new_ptp_serial)?;
             let want = sorted(keys_of(&new_op_pair(request)?).iter().map(PartyPublicKey::canton_fingerprint).collect());
             let have = sorted(state.operational_keys.iter().map(|k| k.fingerprint.clone()).collect());
@@ -467,7 +492,7 @@ pub fn shows(state: &GetPartyTopologyStateResponse, request: &CeremonyRequest) -
     }
 }
 
-fn ensure_serials(state: &GetPartyTopologyStateResponse, dnd: u32, ptp: u32, what: &str) -> Result<()> {
+pub(crate) fn ensure_serials(state: &GetPartyTopologyStateResponse, dnd: u32, ptp: u32, what: &str) -> Result<()> {
     ensure!(
         state.dnd_serial == dnd && state.ptp_serial == ptp,
         "the ledger is at namespace serial {} and hosting serial {}, but {what} at {dnd} and {ptp}; nothing was submitted",
@@ -477,7 +502,7 @@ fn ensure_serials(state: &GetPartyTopologyStateResponse, dnd: u32, ptp: u32, wha
     Ok(())
 }
 
-fn now_unix() -> Result<i64> {
+pub(crate) fn now_unix() -> Result<i64> {
     let now = agent_logic::clock::unix_now().ok_or_else(|| anyhow!("the clock is before 1970"))?;
     i64::try_from(now.as_secs()).map_err(|_| anyhow!("clock overflow"))
 }
@@ -490,7 +515,7 @@ pub fn request_bytes(request: &CeremonyRequest) -> Result<Vec<u8>> {
     Ok(json)
 }
 
-fn read_document(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
     ensure!(meta.is_file(), "{} is not a plain file", path.display());
     ensure!(
@@ -502,7 +527,7 @@ fn read_document(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Writes `json` to `path` unless it already holds exactly that.
-fn keep(path: &Path, json: &[u8]) -> Result<()> {
+pub(crate) fn keep(path: &Path, json: &[u8]) -> Result<()> {
     if std::fs::symlink_metadata(path).is_ok() {
         ensure!(read_document(path)? == json, "{} holds another document", path.display());
         return Ok(());
@@ -517,6 +542,8 @@ pub struct Online {
     /// Where each request is kept, by its SHA-256, before the signer is handed it.
     pub folder: PathBuf,
     pub control: Control,
+    /// The op-cert a recovery's first stage certified, which its second stage carries.
+    pub recovery_op_cert: Option<String>,
 }
 
 /// How long `run` waits for the roots, in seconds: `wait_hours`, ended sooner so that a carried
@@ -532,7 +559,7 @@ pub fn wait_secs(request: &CeremonyRequest, wait_hours: u64, now_unix: u64) -> R
     Ok((asked.min(left), left <= asked))
 }
 
-fn hours_text(secs: u64) -> String {
+pub(crate) fn hours_text(secs: u64) -> String {
     let hours = secs.checked_div(3_600).unwrap_or_default();
     let minutes = secs.checked_rem(3_600).and_then(|rest| rest.checked_div(60)).unwrap_or_default();
     format!("{hours} h {minutes:02} min")
@@ -588,6 +615,29 @@ impl Online {
                     .rotation_entry(new_key, next(state.ptp_serial)?, Unlinked::Skip, out)
                     .await?;
                 op_rotation_request(&start, &new_ops, &tx.serialized_tx, entry.as_deref())
+            }
+            (CeremonyKind::OpRecovery, None) => {
+                let op_cert = self.recovery_op_cert.as_deref().ok_or_else(|| {
+                    anyhow!("the second stage of an op recovery carries the op-cert its first stage certified")
+                })?;
+                let pending = keys
+                    .op_pending
+                    .ok_or_else(|| anyhow!("the signer's record names no pending operational pair"))?;
+                let new_ops = keys_of(&pending);
+                let prep = self
+                    .client
+                    .prepare_key_rotation(RotationTarget::Operational, new_ops.iter().map(descriptor_for).collect(), 2)
+                    .await?;
+                ensure_next_serial("PartyToParticipant", state.ptp_serial, (prep.current_serial, prep.next_serial))?;
+                let [tx] = prep.topology_transactions.as_slice() else {
+                    bail!("PrepareKeyRotation returned {} transactions, not one", prep.topology_transactions.len());
+                };
+                let new_key = composite_key(&root_pair, &pending)?;
+                let entry = self
+                    .control
+                    .rotation_entry(new_key, next(state.ptp_serial)?, Unlinked::Skip, out)
+                    .await?;
+                op_recovery_change_request(&start, &new_ops, &tx.serialized_tx, entry.as_deref(), op_cert)
             }
             (CeremonyKind::RootRotation, None) => {
                 let new_root_pair = keys
@@ -668,7 +718,10 @@ impl Online {
             (CeremonyKind::HostingThreshold, _) => {
                 bail!("the signer's record orders a threshold change: pass --threshold alone")
             }
-            (CeremonyKind::OpRotation | CeremonyKind::RootRotation | CeremonyKind::Genesis, Some(_)) => {
+            (
+                CeremonyKind::OpRotation | CeremonyKind::OpRecovery | CeremonyKind::RootRotation | CeremonyKind::Genesis,
+                Some(_),
+            ) => {
                 bail!("the signer's record orders a {order}, not a hosting change")
             }
             (CeremonyKind::Onboarding | CeremonyKind::HostingAdd, _) => {
@@ -687,30 +740,12 @@ impl Online {
 
     /// The roots' response to the request `json`, once the signer holds it.
     pub fn response(&self, json: &[u8]) -> Result<Option<CeremonyResponse>> {
-        let sha256: [u8; 32] = sha2::Sha256::digest(json).into();
-        self.remote
-            .ceremony_response(&sha256)?
-            .map(|response| CeremonyResponse::from_json(&response))
-            .transpose()
+        held_response(&self.remote, json)
     }
 
     /// Waits up to `limit` for the roots' response to the request `json`; `late` says what to do then.
     pub async fn wait_for_response(&self, json: &[u8], limit: Duration, late: &str) -> Result<CeremonyResponse> {
-        let deadline = tokio::time::Instant::now()
-            .checked_add(limit)
-            .ok_or_else(|| anyhow!("wait overflow"))?;
-        loop {
-            match self.response(json) {
-                Ok(Some(response)) => return Ok(response),
-                Ok(None) => {}
-                Err(e) => tracing::warn!("asking the signer for the ceremony response failed: {e:#}"),
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                bail!("{late}");
-            }
-            tokio::time::sleep(RESPONSE_POLL.min(deadline.saturating_duration_since(now))).await;
-        }
+        wait_for_response(&self.remote, json, limit, late).await
     }
 
     /// Uploads the control entry a checked response completes, then signs and submits the change it
@@ -723,7 +758,10 @@ impl Online {
         );
         if request.control_entry_b64.is_some() {
             self.control.finish_entry(&self.remote, &request, response, out).await?;
-        } else if matches!(request.kind, CeremonyKind::OpRotation | CeremonyKind::RootRotation) {
+        } else if matches!(
+            request.kind,
+            CeremonyKind::OpRotation | CeremonyKind::OpRecovery | CeremonyKind::RootRotation
+        ) {
             let party = agent_control::PartyId::parse(&request.party_id)
                 .map_err(|_| anyhow!("the request's party is malformed"))?;
             ensure!(
@@ -742,7 +780,7 @@ impl Online {
         ensure_serials(&state, request.dnd_serial, request.ptp_serial, "the request starts")?;
         let transactions = request.topology_transactions()?;
         let outcome = match request.kind {
-            CeremonyKind::OpRotation => {
+            CeremonyKind::OpRotation | CeremonyKind::OpRecovery => {
                 let [tx] = transactions.as_slice() else {
                     bail!("an op rotation has one transaction");
                 };
@@ -839,6 +877,74 @@ impl Online {
     }
 }
 
+/// The roots' response to the request `json`, once the signer holds it.
+pub(crate) fn held_response(remote: &RemoteComposite, json: &[u8]) -> Result<Option<CeremonyResponse>> {
+    let sha256: [u8; 32] = sha2::Sha256::digest(json).into();
+    remote
+        .ceremony_response(&sha256)?
+        .map(|response| CeremonyResponse::from_json(&response))
+        .transpose()
+}
+
+/// Waits up to `limit` for the roots' response to the request `json`; `late` says what to do then.
+pub(crate) async fn wait_for_response(
+    remote: &RemoteComposite,
+    json: &[u8],
+    limit: Duration,
+    late: &str,
+) -> Result<CeremonyResponse> {
+    let deadline = tokio::time::Instant::now()
+        .checked_add(limit)
+        .ok_or_else(|| anyhow!("wait overflow"))?;
+    loop {
+        match held_response(remote, json) {
+            Ok(Some(response)) => return Ok(response),
+            Ok(None) => {}
+            Err(e) => tracing::warn!("asking the signer for the ceremony response failed: {e:#}"),
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            bail!("{late}");
+        }
+        tokio::time::sleep(RESPONSE_POLL.min(deadline.saturating_duration_since(now))).await;
+    }
+}
+
+/// Hands `request` to the signer, waits up to `wait_hours` for the roots (less when its entry's day
+/// ends sooner), then finishes it.
+pub(crate) async fn hand_over_and_finish(
+    online: &mut Online,
+    request: &CeremonyRequest,
+    wait_hours: u64,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let json = request_bytes(request)?;
+    let path = online.submit(&json)?;
+    writeln!(out, "Handed the {} request to the signer; kept as {}", request.kind.as_str(), path.display())?;
+    writeln!(out, "Request SHA-256: {}", document_sha256(&json))?;
+    let now = u64::try_from(now_unix()?).map_err(|_| anyhow!("the clock is before 1970"))?;
+    let (secs, entry_ends_wait) = wait_secs(request, wait_hours, now)?;
+    if let Some(deadline) = ceremony::entry_deadline(request)? {
+        writeln!(
+            out,
+            "The control entry must reach the rpc by {}: the roots sign and `finish` runs before then, \
+             with {} minutes to spare.",
+            ceremony::utc_text(deadline),
+            ceremony::ENTRY_UPLOAD_MARGIN_SECS.checked_div(60).unwrap_or_default()
+        )?;
+    }
+    writeln!(out, "Waiting up to {} for the roots' response...", hours_text(secs))?;
+    let late = if entry_ends_wait {
+        "the control entry's time ran out before the roots answered: run `cloud-agent ceremony run` again \
+         to prepare a new request"
+    } else {
+        "the roots have not answered; once they have, run `cloud-agent ceremony finish`"
+    };
+    let response = online.wait_for_response(&json, Duration::from_secs(secs), late).await?;
+    let finished_request = online.finish(&json, &response, out).await?;
+    finished(&finished_request, out)
+}
+
 fn status(remote: &RemoteComposite, out: &mut dyn Write) -> Result<()> {
     let keys = remote.refresh()?;
     writeln!(out, "Party:    {}", remote.party_id())?;
@@ -860,19 +966,26 @@ fn status(remote: &RemoteComposite, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn finished(request: &CeremonyRequest, out: &mut dyn Write) -> Result<()> {
+pub(crate) fn finished(request: &CeremonyRequest, out: &mut dyn Write) -> Result<()> {
     match request.kind {
         CeremonyKind::Genesis => writeln!(out, "The rpc holds the agent's first control entry.")?,
         kind => writeln!(out, "The ledger shows the {}.", kind.as_str())?,
     }
     match request.kind {
-        CeremonyKind::OpRotation | CeremonyKind::RootRotation => writeln!(
+        CeremonyKind::OpRotation | CeremonyKind::OpRecovery | CeremonyKind::RootRotation => writeln!(
             out,
             "Next: close the ceremony in the signer's record, then start the agent; it then signs with the new keys."
         )?,
         _ => writeln!(out, "Next: close the ceremony in the signer's record.")?,
     }
     Ok(())
+}
+
+/// Where requests and the responses a recovery keeps are, under the agent folder.
+pub(crate) fn ceremony_folder() -> PathBuf {
+    agent_logic::agent_dir::current()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(CEREMONY_FOLDER)
 }
 
 /// Runs a ceremony command with the configured remote signer; `env_file` is the agent's, where the
@@ -888,10 +1001,15 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     if matches!(command, CeremonyCommands::Status) {
         return status(&remote, &mut out);
     }
+    let recovering = remote.refresh()?.ceremony_order.as_deref() == Some(CeremonyKind::OpRecovery.as_str());
+    if recovering {
+        return super::recovery::run_command(config, env_file, remote, command, &mut out).await;
+    }
     let control = Control {
         config: config.clone(),
         env: ControlEnv::from_process(),
         env_file,
+        rpc_config: None,
     };
     let client = DAppProviderClient::with_signer(
         &config.orderbook_grpc_url,
@@ -905,10 +1023,14 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
         Some(crate::ONBOARDING_RPC_TIMEOUT.as_secs()),
     )
     .await?;
-    let folder = agent_logic::agent_dir::current()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(CEREMONY_FOLDER);
-    let mut online = Online { remote, client, folder, control };
+    let folder = ceremony_folder();
+    let mut online = Online {
+        remote,
+        client,
+        folder,
+        control,
+        recovery_op_cert: None,
+    };
     match command {
         CeremonyCommands::Status => Ok(()),
         CeremonyCommands::Run {
@@ -925,31 +1047,7 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
                 allow_unlinked_root_rotation,
             };
             let request = online.prepare(&flags, &mut out).await?;
-            let json = request_bytes(&request)?;
-            let path = online.submit(&json)?;
-            writeln!(out, "Handed the {} request to the signer; kept as {}", request.kind.as_str(), path.display())?;
-            writeln!(out, "Request SHA-256: {}", document_sha256(&json))?;
-            let now = u64::try_from(now_unix()?).map_err(|_| anyhow!("the clock is before 1970"))?;
-            let (secs, entry_ends_wait) = wait_secs(&request, wait_hours, now)?;
-            if let Some(deadline) = ceremony::entry_deadline(&request)? {
-                writeln!(
-                    out,
-                    "The control entry must reach the rpc by {}: the roots sign and `finish` runs before then, \
-                     with {} minutes to spare.",
-                    ceremony::utc_text(deadline),
-                    ceremony::ENTRY_UPLOAD_MARGIN_SECS.checked_div(60).unwrap_or_default()
-                )?;
-            }
-            writeln!(out, "Waiting up to {} for the roots' response...", hours_text(secs))?;
-            let late = if entry_ends_wait {
-                "the control entry's time ran out before the roots answered: run `cloud-agent ceremony run` again \
-                 to prepare a new request"
-            } else {
-                "the roots have not answered; once they have, run `cloud-agent ceremony finish`"
-            };
-            let response = online.wait_for_response(&json, Duration::from_secs(secs), late).await?;
-            let finished_request = online.finish(&json, &response, &mut out).await?;
-            finished(&finished_request, &mut out)
+            hand_over_and_finish(&mut online, &request, wait_hours, &mut out).await
         }
         CeremonyCommands::Finish { request, response } => {
             let json = read_document(&request)?;

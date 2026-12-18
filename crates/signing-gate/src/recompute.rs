@@ -20,7 +20,7 @@ use crate::bytes;
 use crate::content::{ContentEnv, OwnRequest, check_before_signing};
 use crate::control::{self, Scope};
 use crate::kind::{FeeConsentKind, RequestKind};
-use crate::record::{CeremonyKind, Instrument, PartyRecord, RootKeys};
+use crate::record::{CeremonyKind, CeremonySubject, Instrument, PartyRecord, RootKeys, RootSlot};
 use crate::refusal::{Refusal, RefusalCode};
 use crate::request::{Intent, ParsedRequest};
 use crate::topology;
@@ -346,6 +346,9 @@ fn fee_consent(
 }
 
 fn session_cert(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Refusal> {
+    if env.record.ceremony_order == Some(CeremonyKind::OpRecovery) {
+        return recovery_session_cert(env, canonical);
+    }
     let key = env.record.current_agent_key().map_err(internal)?;
     control::check_session_cert(canonical, &key, Some(env.scope()), env.now_secs())
         .map_err(checked(RefusalCode::Content))?;
@@ -359,6 +362,64 @@ fn session_cert(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Refusal> 
         return Err(content("the session certificate is not under the current op-cert"));
     }
     Ok(op_only(bytes::canonical_message(canonical), Subject::SessionCert))
+}
+
+/// A session of the pending pair while it is recovered: under the op-cert the roots certified for
+/// it at the next hosting serial, which the record's held answer covers, and without `order`.
+fn recovery_session_cert(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Refusal> {
+    ordered(env, &[CeremonyKind::OpRecovery])?;
+    let record = env.record;
+    let pending = record
+        .op_keys
+        .pending
+        .as_ref()
+        .ok_or_else(|| ceremony("no pending operational pair"))?;
+    let key = PartyRecord::agent_key(&record.root_keys.current, pending).map_err(internal)?;
+    control::check_session_cert(canonical, &key, Some(env.scope()), env.now_secs())
+        .map_err(checked(RefusalCode::Content))?;
+    let cert = CompositeSessionCert::parse_canonical(canonical)
+        .map_err(|_| content("not a composite session certificate"))?;
+    let serial = record.ptp_serial.checked_add(1);
+    if cert.dnd_serial != record.dnd_serial || Some(cert.ptp_serial) != serial {
+        return Err(content("a recovery session is at the next hosting serial"));
+    }
+    if cert.scopes.has_order() {
+        return Err(content("a recovery session places no orders"));
+    }
+    let op_cert = PartyRecord::verify_op_cert_chain(
+        cert.op_cert_canonical.clone(),
+        cert.op_cert_root_signature.clone(),
+        cert.root_links.clone(),
+    )
+    .map_err(checked(RefusalCode::Content))?;
+    let roots = record.root_keys.current.public_keys().map_err(internal)?;
+    let ops = pending.public_keys().map_err(internal)?;
+    let certified = op_cert.network == record.network
+        && op_cert.party_id == record.party_id
+        && (op_cert.dnd_serial, op_cert.ptp_serial) == (cert.dnd_serial, cert.ptp_serial)
+        && [op_cert.root_p384_public_key, op_cert.root_mldsa65_public_key] == roots
+        && [op_cert.op_p384_public_key, op_cert.op_mldsa65_public_key] == ops;
+    if !certified {
+        return Err(content("the op-cert does not certify the pending pair under the current roots"));
+    }
+    let covers = hex::encode(Sha256::digest(&cert.op_cert_canonical));
+    let answered = record.ceremony_response.as_ref().is_some_and(|response| {
+        response.signatures.iter().any(|s| {
+            s.subject == CeremonySubject::OpCert && s.signer == RootSlot::Current && s.covers.eq_ignore_ascii_case(&covers)
+        })
+    });
+    if !answered {
+        return Err(ceremony("the record holds no answer of the roots for this op-cert"));
+    }
+    Ok(Recomputed {
+        op: Some(OpSign {
+            message: bytes::canonical_message(canonical),
+            slot: OpSlot::Pending,
+        }),
+        fee: None,
+        quote: None,
+        subject: Subject::SessionCert,
+    })
 }
 
 fn control_entry(env: &Env<'_>, bytes: &[u8]) -> Result<Recomputed, Refusal> {
@@ -454,7 +515,10 @@ fn topology_intent(
     intent: &proto::TopologyIntent,
     signatures: &[proto::RootSignature],
 ) -> Result<Recomputed, Refusal> {
-    let order = ordered(env, &[CeremonyKind::Onboarding, CeremonyKind::OpRotation])?;
+    let order = ordered(
+        env,
+        &[CeremonyKind::Onboarding, CeremonyKind::OpRotation, CeremonyKind::OpRecovery],
+    )?;
     let record = env.record;
     let hosts = record.hosting.expected_hosts();
     let threshold = record.hosting.confirmation_threshold;
@@ -545,7 +609,7 @@ fn rotation_entry(
     bytes: &[u8],
     signatures: &[proto::RootSignature],
 ) -> Result<Recomputed, Refusal> {
-    let order = ordered(env, &[CeremonyKind::OpRotation])?;
+    let order = ordered(env, &[CeremonyKind::OpRotation, CeremonyKind::OpRecovery])?;
     let record = env.record;
     let key = record.current_agent_key().map_err(internal)?;
     let entry = control::decode_control_entry(bytes, &key, env.scope())

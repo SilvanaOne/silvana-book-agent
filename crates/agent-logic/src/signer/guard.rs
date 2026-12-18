@@ -634,4 +634,58 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn a_recovery_entry_needs_only_the_roots_and_the_new_pair() {
+        use message_signing::PartyKeySpec::{EcP384, MlDsa65};
+        let generate = |spec| crate::sign::generate_keypair_for_spec(spec).unwrap().0;
+        let (root_p384, root_mldsa) = (generate(EcP384), generate(MlDsa65));
+        let old_signer = make_composite_signer(&root_p384, &root_mldsa, &generate(EcP384), &generate(MlDsa65));
+        let new_signer = make_composite_signer(&root_p384, &root_mldsa, &generate(EcP384), &generate(MlDsa65));
+        let (old_key, new_key) = (old_signer.public_key(), new_signer.public_key());
+        let party = PartyId::parse(&format!(
+            "comp-recovery::{}",
+            agent_control::namespace_for_key(old_key.as_bytes())
+        ))
+        .unwrap();
+        let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
+        let controller = ControllerDescriptor::new(
+            ControllerKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[0x32; 32]).verifying_key().to_bytes()),
+            Label::parse("Controller").unwrap(),
+            CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
+        )
+        .unwrap();
+        let descriptor = LinkDescriptor::new(
+            Network::Devnet,
+            LinkPurpose::Link,
+            OwnerAccount::new(42).unwrap(),
+            Some(party.clone()),
+            Nonce16([0x32; 16]),
+            now.checked_add_secs(86_400).unwrap(),
+            vec![controller],
+        )
+        .unwrap();
+        let state0 = ControlState::empty(Network::Devnet, party.clone(), old_key.clone());
+        let link = EntryBuilder::new(&state0)
+            .link(
+                &descriptor.encode().unwrap(),
+                &descriptor.commitment().unwrap(),
+                &RpPolicy::for_network(Network::Devnet),
+                false,
+                now,
+            )
+            .unwrap();
+        let link = old_signer.sign_control_entry(&link).unwrap();
+        let log1 = agent_control::verify_log(Network::Devnet, &party, std::slice::from_ref(&link)).unwrap();
+        let state1 = replay(&log1, &agent_control::PolicyDocuments::default()).unwrap();
+        let rotation = EntryBuilder::new(&state1)
+            .rotate_agent_key(new_key.clone(), 2, now.checked_add_secs(60).unwrap())
+            .unwrap();
+
+        let recovered = new_signer.sign_control_recovery_entry(&rotation).unwrap();
+        let log2 = agent_control::verify_log(Network::Devnet, &party, &[link, recovered]).unwrap();
+        assert_eq!(log2.agent_key(), &new_key);
+
+        assert!(old_signer.sign_control_recovery_entry(&rotation).is_err(), "the entry rotates to another key");
+    }
 }

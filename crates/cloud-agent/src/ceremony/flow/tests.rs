@@ -98,6 +98,7 @@ fn the_record_order_names_each_kind() {
     for kind in [
         K::Onboarding,
         K::OpRotation,
+        K::OpRecovery,
         K::RootRotation,
         K::Genesis,
         K::HostingAdd,
@@ -144,6 +145,36 @@ fn an_op_rotation_request_closes_the_ordered_rotation() {
     assert!(op_rotation_request(&start, &next_ops(), &late, None).is_err(), "another serial");
     let old = fixtures::party_to_participant(&record.party_id, 2, &start.ops, &sample::active_host(), 1);
     assert!(op_rotation_request(&start, &next_ops(), &old, None).is_err(), "the old pair");
+}
+
+#[test]
+fn a_recovery_carries_its_first_stage_s_op_cert_into_the_change() {
+    let record = record();
+    let start = start(&record);
+    let first = op_recovery_op_cert_request(&start, &next_ops()).unwrap();
+    assert_eq!(ceremony::recovery_stage(&first), Some(ceremony::RecoveryStage::OpCert));
+    assert_eq!(first.new_ptp_serial, Some(2));
+    assert!(first.topology_transactions_b64.is_empty() && first.hosting.hosts.is_empty());
+    let op_cert = first.op_cert_canonical_b64.clone().unwrap();
+
+    let tx = fixtures::party_to_participant(&record.party_id, 2, &next_ops(), &sample::active_host(), 1);
+    let change = op_recovery_change_request(&start, &next_ops(), &tx, None, &op_cert).unwrap();
+    assert_eq!(ceremony::recovery_stage(&change), Some(ceremony::RecoveryStage::Change));
+    assert_eq!(change.op_cert_canonical_b64.as_deref(), Some(op_cert.as_str()));
+    let (recovering, _) = sample::verified_op_recovery_change("lp-1").unwrap();
+    ceremony::check_against_record(&first, &recovering).unwrap();
+    ceremony::check_against_record(&change, &recovering).unwrap();
+    let (json, response) = sample::ceremony_response(&change).unwrap();
+    let closed = ceremony::close(&recovering, &json, &response).unwrap();
+    assert_eq!(closed.ptp_serial, 2);
+    assert_eq!(closed.op_keys.current.public_keys().unwrap(), next_ops());
+    assert_eq!(closed.op_cert.unwrap().canonical_b64, op_cert);
+
+    let roots = record.root_keys.current.public_keys().unwrap();
+    let later = op_cert_b64(&start, roots.clone(), &next_ops(), start.dnd_serial, 3).unwrap();
+    assert!(op_recovery_change_request(&start, &next_ops(), &tx, None, &later).is_err(), "another serial");
+    let old = op_cert_b64(&start, roots, &start.ops, start.dnd_serial, 2).unwrap();
+    assert!(op_recovery_change_request(&start, &next_ops(), &tx, None, &old).is_err(), "the old pair");
 }
 
 #[test]

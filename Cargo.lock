@@ -4706,6 +4706,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "silvana-protos"
+version = "0.6.9"
+
+[[package]]
 name = "simd_cesu8"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

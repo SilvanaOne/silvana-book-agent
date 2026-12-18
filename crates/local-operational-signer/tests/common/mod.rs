@@ -88,13 +88,24 @@ impl Signer {
     /// Starts a signer holding the sample keys and the next ones, with `records` and the
     /// ticket thresholds `thresholds`.
     pub fn start(name: &str, records: &[&PartyRecord], thresholds: &str) -> Self {
+        Self::start_holding(name, records, thresholds, true)
+    }
+
+    /// [`Signer::start`] with the sample operational pair lost: only the next pair is held.
+    pub fn start_without_current_op_keys(name: &str, records: &[&PartyRecord]) -> Self {
+        Self::start_holding(name, records, "", false)
+    }
+
+    fn start_holding(name: &str, records: &[&PartyRecord], thresholds: &str, current_op: bool) -> Self {
         let dir = std::env::temp_dir().join(format!("los-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("records")).unwrap();
         let keys = dir.join("keys");
         fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
-        write_key(&keys, "op-p384", "p384", &[sample::OP_P384_SEED; 48]);
-        write_key(&keys, "op-mldsa65", "mldsa65", &[sample::OP_MLDSA65_SEED; 32]);
+        if current_op {
+            write_key(&keys, "op-p384", "p384", &[sample::OP_P384_SEED; 48]);
+            write_key(&keys, "op-mldsa65", "mldsa65", &[sample::OP_MLDSA65_SEED; 32]);
+        }
         write_key(&keys, "quote", "secp256k1", &[sample::QUOTE_SEED; 32]);
         write_key(&keys, "op-p384-next", "p384", &[NEXT_OP_P384_SEED; 48]);
         write_key(&keys, "op-mldsa65-next", "mldsa65", &[NEXT_OP_MLDSA65_SEED; 32]);

@@ -59,6 +59,8 @@ impl PartyState {
 pub enum CeremonyKind {
     Onboarding,
     OpRotation,
+    /// An op rotation the roots make alone: the old pair takes no part.
+    OpRecovery,
     RootRotation,
     Genesis,
     HostingAdd,
@@ -67,10 +69,23 @@ pub enum CeremonyKind {
 }
 
 impl CeremonyKind {
+    /// Every kind, in the order the record documents them.
+    pub const ALL: [Self; 8] = [
+        Self::Onboarding,
+        Self::OpRotation,
+        Self::OpRecovery,
+        Self::RootRotation,
+        Self::Genesis,
+        Self::HostingAdd,
+        Self::HostingRemove,
+        Self::HostingThreshold,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Onboarding => "onboarding",
             Self::OpRotation => "op_rotation",
+            Self::OpRecovery => "op_recovery",
             Self::RootRotation => "root_rotation",
             Self::Genesis => "genesis",
             Self::HostingAdd => "hosting_add",
@@ -83,7 +98,7 @@ impl CeremonyKind {
     pub fn required_state(self) -> PartyState {
         match self {
             Self::Onboarding => PartyState::Provisioning,
-            Self::OpRotation => PartyState::RotatingOp,
+            Self::OpRotation | Self::OpRecovery => PartyState::RotatingOp,
             Self::RootRotation => PartyState::RotatingRoot,
             Self::Genesis | Self::HostingAdd | Self::HostingRemove | Self::HostingThreshold => {
                 PartyState::Active

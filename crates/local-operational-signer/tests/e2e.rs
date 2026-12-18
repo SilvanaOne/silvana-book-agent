@@ -7,13 +7,22 @@ use std::sync::Arc;
 
 use agent_control::Amount;
 use agent_logic::config::AtomicQuoteKey;
-use agent_logic::signer::{FeeConsent, QuoteIntent, QuoteSigner, TxHash};
+use agent_logic::control_store::ControlEnv;
+use agent_logic::secret::SealedPartyKey;
+use agent_logic::signer::{FeeConsent, OpCertBundle, QuoteIntent, QuoteSigner, RemoteComposite, TxHash};
 use atomic_quote::{CanonicalQuoteFields, QuoteSide};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use common::*;
+use message_signing::PartyPublicKey;
+use message_signing::agent_session::{CompositeSessionCert, SessionScopes};
+use sha2::{Digest as _, Sha256};
 use orderbook_proto::signer::{self as proto, sign_request};
 use rust_decimal::Decimal;
 use signing_gate::local::sample;
-use signing_gate::record::{CeremonyKind, Instrument, Market, OpKeys, PartyRecord, PartyState};
+use signing_gate::record::{
+    CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySubject, Instrument, Market, OpKeys, PartyRecord, PartyState,
+};
 
 const DVP_HINT: &str = "cdeb978c2afbb64e";
 const VENUE_HINT: &str = "signer-devnet-1";
@@ -605,6 +614,149 @@ fn ceremony_intents_need_their_order_and_the_roots() {
     let next = next_op_keys().public_keys().unwrap();
     assert_signed_by(&next, &rotation, &s.p384_der, &s.mldsa65);
     assert_eq!(s.ptp_serial, record.ptp_serial + 1);
+}
+
+/// The op-cert bundle a recovery's pending pair opens sessions under: the request's op-cert and
+/// the roots' signature over it from `response`.
+fn recovery_bundle(request: &CeremonyRequest, response: &CeremonyResponse) -> OpCertBundle {
+    let canonical = request.op_cert_canonical_b64.clone().unwrap();
+    let covers = hex::encode(Sha256::digest(STANDARD.decode(&canonical).unwrap()));
+    let signature = response
+        .signatures
+        .iter()
+        .find(|s| s.subject == CeremonySubject::OpCert && s.covers.eq_ignore_ascii_case(&covers))
+        .unwrap();
+    let framed = message_signing::encode_composite_p384_mldsa65_signature(
+        &STANDARD.decode(&signature.p384_der_b64).unwrap(),
+        &STANDARD.decode(&signature.mldsa65_b64).unwrap(),
+    )
+    .unwrap();
+    OpCertBundle {
+        op_cert_canonical_b64: canonical,
+        op_cert_sig_b64: STANDARD.encode(framed),
+        root_links: Vec::new(),
+    }
+}
+
+/// A session certificate of the pending pair under `bundle`, at the next hosting serial.
+fn pending_session_cert(record: &PartyRecord, bundle: &OpCertBundle, scopes: SessionScopes) -> Vec<u8> {
+    let [op_p384, op_mldsa65] = next_op_keys().public_keys().unwrap();
+    let session = hex::decode(sample::mldsa65_spki_hex(0x5e).unwrap()).unwrap();
+    let not_before = now_secs();
+    CompositeSessionCert {
+        network: record.network.clone(),
+        party_id: record.party_id.clone(),
+        dnd_serial: record.dnd_serial,
+        ptp_serial: record.ptp_serial + 1,
+        op_p384_public_key: op_p384,
+        op_mldsa65_public_key: op_mldsa65,
+        op_cert_canonical: STANDARD.decode(&bundle.op_cert_canonical_b64).unwrap(),
+        op_cert_root_signature: STANDARD.decode(&bundle.op_cert_sig_b64).unwrap(),
+        root_links: Vec::new(),
+        session_public_key: PartyPublicKey::from_bytes(&session).unwrap(),
+        scopes,
+        not_before,
+        expires_at: not_before + 3600,
+        nonce: "0123456789abcdef0123456789abcdef".into(),
+    }
+    .canonical_bytes()
+    .unwrap()
+}
+
+#[test]
+fn a_recovery_completes_with_the_roots_and_the_new_pair_alone() {
+    let mut record = composite("recover");
+    record.hosting = sample::one_host();
+    record.state = PartyState::RotatingOp;
+    record.ceremony_order = Some(CeremonyKind::OpRecovery);
+    record.op_keys.pending = Some(next_op_keys());
+    let signer = Signer::start_without_current_op_keys("recover", &[&record]);
+    let agent = signer.agent(&record);
+    let err = agent.signer.sign_session_cert(&session_cert(&record, now_secs(), 3600)).err().unwrap();
+    assert_eq!(code(&err), Some(CONTENT), "the old pair opens no session: {err:#}");
+
+    let (_, first) = sample::op_recovery("recover").unwrap();
+    let (first_json, first_response) = sample::ceremony_response(&first).unwrap();
+    agent.remote.submit_ceremony(&first_json).unwrap();
+    let bundle = recovery_bundle(&first, &first_response);
+    let [root_p384, root_mldsa65] = record.root_keys.current.public_keys().unwrap();
+    let (PartyPublicKey::EcP384(root_p384), PartyPublicKey::MlDsa65(root_mldsa65)) = (root_p384, root_mldsa65) else {
+        panic!("not a composite root pair");
+    };
+    let connect = || {
+        RemoteComposite::connect_recovery(
+            &signer.socket(),
+            agent_control::Network::Devnet,
+            &record.party_id,
+            root_p384,
+            root_mldsa65,
+            bundle.clone(),
+        )
+    };
+    let view = connect().unwrap();
+    assert_eq!(view.keys().ptp_serial, record.ptp_serial + 1);
+    let pending = agent_logic::signer::resolve_with(
+        SealedPartyKey::RemoteCompositeP384MlDsa65(Arc::clone(&view)),
+        &ControlEnv::default(),
+    )
+    .unwrap();
+    let recovery_scopes = SessionScopes::from_flags(true, true, false);
+    let err = pending
+        .sign_session_cert(&pending_session_cert(&record, &bundle, recovery_scopes))
+        .err()
+        .unwrap();
+    assert_eq!(code(&err), Some(CEREMONY), "before the roots answer: {err:#}");
+
+    record.ceremony_response = Some(first_response);
+    signer.put(&record);
+    pending
+        .sign_session_cert(&pending_session_cert(&record, &bundle, recovery_scopes))
+        .unwrap();
+    let err = pending
+        .sign_session_cert(&pending_session_cert(&record, &bundle, SessionScopes::all()))
+        .err()
+        .unwrap();
+    assert_eq!(code(&err), Some(CONTENT), "a recovery session never orders: {err:#}");
+
+    let (_, second) = sample::verified_op_recovery_change("recover").unwrap();
+    assert_eq!(second.op_cert_canonical_b64, first.op_cert_canonical_b64);
+    let (second_json, second_response) = sample::ceremony_response(&second).unwrap();
+    agent.remote.submit_ceremony(&second_json).unwrap();
+    record.ceremony_response = Some(second_response.clone());
+    signer.put(&record);
+    pending
+        .sign_session_cert(&pending_session_cert(&record, &bundle, recovery_scopes))
+        .unwrap();
+
+    let next = next_op_keys().public_keys().unwrap();
+    let pair = {
+        let [PartyPublicKey::EcP384(p384), PartyPublicKey::MlDsa65(mldsa65)] = next.clone() else {
+            panic!("not a composite pair");
+        };
+        (p384, mldsa65)
+    };
+    let (_, state) = genesis(&record);
+    let pending_key = PartyRecord::agent_key(&record.root_keys.current, &next_op_keys()).unwrap();
+    let rotation = rotation_entry(&state, pending_key, 2);
+    let (p384_der, mldsa65) = agent
+        .remote
+        .sign_rotation_entry(&rotation, root_signed_entry(&rotation), &pair)
+        .unwrap();
+    assert_signed_by(&next, &rotation, &p384_der, &mldsa65);
+    let [tx]: [Vec<u8>; 1] = second.topology_transactions().unwrap().try_into().unwrap();
+    let hash = signing_gate::topology::topology_transaction_hash(&tx);
+    let (p384_der, mldsa65) = agent
+        .remote
+        .sign_topology(vec![tx], vec![root_signature(&hash, &hash)], &hash, &pair)
+        .unwrap();
+    assert_signed_by(&next, &hash, &p384_der, &mldsa65);
+
+    let closed = signing_gate::ceremony::close(&record, &second_json, &second_response).unwrap();
+    signer.put(&closed);
+    assert!(connect().is_err(), "no recovery is ordered once closed");
+    let after = signer.agent(&closed);
+    assert_eq!(after.remote.keys().ptp_serial, record.ptp_serial + 1);
+    after.signer.sign_session_cert(&session_cert(&closed, now_secs(), 3600)).unwrap();
 }
 
 #[test]

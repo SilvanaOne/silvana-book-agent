@@ -36,12 +36,15 @@ pub struct Control {
     pub config: BaseConfig,
     pub env: ControlEnv,
     pub env_file: Option<PathBuf>,
+    /// The config whose session reaches the rpc instead of the log's key: a recovery's pending pair.
+    pub rpc_config: Option<BaseConfig>,
 }
 
 impl Control {
     async fn open(&self) -> Result<(ControlContext, ControlRpc)> {
         let ctx = ControlContext::open(self.config.clone(), &self.env, self.env_file.clone()).await?;
-        let rpc = ControlRpc::connect(&ctx.config).await.map_err(|e| anyhow!("{e}"))?;
+        let rpc_config = self.rpc_config.as_ref().unwrap_or(&ctx.config);
+        let rpc = ControlRpc::connect(rpc_config).await.map_err(|e| anyhow!("{e}"))?;
         Ok((ctx, rpc))
     }
 
@@ -244,7 +247,7 @@ fn completed(
         CeremonyKind::Genesis => {
             Some(remote.sign_genesis_entry(bytes, root_signature(response, bytes)?, &current_op_pair(request)?)?)
         }
-        CeremonyKind::OpRotation => {
+        CeremonyKind::OpRotation | CeremonyKind::OpRecovery => {
             Some(remote.sign_rotation_entry(bytes, root_signature(response, bytes)?, &new_op_pair(request)?)?)
         }
         CeremonyKind::RootRotation => None,

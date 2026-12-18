@@ -163,6 +163,30 @@ async fn an_op_rotation_is_signed_once_its_serial_is_typed() {
 }
 
 #[tokio::test]
+async fn a_recovery_s_first_stage_is_signed_by_the_roots_alone() {
+    let dir = folder("sign-recovery");
+    let (record, request) = sample::op_recovery("lp-1").unwrap();
+    let (result, response_path, json, shown) = sign_with(&dir, &request, false, "sign serial 2").await;
+    result.unwrap();
+    assert!(
+        shown.contains("recovery:    new op keys at hosting serial 2; the current op keys take no part"),
+        "{shown}"
+    );
+    let response = read_response(&response_path);
+    assert_eq!(response.signatures.len(), 1);
+    ceremony::check_held(&record, &json, &response).unwrap();
+    assert!(ceremony::close(&record, &json, &response).is_err(), "the first stage is held");
+
+    let (record, request) = sample::verified_op_recovery_change("lp-1").unwrap();
+    let (result, response_path, json, shown) = sign_with(&dir.join("change"), &request, false, "sign serial 2").await;
+    result.unwrap();
+    assert!(shown.contains("recovery:    the change to the new op keys"), "{shown}");
+    let closed = ceremony::close(&record, &json, &read_response(&response_path)).unwrap();
+    closed.check_chain().unwrap();
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn nothing_is_written_unless_the_request_and_phrase_hold() {
     let dir = folder("sign-refused");
     let (_, request) = sample::verified_op_rotation("lp-1").unwrap();

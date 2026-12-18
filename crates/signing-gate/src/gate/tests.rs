@@ -390,3 +390,110 @@ async fn a_ceremony_is_kept_only_while_the_record_orders_it() {
         .unwrap();
     assert_eq!(kept, Some(request.request_json.clone()));
 }
+
+/// A recovery's pending pair, as the keys hold it once the old pair is gone.
+fn pending_keys() -> LocalKeys {
+    let mut keys = LocalKeys::default();
+    keys.insert("p384-31", LocalKey::p384(&[31u8; 48]).unwrap());
+    keys.insert("mldsa65-32", LocalKey::mldsa65(&[32u8; 32]));
+    keys
+}
+
+/// A session certificate of `record`'s pending pair under the op-cert `first` certifies, with the
+/// roots' signature from `response`.
+fn recovery_session(record: &PartyRecord, first: &CeremonyRequest, response: &crate::record::CeremonyResponse, order: bool) -> Vec<u8> {
+    use fips204::traits::{KeyGen as _, SerDes as _};
+    use message_signing::agent_session::{CompositeSessionCert, SessionScopes};
+    let op_cert_canonical = STANDARD.decode(first.op_cert_canonical_b64.as_ref().unwrap()).unwrap();
+    let signature = response
+        .signatures
+        .iter()
+        .find(|s| s.subject == crate::record::CeremonySubject::OpCert)
+        .unwrap();
+    let op_cert_root_signature = message_signing::encode_composite_p384_mldsa65_signature(
+        &STANDARD.decode(&signature.p384_der_b64).unwrap(),
+        &STANDARD.decode(&signature.mldsa65_b64).unwrap(),
+    )
+    .unwrap();
+    let [op_p384, op_mldsa65] = record.op_keys.pending.as_ref().unwrap().public_keys().unwrap();
+    let (session, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&[77u8; 32]);
+    let now = u64::try_from(NOW / 1_000_000).unwrap();
+    CompositeSessionCert {
+        network: record.network.clone(),
+        party_id: record.party_id.clone(),
+        dnd_serial: record.dnd_serial,
+        ptp_serial: record.ptp_serial + 1,
+        op_p384_public_key: op_p384,
+        op_mldsa65_public_key: op_mldsa65,
+        op_cert_canonical,
+        op_cert_root_signature,
+        root_links: Vec::new(),
+        session_public_key: message_signing::PartyPublicKey::from_ml_dsa_65_raw(&session.into_bytes()).unwrap(),
+        scopes: SessionScopes::from_flags(true, true, order),
+        not_before: now,
+        expires_at: now + 3_600,
+        nonce: "ab".repeat(16),
+    }
+    .canonical_bytes()
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_recovery_signs_a_pending_session_once_the_record_holds_the_roots_answer() {
+    use crate::local::sample;
+    let (mut record, first) = sample::op_recovery("lp-1").unwrap();
+    let (_, response) = sample::ceremony_response(&first).unwrap();
+    let session = recovery_session(&record, &first, &response, false);
+    let intent = |canonical: &[u8]| {
+        sign_request::Intent::SessionCert(proto::Canonical {
+            bytes: canonical.to_vec(),
+        })
+    };
+
+    let (refused, _) = gate_with(record.clone(), "", pending_keys())
+        .sign(&caller(), &body(&record, 1, intent(&session)))
+        .await;
+    assert_eq!(code(&refused), Some(RefusalCode::Ceremony), "no answer held yet");
+
+    record.ceremony_response = Some(response.clone());
+    let gate = gate_with(record.clone(), "", pending_keys());
+    let (answer, trace) = gate.sign(&caller(), &body(&record, 2, intent(&session))).await;
+    assert!(trace.refusal.is_none(), "{:?}", trace.refusal);
+    let signed = signed(&answer);
+    assert_eq!(signed.ptp_serial, record.ptp_serial + 1);
+    let [p384, mldsa65] = record.op_keys.pending.as_ref().unwrap().public_keys().unwrap();
+    let message = bytes::canonical_message(&session);
+    bytes::verify_p384(&p384, &message, &signed.p384_der).unwrap();
+    bytes::verify_mldsa65(&mldsa65, &message, &signed.mldsa65).unwrap();
+
+    let ordering = recovery_session(&record, &first, &response, true);
+    let (refused, _) = gate.sign(&caller(), &body(&record, 3, intent(&ordering))).await;
+    assert_eq!(code(&refused), Some(RefusalCode::Content), "the order scope");
+
+    let mut rotation = record.clone();
+    rotation.ceremony_order = Some(crate::record::CeremonyKind::OpRotation);
+    let (refused, _) = gate_with(rotation.clone(), "", pending_keys())
+        .sign(&caller(), &body(&rotation, 4, intent(&session)))
+        .await;
+    assert_eq!(code(&refused), Some(RefusalCode::Content), "a plain rotation keeps the current pair's sessions");
+}
+
+#[tokio::test]
+async fn a_recovery_signs_nothing_with_the_old_pair() {
+    use crate::local::sample;
+    let (mut record, first) = sample::op_recovery("lp-1").unwrap();
+    record.ceremony_response = Some(sample::ceremony_response(&first).unwrap().1);
+    let server = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+    record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
+    let gate = gate_with(record.clone(), "", keys(true));
+    let (refused, trace) = gate.sign(&caller(), &body(&record, 1, pay_fee(&record, [5u8; 32]))).await;
+    assert_eq!(code(&refused), Some(RefusalCode::PartyState), "{:?}", trace.refusal);
+
+    let mut rotating = record.clone();
+    rotating.ceremony_order = Some(crate::record::CeremonyKind::OpRotation);
+    let (answer, trace) = gate_with(rotating.clone(), "", keys(true))
+        .sign(&caller(), &body(&rotating, 1, pay_fee(&rotating, [5u8; 32])))
+        .await;
+    assert!(trace.refusal.is_none(), "a plain rotation still signs with the current pair: {:?}", trace.refusal);
+    assert_eq!(signed(&answer).ptp_serial, rotating.ptp_serial);
+}

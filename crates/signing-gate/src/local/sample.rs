@@ -399,6 +399,28 @@ pub fn verified_op_rotation(hint: &str) -> Result<(PartyRecord, CeremonyRequest)
     Ok((record, request))
 }
 
+/// [`op_rotation`] ordered as a recovery, and its first stage: the op-cert alone, naming no hosts.
+pub fn op_recovery(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
+    let (mut record, mut request) = op_rotation(hint)?;
+    record.ceremony_order = Some(CeremonyKind::OpRecovery);
+    request.kind = CeremonyKind::OpRecovery;
+    request.topology_transactions_b64.clear();
+    request.control_entry_b64 = None;
+    request.hosting = Hosting {
+        hosts: Vec::new(),
+        confirmation_threshold: 0,
+    };
+    Ok((record, request))
+}
+
+/// [`verified_op_rotation`] ordered as a recovery: its second stage, which `verify_request` accepts.
+pub fn verified_op_recovery_change(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
+    let (mut record, mut request) = verified_op_rotation(hint)?;
+    record.ceremony_order = Some(CeremonyKind::OpRecovery);
+    request.kind = CeremonyKind::OpRecovery;
+    Ok((record, request))
+}
+
 /// A composite record rotating to the next roots, with a request `verify_request` accepts: the
 /// new roots' delegations and namespace, the link to them and the op-cert under them.
 pub fn verified_root_rotation(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {

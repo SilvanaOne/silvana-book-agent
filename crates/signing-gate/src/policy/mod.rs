@@ -15,8 +15,8 @@ use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::kind::FeeConsentKind;
-use crate::record::{Instrument, PartyRecord, PartyState, PolicyMode};
-use crate::recompute::{Recomputed, Subject, TransactionSubject};
+use crate::record::{CeremonyKind, Instrument, PartyRecord, PartyState, PolicyMode};
+use crate::recompute::{OpSlot, Recomputed, Subject, TransactionSubject};
 use crate::refusal::{Refusal, RefusalCode};
 use tickets::TicketThresholds;
 
@@ -181,7 +181,22 @@ fn state_refusal(state: PartyState, what: &str) -> Refusal {
     refusal(RefusalCode::PartyState, format!("{what} is not signed in {}", state.as_str()))
 }
 
+/// While its operational pair is recovered, a party signs only with the pending pair: the old one
+/// is presumed lost or taken.
+fn recovering_with_old_keys(record: &PartyRecord, recomputed: &Recomputed) -> bool {
+    record.ceremony_order == Some(CeremonyKind::OpRecovery)
+        && (recomputed.op.as_ref().is_some_and(|op| op.slot != OpSlot::Pending)
+            || recomputed.fee.is_some()
+            || recomputed.quote.is_some())
+}
+
 fn judge(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Result<Judged, Refusal> {
+    if recovering_with_old_keys(input.record, recomputed) {
+        return Err(refusal(
+            RefusalCode::PartyState,
+            "while its operational pair is recovered, the party signs only the recovery",
+        ));
+    }
     let state = input.record.state;
     let live = state.is_operating() || state == PartyState::Retiring;
     match &recomputed.subject {

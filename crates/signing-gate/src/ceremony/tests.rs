@@ -387,3 +387,69 @@ fn a_carried_entry_must_reach_the_control_service_within_its_day() {
     request.control_entry_b64 = Some(STANDARD.encode(b"not an entry"));
     assert!(entry_deadline(&request).is_err());
 }
+
+#[test]
+fn a_recovery_holds_its_op_cert_stage_and_closes_on_the_change() {
+    let (record, first) = sample::op_recovery("lp-1").unwrap();
+    record.check().unwrap();
+    verify_request(&first).unwrap();
+    assert_eq!(recovery_stage(&first), Some(RecoveryStage::OpCert));
+    let (json, response) = sample::ceremony_response(&first).unwrap();
+    assert_eq!(response.signatures.len(), 1, "the op-cert alone");
+    let held = check_held(&record, &json, &response).unwrap();
+    assert_eq!(held, first);
+    let refused = close(&record, &json, &response).unwrap_err();
+    assert!(refused.to_string().contains("second stage"), "{refused:#}");
+
+    let (record, second) = sample::verified_op_recovery_change("lp-1").unwrap();
+    verify_request(&second).unwrap();
+    assert_eq!(recovery_stage(&second), Some(RecoveryStage::Change));
+    let (json, response) = sample::ceremony_response(&second).unwrap();
+    let closed = close(&record, &json, &response).unwrap();
+    assert_eq!(closed.state, PartyState::Active);
+    assert_eq!(closed.ceremony_order, None);
+    assert_eq!(closed.op_keys.current, next_pair());
+    assert_eq!(closed.op_keys.previous.as_ref(), Some(&record.op_keys.current));
+    assert_eq!((closed.dnd_serial, closed.ptp_serial), (1, 2));
+    closed.check_chain().unwrap();
+    assert_eq!(recovery_stage(&sample::verified_op_rotation("lp-1").unwrap().1), None);
+}
+
+#[test]
+fn a_recovery_s_first_stage_carries_only_the_new_pair_s_op_cert() {
+    let (record, request) = sample::op_recovery("lp-1").unwrap();
+    verify_request(&request).unwrap();
+    check_against_record(&request, &record).unwrap();
+
+    let mut other = request.clone();
+    other.control_entry_b64 = Some(STANDARD.encode(b"a rotation entry"));
+    assert!(verify_request(&other).is_err(), "an entry");
+    let mut other = request.clone();
+    other.hosting = sample::one_host();
+    assert!(verify_request(&other).is_err(), "hosts");
+    let mut other = request.clone();
+    other.op_cert_canonical_b64 = None;
+    assert!(verify_request(&other).is_err(), "no op-cert");
+    let mut other = request.clone();
+    let cert = sample::op_cert_canonical(&record, &record.root_keys.current, &record.op_keys.current, 1, 2).unwrap();
+    other.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    assert!(verify_request(&other).is_err(), "an op-cert for the old pair");
+    let mut other = request.clone();
+    let cert = sample::op_cert_canonical(&record, &record.root_keys.current, &next_pair(), 1, 3).unwrap();
+    other.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    assert!(verify_request(&other).is_err(), "an op-cert two serials ahead");
+    let mut other = request.clone();
+    other.new_ptp_serial = None;
+    assert!(verify_request(&other).is_err(), "no new hosting serial");
+    let mut other = request.clone();
+    other.keys.new_op_p384_spki = None;
+    other.keys.new_op_mldsa65_spki = None;
+    assert!(verify_request(&other).is_err(), "no new pair");
+
+    let mut rotation = record.clone();
+    rotation.ceremony_order = Some(CeremonyKind::OpRotation);
+    assert!(check_against_record(&request, &rotation).is_err(), "an op rotation is ordered");
+    let mut other = request.clone();
+    other.keys.new_op_p384_spki = Some(sample::p384_spki_hex(61).unwrap());
+    assert!(check_against_record(&other, &record).is_err(), "another pending pair");
+}

@@ -279,7 +279,7 @@ impl ActiveSession {
                 op_cert_root_signature,
                 root_links,
                 session_public_key: session_pk,
-                scopes: SessionScopes::all(),
+                scopes: (*crate::sync::read(&slot.scopes)).unwrap_or_else(SessionScopes::all),
                 not_before: now_secs,
                 expires_at: now_secs.saturating_add(MAX_SESSION_TTL_SECS),
                 nonce,
@@ -361,6 +361,8 @@ struct KeySessionSlot {
     archive_dir: RwLock<Option<PathBuf>>,
     composite_op_cert: RwLock<Option<OpCertBundle>>,
     composite_op_cert_path: RwLock<Option<PathBuf>>,
+    /// Scopes a composite key's sessions carry instead of all of them.
+    scopes: RwLock<Option<SessionScopes>>,
 }
 
 impl KeySessionSlot {
@@ -382,6 +384,7 @@ impl KeySessionSlot {
             archive_dir: RwLock::new(None),
             composite_op_cert: RwLock::new(None),
             composite_op_cert_path: RwLock::new(None),
+            scopes: RwLock::new(None),
         }
     }
 
@@ -716,6 +719,12 @@ impl SessionManager {
     pub fn set_composite_op_cert(agent_key: &AgentKey, bundle: OpCertBundle) {
         let slot = slot_for(agent_key);
         *crate::sync::write(&slot.composite_op_cert) = Some(bundle);
+    }
+
+    /// The scopes the composite key's sessions carry from now on; a recovery's leave out `order`.
+    pub fn set_session_scopes(agent_key: &AgentKey, scopes: SessionScopes) {
+        let slot = slot_for(agent_key);
+        *crate::sync::write(&slot.scopes) = Some(scopes);
     }
 
     /// Remove any in-memory composite operational key certificate bundle registered for `agent_key`.

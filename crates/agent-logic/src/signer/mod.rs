@@ -1638,6 +1638,49 @@ impl AgentSigner {
             .map_err(|e| anyhow!("rotation entry verification failed: {}", e.code_name()))
     }
 
+    /// Signs a `rotate_agent_key` entry that recovers the operational pair: the roots sign it, and
+    /// the new pair it rotates to proves possession; the old pair takes no part.
+    pub fn sign_control_recovery_entry(&self, pending: &PendingEntry) -> Result<SignedEntry> {
+        let entry = pending.entry();
+        let agent_control::EntryBody::RotateAgentKey(body) = entry.body() else {
+            bail!("sign_control_recovery_entry requires a rotate_agent_key entry");
+        };
+        ensure!(
+            body.new_agent_key == self.public_key(),
+            "signing refused: the recovery entry rotates to another key"
+        );
+        let old = entry.agent_key();
+        ensure!(
+            old != &self.public_key
+                && old.root_spki_bytes().is_some()
+                && old.root_spki_bytes() == self.public_key.root_spki_bytes(),
+            "signing refused: a recovery replaces the operational pair under the same roots"
+        );
+        ensure!(!self.is_remote(), "signing refused: root signatures come from a ceremony");
+        let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
+            bail!("sign_control_recovery_entry requires a composite signer");
+        };
+        let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+            anyhow!("root P-384 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let root_mldsa = comp.root_mldsa65.as_ref().ok_or_else(|| {
+            anyhow!("root ML-DSA-65 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let msg = pending.signable().bytes();
+        let (_, r_p384_sig) = sign_p384_secret(root_p384, Some(Cow::Borrowed(msg)))?;
+        let (_, r_mldsa_sig) = sign_mldsa65_sealed(root_mldsa, Some(Cow::Borrowed(msg)))?;
+        let roots = message_signing::encode_composite_p384_mldsa65_signature(
+            &r_p384_sig.ok_or_else(|| anyhow!("missing root P-384 signature"))?,
+            &r_mldsa_sig.ok_or_else(|| anyhow!("missing root ML-DSA-65 signature"))?,
+        )?;
+        let pair = self.sign(&SigningIntent::ControlEntry(pending.signable()))?;
+        let dual_sig = agent_control::encode_composite_rotation_signature(&roots, &pair)
+            .map_err(|e| anyhow!("rotation signature encoding failed: {}", e.code_name()))?;
+        pending
+            .finish(dual_sig)
+            .map_err(|e| anyhow!("rotation entry verification failed: {}", e.code_name()))
+    }
+
     /// Signs an order's canonical JSON (sorted keys, placed by the agent).
     /// When a 1-hour `ML-DSA-65` session is active, emits `canonical_order_v2` (with `"sid"`)
     /// signed locally by the session key (0 party-key calls).

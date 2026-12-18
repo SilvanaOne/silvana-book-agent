@@ -20,6 +20,7 @@ use orderbook_proto::signer::{self as proto, sign_request, sign_response, submit
 use sha2::Digest as _;
 use signing_gate::kind::FeeConsentKind;
 use signing_gate::policy::tickets::TicketThresholds;
+use signing_gate::record::CeremonyKind;
 use signing_gate::refusal::RefusalCode;
 use signing_gate::request::MAX_SIGN_REQUEST_BYTES;
 use tokio::net::UnixStream;
@@ -493,7 +494,7 @@ impl Scope {
                     })
                     .collect(),
             };
-            self.check_op_cert(&bundle, &op_p384, &op_mldsa65, &response)?;
+            self.check_op_cert(&bundle, &op_p384, &op_mldsa65, response.dnd_serial, response.ptp_serial)?;
             Some(bundle)
         };
         Ok(RemoteKeys {
@@ -519,7 +520,8 @@ impl Scope {
         bundle: &OpCertBundle,
         op_p384: &[u8; P384_SPKI_LEN],
         op_mldsa65: &[u8; ML_DSA_65_SPKI_LEN],
-        response: &proto::GetKeysResponse,
+        dnd_serial: u32,
+        ptp_serial: u32,
     ) -> Result<()> {
         let (cert, canonical, signature, root_links) = bundle.to_parsed()?;
         ensure!(
@@ -527,7 +529,7 @@ impl Scope {
             "the operational signer serves an op-cert for another party or network"
         );
         ensure!(
-            cert.dnd_serial == response.dnd_serial && cert.ptp_serial == response.ptp_serial,
+            cert.dnd_serial == dnd_serial && cert.ptp_serial == ptp_serial,
             "the operational signer serves an op-cert for other serials"
         );
         ensure!(
@@ -561,6 +563,32 @@ impl Scope {
             .map_err(|e| anyhow!("the operational signer serves an op-cert that does not verify: {e:#}"))?;
         Ok(())
     }
+
+    /// `keys` as a recovery sees them: the pending pair is the party's, at the next hosting serial,
+    /// under `bundle`, the op-cert the roots certified for it.
+    fn recovery_view(&self, keys: RemoteKeys, bundle: &OpCertBundle) -> Result<RemoteKeys> {
+        ensure!(
+            keys.ceremony_order.as_deref() == Some(CeremonyKind::OpRecovery.as_str()),
+            "the signer's record orders no op recovery"
+        );
+        let (op_p384, op_mldsa65) = keys
+            .op_pending
+            .ok_or_else(|| anyhow!("the signer's record names no pending operational pair"))?;
+        let ptp_serial = keys
+            .ptp_serial
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("serial overflow"))?;
+        self.check_op_cert(bundle, &op_p384, &op_mldsa65, keys.dnd_serial, ptp_serial)
+            .map_err(|e| anyhow!("the recovery op-cert: {e:#}"))?;
+        Ok(RemoteKeys {
+            op_p384,
+            op_mldsa65,
+            op_pending: None,
+            op_cert: Some(bundle.clone()),
+            ptp_serial,
+            ..keys
+        })
+    }
 }
 
 /// A composite party's keys held by the operational signer; this side holds no secret.
@@ -570,6 +598,8 @@ pub struct RemoteComposite {
     keys: RwLock<Arc<RemoteKeys>>,
     channel: Channel,
     runtime: Runtime,
+    /// The op-cert of a recovery's pending pair, which this view signs as.
+    recovery: Option<OpCertBundle>,
 }
 
 impl fmt::Debug for RemoteComposite {
@@ -591,6 +621,30 @@ impl RemoteComposite {
         root_p384: [u8; P384_SPKI_LEN],
         root_mldsa65: [u8; ML_DSA_65_SPKI_LEN],
     ) -> Result<Arc<Self>> {
+        Self::open(socket, network, party_id, root_p384, root_mldsa65, None)
+    }
+
+    /// The view of a recovery: the record must order one, and `bundle` must certify its pending
+    /// pair at the next hosting serial under the pinned roots. Its key is the pending pair's.
+    pub fn connect_recovery(
+        socket: &Path,
+        network: Network,
+        party_id: &str,
+        root_p384: [u8; P384_SPKI_LEN],
+        root_mldsa65: [u8; ML_DSA_65_SPKI_LEN],
+        bundle: OpCertBundle,
+    ) -> Result<Arc<Self>> {
+        Self::open(socket, network, party_id, root_p384, root_mldsa65, Some(bundle))
+    }
+
+    fn open(
+        socket: &Path,
+        network: Network,
+        party_id: &str,
+        root_p384: [u8; P384_SPKI_LEN],
+        root_mldsa65: [u8; ML_DSA_65_SPKI_LEN],
+        recovery: Option<OpCertBundle>,
+    ) -> Result<Arc<Self>> {
         let runtime = Runtime::start()?;
         let path = socket.to_path_buf();
         let channel = runtime.run(SETUP_LIMIT, async move { lazy_channel(path) })?;
@@ -604,13 +658,23 @@ impl RemoteComposite {
             .run(CALL_LIMIT, call_get_keys(channel.clone(), scope.keys_request()))
             .map_err(|e| anyhow!("the operational signer at {} did not serve the keys: {e:#}", socket.display()))?;
         let keys = scope.check(response)?;
+        let keys = match &recovery {
+            Some(bundle) => scope.recovery_view(keys, bundle)?,
+            None => keys,
+        };
         Ok(Arc::new(Self {
             socket: socket.to_path_buf(),
             scope,
             keys: RwLock::new(Arc::new(keys)),
             channel,
             runtime,
+            recovery,
         }))
+    }
+
+    /// Whether this view signs as a recovery's pending pair.
+    pub fn is_recovery(&self) -> bool {
+        self.recovery.is_some()
     }
 
     pub fn socket(&self) -> &Path {
@@ -640,7 +704,11 @@ impl RemoteComposite {
             CALL_LIMIT,
             call_get_keys(self.channel.clone(), self.scope.keys_request()),
         )?;
-        let keys = Arc::new(self.scope.check(response)?);
+        let keys = self.scope.check(response)?;
+        let keys = Arc::new(match &self.recovery {
+            Some(bundle) => self.scope.recovery_view(keys, bundle)?,
+            None => keys,
+        });
         *crate::sync::write(&self.keys) = Arc::clone(&keys);
         Ok(keys)
     }

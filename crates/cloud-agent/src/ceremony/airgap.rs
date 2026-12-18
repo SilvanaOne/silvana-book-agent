@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use serde::{Deserialize, Serialize};
-use signing_gate::ceremony::{self, Signable};
+use signing_gate::ceremony::{self, RecoveryStage, Signable};
 use signing_gate::request::MAX_CEREMONY_JSON_BYTES;
 use signing_gate::record::{
     CEREMONY_SCHEMA, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject, PartyRecord, RootKeys,
@@ -343,6 +343,18 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
     let keys = &request.keys;
     writeln!(out, "Ceremony request {sha256}")?;
     writeln!(out, "  kind:        {}", request.kind.as_str())?;
+    match ceremony::recovery_stage(request) {
+        Some(RecoveryStage::OpCert) => writeln!(
+            out,
+            "  recovery:    new op keys at hosting serial {}; the current op keys take no part",
+            request.new_ptp_serial.unwrap_or(request.ptp_serial)
+        )?,
+        Some(RecoveryStage::Change) => writeln!(
+            out,
+            "  recovery:    the change to the new op keys their op-cert names; the current op keys take no part"
+        )?,
+        None => {}
+    }
     writeln!(out, "  network:     {}", request.network)?;
     writeln!(out, "  party:       {}", request.party_id)?;
     writeln!(
