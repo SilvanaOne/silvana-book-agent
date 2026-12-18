@@ -1,0 +1,7 @@
+[package]
+name = "silvana-protos"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "The path of this repository's proto/ directory, for build scripts that compile the protos"

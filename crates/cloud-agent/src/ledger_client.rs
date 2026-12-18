@@ -13,7 +13,10 @@ use agent_logic::secret::IntoSealedPartyKey;
 #[cfg(test)]
 use agent_logic::secret::Secret;
 use agent_control::HeadRef;
-use agent_logic::signer::{AgentSigner, Authorization, FeeConsent, JwtRequest, Spend, TxHash};
+use agent_logic::signer::{
+    AgentSigner, Authorization, FeeConsent, JwtRequest, LedgerSignatures, OwnRequestBytes, Spend, TxContext,
+    TxHash,
+};
 use agent_logic::transport::{self, ChannelOpts, StreamEnd};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -1173,6 +1176,7 @@ impl DAppProviderClient {
         signature: &str,
         party_signatures: Vec<CantonSignature>,
         fees_json: &str,
+        fee_signatures: Option<Vec<message_signing::MessageSignatureData>>,
     ) -> Result<ExecuteTransactionRequest> {
         let canonical = if party_signatures.is_empty() {
             canonical_execute_request(transaction_id, signature)
@@ -1186,9 +1190,13 @@ impl DAppProviderClient {
         let sig_data = self.signer.sign_request(&canonical)?;
 
         // Q1: Off-chain fee debits are signed directly by the party key (2-of-2 operational for composite).
-        let has_fees = fees_json.trim() != "[]";
-        let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
-        let (fees_authorization, fees_authorizations) = if has_fees || !session_active {
+        let (fees_authorization, fees_authorizations) = if let Some(made) = fee_signatures {
+            fee_fields(&self.signer, made, |d| MessageSignature {
+                signature: d.signature_b64,
+                public_key: d.public_key_b64url,
+                signing_scheme: d.signing_scheme,
+            })
+        } else if needs_fee_consent(&self.signer, fees_json) {
             let consent = FeeConsent::Transaction {
                 party_id: &self.party_id,
                 transaction_id,
@@ -1284,6 +1292,7 @@ impl DAppProviderClient {
             signature,
             party_signatures,
             fees_json,
+            None,
         )?;
         self.send_signed_execute_request(req).await
     }
@@ -1410,11 +1419,11 @@ impl DAppProviderClient {
         uncertain: &mut Option<String>,
     ) -> Result<ExecuteTransactionResponse> {
         // A directed transaction is only ever signed by a linked agent, once, through its hook.
-        if directed.is_some() && !(self.signer.guard().strict() && !dry_run && !force && pre_sign.is_some()) {
+        if directed.is_some() && !(self.signer.strict() && !dry_run && !force && pre_sign.is_some()) {
             bail!("a directed transaction is signed only by a linked agent, once, through its binding");
         }
         // A linked agent hashes strictly, never forces, and checks the content first.
-        let mut strict = self.signer.guard().strict();
+        let mut strict = self.signer.strict();
         if strict && force {
             bail!(FORCE_REFUSED_WHEN_LINKED);
         }
@@ -1530,6 +1539,7 @@ impl DAppProviderClient {
                 agent_logic::out!("Hash: {}", hash_status);
                 let checks = dry_run_signing_checks(
                     self.signer.guard(),
+                    self.signer.strict(),
                     &self.signing,
                     &self.party_id,
                     expectation,
@@ -1589,7 +1599,7 @@ impl DAppProviderClient {
                 anyhow::bail!("{NO_HASH_TO_SIGN}");
             }
             // Read again: a link may have landed since the prepare, and the guard moves only forward.
-            strict = self.signer.guard().strict();
+            strict = self.signer.strict();
             if strict && force {
                 bail!(FORCE_REFUSED_WHEN_LINKED);
             }
@@ -1645,21 +1655,34 @@ impl DAppProviderClient {
                     Spend::FeeConsent { key: &prepared.transaction_id, fees_json: &prepared.fees_json },
                 ])
                 .await?;
-            if self.signer.guard().strict() != strict {
+            if self.signer.strict() != strict {
                 self.signer.release(authorization).await;
                 bail!("the control state changed before signing; nothing was signed: retry");
             }
-            let (signature, party_signatures) = if self.signer.is_composite() {
-                (
-                    String::new(),
-                    self.signer.sign_transaction_multi(&authorization, &hash_to_sign)?,
-                )
-            } else {
-                (
-                    self.signer.sign_transaction(&authorization, &hash_to_sign)?,
-                    Vec::new(),
-                )
+            let (expectation_json, own_request) = remote_context(&self.signer, expectation, &req);
+            let context = TxContext {
+                prepared_transaction: &prepared_bytes,
+                hashing_scheme_version: &prepared.hashing_scheme_version,
+                server_hash_b64: &prepared.prepared_transaction_hash,
+                expectation_json: &expectation_json,
+                own_request: OwnRequestBytes::Ledger(&own_request),
+                transaction_id: &prepared.transaction_id,
+                command_id: &prepared.command_id,
+                ledger_signatures: LedgerSignatures {
+                    prepare: prepared.response_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                    fees: prepared.fees_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                },
             };
+            let consent = FeeConsent::Transaction {
+                party_id: &self.party_id,
+                transaction_id: &prepared.transaction_id,
+                fees_json: &prepared.fees_json,
+            };
+            let fee = needs_fee_consent(&self.signer, &prepared.fees_json).then_some(&consent);
+            let signed = self
+                .signer
+                .sign_transaction_with_fees_async(&authorization, &hash_to_sign, &context, fee)
+                .await?;
             let request = crate::control::OwnRequest::Ledger(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
@@ -1670,9 +1693,10 @@ impl DAppProviderClient {
             let exec_req = match self.build_signed_execute_request(
                 &authorization,
                 &prepared.transaction_id,
-                &signature,
-                party_signatures,
+                &signed.signature,
+                signed.party_signatures,
                 &prepared.fees_json,
+                signed.fee_signatures,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -2188,6 +2212,7 @@ impl DAppProviderClient {
         fee_type: &str,
         fees_json: &str,
         session_id: &str,
+        fees_signature_b64: &str,
     ) -> Result<ExecutePayFeeResponse> {
         let canonical = message_signing::canonical_execute_pay_fee_request(
             proposal_id, fee_type, fees_json, session_id,
@@ -2197,7 +2222,12 @@ impl DAppProviderClient {
         let consent = FeeConsent::PayFee { party_id: &self.party_id, session_id, proposal_id, fee_type, fees_json };
         let authorization = self.signer.authorize(&[consent.spend()]).await?;
         let (fees_authorization, fees_authorizations) = if self.signer.is_composite() {
-            let multi = self.signer.sign_fee_consent_multi(&authorization, &consent)?;
+            let server_signature = BASE64
+                .decode(fees_signature_b64)
+                .context("the ledger service's fee signature is not base64")?;
+            let multi = self
+                .signer
+                .sign_attested_fee_consent_multi(&authorization, &consent, &server_signature)?;
             let protos = multi
                 .into_iter()
                 .map(|d| MessageSignature {
@@ -2269,8 +2299,13 @@ impl DAppProviderClient {
         fee_type: &str,
     ) -> Result<Option<rust_decimal::Decimal>> {
         let prep = self.prepare_pay_fee(proposal_id, fee_type).await?;
+        let fees_signature_b64 = prep
+            .fees_signature
+            .as_ref()
+            .map(|s| s.signature.clone())
+            .unwrap_or_default();
         let exec = self
-            .execute_pay_fee(proposal_id, fee_type, &prep.fees_json, &prep.session_id)
+            .execute_pay_fee(proposal_id, fee_type, &prep.fees_json, &prep.session_id, &fees_signature_b64)
             .await?;
         if !exec.success {
             return Err(anyhow!(
@@ -2662,6 +2697,36 @@ pub const VERIFICATION_REJECTED: &str = "Transaction verification REJECTED";
 /// [`VERIFICATION_REJECTED`] on the atomic path.
 pub const ATOMIC_VERIFICATION_REJECTED: &str = "Atomic transaction verification REJECTED";
 
+/// Whether an execute request carries a fee consent: with fees, or without an active session.
+fn needs_fee_consent(signer: &AgentSigner, fees_json: &str) -> bool {
+    fees_json.trim() != "[]" || agent_logic::signer::active_session_for(&signer.public_key()).is_none()
+}
+
+/// The expectation and own request a remote signer rebuilds a transaction from; empty for local keys.
+fn remote_context<M: prost::Message>(
+    signer: &AgentSigner,
+    expectation: &OperationExpectation,
+    request: &M,
+) -> (String, Vec<u8>) {
+    if !signer.is_remote() {
+        return (String::new(), Vec::new());
+    }
+    (serde_json::to_string(expectation).unwrap_or_default(), request.encode_to_vec())
+}
+
+/// Fee signatures in an execute request's fields: one for a single key, a list for a composite one.
+fn fee_fields<T>(
+    signer: &AgentSigner,
+    made: Vec<message_signing::MessageSignatureData>,
+    to_proto: impl Fn(message_signing::MessageSignatureData) -> T,
+) -> (Option<T>, Vec<T>) {
+    if signer.is_composite() {
+        (None, made.into_iter().map(to_proto).collect())
+    } else {
+        (made.into_iter().next().map(to_proto), Vec::new())
+    }
+}
+
 /// A strict operation whose hash was not computed locally; nothing was signed.
 pub const NO_HASH_TO_SIGN: &str = "Transaction verification gave no hash to sign for a strict operation";
 
@@ -2762,12 +2827,12 @@ enum DryRunContent {
     Checked(std::result::Result<(), crate::control::intent::ContentRefusal>),
 }
 
-/// The checks a signature of this transaction would pass first, shown by a dry run, which
-/// signs nothing: the content check of a linked agent and the packages check of every
-/// signature. A dry run is never directed.
+/// The checks a signature of this transaction would pass first, which a dry run shows and signs
+/// nothing: the content check when `strict`, and the packages check. A dry run is never directed.
 #[allow(clippy::too_many_arguments)]
 async fn dry_run_signing_checks(
     guard: &agent_logic::signer::ControlGuard,
+    strict: bool,
     settings: &crate::control::SigningSettings,
     party_id: &str,
     expectation: &OperationExpectation,
@@ -2776,7 +2841,7 @@ async fn dry_run_signing_checks(
     facts: &Result<TxFacts, String>,
     prepared_transaction: &[u8],
 ) -> [String; 2] {
-    let content = if guard.strict() {
+    let content = if strict {
         match crate::control::platform_parties() {
             Ok(platform) => DryRunContent::Checked(crate::control::intent::check_before_signing(
                 party_id,
@@ -3422,6 +3487,7 @@ impl AtomicProviderClient {
         signature: &str,
         party_signatures: Vec<CantonSignature>,
         fees_json: &str,
+        fee_signatures: Option<Vec<message_signing::MessageSignatureData>>,
     ) -> Result<ExecuteAtomicTransactionRequest> {
         let canonical = if party_signatures.is_empty() {
             canonical_execute_request(transaction_id, signature)
@@ -3436,9 +3502,9 @@ impl AtomicProviderClient {
 
         // Q1: Only omit TxFeesAuthorization on empty fees ("[]") when a 1-hour session
         // is active (0.4.4+ server); in legacy mode keep signing for 0.4.3 compatibility.
-        let has_fees = fees_json.trim() != "[]";
-        let session_active = agent_logic::signer::active_session_for(&self.signer.public_key()).is_some();
-        let (fees_authorization, fees_authorizations) = if has_fees || !session_active {
+        let (fees_authorization, fees_authorizations) = if let Some(made) = fee_signatures {
+            fee_fields(&self.signer, made, atomic_signature)
+        } else if needs_fee_consent(&self.signer, fees_json) {
             let consent = FeeConsent::Transaction {
                 party_id: &self.party_id,
                 transaction_id,
@@ -3531,6 +3597,7 @@ impl AtomicProviderClient {
             signature,
             party_signatures,
             fees_json,
+            None,
         )?;
         self.send_signed_atomic_execute_request(req).await
     }
@@ -3612,11 +3679,11 @@ impl AtomicProviderClient {
         directed: Option<&agent_control::Command>,
     ) -> Result<AtomicExecuteResponse> {
         // A directed transaction is only ever signed by a linked agent, once, through its hook.
-        if directed.is_some() && !(self.signer.guard().strict() && !dry_run && !force && pre_sign.is_some()) {
+        if directed.is_some() && !(self.signer.strict() && !dry_run && !force && pre_sign.is_some()) {
             bail!("a directed transaction is signed only by a linked agent, once, through its binding");
         }
         // A linked agent hashes strictly, never forces, and checks the content first.
-        let mut strict = self.signer.guard().strict();
+        let mut strict = self.signer.strict();
         if strict && force {
             bail!(FORCE_REFUSED_WHEN_LINKED);
         }
@@ -3715,6 +3782,7 @@ impl AtomicProviderClient {
                 }
                 let checks = dry_run_signing_checks(
                     self.signer.guard(),
+                    self.signer.strict(),
                     &self.signing,
                     &self.party_id,
                     expectation,
@@ -3762,7 +3830,7 @@ impl AtomicProviderClient {
             }
 
             // Read again: a link may have landed since the prepare, and the guard moves only forward.
-            strict = self.signer.guard().strict();
+            strict = self.signer.strict();
             if strict && force {
                 bail!(FORCE_REFUSED_WHEN_LINKED);
             }
@@ -3817,21 +3885,34 @@ impl AtomicProviderClient {
                     Spend::FeeConsent { key: &prepared.transaction_id, fees_json: &prepared.fees_json },
                 ])
                 .await?;
-            if self.signer.guard().strict() != strict {
+            if self.signer.strict() != strict {
                 self.signer.release(authorization).await;
                 bail!("the control state changed before signing; nothing was signed: retry");
             }
-            let (signature, party_signatures) = if self.signer.is_composite() {
-                (
-                    String::new(),
-                    self.signer.sign_transaction_multi(&authorization, &hash_to_sign)?,
-                )
-            } else {
-                (
-                    self.signer.sign_transaction(&authorization, &hash_to_sign)?,
-                    Vec::new(),
-                )
+            let (expectation_json, own_request) = remote_context(&self.signer, expectation, &req);
+            let context = TxContext {
+                prepared_transaction: &prepared_bytes,
+                hashing_scheme_version: &prepared.hashing_scheme_version,
+                server_hash_b64: &prepared.prepared_transaction_hash,
+                expectation_json: &expectation_json,
+                own_request: OwnRequestBytes::Atomic(&own_request),
+                transaction_id: &prepared.transaction_id,
+                command_id: &prepared.command_id,
+                ledger_signatures: LedgerSignatures {
+                    prepare: prepared.response_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                    fees: prepared.fees_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                },
             };
+            let consent = FeeConsent::Transaction {
+                party_id: &self.party_id,
+                transaction_id: &prepared.transaction_id,
+                fees_json: &prepared.fees_json,
+            };
+            let fee = needs_fee_consent(&self.signer, &prepared.fees_json).then_some(&consent);
+            let signed = self
+                .signer
+                .sign_transaction_with_fees_async(&authorization, &hash_to_sign, &context, fee)
+                .await?;
             let request = crate::control::OwnRequest::Atomic(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
@@ -3840,9 +3921,10 @@ impl AtomicProviderClient {
             let exec_req = match self.build_signed_atomic_execute_request(
                 &authorization,
                 &prepared.transaction_id,
-                &signature,
-                party_signatures,
+                &signed.signature,
+                signed.party_signatures,
                 &prepared.fees_json,
+                signed.fee_signatures,
             ) {
                 Ok(r) => r,
                 Err(e) => {
@@ -4317,7 +4399,7 @@ mod bounded_io_tests {
         expect_deadline("RequestFaucet", c.request_faucet(FaucetRequest::default())).await;
         expect_deadline("ListFaucetInstruments", c.list_faucet_instruments()).await;
         expect_deadline("PreparePayFee", c.prepare_pay_fee("p1", "dvp")).await;
-        expect_deadline("ExecutePayFee", c.execute_pay_fee("p1", "dvp", "{}", "s1")).await;
+        expect_deadline("ExecutePayFee", c.execute_pay_fee("p1", "dvp", "{}", "s1", "")).await;
         drop(silent);
     }
 
@@ -5586,7 +5668,7 @@ mod bounded_io_tests {
         }
 
         /// The checks a dry run shows for `body`, read as a matched hash.
-        async fn dry_run_lines(guard: &ControlGuard, me: &str, expectation: &OperationExpectation, body: &[u8]) -> [String; 2] {
+        async fn dry_run_lines(guard: &ControlGuard, strict: bool, me: &str, expectation: &OperationExpectation, body: &[u8]) -> [String; 2] {
             let matched = tx_verifier::VerificationResult {
                 accepted: true,
                 computed_hash: [7u8; 32],
@@ -5601,7 +5683,7 @@ mod bounded_io_tests {
             let facts = tx_verifier::facts::extract_facts(body, me).map_err(|e| e.to_string());
             let settings = crate::control::SigningSettings::default();
             let request = crate::control::OwnRequest::Ledger(None);
-            dry_run_signing_checks(guard, &settings, me, expectation, request, &matched, &facts, body).await
+            dry_run_signing_checks(guard, strict, &settings, me, expectation, request, &matched, &facts, body).await
         }
 
         #[tokio::test]
@@ -5615,15 +5697,18 @@ mod bounded_io_tests {
             // A root outside the model is refused, as its signature would be.
             let unknown = prepared(&["0"], vec![("0", N::Ex(exercise(("Foo.Bar", "Baz"), "Baz_Run", &me, record(vec![]), &[])))], &[&me]);
             assert_eq!(
-                dry_run_lines(&guard, &me, &split, &unknown).await,
+                dry_run_lines(&guard, true, &me, &split, &unknown).await,
                 ["Content check: REFUSED: templates outside the model: Foo.Bar:Baz".to_string(), "Packages: ALLOWED".to_string()]
             );
             // The agent's own output passes; an unlinked agent has no content check.
             let own = root_creating(&me, &[("0a", &me, "1.0")]);
-            let [passed, _] = dry_run_lines(&guard, &me, &split, &own).await;
+            let [passed, _] = dry_run_lines(&guard, true, &me, &split, &own).await;
             assert_eq!(passed, "Content check: PASSED");
-            let [unlinked, _] = dry_run_lines(&ControlGuard::unlinked(public), &me, &split, &unknown).await;
+            let [unlinked, _] = dry_run_lines(&ControlGuard::unlinked(public), false, &me, &split, &unknown).await;
             assert_eq!(unlinked, "Content check: not applied (agent not linked)");
+            // With a remote signer the check applies, linked or not, as it does to a real signature.
+            let [remote, _] = dry_run_lines(&ControlGuard::unlinked(public), true, &me, &split, &unknown).await;
+            assert_eq!(remote, "Content check: REFUSED: templates outside the model: Foo.Bar:Baz");
 
             // The dry run itself still answers without signing or executing anything.
             let executes = Arc::new(AtomicU32::new(0));
@@ -5815,7 +5900,8 @@ mod bounded_io_tests {
                 let submit = c.submit_atomic_with_retries(req.clone(), &tickets, false, false, force, 1);
                 let err = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded").unwrap_err();
                 let text = format!("{err:#}");
-                let expected = if force { FORCE_REFUSED_WHEN_LINKED } else { "are not the one exercise of this issue_tickets request" };
+                // Unforced, the ticket batch's field checks refuse the foreign transaction
+                let expected = if force { FORCE_REFUSED_WHEN_LINKED } else { ATOMIC_VERIFICATION_REJECTED };
                 assert!(text.contains(expected), "{text}");
             }
             server.abort();
@@ -6567,7 +6653,7 @@ mod composite_execute_v2_tests {
         ];
 
         let exec_req = dapp
-            .build_signed_execute_request(&auth, "tx-comp-v2", "", party_sigs.clone(), "[]")
+            .build_signed_execute_request(&auth, "tx-comp-v2", "", party_sigs.clone(), "[]", None)
             .unwrap();
         let req_sig = exec_req.request_signature.as_ref().unwrap();
         assert_eq!(
@@ -6598,7 +6684,7 @@ mod composite_execute_v2_tests {
             .await
             .unwrap();
         let atomic_req = atomic
-            .build_signed_atomic_execute_request(&atomic_auth, "tx-comp-v2", "", party_sigs, "[]")
+            .build_signed_atomic_execute_request(&atomic_auth, "tx-comp-v2", "", party_sigs, "[]", None)
             .unwrap();
         let atomic_sig = atomic_req.request_signature.as_ref().unwrap();
         assert_eq!(
@@ -6636,7 +6722,7 @@ mod composite_execute_v2_tests {
             .await
             .unwrap();
         let err = dapp
-            .build_signed_execute_request(&wrong_auth, "tx-mismatch", "", party_sigs.clone(), "[]")
+            .build_signed_execute_request(&wrong_auth, "tx-mismatch", "", party_sigs.clone(), "[]", None)
             .unwrap_err();
         let msg = format!("{err:#}");
         assert!(!msg.contains(EXECUTE_OUTCOME_UNKNOWN), "{msg}");
@@ -6648,6 +6734,7 @@ mod composite_execute_v2_tests {
                 "",
                 party_sigs,
                 "[]",
+                None,
             )
             .unwrap_err();
         let atomic_msg = format!("{atomic_err:#}");

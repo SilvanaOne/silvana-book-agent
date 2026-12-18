@@ -1,0 +1,211 @@
+syntax = "proto3";
+
+package silvana.signer.v1;
+
+// Signs with one party's operational and quote keys after checking each request;
+// refusals carry opaque codes.
+service OperationalSigner {
+  rpc Sign(SignRequest) returns (SignResponse);
+  rpc GetSignStatus(GetSignStatusRequest) returns (SignResponse);
+  rpc GetKeys(GetKeysRequest) returns (GetKeysResponse);
+  rpc SubmitCeremony(CeremonyRequest) returns (SubmitCeremonyResponse);
+  rpc GetCeremony(GetCeremonyRequest) returns (GetCeremonyResponse);
+}
+
+message SignRequest {
+  // 16 random bytes; the same id with the same body returns the stored outcome.
+  bytes request_id = 1;
+  string network = 2;
+  string party_id = 3;
+  oneof intent {
+    TransactionIntent transaction = 10;
+    FeeConsentIntent fee_consent = 11;
+    Canonical session_cert = 12;
+    Canonical control_entry = 13;
+    Canonical receipt = 14;
+    Canonical head_claim = 15;
+    Canonical onboarding_request = 16;
+    TopologyIntent topology = 17;
+    Canonical control_genesis = 18;
+    QuoteIntent quote = 19;
+    // The operational rotation entry, signed by the pending operational pair.
+    Canonical rotation_entry = 20;
+  }
+  // Root co-signatures; ceremony intents only.
+  repeated RootSignature root_signatures = 30;
+}
+
+message TransactionIntent {
+  bytes prepared_transaction = 1;
+  string hashing_scheme_version = 2;
+  string server_hash_b64 = 3;
+  // The agent's OperationExpectation as JSON.
+  string expectation_json = 4;
+  // The agent's own prepare request, reduced to its operation and params.
+  oneof own_request {
+    bytes ledger_request = 5;
+    bytes atomic_request = 8;
+  }
+  string transaction_id = 6;
+  // When set, the transaction's fee consent is signed in the same call.
+  optional string fees_json = 7;
+  string command_id = 9;
+  // The ledger service's signatures of its prepare response and of the response's fees.
+  bytes prepare_signature = 10;
+  bytes fees_signature = 11;
+}
+
+// A fee consent that is not signed together with its transaction.
+message FeeConsentIntent {
+  // TxFeesAuthorization or PayFeeAuthorization.
+  string kind = 1;
+  string transaction_id = 2;
+  string session_id = 3;
+  string proposal_id = 4;
+  string fee_type = 5;
+  string fees_json = 6;
+  // The ledger service's signature over the fee schedule.
+  bytes server_signature = 7;
+}
+
+message Canonical {
+  bytes bytes = 1;
+}
+
+message TopologyIntent {
+  repeated bytes transactions = 1;
+  reserved 2;
+  bytes op_cert_canonical = 3;
+}
+
+message RootSignature {
+  bytes hash = 1;
+  bytes p384_der = 2;
+  bytes mldsa65 = 3;
+}
+
+// The fields of an atomic quote's canonical message.
+message QuoteIntent {
+  string lp = 1;
+  string provider = 2;
+  string pair = 3;
+  string base_admin = 4;
+  string base_id = 5;
+  string quote_admin = 6;
+  string quote_instr_id = 7;
+  string user = 8;
+  string side = 9;
+  string base_amount = 10;
+  string quote_amount = 11;
+  string quote_nonce = 12;
+  int64 created_at_micros = 13;
+  int64 valid_until_micros = 14;
+  // Empty only where the ticket threshold allows a ticketless quote.
+  string ticket_id = 15;
+  repeated LpFee lp_fees = 16;
+}
+
+message LpFee {
+  string receiver = 1;
+  string admin = 2;
+  string id = 3;
+  string amount = 4;
+}
+
+message SignResponse {
+  oneof outcome {
+    Signed signed = 1;
+    Refused refused = 2;
+    Pending pending = 3;
+  }
+}
+
+message Signed {
+  bytes p384_der = 1;
+  bytes mldsa65 = 2;
+  // Quotes only, low-S.
+  bytes secp256k1_der = 3;
+  // The topology serial the operational keys belong to.
+  uint32 ptp_serial = 4;
+  // The fee consent signed with the transaction, when fees_json was set.
+  bytes fee_p384_der = 5;
+  bytes fee_mldsa65 = 6;
+}
+
+message Refused {
+  uint32 code = 1;
+}
+
+message Pending {
+  string ticket = 1;
+  int64 expires_at_unix = 2;
+}
+
+message GetSignStatusRequest {
+  string ticket = 1;
+}
+
+message GetKeysRequest {
+  string network = 1;
+  string party_id = 2;
+}
+
+message GetKeysResponse {
+  bytes op_p384_spki = 1;
+  bytes op_mldsa65_spki = 2;
+  bytes quote_spki = 3;
+  bytes op_cert_canonical = 4;
+  bytes op_cert_root_signature = 5;
+  repeated RootLink root_links = 6;
+  uint32 dnd_serial = 7;
+  uint32 ptp_serial = 8;
+  // Set while the quote key rotates.
+  bytes quote_spki_pending = 9;
+  string party_state = 10;
+  // The ceremony the party record orders, if any.
+  string ceremony_order = 11;
+  // The signer's ticket thresholds, by quote instrument id.
+  map<string, string> ticket_threshold_amounts = 12;
+  // Root public keys, so the agent can check what it is handed.
+  bytes root_p384_spki = 13;
+  bytes root_mldsa65_spki = 14;
+  // Set while the operational pair rotates.
+  bytes op_p384_spki_pending = 15;
+  bytes op_mldsa65_spki_pending = 16;
+  // Set while the roots rotate.
+  bytes root_p384_spki_pending = 17;
+  bytes root_mldsa65_spki_pending = 18;
+}
+
+// A root rotation link and the signatures of the old and the new roots.
+message RootLink {
+  bytes canonical = 1;
+  bytes old_root_signature = 2;
+  bytes new_root_signature = 3;
+}
+
+// The prepared half of a ceremony, for the offline roots.
+message CeremonyRequest {
+  bytes request_id = 1;
+  string network = 2;
+  string party_id = 3;
+  bytes request_json = 4;
+}
+
+message SubmitCeremonyResponse {
+  oneof outcome {
+    bytes request_sha256 = 1;
+    Refused refused = 2;
+  }
+}
+
+message GetCeremonyRequest {
+  string network = 1;
+  string party_id = 2;
+  bytes request_sha256 = 3;
+}
+
+message GetCeremonyResponse {
+  // Empty until the offline response is available.
+  bytes response_json = 1;
+}

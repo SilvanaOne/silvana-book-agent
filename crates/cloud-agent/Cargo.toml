@@ -12,6 +12,7 @@ tx-verifier = { path = "../tx-verifier" }
 message-signing = { path = "../message-signing" }
 agent-control = { path = "../agent-control", features = ["facts"] }
 agent-controller = { path = "../agent-controller" }
+signing-gate = { path = "../signing-gate" }
 
 # gRPC
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
@@ -33,6 +34,8 @@ async-trait = "0.1"
 
 # Crypto (for signing transaction hashes)
 base64.workspace = true
+# A second implementation checks every signature the offline root makes.
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 ed25519-dalek = { workspace = true }
 rand.workspace = true
 sha2.workspace = true
@@ -43,6 +46,7 @@ time.workspace = true
 hex = "0.4"
 rust_decimal = { version = "1.36", features = ["serde"] }
 rustls = { version = "0.23.48", features = ["aws-lc-rs"], default-features = false }
+serde.workspace = true
 serde_json.workspace = true
 prost.workspace = true
 prost-types.workspace = true
@@ -67,12 +71,11 @@ k256 = { version = "0.14", features = ["ecdsa"], optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2"], optional = true }
 tower-service = { version = "0.3", optional = true }
 webpki-root-certs = { version = "1", optional = true }
-serde = { workspace = true, optional = true }
 zeroize = { workspace = true, optional = true }
 
 [features]
 # `usdcx` commands: move USDC between Ethereum and Canton (enabled by the cli).
-usdcx = ["dep:alloy-consensus", "dep:alloy-json-rpc", "dep:alloy-primitives", "dep:alloy-rpc-client", "dep:alloy-rpc-types-eth", "dep:alloy-sol-types", "dep:alloy-transport", "dep:alloy-transport-http", "dep:h2", "dep:hyper", "dep:k256", "dep:reqwest", "dep:serde", "dep:tower-service", "dep:webpki-root-certs", "dep:zeroize"]
+usdcx = ["dep:alloy-consensus", "dep:alloy-json-rpc", "dep:alloy-primitives", "dep:alloy-rpc-client", "dep:alloy-rpc-types-eth", "dep:alloy-sol-types", "dep:alloy-transport", "dep:alloy-transport-http", "dep:h2", "dep:hyper", "dep:k256", "dep:reqwest", "dep:tower-service", "dep:webpki-root-certs", "dep:zeroize"]
 
 [dev-dependencies]
 # `test-util` (not part of tokio's "full") gives tests a pausable clock, so the
@@ -82,4 +85,6 @@ tokio = { workspace = true, features = ["test-util"] }
 prost = { workspace = true }
 agent-logic = { path = "../agent-logic", features = ["testkit"] }
 agent-controller = { path = "../agent-controller", features = ["testkit"] }
+# Sample keys, records and ceremonies.
+signing-gate = { path = "../signing-gate", features = ["local"] }
 p384 = { workspace = true }

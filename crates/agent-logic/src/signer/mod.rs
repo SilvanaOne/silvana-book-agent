@@ -5,6 +5,8 @@ mod authorize;
 mod guard;
 mod jwt;
 pub mod remote;
+pub mod remote_composite;
+pub mod root_seed;
 pub mod session;
 pub mod telemetry;
 mod token_cache;
@@ -36,6 +38,7 @@ pub use authorize::{Authorization, Refusal, Spend};
 pub use guard::{ControlGuard, LinkedView, ONBOARDING_MULTIHASH_LEN, Reload};
 pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_ttl_secs};
 pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
+pub use remote_composite::{RemoteComposite, RemoteKeys, SignerMode, SignerRefusal};
 pub use session::{
     AUTH_MODE_ENV, ActiveSession, AuthMode, OpCertBundle, PersistedRootLink, SessionManager,
     UNKNOWN_AGENT_SESSION_CODE, active_session_for, is_local_expired_session_error,
@@ -56,15 +59,19 @@ pub enum SigningIntent<'a> {
     Jwt(&'a [u8]),
     /// A request canonical, `msg_type=<kind>\n...`.
     Request(&'a [u8]),
-    /// A fee authorization canonical.
+    /// A fee authorization canonical, with the ledger service's signature of a pay-fee schedule.
     FeeConsent {
         canonical: &'a [u8],
         authorization: &'a Authorization,
+        consent: &'a FeeConsent<'a>,
+        server_signature: Option<&'a [u8]>,
     },
-    /// A prepared-transaction hash.
+    /// A prepared-transaction hash; a remote signer also needs its context and signs its fee consent.
     Transaction {
         hash: &'a TxHash,
         authorization: &'a Authorization,
+        context: Option<&'a TxContext<'a>>,
+        fee: Option<&'a FeeConsent<'a>>,
     },
     /// An order's canonical JSON.
     Order(&'a [u8]),
@@ -101,122 +108,7 @@ impl SigningIntent<'_> {
     }
 }
 
-/// The requests the agent signs, by their `msg_type`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestKind {
-    PrepareTransaction,
-    PrepareAtomicTransaction,
-    ExecuteTransaction,
-    ExecuteTransactionV2,
-    PreparePayFee,
-    ExecutePayFee,
-    RegisterAgent,
-    GetOnboardingStatus,
-    SubmitOnboardingSignature,
-    RegisterCompositeAgent,
-    SubmitCompositeOnboardingSignatures,
-    GetPartyTopologyState,
-    PrepareKeyRotation,
-    ExecuteKeyRotation,
-    PrepareHostingUpdate,
-    SubmitHostingProposal,
-    ExportHostingAcs,
-}
-
-impl RequestKind {
-    pub const ALL: [Self; 17] = [
-        Self::PrepareTransaction,
-        Self::PrepareAtomicTransaction,
-        Self::ExecuteTransaction,
-        Self::ExecuteTransactionV2,
-        Self::PreparePayFee,
-        Self::ExecutePayFee,
-        Self::RegisterAgent,
-        Self::GetOnboardingStatus,
-        Self::SubmitOnboardingSignature,
-        Self::RegisterCompositeAgent,
-        Self::SubmitCompositeOnboardingSignatures,
-        Self::GetPartyTopologyState,
-        Self::PrepareKeyRotation,
-        Self::ExecuteKeyRotation,
-        Self::PrepareHostingUpdate,
-        Self::SubmitHostingProposal,
-        Self::ExportHostingAcs,
-    ];
-
-    pub fn msg_type(self) -> &'static str {
-        match self {
-            Self::PrepareTransaction => "PrepareTransactionRequest",
-            Self::PrepareAtomicTransaction => "PrepareAtomicTransactionRequest",
-            Self::ExecuteTransaction => "ExecuteTransactionRequest",
-            Self::ExecuteTransactionV2 => "ExecuteTransactionRequestV2",
-            Self::PreparePayFee => "PreparePayFeeRequest",
-            Self::ExecutePayFee => "ExecutePayFeeRequest",
-            Self::RegisterAgent => "RegisterAgent",
-            Self::GetOnboardingStatus => "GetOnboardingStatus",
-            Self::SubmitOnboardingSignature => "SubmitOnboardingSignature",
-            Self::RegisterCompositeAgent => "RegisterCompositeAgentRequest",
-            Self::SubmitCompositeOnboardingSignatures => "SubmitCompositeOnboardingSignaturesRequest",
-            Self::GetPartyTopologyState => "GetPartyTopologyStateRequest",
-            Self::PrepareKeyRotation => "PrepareKeyRotationRequest",
-            Self::ExecuteKeyRotation => "ExecuteKeyRotationRequest",
-            Self::PrepareHostingUpdate => "PrepareHostingUpdateRequest",
-            Self::SubmitHostingProposal => "SubmitHostingProposalRequest",
-            Self::ExportHostingAcs => "ExportHostingAcsRequest",
-        }
-    }
-
-    /// The kind named by the first line of `canonical`, if the agent sends it.
-    pub fn of(canonical: &[u8]) -> Option<Self> {
-        let kind = msg_type_of(canonical)?;
-        Self::ALL
-            .into_iter()
-            .find(|k| k.msg_type().as_bytes() == kind)
-    }
-
-    /// True for onboarding RPCs that must always be signed by the party key (never a session key).
-    pub fn is_onboarding(self) -> bool {
-        matches!(
-            self,
-            Self::RegisterAgent
-                | Self::GetOnboardingStatus
-                | Self::SubmitOnboardingSignature
-                | Self::RegisterCompositeAgent
-                | Self::SubmitCompositeOnboardingSignatures
-        )
-    }
-}
-
-/// The fee authorizations the agent signs, by their `msg_type`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FeeConsentKind {
-    Transaction,
-    PayFee,
-}
-
-impl FeeConsentKind {
-    pub fn msg_type(self) -> &'static str {
-        match self {
-            Self::Transaction => "TxFeesAuthorization",
-            Self::PayFee => "PayFeeAuthorization",
-        }
-    }
-
-    /// The kind named by the first line of `canonical`, if the agent signs it.
-    pub fn of(canonical: &[u8]) -> Option<Self> {
-        let kind = msg_type_of(canonical)?;
-        [Self::Transaction, Self::PayFee]
-            .into_iter()
-            .find(|k| k.msg_type().as_bytes() == kind)
-    }
-}
-
-/// The value of a leading `msg_type=<kind>\n` line.
-fn msg_type_of(canonical: &[u8]) -> Option<&[u8]> {
-    let rest = canonical.strip_prefix(b"msg_type=")?;
-    let end = rest.iter().position(|b| *b == b'\n')?;
-    rest.get(..end)
-}
+pub use signing_gate::kind::{FeeConsentKind, RequestKind};
 
 /// A prepared-transaction hash to sign: exactly 32 bytes, never all zero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -248,6 +140,43 @@ impl TxHash {
     pub fn is_server_fallback(&self) -> bool {
         matches!(self, Self::ServerFallback(_))
     }
+}
+
+/// What a remote signer rebuilds a transaction from; local keys do not use it.
+#[derive(Clone, Copy, Debug)]
+pub struct TxContext<'a> {
+    pub prepared_transaction: &'a [u8],
+    pub hashing_scheme_version: &'a str,
+    pub server_hash_b64: &'a str,
+    pub expectation_json: &'a str,
+    pub own_request: OwnRequestBytes<'a>,
+    pub transaction_id: &'a str,
+    pub command_id: &'a str,
+    /// The ledger service's base64 signatures of its prepare response and of the response's fees.
+    pub ledger_signatures: LedgerSignatures<'a>,
+}
+
+/// The ledger service's base64 signatures from a prepare response.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LedgerSignatures<'a> {
+    pub prepare: &'a str,
+    pub fees: &'a str,
+}
+
+/// The agent's own prepare request, encoded.
+#[derive(Clone, Copy, Debug)]
+pub enum OwnRequestBytes<'a> {
+    Ledger(&'a [u8]),
+    Atomic(&'a [u8]),
+}
+
+/// The signatures of a transaction and of its fee consent, in the forms the execute request takes.
+pub struct SignedTransaction {
+    /// A single key's signature; empty for a composite key.
+    pub signature: String,
+    /// A composite key's two signatures; empty for a single key.
+    pub party_signatures: Vec<orderbook_proto::ledger::CantonSignature>,
+    pub fee_signatures: Option<Vec<MessageSignatureData>>,
 }
 
 fn non_zero(hash: [u8; 32]) -> Result<[u8; 32]> {
@@ -349,6 +278,7 @@ pub struct SignedOrder {
 struct Opened {
     public_key: AgentKey,
     signature: Option<Vec<u8>>,
+    fee_signature: Option<Vec<u8>>,
 }
 
 /// A control head the local store holds, as its pending entry or in its log.
@@ -398,6 +328,7 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
             Ok(Opened {
                 public_key: AgentKey::Ed25519(signing_key.verifying_key().to_bytes()),
                 signature,
+                fee_signature: None,
             })
         }
         SealedPartyKey::EcP384(secret) => {
@@ -427,6 +358,7 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
             Ok(Opened {
                 public_key: AgentKey::EcP384(spki_bytes),
                 signature,
+                fee_signature: None,
             })
         }
         SealedPartyKey::MlDsa65Seed(secret) => {
@@ -449,6 +381,7 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
             Ok(Opened {
                 public_key: AgentKey::MlDsa65(spki_bytes),
                 signature,
+                fee_signature: None,
             })
         }
         SealedPartyKey::MlDsa65Expanded(secret) => {
@@ -473,6 +406,7 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
             Ok(Opened {
                 public_key: AgentKey::MlDsa65(spki_bytes),
                 signature,
+                fee_signature: None,
             })
         }
         SealedPartyKey::CompositeP384MlDsa65(comp) => {
@@ -506,8 +440,7 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
                     let needs_root_quorum = matches!(
                         sign,
                         Some((_, SigningIntent::ControlEntry(signable)))
-                            if std::str::from_utf8(signable.bytes())
-                                .is_ok_and(|s| s.contains("\nseq=1\n"))
+                            if remote_composite::is_control_genesis(signable.bytes())
                     );
                     if needs_root_quorum {
                         let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
@@ -552,8 +485,24 @@ fn use_key(key: &SealedPartyKey, sign: Option<(Rules<'_>, &SigningIntent<'_>)>) 
             Ok(Opened {
                 public_key,
                 signature,
+                fee_signature: None,
             })
         }
+        SealedPartyKey::RemoteCompositeP384MlDsa65(remote) => match sign {
+            None => Ok(Opened {
+                public_key: remote.agent_key()?,
+                signature: None,
+                fee_signature: None,
+            }),
+            Some((_, intent)) => {
+                let (public_key, signature, fee_signature) = remote.sign_intent(intent)?;
+                Ok(Opened {
+                    public_key,
+                    signature: Some(signature),
+                    fee_signature,
+                })
+            }
+        },
     }
 }
 
@@ -823,6 +772,7 @@ fn use_backend(
             Ok(Opened {
                 public_key: AgentKey::EcP384(remote.spki),
                 signature,
+                fee_signature: None,
             })
         }
     }
@@ -891,6 +841,24 @@ impl AgentSigner {
 
     pub fn is_composite(&self) -> bool {
         self.public_key.is_composite()
+    }
+
+    /// True when the operational signer holds this party's keys.
+    pub fn is_remote(&self) -> bool {
+        self.remote().is_some()
+    }
+
+    /// The operational signer holding this party's keys, if any.
+    pub fn remote(&self) -> Option<&Arc<RemoteComposite>> {
+        match &self.backend {
+            SignerBackend::Local(SealedPartyKey::RemoteCompositeP384MlDsa65(remote)) => Some(remote),
+            _ => None,
+        }
+    }
+
+    /// Strict hashing and content checks: when linked, and always with remote keys.
+    pub fn strict(&self) -> bool {
+        self.guard.strict() || self.is_remote()
     }
 
     pub fn has_root_private_keys(&self) -> bool {
@@ -1289,6 +1257,12 @@ impl AgentSigner {
         Ok(self.message_signature(&signature))
     }
 
+    /// [`Self::sign_session_cert`] for async callers.
+    pub async fn sign_session_cert_async(&self, canonical: &[u8]) -> Result<MessageSignatureData> {
+        let (signature, _) = self.sign_full_async(&SigningIntent::SessionCert(canonical)).await?;
+        Ok(self.message_signature(&signature))
+    }
+
     /// The `ed25519-sha256-v1`, `ecdsa-p384-sha256-v1`, or `ml-dsa-65-sha256-v1` signature of a
     /// request canonical. Uses the active 1-hour `ML-DSA-65` session key for operational RPCs
     /// (`Prepare*`, `Execute*`, `PayFee`) and always uses the root party key for onboarding RPCs.
@@ -1321,12 +1295,23 @@ impl AgentSigner {
         authorization: &Authorization,
         consent: &FeeConsent<'_>,
     ) -> Result<MessageSignatureData> {
+        let signature = self.fee_consent_signature(authorization, consent, None)?;
+        Ok(self.message_signature(&signature))
+    }
+
+    fn fee_consent_signature(
+        &self,
+        authorization: &Authorization,
+        consent: &FeeConsent<'_>,
+        server_signature: Option<&[u8]>,
+    ) -> Result<Vec<u8>> {
         let canonical = consent.canonical();
-        let signature = self.sign(&SigningIntent::FeeConsent {
+        self.sign(&SigningIntent::FeeConsent {
             canonical: &canonical,
             authorization,
-        })?;
-        Ok(self.message_signature(&signature))
+            consent,
+            server_signature,
+        })
     }
 
     /// The base64 signature of a prepared-transaction hash — ALWAYS signed by the party key.
@@ -1334,6 +1319,8 @@ impl AgentSigner {
         let signature = self.sign(&SigningIntent::Transaction {
             hash,
             authorization,
+            context: None,
+            fee: None,
         })?;
         Ok(STANDARD.encode(&signature))
     }
@@ -1350,13 +1337,106 @@ impl AgentSigner {
         let signature = self.sign(&SigningIntent::Transaction {
             hash,
             authorization,
+            context: None,
+            fee: None,
         })?;
+        self.canton_signatures(&signature)
+    }
+
+    /// A transaction's signatures and, with `fee`, its fee consent's. A remote signer signs both
+    /// in one call from the transaction; local keys make the two calls above.
+    pub fn sign_transaction_with_fees(
+        &self,
+        authorization: &Authorization,
+        hash: &TxHash,
+        context: &TxContext<'_>,
+        fee: Option<&FeeConsent<'_>>,
+    ) -> Result<SignedTransaction> {
+        if let Some(consent) = fee {
+            ensure!(
+                matches!(consent, FeeConsent::Transaction { transaction_id, .. } if *transaction_id == context.transaction_id),
+                "signing refused: the fee consent is for another transaction"
+            );
+        }
+        if self.is_remote() {
+            let signed = self.sign_full(&SigningIntent::Transaction {
+                hash,
+                authorization,
+                context: Some(context),
+                fee,
+            })?;
+            return self.remotely_signed(fee, signed);
+        }
+        let (signature, party_signatures) = if self.is_composite() {
+            (String::new(), self.sign_transaction_multi(authorization, hash)?)
+        } else {
+            (self.sign_transaction(authorization, hash)?, Vec::new())
+        };
+        let fee_signatures = match fee {
+            None => None,
+            Some(consent) => Some(self.sign_fee_consent_multi(authorization, consent)?),
+        };
+        Ok(SignedTransaction {
+            signature,
+            party_signatures,
+            fee_signatures,
+        })
+    }
+
+    /// [`Self::sign_transaction_with_fees`] for async callers: a remote signer's answer is
+    /// awaited, so their worker is free meanwhile.
+    pub async fn sign_transaction_with_fees_async(
+        &self,
+        authorization: &Authorization,
+        hash: &TxHash,
+        context: &TxContext<'_>,
+        fee: Option<&FeeConsent<'_>>,
+    ) -> Result<SignedTransaction> {
+        if !self.is_remote() {
+            return self.sign_transaction_with_fees(authorization, hash, context, fee);
+        }
+        if let Some(consent) = fee {
+            ensure!(
+                matches!(consent, FeeConsent::Transaction { transaction_id, .. } if *transaction_id == context.transaction_id),
+                "signing refused: the fee consent is for another transaction"
+            );
+        }
+        let signed = self
+            .sign_full_async(&SigningIntent::Transaction {
+                hash,
+                authorization,
+                context: Some(context),
+                fee,
+            })
+            .await?;
+        self.remotely_signed(fee, signed)
+    }
+
+    /// A remote signer's transaction signature and, when `fee` asked for one, its fee consent's.
+    fn remotely_signed(
+        &self,
+        fee: Option<&FeeConsent<'_>>,
+        (signature, fee_signature): (Vec<u8>, Option<Vec<u8>>),
+    ) -> Result<SignedTransaction> {
+        let fee_signatures = match (fee, fee_signature) {
+            (None, None) => None,
+            (Some(_), Some(signature)) => Some(self.message_signatures(&signature)?),
+            _ => bail!("signing failed: the fee consent was not signed with the transaction"),
+        };
+        Ok(SignedTransaction {
+            signature: String::new(),
+            party_signatures: self.canton_signatures(&signature)?,
+            fee_signatures,
+        })
+    }
+
+    fn canton_signatures(&self, signature: &[u8]) -> Result<Vec<orderbook_proto::ledger::CantonSignature>> {
         if self.is_composite() {
             let (op_p384_pk, op_mldsa_pk) = self
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
             let (p384_der, mldsa_sig) =
-                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
+                message_signing::decode_composite_p384_mldsa65_signature(signature)?;
             Ok(vec![
                 orderbook_proto::ledger::CantonSignature {
                     signature: STANDARD.encode(p384_der),
@@ -1377,7 +1457,7 @@ impl AgentSigner {
                 PartyKeySpec::MlDsa65 => orderbook_proto::ledger::PartyKeySpec::MlDsa65 as i32,
             };
             Ok(vec![orderbook_proto::ledger::CantonSignature {
-                signature: STANDARD.encode(&signature),
+                signature: STANDARD.encode(signature),
                 signed_by: pk.canton_fingerprint(),
                 key_spec: proto_spec,
             }])
@@ -1393,17 +1473,29 @@ impl AgentSigner {
         authorization: &Authorization,
         consent: &FeeConsent<'_>,
     ) -> Result<Vec<MessageSignatureData>> {
-        let canonical = consent.canonical();
-        let signature = self.sign(&SigningIntent::FeeConsent {
-            canonical: &canonical,
-            authorization,
-        })?;
+        let signature = self.fee_consent_signature(authorization, consent, None)?;
+        self.message_signatures(&signature)
+    }
+
+    /// [`Self::sign_fee_consent_multi`] carrying the ledger service's signature of the fee
+    /// schedule, which a remote signer checks.
+    pub fn sign_attested_fee_consent_multi(
+        &self,
+        authorization: &Authorization,
+        consent: &FeeConsent<'_>,
+        server_signature: &[u8],
+    ) -> Result<Vec<MessageSignatureData>> {
+        let signature = self.fee_consent_signature(authorization, consent, Some(server_signature))?;
+        self.message_signatures(&signature)
+    }
+
+    fn message_signatures(&self, signature: &[u8]) -> Result<Vec<MessageSignatureData>> {
         if self.is_composite() {
             let (op_p384_pk, op_mldsa_pk) = self
                 .operational_public_keys()
                 .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
             let (p384_der, mldsa_sig) =
-                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
+                message_signing::decode_composite_p384_mldsa65_signature(signature)?;
             Ok(vec![
                 MessageSignatureData {
                     signature_b64: STANDARD.encode(p384_der),
@@ -1417,7 +1509,7 @@ impl AgentSigner {
                 },
             ])
         } else {
-            Ok(vec![self.message_signature(&signature)])
+            Ok(vec![self.message_signature(signature)])
         }
     }
 
@@ -1429,27 +1521,7 @@ impl AgentSigner {
         canonical: &[u8],
     ) -> Result<Vec<MessageSignatureData>> {
         let signature = self.sign(&SigningIntent::Request(canonical))?;
-        if self.is_composite() {
-            let (op_p384_pk, op_mldsa_pk) = self
-                .operational_public_keys()
-                .ok_or_else(|| anyhow!("missing composite operational public keys"))?;
-            let (p384_der, mldsa_sig) =
-                message_signing::decode_composite_p384_mldsa65_signature(&signature)?;
-            Ok(vec![
-                MessageSignatureData {
-                    signature_b64: STANDARD.encode(p384_der),
-                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_p384_pk.as_bytes()),
-                    signing_scheme: message_signing::SIGNING_SCHEME_ECDSA_P384.to_string(),
-                },
-                MessageSignatureData {
-                    signature_b64: STANDARD.encode(mldsa_sig),
-                    public_key_b64url: URL_SAFE_NO_PAD.encode(op_mldsa_pk.as_bytes()),
-                    signing_scheme: message_signing::SIGNING_SCHEME_ML_DSA_65.to_string(),
-                },
-            ])
-        } else {
-            Ok(vec![self.message_signature(&signature)])
-        }
+        self.message_signatures(&signature)
     }
 
     /// Sign a 34-byte Canton topology transaction hash with the composite root 2-of-2 quorum
@@ -1465,6 +1537,7 @@ impl AgentSigner {
             "topology transaction hash must be {ONBOARDING_MULTIHASH_LEN} bytes, got {}",
             tx_hash.len()
         );
+        ensure!(!self.is_remote(), "signing refused: topology is signed in a ceremony");
         let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
             bail!("sign_topology_tx_hash requires a composite P-384+ML-DSA-65 signer");
         };
@@ -1525,6 +1598,7 @@ impl AgentSigner {
             canonical.starts_with(message_signing::agent_session::PARTY_DELEGATION_SCHEME_PREFIX),
             "signing refused: not a party delegation document"
         );
+        ensure!(!self.is_remote(), "signing refused: root signatures come from a ceremony");
         let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
             bail!("sign_root_delegation_canonical requires a composite P-384+ML-DSA-65 signer");
         };
@@ -1569,6 +1643,7 @@ impl AgentSigner {
             body.new_agent_key == new_signer.public_key(),
             "signing refused: rotate_agent_key new_agent_key does not match new signer"
         );
+        ensure!(!self.is_remote(), "signing refused: root signatures come from a ceremony");
         let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
             bail!("sign_control_rotation_entry requires a composite signer");
         };
@@ -1611,6 +1686,49 @@ impl AgentSigner {
             )?
         };
         let dual_sig = agent_control::encode_composite_rotation_signature(&sig1, &sig2)
+            .map_err(|e| anyhow!("rotation signature encoding failed: {}", e.code_name()))?;
+        pending
+            .finish(dual_sig)
+            .map_err(|e| anyhow!("rotation entry verification failed: {}", e.code_name()))
+    }
+
+    /// Signs a `rotate_agent_key` entry that recovers the operational pair: the roots sign it, and
+    /// the new pair it rotates to proves possession; the old pair takes no part.
+    pub fn sign_control_recovery_entry(&self, pending: &PendingEntry) -> Result<SignedEntry> {
+        let entry = pending.entry();
+        let agent_control::EntryBody::RotateAgentKey(body) = entry.body() else {
+            bail!("sign_control_recovery_entry requires a rotate_agent_key entry");
+        };
+        ensure!(
+            body.new_agent_key == self.public_key(),
+            "signing refused: the recovery entry rotates to another key"
+        );
+        let old = entry.agent_key();
+        ensure!(
+            old != &self.public_key
+                && old.root_spki_bytes().is_some()
+                && old.root_spki_bytes() == self.public_key.root_spki_bytes(),
+            "signing refused: a recovery replaces the operational pair under the same roots"
+        );
+        ensure!(!self.is_remote(), "signing refused: root signatures come from a ceremony");
+        let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
+            bail!("sign_control_recovery_entry requires a composite signer");
+        };
+        let root_p384 = comp.root_p384.as_ref().ok_or_else(|| {
+            anyhow!("root P-384 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let root_mldsa = comp.root_mldsa65.as_ref().ok_or_else(|| {
+            anyhow!("root ML-DSA-65 private key is detached; pass --root-keys-file <PATH>")
+        })?;
+        let msg = pending.signable().bytes();
+        let (_, r_p384_sig) = sign_p384_secret(root_p384, Some(Cow::Borrowed(msg)))?;
+        let (_, r_mldsa_sig) = sign_mldsa65_sealed(root_mldsa, Some(Cow::Borrowed(msg)))?;
+        let roots = message_signing::encode_composite_p384_mldsa65_signature(
+            &r_p384_sig.ok_or_else(|| anyhow!("missing root P-384 signature"))?,
+            &r_mldsa_sig.ok_or_else(|| anyhow!("missing root ML-DSA-65 signature"))?,
+        )?;
+        let pair = self.sign(&SigningIntent::ControlEntry(pending.signable()))?;
+        let dual_sig = agent_control::encode_composite_rotation_signature(&roots, &pair)
             .map_err(|e| anyhow!("rotation signature encoding failed: {}", e.code_name()))?;
         pending
             .finish(dual_sig)
@@ -1704,11 +1822,51 @@ impl AgentSigner {
     }
 
     fn sign_under(&self, rules: Rules<'_>, intent: &SigningIntent<'_>) -> Result<Vec<u8>> {
+        self.sign_under_full(rules, intent).map(|(signature, _)| signature)
+    }
+
+    /// The signature, and the fee consent's when a remote signer signed it with a transaction.
+    fn sign_full(&self, intent: &SigningIntent<'_>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        self.sign_under_full(Rules::Guard(&self.guard), intent)
+    }
+
+    fn sign_under_full(
+        &self,
+        rules: Rules<'_>,
+        intent: &SigningIntent<'_>,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         ensure!(
             self.guard.public_key() == self.public_key,
             "signing refused: the guard is for another key"
         );
         let opened = use_backend(&self.backend, Some((rules, intent)))?;
+        self.signed(intent, opened)
+    }
+
+    /// [`Self::sign_full`] for async callers: a remote signer's answer is awaited, so their
+    /// worker is free meanwhile; local keys sign as `sign_full` does.
+    async fn sign_full_async(&self, intent: &SigningIntent<'_>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let Some(remote) = self.remote() else {
+            return self.sign_full(intent);
+        };
+        ensure!(
+            self.guard.public_key() == self.public_key,
+            "signing refused: the guard is for another key"
+        );
+        Rules::Guard(&self.guard).check(intent)?;
+        let (public_key, signature, fee_signature) = remote.sign_intent_async(intent).await?;
+        self.signed(
+            intent,
+            Opened {
+                public_key,
+                signature: Some(signature),
+                fee_signature,
+            },
+        )
+    }
+
+    /// The signature `opened` holds for `intent`, made by this signer's key.
+    fn signed(&self, intent: &SigningIntent<'_>, opened: Opened) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         ensure!(
             opened.public_key == self.public_key,
             "signing refused: the key changed"
@@ -1734,7 +1892,7 @@ impl AgentSigner {
             SigningIntent::RawCli(_) => SigningIntentKind::RawCli,
         };
         telemetry::record_signing(KeyTier::Party, kind);
-        Ok(sig)
+        Ok((sig, opened.fee_signature))
     }
 
     fn message_signature(&self, signature: &[u8]) -> MessageSignatureData {
@@ -1786,11 +1944,12 @@ impl QuoteSigner {
         &self.guard
     }
 
-    /// Authorizes the quote, then signs `canonical` (DER hex); a failed signature releases it.
+    /// Authorizes the quote, then signs the canonical built from `fields` (DER hex); a failed
+    /// signature releases it.
     pub async fn authorize_and_sign(
         &self,
         intent: &QuoteIntent<'_>,
-        canonical: &str,
+        fields: &atomic_quote::CanonicalQuoteFields<'_>,
     ) -> Result<String> {
         let authorization = self
             .guard
@@ -1798,7 +1957,7 @@ impl QuoteSigner {
                 quote_id: intent.quote_id,
             }])
             .await?;
-        match self.use_quote_key(&authorization, intent, canonical) {
+        match self.use_quote_key(&authorization, intent, fields).await {
             Ok(signature) => Ok(signature),
             Err(e) => {
                 self.guard.release(authorization).await;
@@ -1808,23 +1967,30 @@ impl QuoteSigner {
     }
 
     /// Opens the quote key: the only place its scalar is exposed.
-    fn use_quote_key(
+    async fn use_quote_key(
         &self,
         authorization: &Authorization,
         intent: &QuoteIntent<'_>,
-        canonical: &str,
+        fields: &atomic_quote::CanonicalQuoteFields<'_>,
     ) -> Result<String> {
         ensure!(
             authorization.issued_by(self.guard.id()),
             "signing refused: the authorization is for another key"
         );
+        let canonical = atomic_quote::build_canonical_message(fields)?;
         ensure!(
-            canonical.starts_with("msg_type=silvana.atomic-dvp.quote.")
+            fields.quote_nonce == intent.quote_id
+                && canonical.starts_with("msg_type=silvana.atomic-dvp.quote.")
                 && canonical.contains(&format!("\nquote_nonce={}\n", intent.quote_id)),
             "signing refused: not the canonical of this quote"
         );
-        let scalar = self.key.scalar()?;
-        atomic_quote::sign_quote_scalar(&scalar, canonical)
+        match self.key.remote_signer() {
+            Some(remote) => remote.sign_quote_async(fields, &canonical).await,
+            None => {
+                let scalar = self.key.scalar()?;
+                atomic_quote::sign_quote_scalar(&scalar, &canonical)
+            }
+        }
     }
 }
 
@@ -2376,13 +2542,20 @@ mod tests {
         }
         // Fee consents pass only as their own intent, and requests never do.
         let auth = unrestricted(&signer).await;
+        let consent = FeeConsent::Transaction {
+            party_id: "p",
+            transaction_id: "t",
+            fees_json: "[]",
+        };
         for canonical in &fee_canonicals[..2] {
             assert!(
                 signer
                     .guard()
                     .check(&SigningIntent::FeeConsent {
                         canonical,
-                        authorization: &auth
+                        authorization: &auth,
+                        consent: &consent,
+                        server_signature: None,
                     })
                     .is_ok()
             );
@@ -2393,6 +2566,8 @@ mod tests {
                 .check(&SigningIntent::FeeConsent {
                     canonical,
                     authorization: &auth,
+                    consent: &consent,
+                    server_signature: None,
                 })
                 .unwrap_err();
             assert!(err.to_string().contains("not a fee authorization"), "{err}");
@@ -2553,8 +2728,26 @@ mod tests {
         let key = AtomicQuoteKey::from_scalar_hex(&kf.priv_scalar_hex).unwrap();
         let quote = resolve_quote(&key, &Secret::seal(&mut [29u8; 32]).unwrap()).unwrap();
         assert!(Arc::ptr_eq(quote.guard(), signer_for([29u8; 32]).guard()));
-        let canonical =
-            "msg_type=silvana.atomic-dvp.quote.v3\nlp=lp\nquote_nonce=q-1\nticket_id=\n";
+        let fields = |nonce| atomic_quote::CanonicalQuoteFields {
+            lp: "lp::1220aa",
+            provider: "provider::1220bb",
+            pair: "CC/USDCx",
+            base_admin: "dso::1220cc",
+            base_id: "Amulet",
+            quote_admin: "registry::1220dd",
+            quote_instr_id: "USDCx",
+            user: "u::1220ee",
+            side: atomic_quote::QuoteSide::Sell,
+            base_amount: rust_decimal::Decimal::new(1, 0),
+            quote_amount: rust_decimal::Decimal::new(2, 0),
+            quote_nonce: nonce,
+            created_at_micros: 1,
+            valid_until_micros: 2,
+            ticket_id: "",
+            lp_fees: None,
+        };
+        let canonical = atomic_quote::build_canonical_message(&fields("q-1")).unwrap();
+        let canonical = canonical.as_str();
         let intent = QuoteIntent {
             quote_id: "q-1",
             market_id: "M",
@@ -2564,7 +2757,7 @@ mod tests {
             user_party: "u",
             lp_fee: None,
         };
-        let signature = quote.authorize_and_sign(&intent, canonical).await.unwrap();
+        let signature = quote.authorize_and_sign(&intent, &fields("q-1")).await.unwrap();
         assert_eq!(
             signature,
             atomic_quote::sign_quote(&kf.priv_scalar_hex, canonical).unwrap()
@@ -2578,13 +2771,8 @@ mod tests {
             quote_id: "q-2",
             ..intent
         };
-        assert!(quote.authorize_and_sign(&other, canonical).await.is_err());
-        assert!(
-            quote
-                .authorize_and_sign(&intent, "quote_nonce=q-1\n")
-                .await
-                .is_err()
-        );
+        assert!(quote.authorize_and_sign(&other, &fields("q-1")).await.is_err());
+        assert!(quote.authorize_and_sign(&intent, &fields("q-3")).await.is_err());
     }
 
     // ---- linked agents ----

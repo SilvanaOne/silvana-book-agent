@@ -46,6 +46,6 @@ pub mod supervise;
 pub mod sync;
 #[cfg(test)]
 mod test_logs;
-pub mod topology_verify;
+pub use signing_gate::topology as topology_verify;
 pub mod transport;
 pub mod types;

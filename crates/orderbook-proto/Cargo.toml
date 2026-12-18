@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+# Generates the operational signer's server as well as its client.
+signer-server = []
+
 [dependencies]
 tonic = { workspace = true, features = ["tls-webpki-roots"] }
 tonic-prost.workspace = true

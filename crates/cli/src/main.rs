@@ -1,7 +1,7 @@
 //! Cloud Agent CLI — thin wrapper around the `orderbook-cloud-agent` library.
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use clap::{Parser, Subcommand};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,8 @@ use cloud_agent::{
     usdcx::{UsdcxCommands, UsdcxOptions},
 };
 use cloud_agent::control::{ControlCommands, ControllerCommands, ControllerOptions};
+use cloud_agent::ceremony::airgap::AirgapCommands;
+use cloud_agent::ceremony::flow::CeremonyCommands;
 
 // ============================================================================
 // CLI
@@ -234,6 +236,16 @@ enum Commands {
         #[command(subcommand)]
         command: KeyCommands,
     },
+    /// Offline root keys: make a root folder, sign a ceremony request, check an op-cert bundle (no network)
+    Airgap {
+        #[command(subcommand)]
+        command: AirgapCommands,
+    },
+    /// Root ceremonies with the remote signer: prepare the change its record orders, hand it over, finish it
+    Ceremony {
+        #[command(subcommand)]
+        command: CeremonyCommands,
+    },
     /// Multi-node Canton party hosting management and auditable `join-hosting.ts` script generation
     Hosting {
         #[command(subcommand)]
@@ -390,6 +402,23 @@ static SHELL_ETHEREUM_RPC: std::sync::OnceLock<Option<String>> = std::sync::Once
 fn main() -> Result<()> {
     agent_logic::memory::configure_allocator();
     let mut cli = Cli::parse();
+    if let Commands::Airgap { command } = cli.command {
+        // Offline: no env file, config, logging or network.
+        let given = [
+            ("--party", cli.party.is_some()),
+            ("--private-key", cli.private_key.is_some()),
+            ("--quote-private-key", cli.quote_private_key.is_some()),
+            ("--env-file", cli.env_file.is_some()),
+            ("--config-dir", cli.config_dir.is_some()),
+            ("--dry-run", cli.dry_run),
+            ("--force", cli.force),
+            ("--confirm", cli.confirm),
+        ];
+        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+            bail!("{flag} does not apply to airgap commands");
+        }
+        return run_on_runtime(cloud_agent::ceremony::airgap::run(command), SHUTDOWN_GRACE);
+    }
     // Env and directory changes happen here, while the process is still single-threaded.
     let config_dir = match cli.config_dir.take() {
         Some(raw) => {
@@ -435,6 +464,21 @@ fn main() -> Result<()> {
         },
         None => Ok(()),
     }
+}
+
+/// Refuses, before any key is read, a command that loads the agent's own keys while the
+/// operational signer holds them.
+fn held_by_signer(command: &Commands, get: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    let (name, instead) = match command {
+        Commands::Key { .. } => ("key", "use `cloud-agent ceremony status` or `cloud-agent ceremony run`"),
+        Commands::Hosting { .. } => ("hosting", "use `cloud-agent ceremony status` or `cloud-agent ceremony run`"),
+        Commands::Onboard { .. } => ("onboard", "its onboarding runs as a ceremony of the signer's record"),
+        _ => return Ok(()),
+    };
+    if matches!(agent_logic::signer::SignerMode::from_lookup(get)?, agent_logic::signer::SignerMode::Remote { .. }) {
+        bail!("`cloud-agent {name}` does not run here: the operational signer holds this agent's keys; {instead}");
+    }
+    Ok(())
 }
 
 /// Default Tokio async worker threads when `TOKIO_WORKER_THREADS` is unset.
@@ -730,6 +774,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     if flags.dry_run && matches!(cli.command, Commands::Agent { .. }) {
         anyhow::bail!(cloud_agent::AGENT_DRY_RUN_REFUSAL);
     }
+    held_by_signer(&cli.command, &|name| std::env::var(name).ok())?;
 
     // Handle commands that don't need config first
     if let Commands::GeneratePrivateKey { key_spec } = &cli.command {
@@ -1184,7 +1229,7 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::GeneratePrivateKey { .. }
         | Commands::Onboard { .. } => RegistryNeed::BestEffort,
         // `control show --offline` must make no connection
-        Commands::Control { .. } => RegistryNeed::Skip,
+        Commands::Control { .. } | Commands::Airgap { .. } | Commands::Ceremony { .. } => RegistryNeed::Skip,
     }
 }
 
@@ -1341,11 +1386,16 @@ async fn dispatch(
             let options = cloud_agent::control::ControlOptions { control_dir, env_file, dry_run };
             Box::pin(cloud_agent::control::run_control(base_config, options, command)).await
         }
+        Commands::Ceremony { command } => {
+            ensure!(!dry_run, "--dry-run does not apply to ceremony commands");
+            Box::pin(cloud_agent::ceremony::flow::run_command(base_config, env_file, command)).await
+        }
         Commands::GeneratePrivateKey { .. }
         | Commands::Onboard { .. }
         | Commands::Controller { .. }
         | Commands::Key { .. }
-        | Commands::Hosting { .. } => {
+        | Commands::Hosting { .. }
+        | Commands::Airgap { .. } => {
             bail!("internal: command dispatched before config load")
         }
     }
@@ -1387,9 +1437,12 @@ fn resolve_key_overrides_with(
 ) -> Result<ConfigOverrides> {
     let env_has = |name: &str| get(name).is_some_and(|v| !v.trim().is_empty());
     let is_composite_env = is_composite_env_from_lookup(get);
+    // The operational signer holds the keys: there is none to ask for.
+    let remote = agent_logic::signer::SignerMode::from_lookup(get).is_ok_and(|mode| mode.is_remote());
     let mut private_key = private_key;
     if private_key.is_none()
         && !is_composite_env
+        && !remote
         && (party.is_some() || env_has("PARTY_AGENT"))
         && !env_has("PARTY_AGENT_PRIVATE_KEY")
     {
@@ -2096,6 +2149,24 @@ mod tests {
         Cli::try_parse_from(std::iter::once("cloud-agent").chain(args.iter().copied()))
     }
 
+    #[test]
+    fn key_hosting_and_onboard_refuse_while_the_operational_signer_holds_the_keys() {
+        let remote = |name: &str| (name == "SIGNER_MODE").then(|| "remote".to_owned());
+        let local = |_: &str| None;
+        for args in [
+            &["key", "status"][..],
+            &["hosting", "status"][..],
+            &["onboard", "--network", "devnet", "--agent-name", "lp-1", "--invite-code", "INV-1"][..],
+        ] {
+            let cli = parse(args).unwrap();
+            let err = held_by_signer(&cli.command, &remote).unwrap_err().to_string();
+            assert!(err.contains("the operational signer holds this agent's keys"), "{args:?}: {err}");
+            held_by_signer(&cli.command, &local).unwrap();
+        }
+        held_by_signer(&parse(&["ceremony", "status"]).unwrap().command, &remote).unwrap();
+        held_by_signer(&parse(&["info", "party"]).unwrap().command, &remote).unwrap();
+    }
+
     // A dry-run agent used to place real orders before any settlement step ran dry
     #[test]
     fn a_dry_run_agent_is_refused_before_any_setup() {
@@ -2710,6 +2781,21 @@ mod tests {
             .unwrap();
             assert!(overrides.private_key.is_none(), "{op_var}");
         }
+
+        // The remote signer holds the keys: nothing to prompt for.
+        let env_map: HashMap<&str, String> = HashMap::from([
+            ("PARTY_AGENT", "comp::1220".to_string()),
+            ("SIGNER_MODE", "remote".to_string()),
+        ]);
+        let overrides = resolve_key_overrides_with(
+            None,
+            None,
+            None,
+            &|k| env_map.get(k).cloned(),
+            || panic!("must not prompt with the remote signer"),
+        )
+        .unwrap();
+        assert!(overrides.private_key.is_none());
 
         // Single-key specs with a known party and no private key still prompt.
         for spec in ["ed25519", "p384", "ml-dsa-65"] {

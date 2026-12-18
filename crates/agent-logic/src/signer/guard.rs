@@ -4,13 +4,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use agent_control::{
-    AgentKey, AgentSignable, AnyReceipt, ControlState, HeadClaim, HeadRef, Network, PartyId,
-    SCHEME_CONTROL, SCHEME_HEAD, SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3,
-    SignablePurpose, VerifiedLog, replay,
+    AgentKey, AgentSignable, ControlState, HeadRef, Network, PartyId, SignablePurpose,
+    VerifiedLog, replay,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use signing_gate::control;
 
 use super::authorize::{Authorization, Refusal, Spend};
 use super::{FeeConsentKind, RequestKind, SigningIntent};
@@ -64,6 +64,14 @@ impl LinkedView {
     /// The last accepted entry.
     pub fn head(&self) -> HeadRef {
         self.log.head()
+    }
+
+    fn linked(&self) -> control::Linked<'_> {
+        control::Linked {
+            party: self.state.agent_party(),
+            network: self.state.network(),
+            head: self.head(),
+        }
     }
 }
 
@@ -283,6 +291,7 @@ impl ControlGuard {
             SigningIntent::FeeConsent {
                 canonical,
                 authorization,
+                ..
             } => {
                 self.check_authorization(authorization)?;
                 ensure!(
@@ -294,8 +303,14 @@ impl ControlGuard {
             SigningIntent::Transaction {
                 hash,
                 authorization,
+                fee,
+                ..
             } => {
                 self.check_authorization(authorization)?;
+                ensure!(
+                    fee.is_none_or(|consent| matches!(consent, super::FeeConsent::Transaction { .. })),
+                    "signing refused: a transaction carries only its own fee consent"
+                );
                 ensure!(
                     hash.bytes().iter().any(|b| *b != 0),
                     "signing refused: a transaction hash must be 32 non-zero bytes"
@@ -325,13 +340,11 @@ impl ControlGuard {
                 check_raw_cli(bytes)
             }
             SigningIntent::ControlEntry(signable) => {
-                let scheme = format!("scheme={SCHEME_CONTROL}\n");
                 ensure!(
-                    signable.purpose() == SignablePurpose::LogEntry
-                        && signable.bytes().starts_with(scheme.as_bytes()),
+                    signable.purpose() == SignablePurpose::LogEntry,
                     "signing refused: not a control log entry"
                 );
-                Ok(())
+                control::check_control_entry(signable.bytes())
             }
             SigningIntent::Receipt(signable) => self.check_receipt(signable),
             SigningIntent::HeadClaim(signable) => self.check_head_claim(signable),
@@ -342,124 +355,34 @@ impl ControlGuard {
     /// Validates a 1-hour ML-DSA-65 session certificate (`v1` or `v2` composite) before opening the party key.
     fn check_session_cert(&self, canonical: &[u8]) -> Result<()> {
         let now = super::jwt::now_secs()?;
-        if canonical.starts_with(b"scheme=silvana.agent-session.v2\n") {
-            let cert = message_signing::agent_session::CompositeSessionCert::parse_canonical(
-                canonical,
-            )
-            .map_err(|e| anyhow!("signing refused: invalid composite session certificate: {e}"))?;
-            let Some((_, _, op_p384, op_mldsa)) = self.public_key.composite_parts() else {
-                bail!("signing refused: v2 composite session certificate requires a composite party key");
-            };
-            let expected_op_p384 = message_signing::PartyPublicKey::from_bytes(op_p384)
-                .map_err(|e| anyhow!("signing refused: invalid composite P-384 key: {e}"))?;
-            let expected_op_mldsa = message_signing::PartyPublicKey::from_bytes(op_mldsa)
-                .map_err(|e| anyhow!("signing refused: invalid composite ML-DSA-65 key: {e}"))?;
-            ensure!(
-                cert.op_p384_public_key == expected_op_p384
-                    && cert.op_mldsa65_public_key == expected_op_mldsa,
-                "signing refused: composite session certificate operational keys do not match this agent"
-            );
-            if let Some(view) = self.view() {
-                ensure!(
-                    cert.network == view.state.network().as_str()
-                        && cert.party_id == view.state.agent_party().as_str(),
-                    "signing refused: session certificate is for another party or network"
-                );
-            }
-            ensure!(
-                cert.not_before
-                    >= now.saturating_sub(message_signing::agent_session::SESSION_CLOCK_SKEW_SECS)
-                    && cert.not_before <= now.saturating_add(60),
-                "signing refused: session certificate not_before is outside allowed clock skew"
-            );
-            return Ok(());
-        }
-
-        let cert = message_signing::agent_session::SessionCert::parse_canonical(canonical)
-            .map_err(|e| anyhow!("signing refused: invalid session certificate: {e}"))?;
-        let expected_pk = match self.public_key {
-            AgentKey::Ed25519(raw) => message_signing::PartyPublicKey::Ed25519(raw),
-            AgentKey::EcP384(spki) => message_signing::PartyPublicKey::EcP384(spki),
-            AgentKey::MlDsa65(spki) => message_signing::PartyPublicKey::MlDsa65(spki),
-            AgentKey::CompositeP384MlDsa65(_) => {
-                bail!("signing refused: composite party key requires silvana.agent-session.v2");
-            }
-        };
-        ensure!(
-            cert.party_public_key == expected_pk,
-            "signing refused: session certificate is for another party key"
-        );
-        if let Some(view) = self.view() {
-            ensure!(
-                cert.network == view.state.network().as_str()
-                    && cert.party_id == view.state.agent_party().as_str(),
-                "signing refused: session certificate is for another party or network"
-            );
-        }
-        ensure!(
-            cert.not_before >= now.saturating_sub(message_signing::agent_session::SESSION_CLOCK_SKEW_SECS)
-                && cert.not_before <= now.saturating_add(60),
-            "signing refused: session certificate not_before is outside allowed clock skew"
-        );
-        Ok(())
+        let view = self.view();
+        let linked = view.as_deref().map(LinkedView::linked);
+        control::check_session_cert(
+            canonical,
+            &self.public_key,
+            linked.as_ref().map(control::Linked::scope),
+            now,
+        )
     }
 
-    /// A receipt of this linked agent, for its own party, network and key: v1, or v2 or v3,
-    /// which only an executed command (a swap, a burn) carries.
     fn check_receipt(&self, signable: &AgentSignable) -> Result<()> {
-        let bytes = signable.bytes();
         ensure!(
-            signable.purpose() == SignablePurpose::Receipt
-                && [SCHEME_RECEIPT, SCHEME_RECEIPT_V2, SCHEME_RECEIPT_V3]
-                    .iter()
-                    .any(|scheme| bytes.starts_with(format!("scheme={scheme}\n").as_bytes())),
+            signable.purpose() == SignablePurpose::Receipt,
             "signing refused: not a receipt"
         );
-        let any =
-            AnyReceipt::decode(bytes).map_err(|_| anyhow!("signing refused: not a receipt"))?;
-        let receipt = any.receipt();
-        let view = self
-            .view()
-            .ok_or_else(|| anyhow!("signing refused: only a linked agent signs receipts"))?;
-        ensure!(
-            receipt.agent_key == self.public_key
-                && receipt.agent_party == *view.state.agent_party()
-                && receipt.network == view.state.network(),
-            "signing refused: the receipt is for another agent"
-        );
-        ensure!(
-            receipt.log_seq <= view.head().seq,
-            "signing refused: the receipt names a seq beyond the accepted head"
-        );
-        Ok(())
+        let view = self.view();
+        let linked = view.as_deref().map(LinkedView::linked);
+        control::check_receipt(signable.bytes(), &self.public_key, linked.as_ref())
     }
 
-    /// A claim of exactly the head in force (an empty log while unlinked), for this key.
     fn check_head_claim(&self, signable: &AgentSignable) -> Result<()> {
         ensure!(
-            signable.purpose() == SignablePurpose::HeadClaim
-                && signable.bytes().starts_with(format!("scheme={SCHEME_HEAD}\n").as_bytes()),
+            signable.purpose() == SignablePurpose::HeadClaim,
             "signing refused: not a head claim"
         );
-        let claim =
-            HeadClaim::decode(signable.bytes()).map_err(|_| anyhow!("signing refused: not a head claim"))?;
-        ensure!(
-            claim.agent_key == self.public_key,
-            "signing refused: the head claim is for another key"
-        );
-        match self.view() {
-            None => ensure!(
-                claim.head.is_none(),
-                "signing refused: an unlinked agent claims only an empty log"
-            ),
-            Some(view) => ensure!(
-                claim.agent_party == *view.state.agent_party()
-                    && claim.network == view.state.network()
-                    && claim.head == Some(view.head()),
-                "signing refused: the head claim is not the accepted head"
-            ),
-        }
-        Ok(())
+        let view = self.view();
+        let linked = view.as_deref().map(LinkedView::linked);
+        control::check_head_claim(signable.bytes(), &self.public_key, linked.as_ref())
     }
 
     fn check_authorization(&self, authorization: &Authorization) -> Result<()> {
@@ -710,5 +633,59 @@ mod tests {
         assert!(foreign_err.contains("belongs to another key"), "{foreign_err}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_recovery_entry_needs_only_the_roots_and_the_new_pair() {
+        use message_signing::PartyKeySpec::{EcP384, MlDsa65};
+        let generate = |spec| crate::sign::generate_keypair_for_spec(spec).unwrap().0;
+        let (root_p384, root_mldsa) = (generate(EcP384), generate(MlDsa65));
+        let old_signer = make_composite_signer(&root_p384, &root_mldsa, &generate(EcP384), &generate(MlDsa65));
+        let new_signer = make_composite_signer(&root_p384, &root_mldsa, &generate(EcP384), &generate(MlDsa65));
+        let (old_key, new_key) = (old_signer.public_key(), new_signer.public_key());
+        let party = PartyId::parse(&format!(
+            "comp-recovery::{}",
+            agent_control::namespace_for_key(old_key.as_bytes())
+        ))
+        .unwrap();
+        let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
+        let controller = ControllerDescriptor::new(
+            ControllerKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[0x32; 32]).verifying_key().to_bytes()),
+            Label::parse("Controller").unwrap(),
+            CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
+        )
+        .unwrap();
+        let descriptor = LinkDescriptor::new(
+            Network::Devnet,
+            LinkPurpose::Link,
+            OwnerAccount::new(42).unwrap(),
+            Some(party.clone()),
+            Nonce16([0x32; 16]),
+            now.checked_add_secs(86_400).unwrap(),
+            vec![controller],
+        )
+        .unwrap();
+        let state0 = ControlState::empty(Network::Devnet, party.clone(), old_key.clone());
+        let link = EntryBuilder::new(&state0)
+            .link(
+                &descriptor.encode().unwrap(),
+                &descriptor.commitment().unwrap(),
+                &RpPolicy::for_network(Network::Devnet),
+                false,
+                now,
+            )
+            .unwrap();
+        let link = old_signer.sign_control_entry(&link).unwrap();
+        let log1 = agent_control::verify_log(Network::Devnet, &party, std::slice::from_ref(&link)).unwrap();
+        let state1 = replay(&log1, &agent_control::PolicyDocuments::default()).unwrap();
+        let rotation = EntryBuilder::new(&state1)
+            .rotate_agent_key(new_key.clone(), 2, now.checked_add_secs(60).unwrap())
+            .unwrap();
+
+        let recovered = new_signer.sign_control_recovery_entry(&rotation).unwrap();
+        let log2 = agent_control::verify_log(Network::Devnet, &party, &[link, recovered]).unwrap();
+        assert_eq!(log2.agent_key(), &new_key);
+
+        assert!(old_signer.sign_control_recovery_entry(&rotation).is_err(), "the entry rotates to another key");
     }
 }

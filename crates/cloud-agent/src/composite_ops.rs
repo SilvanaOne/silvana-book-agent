@@ -67,6 +67,20 @@ pub enum KeyCommands {
         #[arg(long)]
         root_keys_file: Option<PathBuf>,
     },
+    /// Replace lost or exposed operational keys using only the root keys (PTP serial + 1); the old
+    /// operational keys take no part. Run it again to resume
+    #[command(after_help = SIGN_SERIAL_HELP)]
+    RecoverOperational {
+        /// Path to cold-storage root keys `.env` file when root private keys were detached
+        #[arg(long)]
+        root_keys_file: Option<PathBuf>,
+        /// The ledger's current DND serial, when no op-cert.json names it
+        #[arg(long, requires = "ptp_serial")]
+        dnd_serial: Option<u32>,
+        /// The ledger's current PTP serial, when no op-cert.json names it
+        #[arg(long, requires = "dnd_serial")]
+        ptp_serial: Option<u32>,
+    },
     /// Root 2-of-2 (P-384 + ML-DSA-65) key rotation (DND serial + 1; PartyId stays permanent)
     RotateRoot {
         /// Path to current cold-storage root keys `.env` file when root private keys were detached
@@ -357,7 +371,7 @@ fn load_pending_hosting_offset(
 /// proposing a new hosting mutation (`add`, `set-threshold`, or `remove`).
 /// When `allow_onboarding_uid` is `Some(uid)` (used by `remove`), that specific host is allowed to
 /// be in `ONBOARDING` state so a stalled onboarding can be cancelled via `hosting remove`.
-fn ensure_no_conflicting_hosting_state(
+pub(crate) fn ensure_no_conflicting_hosting_state(
     state: &GetPartyTopologyStateResponse,
     allow_onboarding_uid: Option<&str>,
     operation: &str,
@@ -822,7 +836,7 @@ fn ensure_no_op_cert(op_cert: &Path) -> Result<()> {
 
 /// Strip an optional `PAR::` prefix from a participant UID CLI argument so Canton protobuf
 /// fields and expected-host checks match regardless of whether the operator pasted `PAR::...`.
-fn normalize_participant_uid_arg(raw: &str) -> String {
+pub(crate) fn normalize_participant_uid_arg(raw: &str) -> String {
     let trimmed = raw.trim();
     trimmed
         .strip_prefix("PAR::")
@@ -1212,7 +1226,7 @@ pub fn run_generate_composite_key() -> Result<()> {
     Ok(())
 }
 
-fn descriptor_for(pk: &PartyPublicKey) -> PublicKeyDescriptor {
+pub(crate) fn descriptor_for(pk: &PartyPublicKey) -> PublicKeyDescriptor {
     let key_spec = match pk.key_spec() {
         PartyKeySpec::Ed25519 => ProtoPartyKeySpec::Ed25519 as i32,
         PartyKeySpec::EcP384 => ProtoPartyKeySpec::EcP384 as i32,
@@ -1233,7 +1247,7 @@ fn proto_perm_str(permission: i32) -> &'static str {
     }
 }
 
-fn canton_perm_i32(permission: i32) -> i32 {
+pub(crate) fn canton_perm_i32(permission: i32) -> i32 {
     if permission == HostingPermission::Confirmation as i32 {
         2
     } else {
@@ -2010,7 +2024,7 @@ fn hosts_from_state(hosts: &[HostingTarget]) -> Result<Vec<ExpectedHost>> {
 }
 
 /// The server's current PartyToParticipant mapping.
-fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipantSummary> {
+pub(crate) fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipantSummary> {
     Ok(PartyToParticipantSummary {
         party: state.party_id.clone(),
         serial: state.ptp_serial,
@@ -2020,7 +2034,7 @@ fn current_ptp(state: &GetPartyTopologyStateResponse) -> Result<PartyToParticipa
 }
 
 /// Refuses a prepared transaction whose serials are not the live serial and the one after it.
-fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()> {
+pub(crate) fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()> {
     let (current, next) = prepared;
     ensure!(
         current == live && live.checked_add(1) == Some(next),
@@ -2031,7 +2045,7 @@ fn ensure_next_serial(what: &str, live: u32, prepared: (u32, u32)) -> Result<()>
 }
 
 /// The hosts after adding `added`; refused when it already hosts the party.
-fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<ExpectedHost>> {
+pub(crate) fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<ExpectedHost>> {
     ensure!(
         !current
             .iter()
@@ -2045,7 +2059,7 @@ fn hosts_after_add(current: &[ExpectedHost], added: ExpectedHost) -> Result<Vec<
 }
 
 /// The hosts after removing `uid`; refused when it does not host the party.
-fn hosts_after_remove(current: &[ExpectedHost], uid: &str) -> Result<Vec<ExpectedHost>> {
+pub(crate) fn hosts_after_remove(current: &[ExpectedHost], uid: &str) -> Result<Vec<ExpectedHost>> {
     ensure!(
         current.iter().any(|h| h.participant_uid == uid),
         "{uid} is not a host of this party; `cloud-agent hosting status` lists the hosts"
@@ -2223,7 +2237,7 @@ enum RotationKind {
 
 /// Total wall-clock budget for verifying slow Canton topology transactions (`ExecuteKeyRotation`,
 /// `SubmitHostingProposal`, staged recovery) before giving up and leaving recovery to the next run.
-const ROTATION_TOTAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+pub(crate) const ROTATION_TOTAL_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 /// Per-signer attempt timeout inside `probe_live_topology_state` so a hanging old signer never
 /// starves the fallback candidate signer.
 const TOPOLOGY_SIGNER_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -2234,12 +2248,13 @@ const TOPOLOGY_PROBE_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration:
 /// updates may have advanced `ptp_serial`.
 const MAX_CANDIDATE_PTP_SERIAL_LOOKAHEAD: u32 = 8;
 /// Delay between consecutive `GetPartyTopologyState` refetches while Canton is still settling.
-const ROTATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
+pub(crate) const ROTATION_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
 /// Always refetch live blockchain state at least this many times after an uncertain/failed topology RPC.
 const MIN_ROTATION_REFETCH_ATTEMPTS: usize = 3;
 const STAGED_DND_SERIAL_PREFIX: &str = "# SILVANA_STAGED_DND_SERIAL=";
 const STAGED_PTP_SERIAL_PREFIX: &str = "# SILVANA_STAGED_PTP_SERIAL=";
 const STAGED_DETACH_ROOT_MARKER: &str = "# SILVANA_STAGED_DETACH_ROOT=1";
+const STAGED_RECOVERY_MARKER: &str = "# SILVANA_STAGED_RECOVERY=1";
 
 /// Copies `op_cert` to `<op_cert>.bak.<stage_ts>` only if that backup does not already exist
 /// (used when resuming/recovering a rotation whose initial run already created the backup).
@@ -2278,9 +2293,26 @@ fn format_staged_env_body(
     out
 }
 
+/// A recovery's staged file: the rotation format, marked so that only `recover-operational`
+/// finishes it, as the old operational keys take no part.
+fn format_recovery_staged_body(dnd_serial: u32, ptp_serial: u32, pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let body = format_staged_env_body(dnd_serial, ptp_serial, false, pairs);
+    let mut out = Zeroizing::new(String::with_capacity(
+        STAGED_RECOVERY_MARKER.len().saturating_add(1).saturating_add(body.len()),
+    ));
+    out.push_str(STAGED_RECOVERY_MARKER);
+    out.push('\n');
+    out.push_str(&body);
+    out
+}
+
 fn parse_staged_detach_requested(body: &str) -> bool {
     body.lines()
         .any(|line| line.trim() == STAGED_DETACH_ROOT_MARKER)
+}
+
+fn parse_staged_recovery(body: &str) -> bool {
+    body.lines().any(|line| line.trim() == STAGED_RECOVERY_MARKER)
 }
 
 fn parse_staged_serial_hints(body: &str) -> Option<(u32, u32)> {
@@ -2320,6 +2352,8 @@ struct StagedRotation {
     stage_ts: u64,
     hinted_serials: Option<(u32, u32)>,
     detach_requested: bool,
+    /// Written by `recover-operational`, which alone finishes it.
+    recovery: bool,
     p384_priv: Zeroizing<String>,
     p384_pub: String,
     mldsa_priv: Zeroizing<String>,
@@ -2469,6 +2503,7 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
         .map_err(|_| anyhow!("staged key file {} is not UTF-8 text", path.display()))?;
     let hinted_serials = parse_staged_serial_hints(body);
     let detach_requested = parse_staged_detach_requested(body);
+    let recovery = parse_staged_recovery(body);
     let vars = crate::env::FileVars::from_body(&bytes)
         .with_context(|| format!("cannot parse staged key file {}", path.display()))?;
 
@@ -2508,6 +2543,11 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
             });
         (inferred_kind, inferred_ts)
     };
+    ensure!(
+        !recovery || kind == RotationKind::Operational,
+        "{} is marked as a recovery of the operational keys but holds root keys",
+        path.display()
+    );
 
     let (p384_priv_var, p384_pub_var, mldsa_priv_var, mldsa_pub_var) = match kind {
         RotationKind::Root => (
@@ -2568,6 +2608,7 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
         stage_ts,
         hinted_serials,
         detach_requested,
+        recovery,
         p384_priv,
         p384_pub,
         mldsa_priv,
@@ -3460,7 +3501,7 @@ fn keep_both_keys(kind: RotationKind, staged: &Path) -> String {
 }
 
 /// A status the server gives before it submits anything: a request, key or session it refuses.
-fn refused_before_submission(e: &anyhow::Error) -> bool {
+pub(crate) fn refused_before_submission(e: &anyhow::Error) -> bool {
     e.downcast_ref::<crate::ledger_client::RpcStatus>().is_some_and(|status| {
         matches!(
             status.code,
@@ -3828,14 +3869,8 @@ fn reconstruct_old_signer_from_backups(
     )
 }
 
-/// Opens the topology client of the party in `vars` with an explicit gRPC request timeout;
-/// `op_cert` is loaded into `SessionManager` when provided.
-async fn connect_topology_client_with_timeout(
-    op_cert: Option<&Path>,
-    vars: &crate::env::FileVars,
-    signer: &AgentSigner,
-    request_timeout_secs: u64,
-) -> Result<(String, String, String, DAppProviderClient)> {
+/// The party, gRPC URL and network that `vars` name, as the topology client uses them.
+fn topology_target(vars: &crate::env::FileVars) -> Result<(String, String, String)> {
     let party_id = lookup_from_file_vars(vars, "PARTY_AGENT")
         .ok_or_else(|| anyhow!("PARTY_AGENT is required in .env"))?;
     let grpc_url = lookup_from_file_vars(vars, "ORDERBOOK_GRPC_URL")
@@ -3846,6 +3881,18 @@ async fn connect_topology_client_with_timeout(
         .unwrap_or_else(|| {
             agent_logic::config::infer_session_network(None, &sync_id, &grpc_url).to_string()
         });
+    Ok((party_id, grpc_url, network))
+}
+
+/// Opens the topology client of the party in `vars` with an explicit gRPC request timeout;
+/// `op_cert` is loaded into `SessionManager` when provided.
+async fn connect_topology_client_with_timeout(
+    op_cert: Option<&Path>,
+    vars: &crate::env::FileVars,
+    signer: &AgentSigner,
+    request_timeout_secs: u64,
+) -> Result<(String, String, String, DAppProviderClient)> {
+    let (party_id, grpc_url, network) = topology_target(vars)?;
     let node_name = lookup_from_file_vars(vars, "NODE_NAME").filter(|s| !s.trim().is_empty());
     if let Some(op_cert_path) = op_cert {
         try_load_op_cert_into_session_manager(op_cert_path, signer)?;
@@ -4055,8 +4102,17 @@ fn control_rotation_preflight(
         .map_err(|e| anyhow!("{e:#}; nothing was signed"))
 }
 
+/// Who signs a `RotateAgentKey` entry beside the new key.
+#[derive(Clone, Copy)]
+enum EntryCosigner<'a> {
+    /// The previous composite keys, if at hand.
+    Old(Option<&'a AgentSigner>),
+    /// The roots alone, which the new signer holds: a recovery of lost operational keys.
+    Roots,
+}
+
 /// If this composite agent is linked in `agent-control`, append (idempotently) and upload a
-/// `RotateAgentKey` entry signed by `old_signer` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
+/// `RotateAgentKey` entry signed by `cosigner` + `new_signer`, and advance `AGENT_CONTROL_HEAD`.
 #[allow(clippy::too_many_arguments)]
 async fn maybe_append_control_rotation(
     base_dir: &Path,
@@ -4065,7 +4121,7 @@ async fn maybe_append_control_rotation(
     party_id_str: &str,
     network_str: &str,
     grpc_url: &str,
-    old_signer: Option<&AgentSigner>,
+    cosigner: EntryCosigner<'_>,
     new_signer: &AgentSigner,
     new_sealed_key: SealedPartyKey,
     new_bundle: OpCertBundle,
@@ -4091,13 +4147,17 @@ async fn maybe_append_control_rotation(
             pending,
             expected_old_agent_key: _,
         } => {
-            let old = old_signer.ok_or_else(|| {
-                anyhow!(
-                    "previous composite keys are required to sign rotate_agent_key for agent-control; \
-                     pass --root-keys-file or keep the previous .env backup"
-                )
-            })?;
-            let signed_entry = old.sign_control_rotation_entry(&pending, new_signer)?;
+            let signed_entry = match cosigner {
+                EntryCosigner::Old(old) => old
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "previous composite keys are required to sign rotate_agent_key for agent-control; \
+                             pass --root-keys-file or keep the previous .env backup"
+                        )
+                    })?
+                    .sign_control_rotation_entry(&pending, new_signer)?,
+                EntryCosigner::Roots => new_signer.sign_control_recovery_entry(&pending)?,
+            };
             (store, ctrl_net, signed_entry, false)
         }
     };
@@ -5018,6 +5078,20 @@ pub async fn run_key_command(
             Ok(())
         }
         KeyCommands::DetachRoot { out } => run_detach_root(&env_file, &out, &mut std::io::stdout()),
+        KeyCommands::RecoverOperational {
+            root_keys_file,
+            dnd_serial,
+            ptp_serial,
+        } => {
+            recover::run(
+                base_dir,
+                &env_file,
+                &op_cert_file,
+                root_keys_file.as_deref(),
+                dnd_serial.zip(ptp_serial),
+            )
+            .await
+        }
         KeyCommands::FinishStaged {
             staged_file,
             root_keys_file,
@@ -5048,6 +5122,7 @@ pub async fn run_key_command(
             let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
             let reused_staged = match existing_staged.as_slice() {
                 [] => None,
+                [st] if st.recovery => bail!("{}", recovery_staged_refusal(st)),
                 [st] if st.kind != RotationKind::Operational => {
                     bail!(
                         "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
@@ -5492,6 +5567,7 @@ pub async fn run_key_command(
                 &signer,
                 &new_op_signer,
                 new_comp,
+                EntryCosigner::Old(Some(&signer)),
                 old_bundle.as_ref(),
                 &new_op_pairs,
                 &staged_path,
@@ -5541,6 +5617,7 @@ pub async fn run_key_command(
             let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
             let reused_staged = match existing_staged.as_slice() {
                 [] => None,
+                [st] if st.recovery => bail!("{}", recovery_staged_refusal(st)),
                 [st] if st.kind != RotationKind::Root => {
                     bail!(
                         "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
@@ -6057,6 +6134,7 @@ async fn finalize_operational_rotation(
     old_signer: &AgentSigner,
     new_op_signer: &AgentSigner,
     new_comp: SealedPartyKey,
+    cosigner: EntryCosigner<'_>,
     old_bundle: Option<&OpCertBundle>,
     new_op_pairs: &[(&str, &str); 4],
     staged_path: &Path,
@@ -6092,7 +6170,7 @@ async fn finalize_operational_rotation(
             party_id,
             network,
             grpc_url,
-            Some(old_signer),
+            cosigner,
             new_op_signer,
             new_comp,
             new_bundle,
@@ -6187,7 +6265,7 @@ async fn finalize_root_rotation(
             party_id,
             network,
             grpc_url,
-            Some(old_signer),
+            EntryCosigner::Old(Some(old_signer)),
             new_root_signer,
             new_root_sealed,
             new_bundle,
@@ -6232,7 +6310,23 @@ async fn finalize_root_rotation(
     Ok(())
 }
 
+/// Why a recovery's staged file is finished only by `recover-operational`.
+fn recovery_staged_refusal(staged: &StagedRotation) -> String {
+    format!(
+        "{} holds the keys of an unfinished recovery, which the old operational keys take no part \
+         in: run `cloud-agent key recover-operational`, which goes on from that file",
+        staged.path.display()
+    )
+}
+
 fn format_finish_staged_hint(staged: &StagedRotation, root_is_detached: bool) -> String {
+    if staged.recovery {
+        let mut cmd = String::from("cloud-agent key recover-operational");
+        if root_is_detached {
+            cmd.push_str(" --root-keys-file <ROOT_KEYS_FILE>");
+        }
+        return cmd;
+    }
     let mut cmd = format!(
         "cloud-agent key finish-staged --staged-file {}",
         staged.path.display()
@@ -6448,6 +6542,7 @@ async fn finish_staged_rotation(
             }
         }
     };
+    ensure!(!staged.recovery, "{}", recovery_staged_refusal(&staged));
 
     let vars = crate::env::FileVars::load_if_exists(env_file)?;
     let env_already_matches = staged.env_already_matches(&vars);
@@ -6815,7 +6910,7 @@ async fn finish_staged_rotation(
             &party_id,
             &network,
             &grpc_url,
-            old_for_control.as_ref(),
+            EntryCosigner::Old(old_for_control.as_ref()),
             &current_signer,
             current_sealed,
             bundle,
@@ -7087,6 +7182,7 @@ async fn finish_staged_rotation(
                         &old_signer,
                         &candidate_signer,
                         candidate_sealed,
+                        EntryCosigner::Old(Some(&old_signer)),
                         old_bundle.as_ref(),
                         &new_op_pairs,
                         &staged.path,
@@ -7697,6 +7793,8 @@ pub async fn run_hosting_command(
         }
     }
 }
+
+mod recover;
 
 #[cfg(test)]
 mod tests {
@@ -9035,6 +9133,69 @@ mod tests {
         assert_eq!(found[1].stage_ts, 1797450700);
         assert_eq!(found[1].hinted_serials, Some((2, 3)));
         assert!(!found[1].detach_requested);
+        assert!(!found[0].recovery && !found[1].recovery);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_s_staged_file_is_marked_and_points_only_at_recover_operational() {
+        let dir = TempDir::new("staged-recovery");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "PARTY_AGENT_KEY_SPEC=composite\n").unwrap();
+        let (p384_priv, p384_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (mldsa_priv, mldsa_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let op_pairs = [
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", mldsa_pub.as_str()),
+        ];
+        let path = dir.0.join(".env.staged-op.1797450800");
+        std::fs::write(&path, format_recovery_staged_body(2, 4, &op_pairs).as_bytes()).unwrap();
+
+        let found = discover_staged_rotations(&env).unwrap();
+        let [st] = found.as_slice() else { panic!("one staged file, not {}", found.len()) };
+        assert!(st.recovery);
+        assert_eq!(st.kind, RotationKind::Operational);
+        assert_eq!(st.hinted_serials, Some((2, 4)));
+        assert_eq!(format_finish_staged_hint(st, false), "cloud-agent key recover-operational");
+        assert_eq!(
+            format_finish_staged_hint(st, true),
+            "cloud-agent key recover-operational --root-keys-file <ROOT_KEYS_FILE>"
+        );
+        for explicit in [None, Some(path.as_path())] {
+            let err = finish_staged_rotation(
+                &dir.0,
+                &env,
+                &dir.0.join("op-cert.json"),
+                explicit,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("run `cloud-agent key recover-operational`"), "{err}");
+        }
+        assert!(path.exists(), "the refusal leaves the staged keys where they are");
+
+        std::fs::write(&path, format_staged_env_body(2, 4, false, &op_pairs).as_bytes()).unwrap();
+        assert!(!load_staged_rotation(&path, None).unwrap().recovery);
+
+        let (root_priv, root_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (root_mldsa_priv, root_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let root_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", root_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", root_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", root_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", root_mldsa_pub.as_str()),
+        ];
+        let root_path = dir.0.join(".env.staged-root.1797450900");
+        std::fs::write(&root_path, format_recovery_staged_body(2, 4, &root_pairs).as_bytes()).unwrap();
+        let err = load_staged_rotation(&root_path, None).err().unwrap().to_string();
+        assert!(err.contains("holds root keys"), "{err}");
     }
 
     #[test]

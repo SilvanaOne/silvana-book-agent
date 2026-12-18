@@ -10627,7 +10627,69 @@ fn decision_cases(pool: &mut Pool) -> Vec<Value> {
     .into_iter()
     .chain(swap_decision_cases(&pay_text))
     .chain(burn_decision_cases())
+    .chain(lp_decision_cases())
     .collect()
+}
+
+/// Intents as a signer builds them for a liquidity provider's own operations.
+fn lp_decision_cases() -> Vec<Value> {
+    let cc = cc_ref();
+    let usdc = usdc_ref();
+    let agent1 = testkit::agent_party();
+    let (alice, bob) = (alice(), bob());
+    let both = json!([instrument_json(&cc), instrument_json(&usdc)]);
+    let case = |name: &str, rules: &str, intent: Value| json!({"name": name, "rules": rules, "platform": "pinned", "now": at(0).to_string(), "intent": intent});
+    let traded = |kind: &str, flows: Vec<Value>, market: &str| json!({"kind": kind, "outgoing": flows, "instruments": both.clone(), "market": market});
+    vec![
+        case(
+            "lp: a DvP proposal in a listed market",
+            "rules.markets",
+            traded("propose_dvp", vec![], "CC/USDCx"),
+        ),
+        case(
+            "lp: an accepted DvP in an unlisted market",
+            "rules.markets",
+            traded("accept_dvp", vec![], "cETH/USDCx"),
+        ),
+        case(
+            "lp: issuing tickets is maintenance",
+            "default",
+            intent("issue_tickets", vec![]),
+        ),
+        case(
+            "lp: issuing tickets needs lp",
+            "rules.lp_off",
+            intent("issue_tickets", vec![]),
+        ),
+        case(
+            "lp: a split back to the party is maintenance",
+            "default",
+            intent("split_holdings", vec![flow(&usdc, "50", &agent1)]),
+        ),
+        case(
+            "lp: a split that pays another party is a transfer",
+            "default",
+            intent(
+                "split_holdings",
+                vec![flow(&usdc, "50", &agent1), flow(&usdc, "1", &bob)],
+            ),
+        ),
+        case(
+            "lp: a quote delivers its base to the user",
+            "rules.cc_cap_10",
+            traded("atomic_quote", vec![flow(&cc, "5", &alice)], "CC/USDCx"),
+        ),
+        case(
+            "lp: a quote over the per-trade cap",
+            "rules.cc_cap_10",
+            traded("atomic_quote", vec![flow(&cc, "100", &alice)], "CC/USDCx"),
+        ),
+        case(
+            "lp: a pay-fee consent within the caps",
+            "rules.fees",
+            json!({"kind": "pay_fee_authorization", "feeTotalCc": "0.5"}),
+        ),
+    ]
 }
 
 /// A directed burn: a USDCx transfer to an Ethereum address under the transfer rules, which

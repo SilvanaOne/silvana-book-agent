@@ -40,6 +40,7 @@ pub mod accept_settle;
 pub mod acs_worker;
 pub mod atomic_swap;
 pub mod backend;
+pub mod ceremony;
 pub mod composite_ops;
 pub mod config;
 pub mod control;
@@ -69,6 +70,7 @@ pub mod updates_worker;
 #[cfg(feature = "usdcx")]
 pub mod usdcx;
 pub mod venue_registry;
+pub mod venue_upkeep;
 
 pub use accept_settle::MulticallSettler;
 pub use atomic_swap::AtomicSwapper;
@@ -624,7 +626,30 @@ pub fn agent_preflight(config: &BaseConfig, orders_only: bool) -> Result<()> {
              and the atomic quote key; nothing to quote, refusing to run"
         );
     }
+    if operational_signer(config).is_some() {
+        let unpinned = unpinned_fee_parties(config);
+        if !unpinned.is_empty() {
+            anyhow::bail!(
+                "refusing to start: with the operational signer, every fee is checked against the pinned platform \
+                 parties; set {} in the agent's .env",
+                unpinned.join(", ")
+            );
+        }
+    }
     Ok(())
+}
+
+/// The platform fee parties `config` leaves unpinned, which the remote signer's agent needs.
+fn unpinned_fee_parties(config: &BaseConfig) -> Vec<&'static str> {
+    [
+        ("PARTY_FEE", &config.party_fee),
+        ("PARTY_PREPAID_TRAFFIC", &config.party_prepaid_traffic),
+        ("PARTY_TRAFFIC_FEE", &config.party_traffic_fee),
+    ]
+    .into_iter()
+    .filter(|(_, party)| party.is_none())
+    .map(|(name, _)| name)
+    .collect()
 }
 
 /// RFQ V2 runs when the LP section enables it and a quote key is loaded.
@@ -667,6 +692,8 @@ pub async fn run_cloud_agent(
     config.validate_instrument_registry().context(
         "refusing to start: the instrument registry cannot back settlement verification",
     )?;
+    let _agent_lock = ceremony::daemon::agent_lock()?;
+    ceremony::daemon::check_before_start(&config).await?;
     // Linked agents refuse to start on a missing, stale or forked control log.
     let control_guard =
         control::attach(&config, control::AttachOptions { purpose: control::Purpose::Agent, force, no_reject }).await?;
@@ -709,6 +736,10 @@ pub async fn run_cloud_agent(
     // poller, ACS / merge / payment-queue / topup workers, runner main loop,
     // and 1-hour ML-DSA-65 session rotation).
     let lp_shutdown = Shutdown::new();
+    let operational = operational_signer(&config).cloned();
+    if let Some(remote) = operational.clone() {
+        let _ = supervise::try_spawn("signer keys watch", watch_signer_keys(remote, lp_shutdown.clone()));
+    }
 
     // Activate 1-hour post-quantum (ML-DSA-65) delegated session key BEFORE the
     // first authenticated RPC (including startup `get_markets`), so JWTs,
@@ -1143,10 +1174,30 @@ pub async fn run_cloud_agent(
     if let Some(tracker) = &net_positions {
         tracker.save();
     }
+    if operational.as_ref().is_some_and(|remote| remote.keys_changed()) {
+        anyhow::bail!(
+            "the operational signer's keys changed while the agent ran, so it stopped; its next start waits until the \
+             ledger shows the signer's record"
+        );
+    }
     result?;
     match supervise::escalated_task() {
         Some(task) => Err(anyhow!("required background task {task} failed; the agent stopped")),
         None => Ok(()),
+    }
+}
+
+/// How often the agent looks whether the operational signer's keys changed under it.
+const SIGNER_KEYS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Stops the agent once the operational signer signs with other keys than it started with.
+async fn watch_signer_keys(remote: Arc<agent_logic::signer::RemoteComposite>, stop: Shutdown) {
+    while !stop.sleep(SIGNER_KEYS_POLL).await {
+        if remote.keys_changed() {
+            tracing::error!("the operational signer's keys changed: the agent stops");
+            stop.signal();
+            return;
+        }
     }
 }
 
@@ -1409,9 +1460,9 @@ async fn setup_rfq_v2_inner(
         ));
     }
 
-    let ticket_pool = v2cfg
-        .ticket_threshold_usd
-        .is_some()
+    let remote_keys = quote_key.remote_signer().map(|remote| remote.keys());
+    let ticket_amounts = ticket_amounts_for(v2cfg, remote_keys.as_deref())?;
+    let ticket_pool = (v2cfg.ticket_threshold_usd.is_some() || ticket_amounts.is_some())
         .then(|| Arc::new(ticket_pool::TicketPool::new()));
     let venue_registry = Arc::new(venue_registry::VenueRegistry::new(
         config.party_id.clone(),
@@ -1435,7 +1486,8 @@ async fn setup_rfq_v2_inner(
         config.clone(),
         &split_targets,
     )
-    .with_mid_prices(rfq_handler.mid_prices());
+    .with_mid_prices(rfq_handler.mid_prices())
+    .with_ticket_amounts(ticket_amounts);
     if let Some(tracker) = net_positions {
         state = state.with_net_positions(tracker);
     }
@@ -1462,6 +1514,13 @@ async fn setup_rfq_v2_inner(
             pool.restore(atomic_tickets, rfq_v2::RfqV2State::restore_ttl_cap());
         }
         state.restore_pending(pending_v2_quotes).await;
+    }
+
+    // Remote mode: venues follow the signer's quote key; a retiring party winds them down
+    if let Some(keys) = &remote_keys
+        && venue_upkeep::start_pass(config, keys).await? == venue_upkeep::Outcome::WoundDown
+    {
+        return Err(anyhow!("the party is retiring: its RFQ V2 venues and tickets are wound down"));
     }
 
     // Initial venue discovery + validation (reuses caller's shared channel when provided)
@@ -1553,6 +1612,28 @@ async fn setup_rfq_v2_inner(
         let pending = state_for_snap.snapshot_pending();
         (tickets, pending)
     }))
+}
+
+/// RFQ V2's amount thresholds: the configured ones; in remote mode the stricter of those and
+/// the signer's, which always apply (an instrument missing on either side is unlisted).
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn ticket_amounts_for(
+    v2cfg: &agent_logic::config::RfqV2Config,
+    remote: Option<&agent_logic::signer::RemoteKeys>,
+) -> Result<Option<signing_gate::policy::tickets::TicketThresholds>> {
+    let configured = v2cfg.ticket_thresholds()?;
+    let Some(remote) = remote else {
+        return Ok(configured);
+    };
+    let configured = configured.unwrap_or_default();
+    let differ = configured.differences(&remote.thresholds);
+    if !differ.is_empty() {
+        warn!(
+            "RFQ V2: ticket thresholds differ from the operational signer's for {}; the stricter apply",
+            differ.join(", ")
+        );
+    }
+    Ok(Some(configured.stricter(&remote.thresholds)))
 }
 
 /// Both legs of `market_id` as on-chain (id, admin): server market data, else the
@@ -8067,6 +8148,29 @@ fn resolve_quote_key(
     Ok((kf, source))
 }
 
+/// The operational signer, when the agent's keys are held there.
+fn operational_signer(config: &BaseConfig) -> Option<&Arc<agent_logic::signer::RemoteComposite>> {
+    match &config.private_key {
+        agent_logic::secret::SealedPartyKey::RemoteCompositeP384MlDsa65(remote) => Some(remote),
+        _ => None,
+    }
+}
+
+/// The quote key's SPKI and its source: the operational signer in remote mode, else
+/// `--quote-private-key` or `ATOMIC_QUOTE_PRIVATE_KEY`.
+fn quote_spki(config: &BaseConfig, quote_override: Option<&str>) -> Result<(String, &'static str)> {
+    if let Some(remote) = operational_signer(config) {
+        let spki = remote
+            .keys()
+            .quote_signing_spki_hex()
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("the operational signer has no quote key"))?;
+        return Ok((spki, "the operational signer"));
+    }
+    let (kf, source) = resolve_quote_key(quote_override)?;
+    Ok((kf.pub_spki_hex, source))
+}
+
 /// Read + validate the AtomicDVPService disclosure file the provider exported
 /// (`orderbook atomic export --file …`). The singleton is sole-signatory
 /// provider (fa-design G2), so it is INVISIBLE in the LP's ACS — this file is
@@ -8568,28 +8672,27 @@ pub async fn run_atomic(
 ) -> Result<()> {
     let quote_override: Option<&str> = quote_key_override.as_deref().map(String::as_str);
     use orderbook_proto::rfqv2::{
-        CancelTicketsParams, CreateAtomicDvpVenueParams, IssueTicketsParams,
-        PrepareAtomicTransactionRequest, RetireVenueParams, UpdateVenueKeyParams,
+        IssueTicketsParams, PrepareAtomicTransactionRequest,
         prepare_atomic_transaction_request::Params as AtomicParams,
     };
+    let flags = venue_upkeep::Flags { verbose, dry_run, force };
 
     match command {
+        AtomicCommands::Keygen if operational_signer(&config).is_some() => {
+            return Err(anyhow!("the quote key is held by the operational signer"));
+        }
         AtomicCommands::Keygen => return run_atomic_keygen(quote_override),
         AtomicCommands::Venue { command } => match command {
             AtomicVenueCommands::Create { market } => {
-                let ((base_id, base_admin), (quote_id, quote_admin)) =
-                    atomic_resolve_market_pair(&config, &market)?;
-                let (kf, _) = resolve_quote_key(quote_override)?;
+                atomic_resolve_market_pair(&config, &market)?;
+                let (spki, _) = quote_spki(&config, quote_override)?;
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
                 if let Some(existing) = atomic_find_venues(&mut client, &config.party_id)
                     .await?
                     .into_iter()
                     .find(|v| v.pair_name == market)
                 {
-                    if existing
-                        .quote_public_key
-                        .eq_ignore_ascii_case(&kf.pub_spki_hex)
-                    {
+                    if existing.quote_public_key.eq_ignore_ascii_case(&spki) {
                         println!(
                             "Venue for {} already exists with the current key: {}",
                             market, existing.contract_id
@@ -8604,37 +8707,9 @@ pub async fn run_atomic(
                         market
                     ));
                 }
-                let expectation = OperationExpectation::CreateAtomicDvpVenue {
-                    lp_party: config.party_id.clone(),
-                    pair_name: market.clone(),
-                    quote_public_key_spki_hex: kf.pub_spki_hex.clone(),
-                };
-                let resp = client
-                    .submit_atomic_transaction(
-                        PrepareAtomicTransactionRequest {
-                            params: Some(AtomicParams::CreateAtomicDvpVenue(
-                                CreateAtomicDvpVenueParams {
-                                    pair_name: market.clone(),
-                                    base_instrument_id: base_id,
-                                    base_instrument_admin: base_admin,
-                                    quote_instrument_id: quote_id,
-                                    quote_instrument_admin: quote_admin,
-                                    quote_public_key_spki_hex: kf.pub_spki_hex,
-                                },
-                            )),
-                            request_signature: None,
-                            controller_command: None,
-                        },
-                        &expectation,
-                        verbose,
-                        dry_run,
-                        force,
-                    )
-                    .await?;
-                println!(
-                    "AtomicDVP venue created for {}, update id: {}",
-                    market, resp.update_id
-                );
+                let update_id =
+                    venue_upkeep::create_venue(&mut client, &config, &market, &spki, flags).await?;
+                println!("AtomicDVP venue created for {}, update id: {}", market, update_id);
             }
             AtomicVenueCommands::List => {
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
@@ -8662,7 +8737,12 @@ pub async fn run_atomic(
                 );
             }
             AtomicVenueCommands::RotateKey { market } => {
-                let (kf, _) = resolve_quote_key(quote_override)?;
+                let new_spki = match operational_signer(&config) {
+                    Some(remote) => remote.refresh()?.quote_spki_pending_hex.clone().ok_or_else(|| {
+                        anyhow!("the operational signer has no pending quote key to rotate to")
+                    })?,
+                    None => resolve_quote_key(quote_override)?.0.pub_spki_hex,
+                };
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
                 let venue = atomic_find_venues(&mut client, &config.party_id)
                     .await?
@@ -8686,31 +8766,15 @@ pub async fn run_atomic(
                     )
                     .await?;
                 }
-                let expectation = OperationExpectation::UpdateVenueKey {
-                    lp_party: config.party_id.clone(),
-                    venue_cid: venue.contract_id.clone(),
-                    new_key_spki_hex: kf.pub_spki_hex.clone(),
-                };
-                let resp = client
-                    .submit_atomic_transaction(
-                        PrepareAtomicTransactionRequest {
-                            params: Some(AtomicParams::UpdateVenueKey(UpdateVenueKeyParams {
-                                venue_cid: venue.contract_id,
-                                new_quote_public_key_spki_hex: kf.pub_spki_hex,
-                            })),
-                            request_signature: None,
-                            controller_command: None,
-                        },
-                        &expectation,
-                        verbose,
-                        dry_run,
-                        force,
-                    )
-                    .await?;
-                println!(
-                    "Venue key rotated for {}, update id: {}",
-                    market, resp.update_id
-                );
+                let update_id = venue_upkeep::update_venue_key(
+                    &mut client,
+                    &config,
+                    &venue.contract_id,
+                    &new_spki,
+                    flags,
+                )
+                .await?;
+                println!("Venue key rotated for {}, update id: {}", market, update_id);
                 println!("(the venue has a NEW contract id — restart the LP agent to re-validate)");
             }
             AtomicVenueCommands::Retire { market } => {
@@ -8736,29 +8800,9 @@ pub async fn run_atomic(
                     )
                     .await?;
                 }
-                let expectation = OperationExpectation::RetireVenue {
-                    lp_party: config.party_id.clone(),
-                    venue_cid: venue.contract_id.clone(),
-                };
-                let resp = client
-                    .submit_atomic_transaction(
-                        PrepareAtomicTransactionRequest {
-                            params: Some(AtomicParams::RetireVenue(RetireVenueParams {
-                                venue_cid: venue.contract_id,
-                            })),
-                            request_signature: None,
-                            controller_command: None,
-                        },
-                        &expectation,
-                        verbose,
-                        dry_run,
-                        force,
-                    )
-                    .await?;
-                println!(
-                    "AtomicDVP venue retired for {}, update id: {}",
-                    market, resp.update_id
-                );
+                let update_id =
+                    venue_upkeep::retire_venue(&mut client, &config, &venue.contract_id, flags).await?;
+                println!("AtomicDVP venue retired for {}, update id: {}", market, update_id);
                 println!(
                     "(re-create under the new registrar with `atomic venue create --market {}`)",
                     market
@@ -8817,26 +8861,9 @@ pub async fn run_atomic(
                         )
                         .await?;
                     }
-                    let expectation = OperationExpectation::CancelTickets {
-                        lp_party: config.party_id.clone(),
-                        ticket_count: ticket_cids.len(),
-                    };
-                    let resp = client
-                        .submit_atomic_transaction(
-                            PrepareAtomicTransactionRequest {
-                                params: Some(AtomicParams::CancelTickets(CancelTicketsParams {
-                                    ticket_cids,
-                                })),
-                                request_signature: None,
-                                controller_command: None,
-                            },
-                            &expectation,
-                            verbose,
-                            dry_run,
-                            force,
-                        )
-                        .await?;
-                    println!("Tickets cancelled, update id: {}", resp.update_id);
+                    let update_id =
+                        venue_upkeep::cancel_tickets(&mut client, &config, ticket_cids, flags).await?;
+                    println!("Tickets cancelled, update id: {}", update_id);
                 }
             }
         }
@@ -8897,7 +8924,8 @@ pub async fn run_atomic(
 
         AtomicCommands::Status { market } => {
             let mut client = atomic_swap::create_atomic_client(&config).await?;
-            let local_key = resolve_quote_key(quote_override).ok().map(|(kf, _)| kf);
+            let reference = quote_spki(&config, quote_override).ok();
+            let remote = operational_signer(&config).is_some();
 
             println!("\n=== AtomicDVP venues ===\n");
             let venues = atomic_find_venues(&mut client, &config.party_id).await?;
@@ -8909,12 +8937,16 @@ pub async fn run_atomic(
                 println!("(none)");
             }
             for v in shown {
-                let key_status = match &local_key {
-                    Some(kf) if v.quote_public_key.eq_ignore_ascii_case(&kf.pub_spki_hex) => {
+                let key_status = match (&reference, remote) {
+                    (Some((spki, _)), true) if v.quote_public_key.eq_ignore_ascii_case(spki) => {
+                        "MATCHES the operational signer's key"
+                    }
+                    (Some(_), true) => "DOES NOT MATCH the operational signer's key",
+                    (Some((spki, _)), false) if v.quote_public_key.eq_ignore_ascii_case(spki) => {
                         "MATCHES local keyfile"
                     }
-                    Some(_) => "DOES NOT MATCH local keyfile",
-                    None => "no local keyfile to compare",
+                    (Some(_), false) => "DOES NOT MATCH local keyfile",
+                    (None, _) => "no local keyfile to compare",
                 };
                 println!("{}: {}", v.pair_name, v.contract_id);
                 println!("  provider:  {}", v.provider);
@@ -8966,11 +8998,11 @@ pub async fn run_atomic(
 
             // 1. quote key: --quote-private-key, else ATOMIC_QUOTE_PRIVATE_KEY — the
             // same resolution the runtime agent uses
-            let (kf, source) = resolve_quote_key(quote_override)?;
-            println!("[1/6] Quote key (from {source}): {}", kf.pub_spki_hex);
+            let (spki, source) = quote_spki(&config, quote_override)?;
+            println!("[1/6] Quote key (from {source}): {spki}");
 
             let warnings =
-                atomic_setup_agent(&config, &kf, Some(&service_file), verbose, dry_run, force)
+                atomic_setup_with_spki(&config, &spki, Some(&service_file), verbose, dry_run, force)
                     .await?;
             if warnings == 0 {
                 println!("Setup complete. Run `atomic status` to verify, then restart the agent.");
@@ -9007,16 +9039,25 @@ pub async fn atomic_setup_agent(
     dry_run: bool,
     force: bool,
 ) -> Result<u32> {
+    atomic_setup_with_spki(config, &quote_key.pub_spki_hex, service_file, verbose, dry_run, force).await
+}
+
+/// [`atomic_setup_agent`] given only the quote key's SPKI, as remote mode has it.
+pub async fn atomic_setup_with_spki(
+    config: &BaseConfig,
+    quote_spki_hex: &str,
+    service_file: Option<&str>,
+    verbose: bool,
+    dry_run: bool,
+    force: bool,
+) -> Result<u32> {
     use orderbook_proto::rfqv2::{
-        CreateAtomicDvpVenueParams, IssueTicketsParams, PrepareAtomicTransactionRequest,
+        IssueTicketsParams, PrepareAtomicTransactionRequest,
         prepare_atomic_transaction_request::Params as AtomicParams,
     };
     let mut warnings: u32 = 0;
+    let flags = venue_upkeep::Flags { verbose, dry_run, force };
     {
-        // Alias so the body below (moved verbatim from the CLI arm) keeps
-        // its original name for the key.
-        let kf = quote_key;
-
         let mut client = atomic_swap::create_atomic_client(config).await?;
 
         // 2. AtomicDVPService disclosure file check — the singleton is
@@ -9035,16 +9076,7 @@ pub async fn atomic_setup_agent(
         }
 
         // 3. venue per rfq_v2-enabled market (skip existing with matching key)
-        let v2_markets: Vec<&agent_logic::config::MarketConfig> = config
-            .markets
-            .iter()
-            .filter(|m| m.enabled)
-            .filter(|m| {
-                m.rfq
-                    .as_ref()
-                    .is_some_and(|r| r.enabled && r.v2.as_ref().is_some_and(|v| v.enabled))
-            })
-            .collect();
+        let v2_markets = venue_upkeep::v2_markets(config);
         if v2_markets.is_empty() {
             println!(
                 "[3/6] No [markets.rfq.v2]-enabled markets in agent.toml — \
@@ -9054,7 +9086,7 @@ pub async fn atomic_setup_agent(
         let venues = atomic_find_venues(&mut client, &config.party_id).await?;
         for m in &v2_markets {
             if let Some(v) = venues.iter().find(|v| v.pair_name == m.market_id) {
-                if v.quote_public_key.eq_ignore_ascii_case(&kf.pub_spki_hex) {
+                if v.quote_public_key.eq_ignore_ascii_case(quote_spki_hex) {
                     println!(
                         "[3/6] Venue for {} exists with matching key — skipped",
                         m.market_id
@@ -9071,53 +9103,16 @@ pub async fn atomic_setup_agent(
                 }
                 continue;
             }
-            match atomic_resolve_market_pair(config, &m.market_id) {
-                Ok(((base_id, base_admin), (quote_id, quote_admin))) => {
-                    let expectation = OperationExpectation::CreateAtomicDvpVenue {
-                        lp_party: config.party_id.clone(),
-                        pair_name: m.market_id.clone(),
-                        quote_public_key_spki_hex: kf.pub_spki_hex.clone(),
-                    };
-                    match client
-                        .submit_atomic_transaction(
-                            PrepareAtomicTransactionRequest {
-                                params: Some(AtomicParams::CreateAtomicDvpVenue(
-                                    CreateAtomicDvpVenueParams {
-                                        pair_name: m.market_id.clone(),
-                                        base_instrument_id: base_id,
-                                        base_instrument_admin: base_admin,
-                                        quote_instrument_id: quote_id,
-                                        quote_instrument_admin: quote_admin,
-                                        quote_public_key_spki_hex: kf.pub_spki_hex.clone(),
-                                    },
-                                )),
-                                request_signature: None,
-                                controller_command: None,
-                            },
-                            &expectation,
-                            verbose,
-                            dry_run,
-                            force,
-                        )
-                        .await
-                    {
-                        Ok(resp) => println!(
-                            "[3/6] Venue created for {} (update {})",
-                            m.market_id, resp.update_id
-                        ),
-                        Err(e) => {
-                            warnings = warnings.saturating_add(1);
-                            tracing::warn!(
-                                "[3/6] Venue creation for {} failed: {:#}",
-                                m.market_id,
-                                e
-                            );
-                        }
-                    }
-                }
+            if let Err(e) = atomic_resolve_market_pair(config, &m.market_id) {
+                warnings = warnings.saturating_add(1);
+                tracing::warn!("[3/6] {} skipped: {:#}", m.market_id, e);
+                continue;
+            }
+            match venue_upkeep::create_venue(&mut client, config, &m.market_id, quote_spki_hex, flags).await {
+                Ok(update_id) => println!("[3/6] Venue created for {} (update {})", m.market_id, update_id),
                 Err(e) => {
                     warnings = warnings.saturating_add(1);
-                    tracing::warn!("[3/6] {} skipped: {:#}", m.market_id, e);
+                    tracing::warn!("[3/6] Venue creation for {} failed: {:#}", m.market_id, e);
                 }
             }
         }
@@ -9158,13 +9153,18 @@ pub async fn atomic_setup_agent(
             }
         }
 
-        // 5. ticket batch iff ticket_threshold_usd is configured (D1)
+        // 5. ticket batch iff a ticket threshold applies; remote mode always has one
         let v2cfg = config
             .liquidity_provider
             .as_ref()
             .and_then(|lp| lp.rfq_v2.as_ref());
+        let remote = operational_signer(config).is_some();
         match v2cfg {
-            Some(v2) if v2.ticket_threshold_usd.is_some() => {
+            Some(v2)
+                if v2.ticket_threshold_usd.is_some()
+                    || v2.ticket_threshold_amounts.is_some()
+                    || remote =>
+            {
                 let live = atomic_list_live_tickets(&mut client, &config.party_id)
                     .await?
                     .len();
@@ -9209,7 +9209,7 @@ pub async fn atomic_setup_agent(
                 }
             }
             _ => println!(
-                "[5/6] ticket_threshold_usd not configured — tickets skipped (ticketless quoting)"
+                "[5/6] no ticket threshold configured — tickets skipped (ticketless quoting)"
             ),
         }
 
@@ -9593,6 +9593,20 @@ mod daemon_tests {
             text.contains("with both instruments in the registry (1 skipped)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_remote_signer_s_agent_names_each_fee_party_left_unpinned() {
+        let mut config = BaseConfig::test_minimal().unwrap();
+        assert_eq!(unpinned_fee_parties(&config), ["PARTY_FEE", "PARTY_PREPAID_TRAFFIC", "PARTY_TRAFFIC_FEE"]);
+        config.party_fee = Some("fee::1220aa".into());
+        config.party_traffic_fee = Some("traffic::1220bb".into());
+        assert_eq!(unpinned_fee_parties(&config), ["PARTY_PREPAID_TRAFFIC"]);
+        config.party_prepaid_traffic = Some("prepaid::1220cc".into());
+        assert!(unpinned_fee_parties(&config).is_empty());
+        // A local key needs none of them to start.
+        let config = BaseConfig::test_minimal().unwrap();
+        agent_preflight(&config, true).unwrap();
     }
 
     #[test]

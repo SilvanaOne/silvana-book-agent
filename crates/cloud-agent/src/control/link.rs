@@ -296,15 +296,12 @@ async fn sign_descriptor(
     Ok(Some(head))
 }
 
-/// `control link --code LNK-…`: the first controllers, from a code naming this agent.
-pub async fn run_link(
+/// The descriptor of a link code (LNK-…) that names this agent.
+async fn link_code_descriptor(
     ctx: &ControlContext,
     rpc: &ControlRpc,
-    prompter: &dyn Prompter,
-    out: &mut dyn Write,
     code: &str,
-    yes: bool,
-) -> Result<HeadRef> {
+) -> Result<(Commitment, Vec<u8>, LinkDescriptor)> {
     if code.trim().to_ascii_uppercase().starts_with("AGT-") {
         bail!("an AGT- invite code links only during `cloud-agent onboard`; ask the owner for a link code (LNK-…)");
     }
@@ -317,9 +314,51 @@ pub async fn run_link(
         "refusing to link: the code names {} instead of this agent",
         decoded.agent_party().map_or_else(|| "no agent (an invite)".to_string(), ToString::to_string)
     );
+    Ok((commitment, descriptor.bytes, decoded))
+}
+
+/// The first entry of an agent whose roots sign offline, built from a link code as `control link`
+/// builds it and shown, with the pins shown beside it; a genesis ceremony signs it.
+pub async fn genesis_entry(
+    ctx: &ControlContext,
+    rpc: &ControlRpc,
+    out: &mut dyn Write,
+    code: &str,
+) -> Result<(PendingEntry, Vec<(&'static str, Option<String>)>)> {
+    let (commitment, bytes, decoded) = link_code_descriptor(ctx, rpc, code).await?;
     let rp = RpPolicy::for_network(ctx.network);
     let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
-    let planned = Planned { commitment, bytes: descriptor.bytes, purpose: LinkPurpose::Link, allow_invite: false, rp: &rp, pins };
+    let planned = Planned { commitment, bytes, purpose: LinkPurpose::Link, allow_invite: false, rp: &rp, pins };
+    let prepared = sync::prepare_change(ctx, rpc, out).await?;
+    ensure!(
+        !prepared.state.is_linked(),
+        "refusing to prepare a genesis: this agent is linked already; add controllers with `cloud-agent control add`"
+    );
+    ensure_link_genesis_bound(&ctx.party, &ctx.signer.public_key(), false)?;
+    let now = rpc.checked_now()?;
+    let entry = planned.build(&prepared.state, now)?;
+    write_descriptor(out, ctx, &decoded, entry.entry().effective_at());
+    for controller in decoded.controllers() {
+        write_unscoped(out, &prepared.state, now, controller.id(), controller.capabilities());
+    }
+    super::pins::write_offer(out, &planned.pins);
+    drop(prepared);
+    Ok((entry, planned.pins))
+}
+
+/// `control link --code LNK-…`: the first controllers, from a code naming this agent.
+pub async fn run_link(
+    ctx: &ControlContext,
+    rpc: &ControlRpc,
+    prompter: &dyn Prompter,
+    out: &mut dyn Write,
+    code: &str,
+    yes: bool,
+) -> Result<HeadRef> {
+    let (commitment, bytes, _) = link_code_descriptor(ctx, rpc, code).await?;
+    let rp = RpPolicy::for_network(ctx.network);
+    let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
+    let planned = Planned { commitment, bytes, purpose: LinkPurpose::Link, allow_invite: false, rp: &rp, pins };
     let head = sign_descriptor(ctx, rpc, prompter, out, planned, "link", yes_of(yes))
         .await?
         .ok_or_else(|| anyhow!("missing signed head"))?;

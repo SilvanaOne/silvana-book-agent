@@ -36,9 +36,10 @@ use agent_logic::{clock, supervise, sync};
 use agent_logic::pool_impact::{self, ImpactSide, MarketMid};
 use agent_logic::state::SavedPendingV2;
 use atomic_quote::envelope::{
-    canonical_from_dvp, InstrumentIdJson, LpFeeJson, QuoteJson, ENVELOPE_VERSION,
+    fields_from_dvp, InstrumentIdJson, LpFeeJson, QuoteJson, ENVELOPE_VERSION,
 };
-use atomic_quote::{render_decimal, verify_quote, QuoteSide};
+use atomic_quote::{build_canonical_message, render_decimal, verify_quote, QuoteSide};
+use signing_gate::policy::tickets::{ticket_required, TicketThresholds};
 use orderbook_proto::rfqv2::{
     AtomicAcsContract, AtomicDisclosedContract, AtomicFeeSpec, AtomicQuote, AtomicQuoteEnvelope,
     RfqConfirmReject, RfqConfirmRejectReason, RfqConfirmRequest,
@@ -221,6 +222,8 @@ pub struct RfqV2State {
     market_instruments: HashMap<String, MarketInstruments>,
     cache: Arc<HoldingsCache>,
     ticket_pool: Option<Arc<TicketPool>>,
+    /// Per quote instrument, the largest quote leg a ticketless quote may carry.
+    ticket_amounts: Option<TicketThresholds>,
     venue_registry: Arc<VenueRegistry>,
     liquidity_manager: Arc<LiquidityManager>,
     /// quote_id -> state. std Mutex: sections are short and never held across await.
@@ -279,6 +282,7 @@ impl RfqV2State {
             market_instruments,
             cache,
             ticket_pool,
+            ticket_amounts: None,
             venue_registry,
             liquidity_manager,
             pending: Mutex::new(HashMap::new()),
@@ -300,6 +304,13 @@ impl RfqV2State {
         if let Some(competitor) = competitor {
             self.cache.reserve_v2(cids, &competitor, expires_at).await;
         }
+    }
+
+    /// The amount rule beside the USD rule: a quote leg above its instrument's amount, or in an
+    /// unlisted instrument, takes a ticket.
+    pub fn with_ticket_amounts(mut self, amounts: Option<TicketThresholds>) -> Self {
+        self.ticket_amounts = amounts;
+        self
     }
 
     /// Attach the poller's shared mid-price map so confirm can refuse to sign
@@ -1027,13 +1038,24 @@ impl RfqV2State {
                 .await;
         };
 
-        // Step 4 — ticket decision (D1): USD notional >= threshold ⇒ ticketed;
-        // USD rate unavailable ⇒ fail CLOSED to ticketed. Threshold unset ⇒
-        // always ticketless.
-        let ticket = match self.v2.ticket_threshold_usd {
+        // Step 4, the ticket (D1): at or over the USD threshold, or with no USD rate, a quote is ticketed;
+        // the signer's amounts, when set, ticket any leg over its instrument's (or unlisted); else none.
+        let usd_rule = self
+            .v2
+            .ticket_threshold_usd
+            .map(|threshold| notional_usd.is_none_or(|n| n >= threshold));
+        let quote_instrument_id = venue
+            .payload
+            .pointer("/quoteInstrumentId/id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let amount_rule = self
+            .ticket_amounts
+            .as_ref()
+            .map(|amounts| ticket_required(quote_instrument_id, quote_amount, amounts));
+        let ticket = match usd_rule.into_iter().chain(amount_rule).reduce(|a, b| a || b) {
             None => None,
-            Some(threshold) => {
-                let ticketed = notional_usd.is_none_or(|n| n >= threshold);
+            Some(ticketed) => {
                 if !ticketed {
                     None
                 } else {
@@ -1115,7 +1137,8 @@ impl RfqV2State {
         // on-ledger quotePublicKey: a mismatch means the venue key rotated
         // under us — reject VENUE_UNAVAILABLE (registry re-validates via the
         // updates watcher).
-        let canonical = match canonical_from_dvp(&venue.payload, &quote_json) {
+        let fields = fields_from_dvp(&venue.payload, &quote_json);
+        let canonical = match fields.as_ref().map_err(|e| anyhow::anyhow!("{e:#}")).and_then(build_canonical_message) {
             Ok(c) => c,
             Err(e) => {
                 self.release_on_reject(&quote_id, &holding_cids, ticket.is_some()).await;
@@ -1135,7 +1158,11 @@ impl RfqV2State {
             user_party: &req.user_party,
             lp_fee: settlement_fee.as_ref().map(|f| f.amount.as_str()),
         };
-        let signed = self.quote_signer.authorize_and_sign(&intent, &canonical).await;
+        let signed = match &fields {
+            Ok(fields) => self.quote_signer.authorize_and_sign(&intent, fields).await,
+            Err(e) => Err(anyhow::anyhow!("{e:#}")),
+        };
+        drop(fields);
         let signature = match signed {
             Ok(s) => s,
             Err(e) => {

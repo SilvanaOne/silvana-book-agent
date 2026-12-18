@@ -49,6 +49,17 @@ const ARCHIVE_RETENTION_SECS: u64 = 7 * 24 * 3600;
 const FALLBACK_COOLDOWN: Duration = Duration::from_secs(120);
 /// Minimum interval between emergency fresh party-key session mints on `4185` recovery.
 const FRESH_MINT_COOLDOWN: Duration = Duration::from_secs(30);
+/// The same with a remote signer, whose record caps session certificates per hour.
+const REMOTE_FRESH_MINT_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// The emergency re-mint interval for `signer`.
+fn fresh_mint_cooldown(signer: &AgentSigner) -> Duration {
+    if signer.is_remote() {
+        REMOTE_FRESH_MINT_COOLDOWN
+    } else {
+        FRESH_MINT_COOLDOWN
+    }
+}
 /// Upper bound on in-memory historical public certs per key (older ones reload lazily from disk).
 const MAX_KNOWN_PUBLIC_CERTS: usize = 256;
 
@@ -129,7 +140,12 @@ pub struct PersistedRootLink {
 }
 
 /// An [`OpCertBundle`] decoded: the cert, its canonical bytes, its signature and the root links.
-pub type ParsedOpCert = (OperationalKeyCert, Vec<u8>, Vec<u8>, Vec<SignedRootRotationLink>);
+pub type ParsedOpCert = (
+    OperationalKeyCert,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<SignedRootRotationLink>,
+);
 
 impl OpCertBundle {
     pub fn to_parsed(&self) -> Result<ParsedOpCert> {
@@ -176,8 +192,7 @@ pub fn save_op_cert_bundle(path: &Path, bundle: &OpCertBundle) -> Result<()> {
 
 /// Load an `OpCertBundle` from `<dir>/op-cert.json`.
 pub fn load_op_cert_bundle(path: &Path) -> Result<OpCertBundle> {
-    let raw = std::fs::read(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_slice(&raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 
@@ -238,13 +253,25 @@ impl ActiveSession {
 
     /// Generate a fresh in-memory 1-hour `ML-DSA-65` session and sign its certificate
     /// with the agent's root party key (1 party-key signature).
+    #[cfg(test)]
     #[inline(never)]
-    fn mint(
-        signer: &AgentSigner,
-        network: &str,
-        party_id: &str,
-        now_secs: u64,
-    ) -> Result<Self> {
+    fn mint(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<Self> {
+        let unsigned = Self::unsigned(signer, network, party_id, now_secs)?;
+        let sig_data = signer.sign_session_cert(&unsigned.cert_canonical)?;
+        Self::signed(unsigned, sig_data, network, now_secs)
+    }
+
+    /// A fresh session signed by the party key; a remote signer's answer is awaited, so the
+    /// caller's worker is free meanwhile.
+    #[inline(never)]
+    async fn mint_async(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<Self> {
+        let unsigned = Self::unsigned(signer, network, party_id, now_secs)?;
+        let sig_data = signer.sign_session_cert_async(&unsigned.cert_canonical).await?;
+        Self::signed(unsigned, sig_data, network, now_secs)
+    }
+
+    /// A fresh session key and its certificate, not yet signed.
+    fn unsigned(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<UnsignedSession> {
         let mut seed = Zeroizing::new([0u8; 32]);
         rand::rngs::SysRng
             .try_fill_bytes(seed.as_mut())
@@ -280,7 +307,7 @@ impl ActiveSession {
                 op_cert_root_signature,
                 root_links,
                 session_public_key: session_pk,
-                scopes: SessionScopes::all(),
+                scopes: (*crate::sync::read(&slot.scopes)).unwrap_or_else(SessionScopes::all),
                 not_before: now_secs,
                 expires_at: now_secs.saturating_add(MAX_SESSION_TTL_SECS),
                 nonce,
@@ -301,7 +328,20 @@ impl ActiveSession {
             };
             build_session_cert_canonical(&cert)?
         };
-        let sig_data = signer.sign_session_cert(&cert_canonical)?;
+        Ok(UnsignedSession {
+            seed,
+            signing_key: Box::new(sk),
+            cert_canonical,
+        })
+    }
+
+    /// The session of `unsigned` once `sig_data` signs its certificate, which must verify.
+    fn signed(unsigned: UnsignedSession, sig_data: MessageSignatureData, network: &str, now_secs: u64) -> Result<Self> {
+        let UnsignedSession {
+            seed,
+            signing_key,
+            cert_canonical,
+        } = unsigned;
         let party_signature = STANDARD
             .decode(&sig_data.signature_b64)
             .context("failed to decode party signature on session cert")?;
@@ -316,13 +356,20 @@ impl ActiveSession {
 
         Ok(Self {
             _seed: seed,
-            signing_key: Box::new(sk),
+            signing_key,
             verified,
             cert_canonical,
             party_signature,
             signing_scheme: sig_data.signing_scheme,
         })
     }
+}
+
+/// A session key and its certificate before the party key signs it.
+struct UnsignedSession {
+    seed: Zeroizing<[u8; 32]>,
+    signing_key: Box<ml_dsa_65::PrivateKey>,
+    cert_canonical: Vec<u8>,
 }
 
 /// Public-only persisted session certificate for verifying resting orders across restarts.
@@ -362,6 +409,8 @@ struct KeySessionSlot {
     archive_dir: RwLock<Option<PathBuf>>,
     composite_op_cert: RwLock<Option<OpCertBundle>>,
     composite_op_cert_path: RwLock<Option<PathBuf>>,
+    /// Scopes a composite key's sessions carry instead of all of them.
+    scopes: RwLock<Option<SessionScopes>>,
 }
 
 impl KeySessionSlot {
@@ -383,6 +432,7 @@ impl KeySessionSlot {
             archive_dir: RwLock::new(None),
             composite_op_cert: RwLock::new(None),
             composite_op_cert_path: RwLock::new(None),
+            scopes: RwLock::new(None),
         }
     }
 
@@ -449,7 +499,10 @@ fn slot_for(key: &AgentKey) -> Arc<KeySessionSlot> {
         return slot;
     }
     let mut map = crate::sync::write(&SESSIONS);
-    Arc::clone(map.entry(key.clone()).or_insert_with(|| Arc::new(KeySessionSlot::new())))
+    Arc::clone(
+        map.entry(key.clone())
+            .or_insert_with(|| Arc::new(KeySessionSlot::new())),
+    )
 }
 
 /// Active non-expired session for `key`, if any.
@@ -527,7 +580,8 @@ pub fn is_unknown_agent_session_status(status: &tonic::Status) -> bool {
         return true;
     }
     let msg = status.message();
-    msg.contains(UNKNOWN_AGENT_SESSION_CODE) || msg.to_ascii_lowercase().contains("unknown agent session")
+    msg.contains(UNKNOWN_AGENT_SESSION_CODE)
+        || msg.to_ascii_lowercase().contains("unknown agent session")
 }
 
 /// True if `message` came from local `AgentSigner` refusal because a previously
@@ -648,7 +702,10 @@ fn load_single_archived_cert(
     .ok()
 }
 
-fn load_all_archived_certs(dir: &Path, expected_agent_key: &AgentKey) -> HashMap<String, VerifiedSessionCert> {
+fn load_all_archived_certs(
+    dir: &Path,
+    expected_agent_key: &AgentKey,
+) -> HashMap<String, VerifiedSessionCert> {
     let mut loaded = HashMap::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
         return loaded;
@@ -710,6 +767,12 @@ impl SessionManager {
     pub fn set_composite_op_cert(agent_key: &AgentKey, bundle: OpCertBundle) {
         let slot = slot_for(agent_key);
         *crate::sync::write(&slot.composite_op_cert) = Some(bundle);
+    }
+
+    /// The scopes the composite key's sessions carry from now on; a recovery's leave out `order`.
+    pub fn set_session_scopes(agent_key: &AgentKey, scopes: SessionScopes) {
+        let slot = slot_for(agent_key);
+        *crate::sync::write(&slot.scopes) = Some(scopes);
     }
 
     /// Remove any in-memory composite operational key certificate bundle registered for `agent_key`.
@@ -796,6 +859,9 @@ impl SessionManager {
         if !signer.is_composite() || Self::composite_op_cert(agent_key).is_some() {
             return Ok(());
         }
+        if let Some(remote) = signer.remote() {
+            return Self::load_remote_op_cert(remote, agent_key, env);
+        }
         // Without SILVANA_CONTROL_DIR and an agent folder there is nothing to look in.
         let Ok(op_cert_file) = env.op_cert_file() else {
             return Ok(());
@@ -816,6 +882,29 @@ impl SessionManager {
             Self::set_composite_op_cert(agent_key, bundle);
             Self::set_composite_op_cert_path(agent_key, op_cert_file);
         }
+        Ok(())
+    }
+
+    /// The op-cert the operational signer serves, verified up to the party's namespace when its
+    /// keys were read; saved where the local `op-cert.json` would be.
+    fn load_remote_op_cert(
+        remote: &super::RemoteComposite,
+        agent_key: &AgentKey,
+        env: &crate::control_store::ControlEnv,
+    ) -> Result<()> {
+        ensure!(
+            remote.agent_key()? == *agent_key,
+            "the operational signer's keys changed; restart to sign with them"
+        );
+        let bundle =
+            remote.keys().op_cert.clone().ok_or_else(|| {
+                anyhow!("the operational signer serves no op-cert for this party")
+            })?;
+        if let Ok(op_cert_file) = env.op_cert_file() {
+            save_op_cert_bundle(&op_cert_file, &bundle)?;
+            Self::set_composite_op_cert_path(agent_key, op_cert_file);
+        }
+        Self::set_composite_op_cert(agent_key, bundle);
         Ok(())
     }
 
@@ -876,6 +965,23 @@ impl SessionManager {
         Ok(changed)
     }
 
+    /// The operational signer's op-cert for this pair, when it is not the one the slot holds.
+    async fn reload_remote_op_cert(remote: &super::RemoteComposite, slot: &KeySessionSlot) -> Result<bool> {
+        let Some(fresh) = remote.reread_op_cert_async().await? else {
+            return Ok(false);
+        };
+        let mut guard = crate::sync::write(&slot.composite_op_cert);
+        let changed = guard.as_ref().is_none_or(|prev| {
+            prev.op_cert_canonical_b64 != fresh.op_cert_canonical_b64
+                || prev.op_cert_sig_b64 != fresh.op_cert_sig_b64
+                || prev.root_links.len() != fresh.root_links.len()
+        });
+        if changed {
+            *guard = Some(fresh);
+        }
+        Ok(changed)
+    }
+
     /// Open and activate an initial 1-hour `ML-DSA-65` session against `grpc_url`.
     ///
     /// Returns `Ok(None)` only when `auth_mode == AuthMode::Legacy` or when `auth_mode == AuthMode::Auto`
@@ -913,7 +1019,7 @@ impl SessionManager {
 
         let channel = transport::connect_channel(grpc_url, ChannelOpts::default()).await?;
         let now_secs = crate::clock::now_secs();
-        let mut active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
+        let mut active = Arc::new(Box::pin(ActiveSession::mint_async(signer, network, party_id, now_secs)).await?);
 
         let mut client = AgentSessionServiceClient::new(channel);
         const OPEN_SESSION_MAX_RETRIES: u32 = 2;
@@ -939,7 +1045,7 @@ impl SessionManager {
                     Self::maybe_spawn_rotation_if_watched(
                         &slot, signer, grpc_url, network, party_id,
                     );
-                    info!(
+                    debug!(
                         session_id = %active.session_id(),
                         expires_at = active.expires_at(),
                         network,
@@ -991,17 +1097,24 @@ impl SessionManager {
                         && !reloaded_op_cert =>
                 {
                     reloaded_op_cert = true;
-                    match Self::reload_composite_op_cert_from_disk(&slot, &agent_key) {
+                    let reloaded = match signer.remote() {
+                        Some(remote) => Self::reload_remote_op_cert(remote, &slot).await,
+                        None => Self::reload_composite_op_cert_from_disk(&slot, &agent_key),
+                    };
+                    match reloaded {
                         Ok(true) => {
-                            active = Arc::new(ActiveSession::mint(
-                                signer,
-                                network,
-                                party_id,
-                                crate::clock::now_secs(),
-                            )?);
+                            active = Arc::new(
+                                Box::pin(ActiveSession::mint_async(
+                                    signer,
+                                    network,
+                                    party_id,
+                                    crate::clock::now_secs(),
+                                ))
+                                .await?,
+                            );
                             info!(
                                 party_id,
-                                "Reloaded updated composite op-cert.json from disk after PermissionDenied; retrying OpenSession"
+                                "Reloaded the updated composite op-cert after PermissionDenied; retrying OpenSession"
                             );
                             continue;
                         }
@@ -1068,35 +1181,35 @@ impl SessionManager {
         let req = OpenSessionRequest {
             credential: Some(active.credential()),
         };
-        let resp = match tokio::time::timeout(transport::RPC_TIMEOUT, client.open_session(req)).await
-        {
-            Ok(Ok(r)) => r.into_inner(),
-            Ok(Err(status)) => {
-                if matches!(
-                    status.code(),
-                    tonic::Code::PermissionDenied
-                        | tonic::Code::InvalidArgument
-                        | tonic::Code::Unauthenticated
-                        | tonic::Code::FailedPrecondition
-                ) {
-                    return Err(ReopenOutcome::CertRejected(format!(
-                        "OpenSession rejected existing session cert ({}): {}",
+        let resp =
+            match tokio::time::timeout(transport::RPC_TIMEOUT, client.open_session(req)).await {
+                Ok(Ok(r)) => r.into_inner(),
+                Ok(Err(status)) => {
+                    if matches!(
+                        status.code(),
+                        tonic::Code::PermissionDenied
+                            | tonic::Code::InvalidArgument
+                            | tonic::Code::Unauthenticated
+                            | tonic::Code::FailedPrecondition
+                    ) {
+                        return Err(ReopenOutcome::CertRejected(format!(
+                            "OpenSession rejected existing session cert ({}): {}",
+                            status.code(),
+                            status.message()
+                        )));
+                    }
+                    return Err(ReopenOutcome::Other(anyhow!(
+                        "OpenSession re-registration failed ({}): {}",
                         status.code(),
                         status.message()
                     )));
                 }
-                return Err(ReopenOutcome::Other(anyhow!(
-                    "OpenSession re-registration failed ({}): {}",
-                    status.code(),
-                    status.message()
-                )));
-            }
-            Err(_) => {
-                return Err(ReopenOutcome::Other(anyhow!(
-                    "OpenSession re-registration timed out"
-                )));
-            }
-        };
+                Err(_) => {
+                    return Err(ReopenOutcome::Other(anyhow!(
+                        "OpenSession re-registration timed out"
+                    )));
+                }
+            };
         if resp.session_id != active.session_id() {
             return Err(ReopenOutcome::Other(anyhow!(
                 "OpenSession re-registration returned mismatched session_id"
@@ -1167,13 +1280,14 @@ impl SessionManager {
         };
         {
             let mut last_mint = crate::sync::lock(&slot.last_fresh_mint);
+            let cooldown = fresh_mint_cooldown(signer);
             if let Some(prev) = *last_mint
-                && prev.elapsed() < FRESH_MINT_COOLDOWN
+                && prev.elapsed() < cooldown
             {
                 warn!(
                     party_id = %party_id,
                     "Skipping emergency session re-mint within {}s cooldown",
-                    FRESH_MINT_COOLDOWN.as_secs()
+                    cooldown.as_secs()
                 );
                 return Ok(false);
             }
@@ -1278,13 +1392,7 @@ impl SessionManager {
             AuthMode::from_env()
         };
         Self::ensure_for_signer_with_mode(
-            signer,
-            grpc_url,
-            network,
-            party_id,
-            state_file,
-            shutdown,
-            auth_mode,
+            signer, grpc_url, network, party_id, state_file, shutdown, auth_mode,
         )
         .await
     }
@@ -1333,8 +1441,8 @@ impl SessionManager {
             }
         }
         if auth_mode == AuthMode::Auto && !slot.ever_activated.load(Ordering::Acquire) {
-            let in_cooldown = crate::sync::lock(&slot.fallback_until)
-                .is_some_and(|until| Instant::now() < until);
+            let in_cooldown =
+                crate::sync::lock(&slot.fallback_until).is_some_and(|until| Instant::now() < until);
             if in_cooldown {
                 return Ok(());
             }
@@ -1460,7 +1568,7 @@ impl SessionManager {
                 .await
                 {
                     Ok(Some(next)) => {
-                        info!(
+                        debug!(
                             session_id = %next.session_id(),
                             expires_at = next.expires_at(),
                             "Rotated 1-hour post-quantum (ML-DSA-65) agent session"
@@ -1547,7 +1655,10 @@ fn activate_slot(agent_key: &AgentKey, slot: &KeySessionSlot, active: Arc<Active
     if let Some(dir) = crate::sync::read(&slot.archive_dir).as_ref()
         && let Err(e) = save_public_cert(dir, &active)
     {
-        warn!("Failed to archive public session cert to {}: {e}", dir.display());
+        warn!(
+            "Failed to archive public session cert to {}: {e}",
+            dir.display()
+        );
     }
     {
         let mut known = crate::sync::write(&slot.known_public_certs);
@@ -1592,8 +1703,22 @@ mod tests {
         let sd1 = Shutdown::new();
         let sd2 = Shutdown::new();
         let slot = slot_for(&key);
-        SessionManager::ensure_rotation_task(&slot, &signer, "http://127.0.0.1:1", "devnet", &party_id, sd1.clone());
-        SessionManager::ensure_rotation_task(&slot, &signer, "http://127.0.0.1:1", "devnet", &party_id, sd2.clone());
+        SessionManager::ensure_rotation_task(
+            &slot,
+            &signer,
+            "http://127.0.0.1:1",
+            "devnet",
+            &party_id,
+            sd1.clone(),
+        );
+        SessionManager::ensure_rotation_task(
+            &slot,
+            &signer,
+            "http://127.0.0.1:1",
+            "devnet",
+            &party_id,
+            sd2.clone(),
+        );
 
         // Stopping only the first stack must NOT terminate rotation while sd2 is alive.
         sd1.signal();
@@ -1626,7 +1751,14 @@ mod tests {
 
         // Re-adding a dynamic stack later must spawn a fresh rotation task.
         let sd3 = Shutdown::new();
-        SessionManager::ensure_rotation_task(&slot, &signer, "http://127.0.0.1:1", "devnet", &party_id, sd3.clone());
+        SessionManager::ensure_rotation_task(
+            &slot,
+            &signer,
+            "http://127.0.0.1:1",
+            "devnet",
+            &party_id,
+            sd3.clone(),
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
         {
             let guard = crate::sync::lock(&slot.rotation_task);
@@ -1742,9 +1874,9 @@ mod tests {
 
     #[tokio::test]
     async fn reopen_for_signer_mints_fresh_session_when_existing_cert_rejected() {
+        use orderbook_proto::orderbook::OpenSessionResponse;
         use std::convert::Infallible;
         use std::task::{Context, Poll};
-        use orderbook_proto::orderbook::OpenSessionResponse;
         use tonic::codegen::http;
 
         #[derive(Clone)]
@@ -1757,10 +1889,7 @@ mod tests {
         struct OpenSessionSvc(Arc<Mutex<Option<String>>>);
         impl tonic::server::UnaryService<OpenSessionRequest> for OpenSessionSvc {
             type Response = OpenSessionResponse;
-            type Future = tonic::codegen::BoxFuture<
-                tonic::Response<Self::Response>,
-                tonic::Status,
-            >;
+            type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
             fn call(&mut self, request: tonic::Request<OpenSessionRequest>) -> Self::Future {
                 let rejected = Arc::clone(&self.0);
@@ -1808,8 +1937,8 @@ mod tests {
                     .map_err(|e| tonic::Status::internal(e.to_string()))
             }
         }
-        impl<T: prost::Message + 'static, U: prost::Message + Default + 'static>
-            tonic::codec::Codec for TestProstCodec<T, U>
+        impl<T: prost::Message + 'static, U: prost::Message + Default + 'static> tonic::codec::Codec
+            for TestProstCodec<T, U>
         {
             type Encode = T;
             type Decode = U;
@@ -1832,7 +1961,10 @@ mod tests {
             type Error = Infallible;
             type Future = tonic::codegen::BoxFuture<Self::Response, Infallible>;
 
-            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<std::result::Result<(), Infallible>> {
+            fn poll_ready(
+                &mut self,
+                _: &mut Context<'_>,
+            ) -> Poll<std::result::Result<(), Infallible>> {
                 Poll::Ready(Ok(()))
             }
 
@@ -1842,7 +1974,9 @@ mod tests {
                     let mut grpc = tonic::server::Grpc::new(TestProstCodec::<
                         OpenSessionResponse,
                         OpenSessionRequest,
-                    >(std::marker::PhantomData));
+                    >(
+                        std::marker::PhantomData
+                    ));
                     Ok(grpc.unary(OpenSessionSvc(rejected), req).await)
                 })
             }
@@ -1895,7 +2029,10 @@ mod tests {
         // Server revokes sid1; reopen_for_signer must invalidate sid1 + TOKEN_CACHE and mint sid2.
         *rejected_sid.lock().unwrap() = Some(sid1.clone());
         let recovered = SessionManager::reopen_for_signer(&signer).await.unwrap();
-        assert!(recovered, "reopen_for_signer must recover by minting a fresh session");
+        assert!(
+            recovered,
+            "reopen_for_signer must recover by minting a fresh session"
+        );
 
         let sid2 = active_session_for(&key)
             .expect("fresh session must be active")
@@ -1912,7 +2049,10 @@ mod tests {
                 venue_branch: None,
             })
             .unwrap();
-        assert_ne!(jwt1, jwt2, "TOKEN_CACHE must not return stale sid1 JWT after re-mint");
+        assert_ne!(
+            jwt1, jwt2,
+            "TOKEN_CACHE must not return stale sid1 JWT after re-mint"
+        );
 
         server_handle.abort();
         SessionManager::clear_for_tests(&key);
@@ -1920,10 +2060,10 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_attaches_state_archive_on_fast_path_and_reopens_expired_session() {
+        use orderbook_proto::orderbook::OpenSessionResponse;
         use std::convert::Infallible;
         use std::sync::atomic::AtomicUsize;
         use std::task::{Context, Poll};
-        use orderbook_proto::orderbook::OpenSessionResponse;
         use tonic::codegen::http;
 
         #[derive(Clone)]
@@ -1939,10 +2079,7 @@ mod tests {
         struct Svc(RetryableSessionServer);
         impl tonic::server::UnaryService<OpenSessionRequest> for Svc {
             type Response = OpenSessionResponse;
-            type Future = tonic::codegen::BoxFuture<
-                tonic::Response<Self::Response>,
-                tonic::Status,
-            >;
+            type Future = tonic::codegen::BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
             fn call(&mut self, request: tonic::Request<OpenSessionRequest>) -> Self::Future {
                 let server = self.0.clone();
@@ -1993,8 +2130,8 @@ mod tests {
                     .map_err(|e| tonic::Status::internal(e.to_string()))
             }
         }
-        impl<T: prost::Message + 'static, U: prost::Message + Default + 'static>
-            tonic::codec::Codec for TestCodec<T, U>
+        impl<T: prost::Message + 'static, U: prost::Message + Default + 'static> tonic::codec::Codec
+            for TestCodec<T, U>
         {
             type Encode = T;
             type Decode = U;
@@ -2027,7 +2164,9 @@ mod tests {
                     let mut grpc = tonic::server::Grpc::new(TestCodec::<
                         OpenSessionResponse,
                         OpenSessionRequest,
-                    >(std::marker::PhantomData));
+                    >(
+                        std::marker::PhantomData
+                    ));
                     Ok(grpc.unary(Svc(server), req).await)
                 })
             }
@@ -2072,7 +2211,10 @@ mod tests {
             let seen = seen_sids.lock().unwrap();
             assert_eq!(seen.len(), 2, "expected 1 ResourceExhausted + 1 retry");
             assert_eq!(seen[0], sid1);
-            assert_eq!(seen[1], sid1, "retry must reuse the exact same minted session cert");
+            assert_eq!(
+                seen[1], sid1,
+                "retry must reuse the exact same minted session cert"
+            );
         }
 
         // 2. Subsequent ensure_for_signer_with_mode with Some(state_file) hits fast-path
@@ -2104,13 +2246,8 @@ mod tests {
         // 3. Simulate local 60-minute expiry: slot.active holds an expired session so
         //    active_session_for returns None, sign_jwt fails with local expired error,
         //    and ensure_active_or_reopen skips re-registering the expired cert and mints fresh.
-        let mut expired = ActiveSession::mint(
-            &signer,
-            "devnet",
-            &party_id,
-            crate::clock::now_secs(),
-        )
-        .unwrap();
+        let mut expired =
+            ActiveSession::mint(&signer, "devnet", &party_id, crate::clock::now_secs()).unwrap();
         expired.verified.cert.expires_at = crate::clock::now_secs().saturating_sub(10);
         {
             let slot = slot_for(&key);
@@ -2128,8 +2265,13 @@ mod tests {
             .unwrap_err();
         assert!(is_local_expired_session_error(&local_err));
 
-        let reopened = SessionManager::ensure_active_or_reopen(&signer).await.unwrap();
-        assert!(reopened, "ensure_active_or_reopen must mint a fresh session after 60m expiry");
+        let reopened = SessionManager::ensure_active_or_reopen(&signer)
+            .await
+            .unwrap();
+        assert!(
+            reopened,
+            "ensure_active_or_reopen must mint a fresh session after 60m expiry"
+        );
         let sid2 = active_session_for(&key).unwrap().session_id().to_string();
         assert_ne!(sid1, sid2);
 
@@ -2172,8 +2314,9 @@ mod tests {
     ) -> OpCertBundle {
         let cert = OperationalKeyCert {
             network: "devnet".to_string(),
-            party_id: "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                .to_string(),
+            party_id:
+                "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
             dnd_serial,
             ptp_serial,
             root_p384_public_key: root_p384.clone(),
@@ -2215,15 +2358,8 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let path = tmp_dir.join("op-cert.json");
 
-        let b1 = make_test_op_cert_bundle(
-            1,
-            1,
-            &r1_p384,
-            &r1_mldsa,
-            &op_p384,
-            &op_mldsa,
-            Vec::new(),
-        );
+        let b1 =
+            make_test_op_cert_bundle(1, 1, &r1_p384, &r1_mldsa, &op_p384, &op_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b1).unwrap()).unwrap();
         SessionManager::set_composite_op_cert(&key, b1.clone());
         SessionManager::set_composite_op_cert_path(&key, path.clone());
@@ -2236,8 +2372,9 @@ mod tests {
 
         let link = RootRotationLink {
             network: "devnet".to_string(),
-            party_id: "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                .to_string(),
+            party_id:
+                "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    .to_string(),
             from_dnd_serial: 1,
             to_dnd_serial: 2,
             old_root_p384_public_key: r1_p384,
@@ -2300,28 +2437,14 @@ mod tests {
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let path = tmp_dir.join("op-cert.json");
 
-        let b_old = make_test_op_cert_bundle(
-            1,
-            1,
-            &r_p384,
-            &r_mldsa,
-            &op1_p384,
-            &op1_mldsa,
-            Vec::new(),
-        );
+        let b_old =
+            make_test_op_cert_bundle(1, 1, &r_p384, &r_mldsa, &op1_p384, &op1_mldsa, Vec::new());
         SessionManager::set_composite_op_cert(&key, b_old.clone());
         SessionManager::set_composite_op_cert_path(&key, path.clone());
 
         // Write a post-operational-rotation op-cert.json for op2 keys onto disk.
-        let b_new_op = make_test_op_cert_bundle(
-            1,
-            2,
-            &r_p384,
-            &r_mldsa,
-            &op2_p384,
-            &op2_mldsa,
-            Vec::new(),
-        );
+        let b_new_op =
+            make_test_op_cert_bundle(1, 2, &r_p384, &r_mldsa, &op2_p384, &op2_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b_new_op).unwrap()).unwrap();
 
         let slot = slot_for(&key);
@@ -2381,7 +2504,10 @@ mod tests {
                 root_links: Vec::new(),
             },
         );
-        SessionManager::set_composite_op_cert_path(&key, PathBuf::from("/tmp/nonexistent-op-cert.json"));
+        SessionManager::set_composite_op_cert_path(
+            &key,
+            PathBuf::from("/tmp/nonexistent-op-cert.json"),
+        );
         assert!(SessionManager::composite_op_cert(&key).is_some());
         assert!(!must_refuse_legacy_fallback(&key));
 
@@ -2412,58 +2538,44 @@ mod tests {
         let path = tmp_dir.join("op-cert.json");
 
         // In-memory bundle is at (dnd=3, ptp=4)
-        let b_high = make_test_op_cert_bundle(
-            3,
-            4,
-            &r2_p384,
-            &r2_mldsa,
-            &op_p384,
-            &op_mldsa,
-            Vec::new(),
-        );
+        let b_high =
+            make_test_op_cert_bundle(3, 4, &r2_p384, &r2_mldsa, &op_p384, &op_mldsa, Vec::new());
         SessionManager::set_composite_op_cert(&key, b_high.clone());
         SessionManager::set_composite_op_cert_path(&key, path.clone());
-        assert_eq!(SessionManager::composite_op_cert_path(&key), Some(path.clone()));
+        assert_eq!(
+            SessionManager::composite_op_cert_path(&key),
+            Some(path.clone())
+        );
 
         let slot = slot_for(&key);
 
         // Lower dnd_serial (2 < 3) with matching operational SPKIs MUST be refused
-        let b_lower_dnd = make_test_op_cert_bundle(
-            2,
-            4,
-            &r1_p384,
-            &r1_mldsa,
-            &op_p384,
-            &op_mldsa,
-            Vec::new(),
-        );
+        let b_lower_dnd =
+            make_test_op_cert_bundle(2, 4, &r1_p384, &r1_mldsa, &op_p384, &op_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b_lower_dnd).unwrap()).unwrap();
         assert!(
             !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
             "stale disk op-cert.json with lower dnd_serial must not overwrite active bundle"
         );
         assert_eq!(
-            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            SessionManager::composite_op_cert(&key)
+                .unwrap()
+                .op_cert_canonical_b64,
             b_high.op_cert_canonical_b64
         );
 
         // Lower ptp_serial (3 < 4) with matching operational SPKIs MUST be refused
-        let b_lower_ptp = make_test_op_cert_bundle(
-            3,
-            3,
-            &r2_p384,
-            &r2_mldsa,
-            &op_p384,
-            &op_mldsa,
-            Vec::new(),
-        );
+        let b_lower_ptp =
+            make_test_op_cert_bundle(3, 3, &r2_p384, &r2_mldsa, &op_p384, &op_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b_lower_ptp).unwrap()).unwrap();
         assert!(
             !SessionManager::reload_composite_op_cert_from_disk(&slot, &key).unwrap(),
             "stale disk op-cert.json with lower ptp_serial must not overwrite active bundle"
         );
         assert_eq!(
-            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            SessionManager::composite_op_cert(&key)
+                .unwrap()
+                .op_cert_canonical_b64,
             b_high.op_cert_canonical_b64
         );
 
@@ -2492,8 +2604,8 @@ mod tests {
 
         let mut op1_p384_scalar = [0x62u8; 48];
         let mut op1_mldsa_seed = [0x62u8; 32];
-        let sealed = crate::secret::SealedPartyKey::from_composite(
-            crate::secret::CompositeSealedKey {
+        let sealed =
+            crate::secret::SealedPartyKey::from_composite(crate::secret::CompositeSealedKey {
                 op_p384: crate::secret::Secret::seal(&mut op1_p384_scalar).unwrap(),
                 op_mldsa65: Box::new(
                     crate::secret::SealedPartyKey::seal_ml_dsa_65_seed(&mut op1_mldsa_seed)
@@ -2503,8 +2615,7 @@ mod tests {
                 root_mldsa65_spki: r_mldsa_spki,
                 root_p384: None,
                 root_mldsa65: None,
-            },
-        );
+            });
         let signer =
             crate::signer::resolve_with(&sealed, &crate::control_store::ControlEnv::default())
                 .unwrap();
@@ -2524,15 +2635,8 @@ mod tests {
         };
 
         // Write bundle for op2 keys (mismatched with signer's op1 keys)
-        let b_mismatched = make_test_op_cert_bundle(
-            1,
-            2,
-            &r_p384,
-            &r_mldsa,
-            &op2_p384,
-            &op2_mldsa,
-            Vec::new(),
-        );
+        let b_mismatched =
+            make_test_op_cert_bundle(1, 2, &r_p384, &r_mldsa, &op2_p384, &op2_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b_mismatched).unwrap()).unwrap();
 
         SessionManager::maybe_autoload_composite_op_cert_with_env(&signer, &key, &env).unwrap();
@@ -2546,20 +2650,15 @@ mod tests {
         );
 
         // Now write bundle matching signer's op1 keys -> auto-loads both bundle and path
-        let b_matching = make_test_op_cert_bundle(
-            1,
-            1,
-            &r_p384,
-            &r_mldsa,
-            &op1_p384,
-            &op1_mldsa,
-            Vec::new(),
-        );
+        let b_matching =
+            make_test_op_cert_bundle(1, 1, &r_p384, &r_mldsa, &op1_p384, &op1_mldsa, Vec::new());
         std::fs::write(&path, serde_json::to_vec(&b_matching).unwrap()).unwrap();
 
         SessionManager::maybe_autoload_composite_op_cert_with_env(&signer, &key, &env).unwrap();
         assert_eq!(
-            SessionManager::composite_op_cert(&key).unwrap().op_cert_canonical_b64,
+            SessionManager::composite_op_cert(&key)
+                .unwrap()
+                .op_cert_canonical_b64,
             b_matching.op_cert_canonical_b64
         );
         assert_eq!(SessionManager::composite_op_cert_path(&key), Some(path));

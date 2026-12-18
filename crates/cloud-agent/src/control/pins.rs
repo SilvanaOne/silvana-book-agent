@@ -34,7 +34,7 @@ use orderbook_proto::ledger::GetAgentConfigRequest;
 use orderbook_proto::ledger::d_app_provider_service_client::DAppProviderServiceClient;
 use tracing::{info, warn};
 
-use super::PlatformParties;
+use super::{FromAgentConfig, PlatformParties};
 
 /// The env keys of the platform parties.
 pub const PIN_KEYS: [&str; 3] = ["PARTY_FEE", "PARTY_PREPAID_TRAFFIC", TRAFFIC_FEE_KEY];

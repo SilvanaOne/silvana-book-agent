@@ -1277,6 +1277,14 @@ pub fn inspect_observing(
         }
         OperationExpectation::TransferCip56 { .. } => cip56::inspect_transfer_cip56(bytes, expectation, &mut would_refuse),
         OperationExpectation::AtomicDvpSettle { .. } => atomic::inspect_atomic_settle(bytes, expectation, &mut would_refuse),
+        OperationExpectation::IssueTickets { .. }
+        | OperationExpectation::SplitHoldings { .. }
+        | OperationExpectation::CreateAtomicDvpVenue { .. }
+        | OperationExpectation::UpdateVenueKey { .. }
+        | OperationExpectation::RetireVenue { .. }
+        | OperationExpectation::CancelTickets { .. } => {
+            atomic::inspect_atomic_upkeep(bytes, expectation, &mut would_refuse)
+        }
         OperationExpectation::BatchPayCc { .. } => multicall::inspect_batch_pay(bytes, expectation, &mut would_refuse),
         OperationExpectation::ExecuteMulticall { .. } => {
             dvp::inspect_execute_multicall(bytes, expectation, &mut would_refuse)

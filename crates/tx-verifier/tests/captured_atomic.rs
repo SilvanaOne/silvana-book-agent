@@ -1,11 +1,11 @@
-//! Captured devnet records: atomic DvP settlements.
+//! Captured devnet records: atomic DvP settlements and their venue, ticket and split upkeep.
 
 mod common;
 
 use common::Captured;
 use prost::Message;
 use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2 as v2;
-use tx_verifier::{ExpectedFee, OperationExpectation, VerifyMode, WouldRefuse};
+use tx_verifier::{Coverage, ExpectedFee, OperationExpectation, VerifyMode, WouldRefuse};
 use v2::interactive::daml_transaction::node::VersionedNode;
 use v2::interactive::daml_transaction::Node;
 use v2::interactive::metadata::input_contract::Contract as InputContract;
@@ -281,4 +281,235 @@ fn lp_change_never_absorbs_the_users_own_holdings() {
         judged += 1;
     }
     assert!(judged > 0, "no settle pays the user in CC");
+}
+
+// Venue, ticket and split upkeep.
+
+const UPKEEP: [&str; 4] = ["create_atomic_dvp_venue", "issue_tickets", "split_holdings", "update_venue_key"];
+
+fn root_mut(p: &mut PreparedTransaction) -> &mut Exercise {
+    settle_mut(p)
+}
+
+/// The node id of the created contract `cid`.
+fn created_node_id(p: &PreparedTransaction, cid: &str) -> String {
+    p.transaction
+        .as_ref()
+        .expect("transaction")
+        .nodes
+        .iter()
+        .find(|n| {
+            let Some(VersionedNode::V1(v1)) = n.versioned_node.as_ref() else { return false };
+            matches!(v1.node_type.as_ref(), Some(NodeType::Create(c)) if c.contract_id == cid)
+        })
+        .map(|n| n.node_id.clone())
+        .expect("the created contract")
+}
+
+/// Sets `label` of the created contract `cid`.
+fn set_created(p: &mut PreparedTransaction, cid: &str, label: &str, sum: Sum) {
+    let id = created_node_id(p, cid);
+    let node = nodes_mut(p).iter_mut().find(|n| n.node_id == id).expect("the node");
+    if let NodeType::Create(c) = node_type_mut(node) {
+        field_mut(c.argument.as_mut().expect("argument"), &[label]).sum = Some(sum);
+    }
+}
+
+/// Drops the created contract `cid`, a child of the root.
+fn drop_created(p: &mut PreparedTransaction, cid: &str) {
+    let id = created_node_id(p, cid);
+    let children = &mut root_mut(p).children;
+    let before = children.len();
+    children.retain(|c| *c != id);
+    assert_eq!(children.len() + 1, before, "the contract is not a child of the root");
+    nodes_mut(p).retain(|n| n.node_id != id);
+}
+
+fn mutated(c: &common::Captured, f: impl FnOnce(&mut PreparedTransaction)) -> Vec<u8> {
+    let mut p = common::prepared_transaction(c);
+    f(&mut p);
+    common::encode(&p)
+}
+
+fn expecting(c: &common::Captured, f: impl FnOnce(&mut OperationExpectation)) -> OperationExpectation {
+    let mut e = c.expectation.clone();
+    f(&mut e);
+    e
+}
+
+#[test]
+fn upkeep_hash_and_facts() {
+    for kind in UPKEEP {
+        common::assert_hash_and_facts(kind);
+    }
+}
+
+#[test]
+fn upkeep_inspects_clean_in_every_mode() {
+    for kind in UPKEEP {
+        common::assert_inspects_clean(kind);
+        for c in common::load(kind) {
+            assert_eq!(c.expectation.coverage(), Coverage::Fields, "{}", c.fixture_id);
+            let r = common::inspect(&c);
+            assert!(r.summary.contains(" checked: "), "{}: {}", c.fixture_id, r.summary);
+            for strict_all in [false, true] {
+                let v = common::verify(&c, VerifyMode { strict_all, ..VerifyMode::default() });
+                assert!(v.accepted && v.would_refuse.is_empty(), "{} {strict_all}: {:?} {:?}", c.fixture_id, v.rejection_reason, v.would_refuse);
+            }
+        }
+    }
+}
+
+#[test]
+fn ticket_mutations_are_flagged() {
+    for c in common::load("issue_tickets") {
+        let f = common::facts(&c);
+        let [first, second, ..] = f.tickets.as_slice() else { panic!("{}: fewer than two tickets", c.fixture_id) };
+        let cases = [
+            ("a ticket fewer", "tickets", mutated(&c, |p| drop_created(p, &first.contract_id)), c.expectation.clone()),
+            ("another LP", "not the LP", mutated(&c, |p| set_created(p, &first.contract_id, "lp", Sum::Party(OTHER.into()))), c.expectation.clone()),
+            ("a repeated id", "repeat", mutated(&c, |p| set_created(p, &second.contract_id, "ticketId", Sum::Text(first.ticket_id.clone()))), c.expectation.clone()),
+            ("a larger count", "tickets", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::IssueTickets { ticket_count, .. } = e {
+                    *ticket_count += 1;
+                }
+            })),
+        ];
+        for (what, needle, bytes, e) in cases {
+            assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
+        }
+    }
+}
+
+#[test]
+fn split_mutations_are_flagged() {
+    for c in common::load("split_holdings") {
+        let f = common::facts(&c);
+        let small = f.inflows.iter().min_by_key(|h| h.amount).expect("an output");
+        let change = f.inflows.iter().max_by_key(|h| h.amount).expect("an output");
+        let more = (change.amount + tx_verifier::facts::Decimal::ONE).to_string();
+        let cases = [
+            ("an output to another party", "outflow", mutated(&c, |p| set_created(p, &small.contract_id, "owner", Sum::Party(OTHER.into()))), c.expectation.clone()),
+            ("a larger change", "outputs total", mutated(&c, |p| set_created(p, &change.contract_id, "amount", Sum::Numeric(more))), c.expectation.clone()),
+            ("other inputs", "named inputs", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::SplitHoldings { input_cids, .. } = e {
+                    *input_cids = vec!["00ff".into()];
+                }
+            })),
+            ("another instrument", "inputs are not", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::SplitHoldings { instrument_id, .. } = e {
+                    *instrument_id = "Amulet".into();
+                }
+            })),
+        ];
+        for (what, needle, bytes, e) in cases {
+            assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
+        }
+        // The count of denominations only describes the split; its outputs are checked whole.
+        let any_count = expecting(&c, |e| {
+            if let OperationExpectation::SplitHoldings { split_count, .. } = e {
+                *split_count += 6;
+            }
+        });
+        let (r, observed) = common::inspect_bytes(&c.prepared, &any_count);
+        assert!(r.accepted && observed.is_empty(), "{}: {:?} {observed:?}", c.fixture_id, r.rejection_reason);
+    }
+}
+
+#[test]
+fn venue_terms_the_gate_checks_reach_the_facts_as_the_transaction_states_them() {
+    for c in common::load("create_atomic_dvp_venue") {
+        let f = common::facts(&c);
+        let venue = f.venues.first().expect("a venue");
+        let (cid, terms) = (venue.contract_id.clone(), venue.terms.clone());
+        let changed = |path: &[&str], sum: Sum| {
+            mutated(&c, |p| {
+                let id = created_node_id(p, &cid);
+                let node = nodes_mut(p).iter_mut().find(|n| n.node_id == id).expect("the node");
+                if let NodeType::Create(created) = node_type_mut(node) {
+                    field_mut(created.argument.as_mut().expect("argument"), path).sum = Some(sum);
+                }
+            })
+        };
+        let cases = [
+            ("provider", changed(&["provider"], Sum::Party(OTHER.into()))),
+            ("base admin", changed(&["baseInstrumentId", "admin"], Sum::Party(OTHER.into()))),
+            ("base id", changed(&["baseInstrumentId", "id"], Sum::Text("OTHER".into()))),
+            ("quote admin", changed(&["quoteInstrumentId", "admin"], Sum::Party(OTHER.into()))),
+            ("quote id", changed(&["quoteInstrumentId", "id"], Sum::Text("OTHER".into()))),
+        ];
+        for (what, bytes) in cases {
+            let read = tx_verifier::facts::extract_facts(&bytes, &c.party).expect("facts");
+            let [v] = read.venues.as_slice() else { panic!("{what}: not one venue") };
+            assert_ne!(v.terms, terms, "{}: another {what} reaches the facts", c.fixture_id);
+            // The inspector leaves the provider and the market to the signer's record.
+            let (r, observed) = common::inspect_bytes(&bytes, &c.expectation);
+            assert!(r.accepted && observed.is_empty(), "{}: {what}: {:?} {observed:?}", c.fixture_id, r.rejection_reason);
+        }
+    }
+}
+
+#[test]
+fn venue_mutations_are_flagged() {
+    for c in common::load("create_atomic_dvp_venue") {
+        let f = common::facts(&c);
+        let venue = f.venues.first().expect("a venue").contract_id.clone();
+        let second_root = |p: &mut PreparedTransaction| {
+            let id = created_node_id(p, &venue);
+            let mut copy = nodes_mut(p).iter().find(|n| n.node_id == id).cloned().expect("the venue node");
+            copy.node_id = "copy-1".into();
+            if let NodeType::Create(created) = node_type_mut(&mut copy) {
+                created.contract_id = format!("00{}", "01".repeat(32));
+            }
+            if let Some(tx) = p.transaction.as_mut() {
+                tx.roots.push(copy.node_id.clone());
+            }
+            nodes_mut(p).push(copy);
+        };
+        let cases = [
+            ("another LP", "LP", mutated(&c, |p| set_created(p, &venue, "lp", Sum::Party(OTHER.into()))), c.expectation.clone()),
+            ("another pair", "pair", mutated(&c, |p| set_created(p, &venue, "pairName", Sum::Text("CBTC-USDC".into()))), c.expectation.clone()),
+            ("another key", "quote key", mutated(&c, |p| set_created(p, &venue, "quotePublicKey", Sum::Text("30aa".into()))), c.expectation.clone()),
+            ("a second root", "root", mutated(&c, second_root), c.expectation.clone()),
+            ("another requested key", "quote key", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::CreateAtomicDvpVenue { quote_public_key_spki_hex, .. } = e {
+                    *quote_public_key_spki_hex = "30aa".into();
+                }
+            })),
+        ];
+        for (what, needle, bytes, e) in cases {
+            assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
+        }
+    }
+}
+
+#[test]
+fn venue_key_mutations_are_flagged() {
+    for c in common::load("update_venue_key") {
+        let f = common::facts(&c);
+        let venue = f.venues.first().expect("a venue").contract_id.clone();
+        let OperationExpectation::UpdateVenueKey { venue_cid, .. } = &c.expectation else { panic!("not a key update") };
+        let old = venue_cid.clone();
+        let cases = [
+            ("another pair", "terms", mutated(&c, |p| set_created(p, &venue, "pairName", Sum::Text("CBTC-USDC".into()))), c.expectation.clone()),
+            ("another key", "quote key", mutated(&c, |p| set_created(p, &venue, "quotePublicKey", Sum::Text("30aa".into()))), c.expectation.clone()),
+            ("no input venue", "not an input contract", mutated(&c, |p| {
+                let inputs = &mut p.metadata.as_mut().expect("metadata").input_contracts;
+                inputs.retain(|ic| !matches!(ic.contract.as_ref(), Some(InputContract::V1(v)) if v.contract_id == old));
+            }), c.expectation.clone()),
+            ("another venue", "root", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::UpdateVenueKey { venue_cid, .. } = e {
+                    *venue_cid = format!("00{}", "02".repeat(32));
+                }
+            })),
+            ("another LP", "act_as", c.prepared.clone(), expecting(&c, |e| {
+                if let OperationExpectation::UpdateVenueKey { lp_party, .. } = e {
+                    *lp_party = OTHER.into();
+                }
+            })),
+        ];
+        for (what, needle, bytes, e) in cases {
+            assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
+        }
+    }
 }

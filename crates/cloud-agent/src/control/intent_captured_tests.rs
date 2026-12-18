@@ -5,6 +5,7 @@ use prost::Message;
 use tx_verifier::{VerifyMode, VerifySetting};
 
 use super::*;
+use orderbook_proto::rfqv2::prepare_atomic_transaction_request::Params as AtomicParams;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tx-verifier/tests/fixtures/devnet-20261124");
 

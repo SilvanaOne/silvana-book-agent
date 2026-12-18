@@ -4,9 +4,14 @@ use std::cmp::Ordering;
 
 use crate::canon::time::UtcTime;
 use crate::canon::values::{Hash32, Network};
-use crate::entry::{EntryBody, SignedEntry};
+use crate::entry::{EntryBody, EntryKind, LogEntry, SignedEntry};
 use crate::error::{LogError, LogErrorKind};
 use crate::party::{AgentKey, PartyId, verify_party_key};
+
+/// The entries the roots co-sign: a composite agent's first entry and its key rotations.
+pub fn is_root_signed(entry: &LogEntry) -> bool {
+    entry.agent_key().is_composite() && (entry.seq() == 1 || entry.kind() == EntryKind::RotateAgentKey)
+}
 
 /// Most entries one log may hold; the agent refuses to sign beyond it.
 pub const MAX_LOG_ENTRIES: usize = 4096;
@@ -845,6 +850,52 @@ mod tests {
             Receipt::verify(receipt_signable.bytes(), &receipt_sig, &party).unwrap(),
             receipt
         );
+    }
+
+    #[test]
+    fn only_a_composite_agents_first_entry_and_rotations_are_root_signed() {
+        let bundle = testkit::composite_agent_keys();
+        let empty = crate::state::ControlState::empty(
+            Network::Devnet,
+            bundle.party.clone(),
+            bundle.agent_key.clone(),
+        );
+        let invite = testkit::invite_descriptor();
+        let link = EntryBuilder::new(&empty)
+            .link(
+                &invite.encode().unwrap(),
+                &invite.commitment().unwrap(),
+                &testkit::rp(),
+                true,
+                at(0),
+            )
+            .unwrap();
+        assert!(is_root_signed(link.entry()));
+        let (r_p384, r_mldsa, _, _) = bundle.agent_key.composite_parts().unwrap();
+        let (_, _, op2_mldsa_spki) = testkit::ml_dsa_65_keypair_from(0x96);
+        let rotated = AgentKey::composite_p384_mldsa65(
+            r_p384.try_into().unwrap(),
+            r_mldsa.try_into().unwrap(),
+            &testkit::p384_spki(&testkit::p384_key_from(0x95)),
+            &op2_mldsa_spki,
+        )
+        .unwrap();
+        let rotate = EntryBuilder::new(link.state_after())
+            .rotate_agent_key(rotated, 2, at(DAY))
+            .unwrap();
+        assert!(is_root_signed(rotate.entry()));
+        let add = EntryBuilder::new(link.state_after())
+            .add_ed25519(
+                testkit::ed_key(0x81).verifying_key().to_bytes(),
+                Label::parse("Backup key").unwrap(),
+                read_only(),
+                at(DAY),
+            )
+            .unwrap();
+        assert!(!is_root_signed(add.entry()));
+        // An Ed25519 agent signs its first entry alone.
+        let chain = Chain::linked();
+        assert!(!is_root_signed(chain.entries[0].entry()));
     }
 
     #[test]

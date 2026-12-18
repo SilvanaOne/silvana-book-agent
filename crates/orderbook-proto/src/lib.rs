@@ -80,6 +80,11 @@ pub mod rfqv2 {
     pub const FILE_DESCRIPTOR_SET: &[u8] = tonic::include_file_descriptor_set!("ledger_descriptor");
 }
 
+/// Operational signer: the remote side that holds a party's operational and quote keys.
+pub mod signer {
+    tonic::include_proto!("silvana.signer.v1");
+}
+
 /// Descriptor pool for orderbook service reflection
 #[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
 pub static ORDERBOOK_DESCRIPTOR_POOL: Lazy<DescriptorPool> =

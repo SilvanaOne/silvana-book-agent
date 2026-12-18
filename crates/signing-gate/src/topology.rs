@@ -30,7 +30,7 @@ const PROTO_VERSION_V31: i32 = 31;
 /// Canton `TopologyChangeOp.TOPOLOGY_CHANGE_OP_ADD_REPLACE` = 1.
 const TOPOLOGY_OP_ADD_REPLACE: i32 = 1;
 /// Canton `ParticipantPermission.PARTICIPANT_PERMISSION_CONFIRMATION` = 2.
-const PARTICIPANT_PERMISSION_CONFIRMATION: i32 = 2;
+pub const PARTICIPANT_PERMISSION_CONFIRMATION: i32 = 2;
 /// Canton `ParticipantPermission.PARTICIPANT_PERMISSION_OBSERVATION` = 3.
 const PARTICIPANT_PERMISSION_OBSERVATION: i32 = 3;
 /// Canton `v31.PartyToParticipant.HostingParticipant.HostingState.HOSTING_STATE_NOMINATED` = 1.
@@ -1167,6 +1167,29 @@ pub fn verify_composite_onboarding_txs(
     Ok(Some(computed))
 }
 
+/// The namespace a `NamespaceDelegation` is for, which only its own key signs; `None` for
+/// any other mapping.
+pub fn delegated_namespace(tx_bytes: &[u8]) -> Result<Option<String>> {
+    let hash = topology_transaction_hash(tx_bytes);
+    match decode_single_tx_with_hash(tx_bytes, &hash)?.mapping {
+        DecodedMapping::NamespaceDelegation(nsd) => Ok(Some(nsd.namespace)),
+        _ => Ok(None),
+    }
+}
+
+/// The index of the one `PartyToParticipant` among onboarding transactions: the one the
+/// operational pair signs.
+pub fn onboarding_party_to_participant(txs: &[(Vec<u8>, Vec<u8>)]) -> Result<usize> {
+    let mut found = None;
+    for (index, (tx_bytes, tx_hash)) in txs.iter().enumerate() {
+        if let DecodedMapping::PartyToParticipant(_) = decode_single_tx_with_hash(tx_bytes, tx_hash)?.mapping {
+            ensure!(found.is_none(), "refusing to sign: duplicate PartyToParticipant");
+            found = Some(index);
+        }
+    }
+    found.ok_or_else(|| anyhow::anyhow!("refusing to sign: missing PartyToParticipant transaction"))
+}
+
 /// Verifies a `PartyToParticipant` operational key rotation (`serial == expected_serial >= 2`)
 /// against the expected hosts and threshold, and returns the mapping it carries.
 pub fn verify_operational_rotation_tx(
@@ -1268,21 +1291,12 @@ pub fn verify_hosting_update_tx(
     )
 }
 
-#[cfg(test)]
-mod tests {
+/// Transactions as the topology service builds them, for tests of the tools that sign them.
+#[cfg(any(test, feature = "local"))]
+pub mod fixtures {
     use super::*;
 
-    const PARTICIPANT_PERMISSION_SUBMISSION: i32 = 1;
-
-    fn wrap_tx_v30(tx: TopologyTransactionV30Proto) -> Vec<u8> {
-        UntypedVersionedMessage {
-            data: Some(tx.encode_to_vec()),
-            version: PROTO_VERSION_V30,
-        }
-        .encode_to_vec()
-    }
-
-    fn wrap_tx_v31(tx: TopologyTransactionV31Proto) -> Vec<u8> {
+    pub(super) fn wrap_tx_v31(tx: TopologyTransactionV31Proto) -> Vec<u8> {
         UntypedVersionedMessage {
             data: Some(tx.encode_to_vec()),
             version: PROTO_VERSION_V31,
@@ -1290,7 +1304,7 @@ mod tests {
         .encode_to_vec()
     }
 
-    fn spki_for(key: &PartyPublicKey) -> SigningPublicKeyProto {
+    pub(super) fn spki_for(key: &PartyPublicKey) -> SigningPublicKeyProto {
         let usage = vec![SIGNING_KEY_USAGE_NAMESPACE, 5, SIGNING_KEY_USAGE_PROTOCOL];
         match key {
             PartyPublicKey::Ed25519(raw) => {
@@ -1320,6 +1334,154 @@ mod tests {
             },
         }
     }
+
+    pub(super) fn spki_with_usage(key: &PartyPublicKey, usage: Vec<i32>) -> SigningPublicKeyProto {
+        let mut s = spki_for(key);
+        s.usage = usage;
+        s
+    }
+
+    pub(super) fn make_composite_nsd(
+        key: &PartyPublicKey,
+        is_root_delegation: bool,
+        restriction: Option<NamespaceDelegationRestrictionProto>,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial: 1,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::NamespaceDelegation(
+                    NamespaceDelegationProto {
+                        namespace: key.canton_fingerprint(),
+                        target_key: Some(spki_with_usage(key, vec![SIGNING_KEY_USAGE_NAMESPACE])),
+                        is_root_delegation,
+                        restriction,
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    pub(crate) fn make_composite_dnd(ns: &str, serial: u32, roots: &[PartyPublicKey; 2]) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::DecentralizedNamespace(
+                    DecentralizedNamespaceDefinitionProto {
+                        namespace: ns.to_string(),
+                        threshold: 2,
+                        owners: vec![roots[0].canton_fingerprint(), roots[1].canton_fingerprint()],
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    pub(crate) fn make_composite_p2p(
+        party_id: &str,
+        serial: u32,
+        ops: &[PartyPublicKey; 2],
+        hosts: &[(String, i32, i32)],
+        confirmation_threshold: u32,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
+            operation: TOPOLOGY_OP_ADD_REPLACE,
+            serial,
+            mapping: Some(TopologyMappingV31Proto {
+                mapping: Some(TopologyMappingKindV31::PartyToParticipant(
+                    PartyToParticipantV31Proto {
+                        party: party_id.to_string(),
+                        threshold: confirmation_threshold,
+                        participants: hosts
+                            .iter()
+                            .map(|(uid, perm, state)| HostingParticipantV31Proto {
+                                participant_uid: uid.clone(),
+                                permission: *perm,
+                                state: *state,
+                            })
+                            .collect(),
+                        party_signing_keys: Some(SigningKeysWithThresholdProto {
+                            keys: vec![
+                                spki_with_usage(
+                                    &ops[0],
+                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
+                                ),
+                                spki_with_usage(
+                                    &ops[1],
+                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
+                                ),
+                            ],
+                            threshold: 2,
+                        }),
+                    },
+                )),
+            }),
+        });
+        let hash = topology_transaction_hash(&bytes).to_vec();
+        (bytes, hash)
+    }
+
+    /// A root's own delegation, as a root rotation adds it.
+    pub fn root_delegation(key: &PartyPublicKey) -> Vec<u8> {
+        make_composite_nsd(key, false, Some(NamespaceDelegationRestrictionProto::CanSignAllMappings(EmptyProto {}))).0
+    }
+
+    /// A composite party's four onboarding transactions, in the order the ledger service sends them.
+    pub fn onboarding(
+        party_id: &str,
+        roots: &[PartyPublicKey; 2],
+        ops: &[PartyPublicKey; 2],
+        hosts: &[(String, i32, i32)],
+        confirmation_threshold: u32,
+    ) -> Vec<Vec<u8>> {
+        let namespace = party_id.split_once("::").map(|(_, ns)| ns).unwrap_or_default();
+        let [p384, mldsa65] = roots;
+        vec![
+            root_delegation(p384),
+            root_delegation(mldsa65),
+            namespace_definition(namespace, 1, roots),
+            party_to_participant(party_id, 1, ops, hosts, confirmation_threshold),
+        ]
+    }
+
+    /// The party's decentralized namespace at `serial`, owned by `roots`.
+    pub fn namespace_definition(namespace: &str, serial: u32, roots: &[PartyPublicKey; 2]) -> Vec<u8> {
+        make_composite_dnd(namespace, serial, roots).0
+    }
+
+    /// A party-to-participant mapping at `serial`; hosts are (uid, permission, state).
+    pub fn party_to_participant(
+        party_id: &str,
+        serial: u32,
+        ops: &[PartyPublicKey; 2],
+        hosts: &[(String, i32, i32)],
+        confirmation_threshold: u32,
+    ) -> Vec<u8> {
+        make_composite_p2p(party_id, serial, ops, hosts, confirmation_threshold).0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    const PARTICIPANT_PERMISSION_SUBMISSION: i32 = 1;
+
+    fn wrap_tx_v30(tx: TopologyTransactionV30Proto) -> Vec<u8> {
+        UntypedVersionedMessage {
+            data: Some(tx.encode_to_vec()),
+            version: PROTO_VERSION_V30,
+        }
+        .encode_to_vec()
+    }
+
+
 
     fn push_varint(out: &mut Vec<u8>, mut v: usize) {
         while v >= 0x80 {
@@ -2013,96 +2175,9 @@ mod tests {
         }
     }
 
-    fn spki_with_usage(key: &PartyPublicKey, usage: Vec<i32>) -> SigningPublicKeyProto {
-        let mut s = spki_for(key);
-        s.usage = usage;
-        s
-    }
 
-    fn make_composite_nsd(
-        key: &PartyPublicKey,
-        is_root_delegation: bool,
-        restriction: Option<NamespaceDelegationRestrictionProto>,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
-            operation: TOPOLOGY_OP_ADD_REPLACE,
-            serial: 1,
-            mapping: Some(TopologyMappingV31Proto {
-                mapping: Some(TopologyMappingKindV31::NamespaceDelegation(
-                    NamespaceDelegationProto {
-                        namespace: key.canton_fingerprint(),
-                        target_key: Some(spki_with_usage(key, vec![SIGNING_KEY_USAGE_NAMESPACE])),
-                        is_root_delegation,
-                        restriction,
-                    },
-                )),
-            }),
-        });
-        let hash = topology_transaction_hash(&bytes).to_vec();
-        (bytes, hash)
-    }
 
-    fn make_composite_dnd(ns: &str, serial: u32, roots: &[PartyPublicKey; 2]) -> (Vec<u8>, Vec<u8>) {
-        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
-            operation: TOPOLOGY_OP_ADD_REPLACE,
-            serial,
-            mapping: Some(TopologyMappingV31Proto {
-                mapping: Some(TopologyMappingKindV31::DecentralizedNamespace(
-                    DecentralizedNamespaceDefinitionProto {
-                        namespace: ns.to_string(),
-                        threshold: 2,
-                        owners: vec![roots[0].canton_fingerprint(), roots[1].canton_fingerprint()],
-                    },
-                )),
-            }),
-        });
-        let hash = topology_transaction_hash(&bytes).to_vec();
-        (bytes, hash)
-    }
 
-    fn make_composite_p2p(
-        party_id: &str,
-        serial: u32,
-        ops: &[PartyPublicKey; 2],
-        hosts: &[(String, i32, i32)],
-        confirmation_threshold: u32,
-    ) -> (Vec<u8>, Vec<u8>) {
-        let bytes = wrap_tx_v31(TopologyTransactionV31Proto {
-            operation: TOPOLOGY_OP_ADD_REPLACE,
-            serial,
-            mapping: Some(TopologyMappingV31Proto {
-                mapping: Some(TopologyMappingKindV31::PartyToParticipant(
-                    PartyToParticipantV31Proto {
-                        party: party_id.to_string(),
-                        threshold: confirmation_threshold,
-                        participants: hosts
-                            .iter()
-                            .map(|(uid, perm, state)| HostingParticipantV31Proto {
-                                participant_uid: uid.clone(),
-                                permission: *perm,
-                                state: *state,
-                            })
-                            .collect(),
-                        party_signing_keys: Some(SigningKeysWithThresholdProto {
-                            keys: vec![
-                                spki_with_usage(
-                                    &ops[0],
-                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
-                                ),
-                                spki_with_usage(
-                                    &ops[1],
-                                    vec![SIGNING_KEY_USAGE_PROTOCOL, SIGNING_KEY_USAGE_PROOF_OF_OWNERSHIP],
-                                ),
-                            ],
-                            threshold: 2,
-                        }),
-                    },
-                )),
-            }),
-        });
-        let hash = topology_transaction_hash(&bytes).to_vec();
-        (bytes, hash)
-    }
 
     #[test]
     fn composite_v31_onboarding_rotation_and_hosting_verifiers_enforce_states_and_restrictions() {

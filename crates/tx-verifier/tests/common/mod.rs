@@ -11,6 +11,8 @@ use tx_verifier::{
 
 /// The directory of the captured records.
 pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/devnet-20261124");
+/// Every directory of captured records; one kind's records may span several.
+pub const FIXTURE_DIRS: [&str; 2] = [FIXTURES, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/devnet-20261217")];
 
 /// Records name no capture host: each `source` is a neutral label.
 #[test]
@@ -22,7 +24,8 @@ fn fixture_sources_are_neutral_labels() {
         rest.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let mut labels = std::collections::HashSet::new();
-    for entry in std::fs::read_dir(FIXTURES).expect("fixtures directory") {
+    let entries = FIXTURE_DIRS.iter().flat_map(|dir| std::fs::read_dir(dir).expect("fixtures directory"));
+    for entry in entries {
         let path = entry.expect("fixture entry").path();
         // A Finder .DS_Store is not a record
         if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == ".DS_Store") {
@@ -90,11 +93,23 @@ fn bytes(line: &serde_json::Value, key: &str, at: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("{at}: {key} is not base64: {e}"))
 }
 
-/// Every record of `kind`, one per line of `<kind>.jsonl`.
+/// Every record of `kind`, one per line of `<kind>.jsonl` in each fixture directory.
 pub fn load(kind: &str) -> Vec<Captured> {
-    let path = format!("{FIXTURES}/{kind}.jsonl");
-    let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let records: Vec<Captured> = body
+    let mut records = Vec::new();
+    for dir in FIXTURE_DIRS {
+        let path = format!("{dir}/{kind}.jsonl");
+        match std::fs::read_to_string(&path) {
+            Ok(body) => records.extend(parse(kind, &body)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{path}: {e}"),
+        }
+    }
+    assert!(!records.is_empty(), "no records of {kind}");
+    records
+}
+
+fn parse(kind: &str, body: &str) -> Vec<Captured> {
+    body
         .lines()
         .enumerate()
         .filter(|(_, l)| !l.trim().is_empty())
@@ -128,9 +143,7 @@ pub fn load(kind: &str) -> Vec<Captured> {
                 raw,
             }
         })
-        .collect();
-    assert!(!records.is_empty(), "{path} has no records");
-    records
+        .collect()
 }
 
 /// The pinned platform parties of `pins.json`.

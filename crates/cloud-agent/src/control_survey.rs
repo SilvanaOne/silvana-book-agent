@@ -723,45 +723,7 @@ fn short_hash(text: &str) -> String {
     digest.get(..SHORT_HASH_BYTES).map(hex::encode).unwrap_or_default()
 }
 
-/// The survey's name for an operation.
-pub fn operation_kind(expectation: &OperationExpectation) -> &'static str {
-    match expectation {
-        OperationExpectation::PayFee { .. } => "pay_fee",
-        OperationExpectation::ProposeDvp { .. } => "propose_dvp",
-        OperationExpectation::AcceptDvp { .. } => "accept_dvp",
-        OperationExpectation::Allocate { .. } => "allocate",
-        OperationExpectation::CancelDvpProposal { .. } => "cancel_dvp_proposal",
-        OperationExpectation::RejectDvpProposal { .. } => "reject_dvp_proposal",
-        OperationExpectation::TransferCc { .. } => "transfer_cc",
-        OperationExpectation::PrepayTraffic { .. } => "prepay_traffic",
-        OperationExpectation::RequestPreapproval { .. } => "request_preapproval",
-        OperationExpectation::RequestRecurringPrepaid { .. } => "request_recurring_prepaid",
-        OperationExpectation::RequestRecurringPayasyougo { .. } => "request_recurring_payasyougo",
-        OperationExpectation::RequestUserService { .. } => "request_user_service",
-        OperationExpectation::TransferCip56 { .. } => "transfer_cip56",
-        OperationExpectation::AcceptCip56 { .. } => "accept_cip56",
-        OperationExpectation::SplitCc { .. } => "split_cc",
-        OperationExpectation::ExecuteMulticall { .. } => "execute_multicall",
-        OperationExpectation::BatchPayCc { .. } => "batch_pay",
-        OperationExpectation::LockHoldings { .. } => "lock_holdings",
-        OperationExpectation::ProcessLockUnlockRequests { .. } => "process_lock_unlock_requests",
-        OperationExpectation::ResizeLock { .. } => "resize_lock",
-        OperationExpectation::TerminateLock { .. } => "terminate_lock",
-        OperationExpectation::AtomicDvpSettle { .. } => "atomic_dvp_settle",
-        OperationExpectation::IssueTickets { .. } => "issue_tickets",
-        OperationExpectation::SplitHoldings { .. } => "split_holdings",
-        OperationExpectation::CreateAtomicDvpVenue { .. } => "create_atomic_dvp_venue",
-        OperationExpectation::UpdateVenueKey { .. } => "update_venue_key",
-        OperationExpectation::RetireVenue { .. } => "retire_venue",
-        OperationExpectation::CancelTickets { .. } => "cancel_tickets",
-        OperationExpectation::UsdcxRequestAgreement { .. } => "usdcx_request_agreement",
-        OperationExpectation::UsdcxMint { .. } => "usdcx_mint",
-        OperationExpectation::UsdcxBurn { .. } => "usdcx_burn",
-        OperationExpectation::UsdcxReclaimHolding { .. } => "usdcx_reclaim_holding",
-        OperationExpectation::UsdcxUpdatePreApproval { .. } => "usdcx_update_pre_approval",
-        OperationExpectation::UsdcxTerminateAgreement { .. } => "usdcx_terminate_agreement",
-    }
-}
+pub use signing_gate::kind::operation_kind;
 
 #[cfg(test)]
 mod tests {

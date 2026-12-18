@@ -9,7 +9,7 @@ pub mod widening;
 
 use std::cmp::Ordering;
 
-use crate::SCHEME_POLICY;
+use crate::{SCHEME_POLICY, SCHEME_RULES};
 use crate::canon::time::UtcTime;
 use crate::canon::values::{
     Amount, EthAddress, Hash32, InstrumentId, InstrumentRef, MarketId, Network, PackageId,
@@ -253,6 +253,20 @@ pub struct Rules {
     pub packages: Allowlist<PackageId>,
     /// Strictly ascending by controller; a direct controller without one is unscoped.
     pub scopes: Vec<CommandScope>,
+}
+
+impl Rules {
+    /// The rules alone, in the lines a policy document carries them.
+    pub fn encode(&self) -> Result<Vec<u8>, CanonError> {
+        let mut w = Writer::new(SCHEME_RULES, MAX_POLICY_BYTES);
+        write_rules(&mut w, self);
+        w.finish()
+    }
+
+    /// Strict decoding: every rule, and the bytes must re-encode identically.
+    pub fn decode(bytes: &[u8]) -> Result<Self, CanonError> {
+        decode_exact(bytes, SCHEME_RULES, MAX_POLICY_BYTES, read_rules, Self::encode)
+    }
 }
 
 /// The rules of a linked agent before any `accept_policy`.
@@ -901,6 +915,24 @@ mod tests {
             .code_name()
     }
 
+
+    #[test]
+    fn rules_round_trip_alone_and_refuse_other_bytes() {
+        let bytes = DEFAULT_LINKED_RULES.encode().unwrap();
+        assert!(bytes.starts_with(b"scheme=silvana.agent.rules.v1\n"));
+        assert_eq!(Rules::decode(&bytes).unwrap(), DEFAULT_LINKED_RULES);
+        let mut paused = bytes.clone();
+        let at = paused.windows(12).position(|w| w == b"paused=false").unwrap();
+        paused.splice(at..at + 12, b"paused=true".iter().copied());
+        assert!(Rules::decode(&paused).unwrap().paused);
+        let mut extra = bytes.clone();
+        extra.extend_from_slice(b"extra=1\n");
+        assert!(Rules::decode(&extra).is_err());
+        let policy_scheme = String::from_utf8(bytes)
+            .unwrap()
+            .replace("silvana.agent.rules.v1", "silvana.agent.policy.v1");
+        assert!(Rules::decode(policy_scheme.as_bytes()).is_err());
+    }
     #[test]
     fn the_default_rules_encode_to_the_pinned_text() {
         let doc = document(DEFAULT_LINKED_RULES);

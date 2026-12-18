@@ -83,6 +83,8 @@ The agent key is the signing key of your Canton party. Two key types are support
 
 Back up the private key and keep the copy private: only this key can act as the party, and it cannot be recovered from the server. A key that `onboard` generates is written to the env file, which is then readable by its owner only (mode 0600).
 
+A composite party can instead keep its operational keys in a separate signer, with its root keys offline: see [docs/remote-signer.md](docs/remote-signer.md).
+
 If the rpc refuses a P-384 key that this run generated at registration time, `onboard` comments out the new `PARTY_AGENT_PRIVATE_KEY` and `PARTY_AGENT_PUBLIC_KEY` lines (the key was never registered) and asks you to rerun with `--key-spec ed25519`. If onboarding reaches terminal `REFUSED` status on the server, rerun `onboard` with `--replace-refused-key` (adding `--key-spec ed25519` if you want to fall back to Ed25519): after verifying the server reports `REFUSED`, it backs up the refused key under `# PARTY_AGENT_*_REFUSED_<timestamp>` in `.env` (mode 0600) and generates a fresh key.
 
 To start over with a new Ed25519 key once another key is in the env file, keep a copy of the current env file, then run `onboard` with `--key-spec ed25519 --env-file <new file>` and your other flags. If the server already took the invite, a new invite may be needed.

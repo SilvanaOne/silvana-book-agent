@@ -383,18 +383,18 @@ impl OperationExpectation {
             | Self::PrepayTraffic { .. }
             | Self::TransferCip56 { .. }
             | Self::SplitCc { .. }
-            | Self::BatchPayCc { .. } => Coverage::Fields,
-            Self::ExecuteMulticall { .. }
-            | Self::LockHoldings { .. }
-            | Self::ProcessLockUnlockRequests { .. }
-            | Self::ResizeLock { .. }
-            | Self::TerminateLock { .. }
+            | Self::BatchPayCc { .. }
             | Self::IssueTickets { .. }
             | Self::SplitHoldings { .. }
             | Self::CreateAtomicDvpVenue { .. }
             | Self::UpdateVenueKey { .. }
             | Self::RetireVenue { .. }
-            | Self::CancelTickets { .. } => Coverage::Unverified,
+            | Self::CancelTickets { .. } => Coverage::Fields,
+            Self::ExecuteMulticall { .. }
+            | Self::LockHoldings { .. }
+            | Self::ProcessLockUnlockRequests { .. }
+            | Self::ResizeLock { .. }
+            | Self::TerminateLock { .. } => Coverage::Unverified,
         }
     }
 }

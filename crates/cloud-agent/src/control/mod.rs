@@ -38,7 +38,7 @@ use tracing::{error, info, warn};
 /// The offline controller commands' earlier module path.
 pub use controller as controller_tool;
 pub use controller::{ControllerCommands, ControllerOptions, run_controller};
-pub use intent::{ContentRefusal, OwnRequest, PlatformParties};
+pub use intent::{ContentRefusal, FromAgentConfig, OwnRequest, PlatformParties};
 pub use rpc::{ControlRpc, RemoteLog, RpcError};
 
 /// Longest wait for the remote log at startup, connection included.
@@ -391,7 +391,7 @@ pub(crate) fn standing(local: &VerifiedLog, remote: &RemoteLog, view: &RemoteVie
 }
 
 /// The control settings of `config` over the process ones.
-fn control_env(config: &BaseConfig, process: ControlEnv) -> ControlEnv {
+pub(crate) fn control_env(config: &BaseConfig, process: ControlEnv) -> ControlEnv {
     ControlEnv {
         chain: config.canton_chain.clone().or(process.chain.clone()),
         party: Some(config.party_id.clone()),

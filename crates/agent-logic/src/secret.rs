@@ -23,6 +23,8 @@ pub enum SecretError {
     Seal,
     /// The sealed buffer does not open to `N` bytes.
     Corrupt,
+    /// The key is held by the operational signer.
+    Remote,
 }
 
 impl fmt::Display for SecretError {
@@ -31,6 +33,7 @@ impl fmt::Display for SecretError {
             Self::Rng => "random source failed while sealing a secret",
             Self::Seal => "could not seal a secret",
             Self::Corrupt => "sealed secret is corrupt",
+            Self::Remote => "the key is held by the operational signer",
         })
     }
 }
@@ -165,6 +168,8 @@ pub enum SealedPartyKey {
     MlDsa65Expanded(Secret<{ message_signing::ML_DSA_65_RAW_SK_LEN }>),
     /// Composite 2-of-2 (`ECDSA P-384 + FIPS 204 ML-DSA-65`) operational + optional root keys.
     CompositeP384MlDsa65(Box<CompositeSealedKey>),
+    /// A composite party whose operational keys the operational signer holds; no secret here.
+    RemoteCompositeP384MlDsa65(std::sync::Arc<crate::signer::RemoteComposite>),
 }
 
 impl SealedPartyKey {
@@ -197,7 +202,10 @@ impl SealedPartyKey {
 
     /// True if this key is a composite 2-of-2 (`P-384 + ML-DSA-65`) party keyset.
     pub fn is_composite(&self) -> bool {
-        matches!(self, Self::CompositeP384MlDsa65(_))
+        matches!(
+            self,
+            Self::CompositeP384MlDsa65(_) | Self::RemoteCompositeP384MlDsa65(_)
+        )
     }
 
     /// Agent key mode (single algorithm or composite 2-of-2).
@@ -208,7 +216,9 @@ impl SealedPartyKey {
             Self::MlDsa65Seed(_) | Self::MlDsa65Expanded(_) => {
                 message_signing::AgentKeyMode::Single(message_signing::PartyKeySpec::MlDsa65)
             }
-            Self::CompositeP384MlDsa65(_) => message_signing::AgentKeyMode::CompositeP384MlDsa65,
+            Self::CompositeP384MlDsa65(_) | Self::RemoteCompositeP384MlDsa65(_) => {
+                message_signing::AgentKeyMode::CompositeP384MlDsa65
+            }
         }
     }
 
@@ -219,7 +229,8 @@ impl SealedPartyKey {
             Self::EcP384(_) => message_signing::PartyKeySpec::EcP384,
             Self::MlDsa65Seed(_)
             | Self::MlDsa65Expanded(_)
-            | Self::CompositeP384MlDsa65(_) => message_signing::PartyKeySpec::MlDsa65,
+            | Self::CompositeP384MlDsa65(_)
+            | Self::RemoteCompositeP384MlDsa65(_) => message_signing::PartyKeySpec::MlDsa65,
         }
     }
 
