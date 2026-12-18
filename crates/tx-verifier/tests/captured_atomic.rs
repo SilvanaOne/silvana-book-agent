@@ -405,6 +405,47 @@ fn split_mutations_are_flagged() {
         for (what, needle, bytes, e) in cases {
             assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
         }
+        // The count of denominations only describes the split; its outputs are checked whole.
+        let any_count = expecting(&c, |e| {
+            if let OperationExpectation::SplitHoldings { split_count, .. } = e {
+                *split_count += 6;
+            }
+        });
+        let (r, observed) = common::inspect_bytes(&c.prepared, &any_count);
+        assert!(r.accepted && observed.is_empty(), "{}: {:?} {observed:?}", c.fixture_id, r.rejection_reason);
+    }
+}
+
+#[test]
+fn venue_terms_the_gate_checks_reach_the_facts_as_the_transaction_states_them() {
+    for c in common::load("create_atomic_dvp_venue") {
+        let f = common::facts(&c);
+        let venue = f.venues.first().expect("a venue");
+        let (cid, terms) = (venue.contract_id.clone(), venue.terms.clone());
+        let changed = |path: &[&str], sum: Sum| {
+            mutated(&c, |p| {
+                let id = created_node_id(p, &cid);
+                let node = nodes_mut(p).iter_mut().find(|n| n.node_id == id).expect("the node");
+                if let NodeType::Create(created) = node_type_mut(node) {
+                    field_mut(created.argument.as_mut().expect("argument"), path).sum = Some(sum);
+                }
+            })
+        };
+        let cases = [
+            ("provider", changed(&["provider"], Sum::Party(OTHER.into()))),
+            ("base admin", changed(&["baseInstrumentId", "admin"], Sum::Party(OTHER.into()))),
+            ("base id", changed(&["baseInstrumentId", "id"], Sum::Text("OTHER".into()))),
+            ("quote admin", changed(&["quoteInstrumentId", "admin"], Sum::Party(OTHER.into()))),
+            ("quote id", changed(&["quoteInstrumentId", "id"], Sum::Text("OTHER".into()))),
+        ];
+        for (what, bytes) in cases {
+            let read = tx_verifier::facts::extract_facts(&bytes, &c.party).expect("facts");
+            let [v] = read.venues.as_slice() else { panic!("{what}: not one venue") };
+            assert_ne!(v.terms, terms, "{}: another {what} reaches the facts", c.fixture_id);
+            // The inspector leaves the provider and the market to the signer's record.
+            let (r, observed) = common::inspect_bytes(&bytes, &c.expectation);
+            assert!(r.accepted && observed.is_empty(), "{}: {what}: {:?} {observed:?}", c.fixture_id, r.rejection_reason);
+        }
     }
 }
 

@@ -12,7 +12,6 @@ use anyhow::{anyhow, bail, Result};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::str::FromStr;
 
 use crate::{build_canonical_message, verify_quote, CanonicalQuoteFields, LpFeeSpec, QuoteSide};
 
@@ -112,7 +111,7 @@ pub fn fields_from_dvp<'a>(
                         receiver: &f.receiver,
                         admin: &f.instrument_id.admin,
                         id: &f.instrument_id.id,
-                        amount: Decimal::from_str(&f.amount)?,
+                        amount: Decimal::from_str_exact(&f.amount)?,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -128,8 +127,8 @@ pub fn fields_from_dvp<'a>(
         quote_instr_id: s("/quoteInstrumentId/id")?,
         user: &quote.user,
         side: QuoteSide::parse(&quote.side)?,
-        base_amount: Decimal::from_str(&quote.base_amount)?,
-        quote_amount: Decimal::from_str(&quote.quote_amount)?,
+        base_amount: Decimal::from_str_exact(&quote.base_amount)?,
+        quote_amount: Decimal::from_str_exact(&quote.quote_amount)?,
         quote_nonce: &quote.quote_id,
         created_at_micros: quote.created_at_micros.parse()?,
         valid_until_micros: quote.valid_until_micros.parse()?,

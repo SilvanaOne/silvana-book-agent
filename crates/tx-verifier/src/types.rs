@@ -387,14 +387,14 @@ impl OperationExpectation {
             | Self::IssueTickets { .. }
             | Self::SplitHoldings { .. }
             | Self::CreateAtomicDvpVenue { .. }
-            | Self::UpdateVenueKey { .. } => Coverage::Fields,
+            | Self::UpdateVenueKey { .. }
+            | Self::RetireVenue { .. }
+            | Self::CancelTickets { .. } => Coverage::Fields,
             Self::ExecuteMulticall { .. }
             | Self::LockHoldings { .. }
             | Self::ProcessLockUnlockRequests { .. }
             | Self::ResizeLock { .. }
-            | Self::TerminateLock { .. }
-            | Self::RetireVenue { .. }
-            | Self::CancelTickets { .. } => Coverage::Unverified,
+            | Self::TerminateLock { .. } => Coverage::Unverified,
         }
     }
 }

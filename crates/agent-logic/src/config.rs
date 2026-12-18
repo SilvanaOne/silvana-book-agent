@@ -312,12 +312,12 @@ impl AtomicQuoteKey {
         })
     }
 
-    /// The quote key the operational signer holds.
+    /// The quote key the operational signer signs quotes with.
     pub fn remote(remote: std::sync::Arc<crate::signer::RemoteComposite>) -> Result<Self> {
         let pub_spki_hex = remote
             .keys()
-            .quote_spki_hex
-            .clone()
+            .quote_signing_spki_hex()
+            .map(str::to_owned)
             .ok_or_else(|| anyhow!("the operational signer holds no quote key"))?;
         Ok(Self {
             pub_spki_hex,

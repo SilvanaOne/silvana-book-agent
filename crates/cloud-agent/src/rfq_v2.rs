@@ -1038,9 +1038,8 @@ impl RfqV2State {
                 .await;
         };
 
-        // Step 4 — ticket decision (D1): USD notional >= threshold ⇒ ticketed;
-        // USD rate unavailable ⇒ fail CLOSED to ticketed. Threshold unset ⇒
-        // always ticketless. The amount rule adds tickets, never removes one.
+        // Step 4, the ticket (D1): at or over the USD threshold, or with no USD rate, a quote is ticketed;
+        // the signer's amounts, when set, ticket any leg over its instrument's (or unlisted); else none.
         let usd_rule = self
             .v2
             .ticket_threshold_usd

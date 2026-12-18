@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use agent_control::{Network, PartyId};
+use agent_control::{InstrumentId, MarketId, Network, PartyId};
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -32,6 +32,21 @@ pub enum PartyState {
 }
 
 impl PartyState {
+    pub const ALL: [Self; 7] = [
+        Self::Provisioning,
+        Self::Active,
+        Self::RotatingOp,
+        Self::RotatingRoot,
+        Self::RotatingQuote,
+        Self::Retiring,
+        Self::Retired,
+    ];
+
+    /// The state `text` names, spelled as [`Self::as_str`] spells it.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.as_str() == text)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Provisioning => "PROVISIONING",
@@ -80,6 +95,11 @@ impl CeremonyKind {
         Self::HostingRemove,
         Self::HostingThreshold,
     ];
+
+    /// The kind `text` names, spelled as [`Self::as_str`] spells it.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -203,6 +223,15 @@ pub struct Instrument {
     pub id: String,
 }
 
+impl Instrument {
+    /// The admin is a party and the id an instrument id.
+    pub fn check(&self) -> Result<()> {
+        PartyId::parse(&self.admin).map_err(|_| anyhow!("instrument {}: the admin is not a party id", self.id))?;
+        InstrumentId::parse(&self.id).map_err(|_| anyhow!("instrument {} is not a well-formed id", self.id))?;
+        Ok(())
+    }
+}
+
 /// A market of the allowlist and the instrument pair it trades.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -223,6 +252,15 @@ pub struct QuoteLimits {
     /// Most quotes in any minute.
     pub max_per_minute: u32,
 }
+
+/// Most session certificates a record may allow in an hour.
+pub const MAX_SESSION_CERTS_PER_HOUR: u32 = 30;
+/// Canton Coin's instrument id, which every record's `cc` names.
+pub const CC_INSTRUMENT_ID: &str = "Amulet";
+/// Bounds on the other limits, against a misplaced digit.
+pub const MAX_QUOTE_VALIDITY_SECS: u64 = 3_600;
+pub const MAX_QUOTES_PER_MINUTE: u32 = 6_000;
+pub const MAX_COUNT_PER_DAY: u32 = 100_000;
 
 /// Counts the evaluator does not cap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,6 +468,12 @@ impl PartyRecord {
         {
             atomic_quote::point_from_spki(&slot.spki).map_err(|_| anyhow!("invalid quote SPKI"))?;
         }
+        self.check_pending_keys_differ()?;
+        ensure!(
+            self.root_links.len() <= message_signing::agent_session::MAX_ROOT_ROTATION_LINKS,
+            "more than {} root links",
+            message_signing::agent_session::MAX_ROOT_ROTATION_LINKS
+        );
         let digest = hex::encode(Sha256::digest(self.rules_bytes()));
         ensure!(
             digest.eq_ignore_ascii_case(&self.rules_sha256),
@@ -463,8 +507,25 @@ impl PartyRecord {
                 "the instruments of market {} are listed twice",
                 market.market_id
             );
+            MarketId::parse(&market.market_id).map_err(|_| anyhow!("market id {} is malformed", market.market_id))?;
+            ensure!(!market.pair_name.is_empty(), "market {} has no pair name", market.market_id);
+            ensure!(market.base != market.quote, "market {} trades an instrument against itself", market.market_id);
+            market.base.check()?;
+            market.quote.check()?;
         }
         PartyId::parse(&self.venue_provider).map_err(|_| anyhow!("venue_provider is not a party id"))?;
+        self.cc.check()?;
+        ensure!(self.cc.id == CC_INSTRUMENT_ID, "cc names instrument {}, not {CC_INSTRUMENT_ID}", self.cc.id);
+        for (name, pin) in [
+            ("fee", &self.platform.fee),
+            ("prepaid_traffic", &self.platform.prepaid_traffic),
+            ("traffic_fee", &self.platform.traffic_fee),
+        ] {
+            if let Some(party) = pin {
+                PartyId::parse(party).map_err(|_| anyhow!("platform pin {name} is not a party id"))?;
+            }
+        }
+        self.check_limits()?;
         let mut manifest_ids = std::collections::BTreeSet::new();
         for manifest in &self.pcr_manifests {
             manifest.values()?;
@@ -474,6 +535,56 @@ impl PartyRecord {
             .ok()
             .filter(|k| k.len() == 32)
             .ok_or_else(|| anyhow!("ledger_service_key is not a 32-byte hex key"))?;
+        Ok(())
+    }
+
+    /// A pending key is another key than the current one it replaces.
+    fn check_pending_keys_differ(&self) -> Result<()> {
+        if let Some(pending) = &self.op_keys.pending {
+            let current = &self.op_keys.current;
+            ensure!(
+                !pending.p384_spki.eq_ignore_ascii_case(&current.p384_spki)
+                    && !pending.mldsa65_spki.eq_ignore_ascii_case(&current.mldsa65_spki),
+                "the pending operational pair repeats a current key"
+            );
+        }
+        if let Some(pending) = &self.root_keys.pending {
+            let current = &self.root_keys.current;
+            ensure!(
+                !pending.p384_spki.eq_ignore_ascii_case(&current.p384_spki)
+                    && !pending.mldsa65_spki.eq_ignore_ascii_case(&current.mldsa65_spki),
+                "the pending roots repeat a current root"
+            );
+        }
+        if let Some(pending) = &self.quote_key.pending {
+            ensure!(
+                !pending.spki.eq_ignore_ascii_case(&self.quote_key.current.spki),
+                "the pending quote key is the current one"
+            );
+        }
+        Ok(())
+    }
+
+    /// The quote limits and count caps within their bounds.
+    fn check_limits(&self) -> Result<()> {
+        let quotes = &self.quote_limits;
+        ensure!(
+            (1..=MAX_QUOTE_VALIDITY_SECS).contains(&quotes.max_validity_secs),
+            "max_validity_secs is outside 1..={MAX_QUOTE_VALIDITY_SECS}"
+        );
+        ensure!(
+            quotes.max_per_minute <= MAX_QUOTES_PER_MINUTE,
+            "max_per_minute is above {MAX_QUOTES_PER_MINUTE}"
+        );
+        let caps = &self.count_caps;
+        ensure!(
+            caps.issue_tickets_per_day <= MAX_COUNT_PER_DAY && caps.split_holdings_per_day <= MAX_COUNT_PER_DAY,
+            "a daily count cap is above {MAX_COUNT_PER_DAY}"
+        );
+        ensure!(
+            caps.session_certs_per_hour <= MAX_SESSION_CERTS_PER_HOUR,
+            "session_certs_per_hour is above {MAX_SESSION_CERTS_PER_HOUR}"
+        );
         Ok(())
     }
 
@@ -716,6 +827,9 @@ pub struct CeremonyRequest {
     pub control_entry_b64: Option<String>,
     pub keys: CeremonyKeys,
     pub hosting: Hosting,
+    /// A hosting change's hosts before it, as the record names them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosting_before: Option<Hosting>,
     pub created_at_unix: i64,
 }
 
@@ -777,6 +891,20 @@ pub fn document_sha256(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn states_and_kinds_parse_as_they_are_spelled_and_nothing_else() {
+        for state in super::PartyState::ALL {
+            assert_eq!(super::PartyState::parse(state.as_str()), Some(state));
+        }
+        for kind in super::CeremonyKind::ALL {
+            assert_eq!(super::CeremonyKind::parse(kind.as_str()), Some(kind));
+        }
+        for text in ["", "active", "ACTIVE ", "rotation", "OP_ROTATION", "\u{1b}[2J"] {
+            assert_eq!(super::PartyState::parse(text), None, "{text}");
+            assert_eq!(super::CeremonyKind::parse(text), None, "{text}");
+        }
+    }
+
     use super::*;
 
     pub(crate) fn mldsa65_spki_hex(seed: u8) -> String {
@@ -815,6 +943,37 @@ pub(crate) mod tests {
         let mut swapped = sample_record();
         swapped.op_keys.current.p384_spki = mldsa65_spki_hex(1);
         assert!(swapped.check().is_err());
+    }
+
+    #[test]
+    fn records_name_cc_as_amulet_and_keep_their_limits_in_bounds() {
+        let record = crate::local::sample::record_with_market().unwrap();
+        record.check().unwrap();
+        let refused = |edit: &dyn Fn(&mut PartyRecord)| {
+            let mut other = record.clone();
+            edit(&mut other);
+            other.check().is_err()
+        };
+        assert!(refused(&|r| r.cc.id = "CC".into()), "CC under another id");
+        assert!(refused(&|r| r.cc.admin = "DSO".into()), "an admin that is not a party");
+        assert!(refused(&|r| r.markets[0].market_id = " ".into()), "a malformed market id");
+        assert!(refused(&|r| r.markets[0].pair_name.clear()), "no pair name");
+        assert!(refused(&|r| r.markets[0].quote.admin = "registry".into()), "a malformed instrument");
+        assert!(refused(&|r| r.markets[0].quote = r.markets[0].base.clone()), "an instrument against itself");
+        assert!(refused(&|r| r.platform.fee = Some("fee".into())), "a pin that is not a party");
+        assert!(refused(&|r| r.quote_limits.max_validity_secs = 0), "no quote validity");
+        assert!(refused(&|r| r.quote_limits.max_validity_secs = MAX_QUOTE_VALIDITY_SECS + 1), "a long validity");
+        assert!(refused(&|r| r.quote_limits.max_per_minute = MAX_QUOTES_PER_MINUTE + 1), "too many quotes");
+        assert!(refused(&|r| r.count_caps.issue_tickets_per_day = MAX_COUNT_PER_DAY + 1), "too many tickets");
+        assert!(
+            refused(&|r| r.count_caps.session_certs_per_hour = MAX_SESSION_CERTS_PER_HOUR + 1),
+            "too many sessions"
+        );
+        let mut most = record.clone();
+        most.count_caps.session_certs_per_hour = MAX_SESSION_CERTS_PER_HOUR;
+        most.platform.fee = Some(most.venue_provider.clone());
+        most.check().unwrap();
+        assert_eq!(sample_record().count_caps.session_certs_per_hour, 12);
     }
 
     #[test]

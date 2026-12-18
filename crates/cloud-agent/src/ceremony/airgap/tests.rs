@@ -97,6 +97,21 @@ async fn a_root_folder_is_private_and_never_replaced() {
     fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn a_new_file_is_linked_in_whole_and_never_over_another() {
+    let dir = folder("write");
+    private_folder(&dir).unwrap();
+    let path = dir.join("file");
+    write_new(&path, b"first", 0o600).unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    let err = write_new(&path, b"second", 0o600).unwrap_err().to_string();
+    assert!(err.contains("never replaced"), "{err}");
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    let names: Vec<_> = fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(names, vec![std::ffi::OsString::from("file")], "no copy is left beside it");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_typed_sheet_restores_its_pair() {
     let dir = folder("sheet");
@@ -315,4 +330,41 @@ fn the_summary_shows_when_the_entry_is_due_and_warns_when_late() {
     let mut out = Vec::new();
     write_entry_due(&request, made, &mut out).unwrap();
     assert!(out.is_empty());
+}
+
+#[tokio::test]
+async fn a_genesis_shows_its_owner_and_controllers_and_is_signed_once_its_owner_is_typed() {
+    let dir = folder("sign-genesis");
+    let (_, request) = sample::genesis("lp-1", 1_800_000_000).unwrap();
+    let (result, _, _, _) = sign_with(&dir.join("serial"), &request, false, "sign serial 1").await;
+    assert!(result.is_err(), "a genesis is confirmed by its owner, not a serial");
+    let (result, _, _, shown) = sign_with(&dir.join("owner"), &request, false, "sign owner 42").await;
+    result.unwrap();
+    assert!(shown.contains("Type 'sign owner 42'"), "{shown}");
+    assert!(shown.contains("entry:       link #1, made 2027-01-15T08:00:00Z"), "{shown}");
+    assert!(shown.contains("owner:       account 42"), "{shown}");
+    assert!(shown.contains("controller:  Controller ("), "{shown}");
+    assert!(shown.contains("may policy"), "{shown}");
+    assert!(shown.contains("no transaction here lists them"), "{shown}");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_hosting_change_shows_the_hosts_before_and_after_it_in_safe_text() {
+    use signing_gate::record::CeremonyKind;
+    let (_, mut request) = sample::verified_hosting("lp-1", CeremonyKind::HostingRemove).unwrap();
+    let mut out = Vec::new();
+    summarize(&request, "sha", &ceremony::signables(&request).unwrap(), &mut out).unwrap();
+    let shown = text(&out);
+    assert!(
+        shown.contains("hosts now:   PAR::silvana::1220aaaa (confirms), PAR::other::1220bbbb (confirms); threshold 1"),
+        "{shown}"
+    );
+    assert!(shown.contains("hosts after: PAR::silvana::1220aaaa (confirms); threshold 1"), "{shown}");
+
+    request.hosting.hosts[0].participant_uid = "PAR::\u{1b}[2Jx::1220aaaa".into();
+    let mut out = Vec::new();
+    summarize(&request, "sha", &[], &mut out).unwrap();
+    let shown = text(&out);
+    assert!(!shown.contains('\u{1b}') && shown.contains("PAR::?[2Jx::1220aaaa"), "{shown}");
 }

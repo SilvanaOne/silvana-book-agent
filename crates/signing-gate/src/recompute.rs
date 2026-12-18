@@ -1,7 +1,9 @@
 //! Rebuilds what a request describes from its full bytes: only what is rebuilt gets signed.
 
+use std::collections::BTreeSet;
+
 use agent_control::{
-    AgentKey, EntryBody, LogEntry, Network, PartyId, ROOT_SIGNED_ENTRY_MAX_AGE_SECS,
+    AgentKey, EntryBody, LogEntry, Network, PackageId, PartyId, ROOT_SIGNED_ENTRY_MAX_AGE_SECS,
     is_traffic_purchase_memo,
 };
 use atomic_quote::{CanonicalQuoteFields, LpFeeSpec, QuoteSide};
@@ -50,6 +52,9 @@ pub struct TransactionSubject {
     pub facts: TxFacts,
     pub transaction_id: String,
     pub fees_json: Option<String>,
+    /// The template and interface packages the transaction uses, read only when the party's
+    /// rules list packages.
+    pub packages: Option<BTreeSet<PackageId>>,
 }
 
 /// A quote rebuilt from its fields.
@@ -78,7 +83,10 @@ pub enum Subject {
         transaction_id: String,
         fees_json: String,
     },
-    SessionCert,
+    SessionCert {
+        /// The session may place orders.
+        order: bool,
+    },
     Control,
     Onboarding(RequestKind),
     Ceremony(CeremonyKind),
@@ -277,13 +285,32 @@ fn transaction(env: &Env<'_>, tx: &proto::TransactionIntent) -> Result<Recompute
     )
     .map_err(|refusal| content(refusal.to_string()))?;
     let facts = facts.map_err(content)?;
-    let fee = tx.fees_json.as_ref().map(|fees| {
-        bytes::canonical_message(&message_signing::canonical_tx_fees_authorization(
-            env.party.as_str(),
-            &tx.transaction_id,
-            fees,
-        ))
-    });
+    let packages = packages_of(env, &tx.prepared_transaction)?;
+    let server = env.record.ledger_service_key().map_err(internal)?;
+    let prepared = message_signing::canonical_prepare_response(
+        &tx.transaction_id,
+        &tx.server_hash_b64,
+        &tx.command_id,
+        &tx.prepared_transaction,
+        &tx.hashing_scheme_version,
+    );
+    if !by_ledger_service(&server, &prepared, &tx.prepare_signature) {
+        return Err(content("the transaction id does not carry the ledger service's signature"));
+    }
+    let fee = match &tx.fees_json {
+        None => None,
+        Some(fees) => {
+            let canonical = message_signing::canonical_tx_fees_authorization(
+                env.party.as_str(),
+                &tx.transaction_id,
+                fees,
+            );
+            if !by_ledger_service(&server, &canonical, &tx.fees_signature) {
+                return Err(content("the fees do not carry the ledger service's signature"));
+            }
+            Some(bytes::canonical_message(&canonical))
+        }
+    };
     Ok(Recomputed {
         op: Some(OpSign {
             message: verification.computed_hash.to_vec(),
@@ -297,8 +324,30 @@ fn transaction(env: &Env<'_>, tx: &proto::TransactionIntent) -> Result<Recompute
             facts,
             transaction_id: tx.transaction_id.clone(),
             fees_json: tx.fees_json.clone(),
+            packages,
         })),
     })
+}
+
+/// The packages the rules judge, when the party's rules list packages; bytes whose hash
+/// matched, so they are the bytes signed.
+fn packages_of(env: &Env<'_>, prepared_transaction: &[u8]) -> Result<Option<BTreeSet<PackageId>>, Refusal> {
+    let rules = env.record.rules().map_err(internal)?;
+    if rules.packages.any {
+        return Ok(None);
+    }
+    let ids = tx_verifier::facts::package_ids(prepared_transaction)
+        .map_err(|e| content(format!("the transaction's packages are unreadable: {e}")))?;
+    ids.enforced
+        .iter()
+        .map(|id| PackageId::parse(id).map_err(|_| content(format!("package id {id:?} is malformed"))))
+        .collect::<Result<BTreeSet<_>, _>>()
+        .map(Some)
+}
+
+/// Whether `signature` is the pinned ledger service's over `canonical`.
+fn by_ledger_service(key: &[u8; 32], canonical: &[u8], signature: &[u8]) -> bool {
+    message_signing::verify_canonical(key, canonical, &STANDARD.encode(signature), SIGNING_SCHEME).is_ok()
 }
 
 fn fee_consent(
@@ -313,25 +362,18 @@ fn fee_consent(
             &consent.transaction_id,
             &consent.fees_json,
         ),
-        FeeConsentKind::PayFee => {
-            let canonical = message_signing::canonical_pay_fee_authorization(
-                party,
-                &consent.session_id,
-                &consent.proposal_id,
-                &consent.fee_type,
-                &consent.fees_json,
-            );
-            let key = env.record.ledger_service_key().map_err(internal)?;
-            message_signing::verify_canonical(
-                &key,
-                &canonical,
-                &STANDARD.encode(&consent.server_signature),
-                SIGNING_SCHEME,
-            )
-            .map_err(|_| content("the fee schedule does not carry the ledger service's signature"))?;
-            canonical
-        }
+        FeeConsentKind::PayFee => message_signing::canonical_pay_fee_authorization(
+            party,
+            &consent.session_id,
+            &consent.proposal_id,
+            &consent.fee_type,
+            &consent.fees_json,
+        ),
     };
+    let server = env.record.ledger_service_key().map_err(internal)?;
+    if !by_ledger_service(&server, &canonical, &consent.server_signature) {
+        return Err(content("the fee schedule does not carry the ledger service's signature"));
+    }
     Ok(op_only(
         bytes::canonical_message(&canonical),
         Subject::FeeConsent {
@@ -361,7 +403,8 @@ fn session_cert(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Refusal> 
     {
         return Err(content("the session certificate is not under the current op-cert"));
     }
-    Ok(op_only(bytes::canonical_message(canonical), Subject::SessionCert))
+    let order = cert.scopes.has_order();
+    Ok(op_only(bytes::canonical_message(canonical), Subject::SessionCert { order }))
 }
 
 /// A session of the pending pair while it is recovered: under the op-cert the roots certified for
@@ -418,7 +461,7 @@ fn recovery_session_cert(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, 
         }),
         fee: None,
         quote: None,
-        subject: Subject::SessionCert,
+        subject: Subject::SessionCert { order: false },
     })
 }
 
@@ -885,6 +928,59 @@ mod tests {
             ..consent
         };
         assert!(recompute(&env, &parsed(&record, Intent::FeeConsent(FeeConsentKind::PayFee, altered))).is_err());
+    }
+
+    #[test]
+    fn a_root_signed_entry_is_taken_a_day_old_or_two_minutes_ahead_and_no_further() {
+        let record = crate::local::sample::composite_record("window").unwrap();
+        let party = record.party().unwrap();
+        let env = env_for(&record, &party);
+        let now = i64::try_from(env.now_secs()).unwrap();
+        let key = record.current_agent_key().unwrap();
+        let made = |at: i64| {
+            let bytes = crate::local::sample::genesis_entry(&record, at).unwrap();
+            control::decode_control_entry(&bytes, &key, env.scope()).unwrap()
+        };
+        let day = i64::try_from(ROOT_SIGNED_ENTRY_MAX_AGE_SECS).unwrap();
+        let lead = i64::try_from(ENTRY_LEAD_SECS).unwrap();
+        assert_eq!((day, lead), (86_400, 120));
+        assert!(within_entry_window(&env, &made(now - day)).is_ok());
+        assert!(within_entry_window(&env, &made(now - day - 1)).is_err());
+        assert!(within_entry_window(&env, &made(now + lead)).is_ok());
+        assert!(within_entry_window(&env, &made(now + lead + 1)).is_err());
+    }
+
+    #[test]
+    fn a_transaction_s_fee_consent_needs_the_ledger_service_signature() {
+        let mut record = quote_record();
+        let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+        record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
+        let party = record.party().unwrap();
+        let env = env_for(&record, &party);
+        let canonical = message_signing::canonical_tx_fees_authorization(party.as_str(), "tx-1", "[]");
+        let signed = message_signing::sign_canonical(&[4u8; 32], &canonical);
+        let consent = proto::FeeConsentIntent {
+            kind: "TxFeesAuthorization".into(),
+            transaction_id: "tx-1".into(),
+            fees_json: "[]".into(),
+            server_signature: STANDARD.decode(&signed.signature_b64).unwrap(),
+            ..Default::default()
+        };
+        let kind = FeeConsentKind::Transaction;
+        let rebuilt = recompute(&env, &parsed(&record, Intent::FeeConsent(kind, consent.clone()))).unwrap();
+        assert_eq!(rebuilt.op.unwrap().message, bytes::canonical_message(&canonical));
+
+        let other_id = proto::FeeConsentIntent {
+            transaction_id: "tx-2".into(),
+            ..consent.clone()
+        };
+        let refusal = recompute(&env, &parsed(&record, Intent::FeeConsent(kind, other_id))).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::Content);
+        let unsigned = proto::FeeConsentIntent {
+            server_signature: server.sign(b"other").to_bytes().to_vec(),
+            ..consent
+        };
+        assert!(recompute(&env, &parsed(&record, Intent::FeeConsent(kind, unsigned))).is_err());
     }
 
     #[test]

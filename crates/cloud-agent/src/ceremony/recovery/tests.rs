@@ -35,8 +35,8 @@ fn recovering() -> (PartyRecord, RemoteKeys) {
         op_cert: None,
         dnd_serial: record.dnd_serial,
         ptp_serial: record.ptp_serial,
-        party_state: "rotating_op".into(),
-        ceremony_order: Some(CeremonyKind::OpRecovery.as_str().into()),
+        party_state: signing_gate::record::PartyState::RotatingOp,
+        ceremony_order: Some(CeremonyKind::OpRecovery),
         thresholds: Default::default(),
     };
     (record, keys)

@@ -49,6 +49,17 @@ const ARCHIVE_RETENTION_SECS: u64 = 7 * 24 * 3600;
 const FALLBACK_COOLDOWN: Duration = Duration::from_secs(120);
 /// Minimum interval between emergency fresh party-key session mints on `4185` recovery.
 const FRESH_MINT_COOLDOWN: Duration = Duration::from_secs(30);
+/// The same with a remote signer, whose record caps session certificates per hour.
+const REMOTE_FRESH_MINT_COOLDOWN: Duration = Duration::from_secs(300);
+
+/// The emergency re-mint interval for `signer`.
+fn fresh_mint_cooldown(signer: &AgentSigner) -> Duration {
+    if signer.is_remote() {
+        REMOTE_FRESH_MINT_COOLDOWN
+    } else {
+        FRESH_MINT_COOLDOWN
+    }
+}
 /// Upper bound on in-memory historical public certs per key (older ones reload lazily from disk).
 const MAX_KNOWN_PUBLIC_CERTS: usize = 256;
 
@@ -242,8 +253,25 @@ impl ActiveSession {
 
     /// Generate a fresh in-memory 1-hour `ML-DSA-65` session and sign its certificate
     /// with the agent's root party key (1 party-key signature).
+    #[cfg(test)]
     #[inline(never)]
     fn mint(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<Self> {
+        let unsigned = Self::unsigned(signer, network, party_id, now_secs)?;
+        let sig_data = signer.sign_session_cert(&unsigned.cert_canonical)?;
+        Self::signed(unsigned, sig_data, network, now_secs)
+    }
+
+    /// A fresh session signed by the party key; a remote signer's answer is awaited, so the
+    /// caller's worker is free meanwhile.
+    #[inline(never)]
+    async fn mint_async(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<Self> {
+        let unsigned = Self::unsigned(signer, network, party_id, now_secs)?;
+        let sig_data = signer.sign_session_cert_async(&unsigned.cert_canonical).await?;
+        Self::signed(unsigned, sig_data, network, now_secs)
+    }
+
+    /// A fresh session key and its certificate, not yet signed.
+    fn unsigned(signer: &AgentSigner, network: &str, party_id: &str, now_secs: u64) -> Result<UnsignedSession> {
         let mut seed = Zeroizing::new([0u8; 32]);
         rand::rngs::SysRng
             .try_fill_bytes(seed.as_mut())
@@ -300,7 +328,20 @@ impl ActiveSession {
             };
             build_session_cert_canonical(&cert)?
         };
-        let sig_data = signer.sign_session_cert(&cert_canonical)?;
+        Ok(UnsignedSession {
+            seed,
+            signing_key: Box::new(sk),
+            cert_canonical,
+        })
+    }
+
+    /// The session of `unsigned` once `sig_data` signs its certificate, which must verify.
+    fn signed(unsigned: UnsignedSession, sig_data: MessageSignatureData, network: &str, now_secs: u64) -> Result<Self> {
+        let UnsignedSession {
+            seed,
+            signing_key,
+            cert_canonical,
+        } = unsigned;
         let party_signature = STANDARD
             .decode(&sig_data.signature_b64)
             .context("failed to decode party signature on session cert")?;
@@ -315,13 +356,20 @@ impl ActiveSession {
 
         Ok(Self {
             _seed: seed,
-            signing_key: Box::new(sk),
+            signing_key,
             verified,
             cert_canonical,
             party_signature,
             signing_scheme: sig_data.signing_scheme,
         })
     }
+}
+
+/// A session key and its certificate before the party key signs it.
+struct UnsignedSession {
+    seed: Zeroizing<[u8; 32]>,
+    signing_key: Box<ml_dsa_65::PrivateKey>,
+    cert_canonical: Vec<u8>,
 }
 
 /// Public-only persisted session certificate for verifying resting orders across restarts.
@@ -917,6 +965,23 @@ impl SessionManager {
         Ok(changed)
     }
 
+    /// The operational signer's op-cert for this pair, when it is not the one the slot holds.
+    async fn reload_remote_op_cert(remote: &super::RemoteComposite, slot: &KeySessionSlot) -> Result<bool> {
+        let Some(fresh) = remote.reread_op_cert_async().await? else {
+            return Ok(false);
+        };
+        let mut guard = crate::sync::write(&slot.composite_op_cert);
+        let changed = guard.as_ref().is_none_or(|prev| {
+            prev.op_cert_canonical_b64 != fresh.op_cert_canonical_b64
+                || prev.op_cert_sig_b64 != fresh.op_cert_sig_b64
+                || prev.root_links.len() != fresh.root_links.len()
+        });
+        if changed {
+            *guard = Some(fresh);
+        }
+        Ok(changed)
+    }
+
     /// Open and activate an initial 1-hour `ML-DSA-65` session against `grpc_url`.
     ///
     /// Returns `Ok(None)` only when `auth_mode == AuthMode::Legacy` or when `auth_mode == AuthMode::Auto`
@@ -954,7 +1019,7 @@ impl SessionManager {
 
         let channel = transport::connect_channel(grpc_url, ChannelOpts::default()).await?;
         let now_secs = crate::clock::now_secs();
-        let mut active = Arc::new(ActiveSession::mint(signer, network, party_id, now_secs)?);
+        let mut active = Arc::new(Box::pin(ActiveSession::mint_async(signer, network, party_id, now_secs)).await?);
 
         let mut client = AgentSessionServiceClient::new(channel);
         const OPEN_SESSION_MAX_RETRIES: u32 = 2;
@@ -1032,17 +1097,24 @@ impl SessionManager {
                         && !reloaded_op_cert =>
                 {
                     reloaded_op_cert = true;
-                    match Self::reload_composite_op_cert_from_disk(&slot, &agent_key) {
+                    let reloaded = match signer.remote() {
+                        Some(remote) => Self::reload_remote_op_cert(remote, &slot).await,
+                        None => Self::reload_composite_op_cert_from_disk(&slot, &agent_key),
+                    };
+                    match reloaded {
                         Ok(true) => {
-                            active = Arc::new(ActiveSession::mint(
-                                signer,
-                                network,
-                                party_id,
-                                crate::clock::now_secs(),
-                            )?);
+                            active = Arc::new(
+                                Box::pin(ActiveSession::mint_async(
+                                    signer,
+                                    network,
+                                    party_id,
+                                    crate::clock::now_secs(),
+                                ))
+                                .await?,
+                            );
                             info!(
                                 party_id,
-                                "Reloaded updated composite op-cert.json from disk after PermissionDenied; retrying OpenSession"
+                                "Reloaded the updated composite op-cert after PermissionDenied; retrying OpenSession"
                             );
                             continue;
                         }
@@ -1208,13 +1280,14 @@ impl SessionManager {
         };
         {
             let mut last_mint = crate::sync::lock(&slot.last_fresh_mint);
+            let cooldown = fresh_mint_cooldown(signer);
             if let Some(prev) = *last_mint
-                && prev.elapsed() < FRESH_MINT_COOLDOWN
+                && prev.elapsed() < cooldown
             {
                 warn!(
                     party_id = %party_id,
                     "Skipping emergency session re-mint within {}s cooldown",
-                    FRESH_MINT_COOLDOWN.as_secs()
+                    cooldown.as_secs()
                 );
                 return Ok(false);
             }

@@ -27,10 +27,10 @@ struct Cli {
 enum Command {
     /// Serve OperationalSigner on a Unix socket.
     Serve {
-        /// The socket to create (mode 0660).
+        /// The socket to create: mode 0600, or 0660 with --allow-uid, in a folder only the signer may write.
         #[arg(long)]
         socket: PathBuf,
-        /// The folder of party records (*.json); ceremony requests go to its ceremonies/.
+        /// The folder of party records (*.json), the signer's alone; ceremony requests go to its ceremonies/.
         #[arg(long)]
         records: PathBuf,
         /// The folder of key files (mode 0700, files 0600).
@@ -39,9 +39,13 @@ enum Command {
         /// The principal allowed peers call as; a record's `caller` must name it.
         #[arg(long, default_value = "local")]
         caller: String,
-        /// A peer uid allowed in (repeatable); default: the signer's own uid.
+        /// A peer uid allowed in (repeatable): the agent's. Unset allows only the signer's own uid,
+        /// which needs --allow-own-uid.
         #[arg(long = "allow-uid")]
         allow_uids: Vec<u32>,
+        /// Let the signer's own uid call it, as when one user runs both (for tests).
+        #[arg(long)]
+        allow_own_uid: bool,
         /// Ticket thresholds, `ID=amount,...`; unset refuses every quote without a ticket.
         #[arg(long, env = TICKET_THRESHOLD_AMOUNTS, default_value = "")]
         ticket_thresholds: String,
@@ -82,6 +86,7 @@ async fn run(cli: Cli) -> Result<()> {
             keys,
             caller,
             allow_uids,
+            allow_own_uid,
             ticket_thresholds,
         } => {
             let thresholds = TicketThresholds::parse(&ticket_thresholds)?;
@@ -92,6 +97,7 @@ async fn run(cli: Cli) -> Result<()> {
                     keys,
                     caller,
                     allow_uids,
+                    allow_own_uid,
                     thresholds,
                 },
                 shutdown(),

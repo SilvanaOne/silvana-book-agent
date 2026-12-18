@@ -626,7 +626,30 @@ pub fn agent_preflight(config: &BaseConfig, orders_only: bool) -> Result<()> {
              and the atomic quote key; nothing to quote, refusing to run"
         );
     }
+    if operational_signer(config).is_some() {
+        let unpinned = unpinned_fee_parties(config);
+        if !unpinned.is_empty() {
+            anyhow::bail!(
+                "refusing to start: with the operational signer, every fee is checked against the pinned platform \
+                 parties; set {} in the agent's .env",
+                unpinned.join(", ")
+            );
+        }
+    }
     Ok(())
+}
+
+/// The platform fee parties `config` leaves unpinned, which the remote signer's agent needs.
+fn unpinned_fee_parties(config: &BaseConfig) -> Vec<&'static str> {
+    [
+        ("PARTY_FEE", &config.party_fee),
+        ("PARTY_PREPAID_TRAFFIC", &config.party_prepaid_traffic),
+        ("PARTY_TRAFFIC_FEE", &config.party_traffic_fee),
+    ]
+    .into_iter()
+    .filter(|(_, party)| party.is_none())
+    .map(|(name, _)| name)
+    .collect()
 }
 
 /// RFQ V2 runs when the LP section enables it and a quote key is loaded.
@@ -669,6 +692,8 @@ pub async fn run_cloud_agent(
     config.validate_instrument_registry().context(
         "refusing to start: the instrument registry cannot back settlement verification",
     )?;
+    let _agent_lock = ceremony::daemon::agent_lock()?;
+    ceremony::daemon::check_before_start(&config).await?;
     // Linked agents refuse to start on a missing, stale or forked control log.
     let control_guard =
         control::attach(&config, control::AttachOptions { purpose: control::Purpose::Agent, force, no_reject }).await?;
@@ -711,6 +736,10 @@ pub async fn run_cloud_agent(
     // poller, ACS / merge / payment-queue / topup workers, runner main loop,
     // and 1-hour ML-DSA-65 session rotation).
     let lp_shutdown = Shutdown::new();
+    let operational = operational_signer(&config).cloned();
+    if let Some(remote) = operational.clone() {
+        let _ = supervise::try_spawn("signer keys watch", watch_signer_keys(remote, lp_shutdown.clone()));
+    }
 
     // Activate 1-hour post-quantum (ML-DSA-65) delegated session key BEFORE the
     // first authenticated RPC (including startup `get_markets`), so JWTs,
@@ -1145,10 +1174,30 @@ pub async fn run_cloud_agent(
     if let Some(tracker) = &net_positions {
         tracker.save();
     }
+    if operational.as_ref().is_some_and(|remote| remote.keys_changed()) {
+        anyhow::bail!(
+            "the operational signer's keys changed while the agent ran, so it stopped; its next start waits until the \
+             ledger shows the signer's record"
+        );
+    }
     result?;
     match supervise::escalated_task() {
         Some(task) => Err(anyhow!("required background task {task} failed; the agent stopped")),
         None => Ok(()),
+    }
+}
+
+/// How often the agent looks whether the operational signer's keys changed under it.
+const SIGNER_KEYS_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Stops the agent once the operational signer signs with other keys than it started with.
+async fn watch_signer_keys(remote: Arc<agent_logic::signer::RemoteComposite>, stop: Shutdown) {
+    while !stop.sleep(SIGNER_KEYS_POLL).await {
+        if remote.keys_changed() {
+            tracing::error!("the operational signer's keys changed: the agent stops");
+            stop.signal();
+            return;
+        }
     }
 }
 
@@ -8113,8 +8162,8 @@ fn quote_spki(config: &BaseConfig, quote_override: Option<&str>) -> Result<(Stri
     if let Some(remote) = operational_signer(config) {
         let spki = remote
             .keys()
-            .quote_spki_hex
-            .clone()
+            .quote_signing_spki_hex()
+            .map(str::to_owned)
             .ok_or_else(|| anyhow!("the operational signer has no quote key"))?;
         return Ok((spki, "the operational signer"));
     }
@@ -9544,6 +9593,20 @@ mod daemon_tests {
             text.contains("with both instruments in the registry (1 skipped)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn a_remote_signer_s_agent_names_each_fee_party_left_unpinned() {
+        let mut config = BaseConfig::test_minimal().unwrap();
+        assert_eq!(unpinned_fee_parties(&config), ["PARTY_FEE", "PARTY_PREPAID_TRAFFIC", "PARTY_TRAFFIC_FEE"]);
+        config.party_fee = Some("fee::1220aa".into());
+        config.party_traffic_fee = Some("traffic::1220bb".into());
+        assert_eq!(unpinned_fee_parties(&config), ["PARTY_PREPAID_TRAFFIC"]);
+        config.party_prepaid_traffic = Some("prepaid::1220cc".into());
+        assert!(unpinned_fee_parties(&config).is_empty());
+        // A local key needs none of them to start.
+        let config = BaseConfig::test_minimal().unwrap();
+        agent_preflight(&config, true).unwrap();
     }
 
     #[test]

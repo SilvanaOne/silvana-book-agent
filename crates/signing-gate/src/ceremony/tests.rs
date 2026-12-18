@@ -13,10 +13,10 @@ fn next_roots() -> RootKeys {
 
 #[test]
 fn an_op_rotation_closes_into_the_pending_pair() {
-    let (record, request) = sample::op_rotation("lp-1").unwrap();
+    let (record, request) = sample::verified_op_rotation("lp-1").unwrap();
     record.check().unwrap();
     let (json, response) = sample::ceremony_response(&request).unwrap();
-    assert_eq!(response.signatures.len(), 3);
+    assert_eq!(response.signatures.len(), 2, "the transaction and the op-cert");
     let parsed = check_response(&json, &response).unwrap();
     check_against_record(&parsed, &record).unwrap();
 
@@ -133,12 +133,8 @@ fn a_root_rotation_registers_its_link_and_the_new_roots() {
     }
     .canonical_bytes()
     .unwrap();
-    let cert = sample::op_cert_canonical(&record, &next_roots(), &record.op_keys.current, 2, 1).unwrap();
-    let mut request = sample::ceremony_request(&record, CeremonyKind::RootRotation);
-    request.new_dnd_serial = Some(2);
-    request.keys.new_root = Some(next_roots());
-    request.root_link_canonical_b64 = Some(STANDARD.encode(link));
-    request.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    let (_, request) = sample::verified_root_rotation("lp-1").unwrap();
+    assert_eq!(request.root_link_canonical_b64, Some(STANDARD.encode(link)));
     let (json, response) = sample::ceremony_response(&request).unwrap();
 
     let closed = close(&record, &json, &response).unwrap();
@@ -169,23 +165,12 @@ fn a_root_rotation_registers_its_link_and_the_new_roots() {
 
 #[test]
 fn onboarding_certifies_the_first_serials() {
-    let mut record = sample::composite_record("lp-1").unwrap();
-    record.state = PartyState::Provisioning;
-    record.ceremony_order = Some(CeremonyKind::Onboarding);
-    record.op_cert = None;
-    record.dnd_serial = 0;
-    record.ptp_serial = 0;
+    let (record, request) = sample::verified_onboarding("lp-1").unwrap();
     record.check().unwrap();
     record.check_chain().unwrap();
-
-    let cert = sample::op_cert_canonical(&record, &record.root_keys.current, &record.op_keys.current, 1, 1).unwrap();
-    let mut request = sample::ceremony_request(&record, CeremonyKind::Onboarding);
-    request.dnd_serial = 1;
-    request.ptp_serial = 1;
-    request.topology_transactions_b64 = vec![STANDARD.encode(b"namespace"), STANDARD.encode(b"party to participant")];
-    request.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    verify_request(&request).unwrap();
     let (json, response) = sample::ceremony_response(&request).unwrap();
-    assert_eq!(response.signatures.len(), 3, "each transaction and the op-cert");
+    assert_eq!(response.signatures.len(), 5, "each transaction and the op-cert");
 
     let closed = close(&record, &json, &response).unwrap();
     assert_eq!(closed.state, PartyState::Active);
@@ -194,24 +179,142 @@ fn onboarding_certifies_the_first_serials() {
 }
 
 #[test]
-fn genesis_and_hosting_close_their_order() {
-    let mut record = sample::composite_record("lp-1").unwrap();
-    record.ceremony_order = Some(CeremonyKind::Genesis);
-    let mut request = sample::ceremony_request(&record, CeremonyKind::Genesis);
-    request.topology_transactions_b64.clear();
-    request.control_entry_b64 = Some(STANDARD.encode(b"the first entry"));
+fn genesis_closes_its_order_and_keeps_the_op_cert() {
+    let (record, request) = sample::genesis("lp-1", 1_800_000_000).unwrap();
     let (json, response) = sample::ceremony_response(&request).unwrap();
     assert_eq!(response.signatures.len(), 1);
     let closed = close(&record, &json, &response).unwrap();
     assert_eq!(closed.ceremony_order, None);
     assert_eq!(closed.op_cert, record.op_cert);
+    assert_eq!((closed.dnd_serial, closed.ptp_serial), (record.dnd_serial, record.ptp_serial));
+}
 
-    record.ceremony_order = Some(CeremonyKind::HostingThreshold);
-    let mut request = sample::ceremony_request(&record, CeremonyKind::HostingThreshold);
-    request.hosting.confirmation_threshold = request.hosting.confirmation_threshold.saturating_add(1);
-    let (json, response) = sample::ceremony_response(&request).unwrap();
-    let closed = close(&record, &json, &response).unwrap();
-    assert_eq!(closed.hosting, request.hosting);
+#[test]
+fn a_hosting_change_closes_into_its_hosts_and_the_next_op_cert() {
+    for kind in [CeremonyKind::HostingAdd, CeremonyKind::HostingRemove, CeremonyKind::HostingThreshold] {
+        let (record, request) = sample::verified_hosting("lp-1", kind).unwrap();
+        record.check().unwrap();
+        verify_request(&request).unwrap();
+        check_against_record(&request, &record).unwrap();
+        let (json, response) = sample::ceremony_response(&request).unwrap();
+        assert_eq!(response.signatures.len(), 2, "{kind:?}: the transaction and the op-cert");
+        let closed = close(&record, &json, &response).unwrap();
+        assert_eq!(closed.hosting, request.hosting, "{kind:?}");
+        assert_eq!((closed.dnd_serial, closed.ptp_serial), (1, 2), "{kind:?}");
+        assert_eq!(closed.op_cert.as_ref().map(|c| &c.canonical_b64), request.op_cert_canonical_b64.as_ref());
+        assert_eq!(closed.op_keys, record.op_keys, "{kind:?}: the pair stays");
+        closed.check_chain().unwrap();
+
+        // The next ceremony starts from the serials the hosting change left.
+        let mut rotating = closed.clone();
+        rotating.op_keys.pending = Some(next_pair());
+        rotating.state = PartyState::RotatingOp;
+        rotating.ceremony_order = Some(CeremonyKind::OpRotation);
+        let mut rotation = sample::ceremony_request(&rotating, CeremonyKind::OpRotation);
+        rotation.keys.new_op_p384_spki = Some(next_pair().p384_spki);
+        rotation.keys.new_op_mldsa65_spki = Some(next_pair().mldsa65_spki);
+        assert_eq!((rotation.dnd_serial, rotation.ptp_serial), (1, 2));
+        check_against_record(&rotation, &rotating).unwrap();
+    }
+}
+
+#[test]
+fn a_hosting_change_carries_its_transaction_and_the_next_op_cert() {
+    let (record, request) = sample::verified_hosting("lp-1", CeremonyKind::HostingThreshold).unwrap();
+    verify_request(&request).unwrap();
+
+    let mut other = request.clone();
+    other.op_cert_canonical_b64 = None;
+    assert!(verify_request(&other).is_err(), "no op-cert");
+    let mut other = request.clone();
+    other.op_cert_canonical_b64 = record.op_cert.as_ref().map(|c| c.canonical_b64.clone());
+    assert!(verify_request(&other).is_err(), "the op-cert at the current serial");
+    let mut other = request.clone();
+    let cert = sample::op_cert_canonical(&record, &record.root_keys.current, &next_pair(), 1, 2).unwrap();
+    other.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    assert!(verify_request(&other).is_err(), "an op-cert for another pair");
+    let mut other = request.clone();
+    other.hosting.confirmation_threshold = 1;
+    assert!(verify_request(&other).is_err(), "other hosts than the transaction's");
+    let mut other = request.clone();
+    other.control_entry_b64 = Some(STANDARD.encode(b"an entry"));
+    assert!(verify_request(&other).is_err(), "an entry");
+    let mut other = request.clone();
+    other.party_id = format!("lp-2::{}", record.party_id.split_once("::").unwrap().1);
+    assert!(verify_request(&other).is_err(), "another party");
+}
+
+#[test]
+fn close_verifies_the_request_the_roots_answered() {
+    // A request whose fields the roots never signed: the signed transaction is the real one,
+    // the hosts beside it are not.
+    let (record, request) = sample::verified_hosting("lp-1", CeremonyKind::HostingAdd).unwrap();
+    let mut forged = request.clone();
+    forged.hosting.hosts.truncate(1);
+    forged.hosting.hosts.push(crate::record::Host {
+        participant_uid: "PAR::taken::1220dddd".into(),
+        permission: 2,
+        onboarding: false,
+    });
+    let (json, response) = sample::ceremony_response(&forged).unwrap();
+    check_response(&json, &response).unwrap();
+    assert!(check_held(&record, &json, &response).is_err());
+    assert!(close(&record, &json, &response).is_err());
+}
+
+#[test]
+fn a_hosting_request_has_the_shape_of_its_kind() {
+    use crate::record::Host;
+    let host = |uid: &str, permission: i32| Host {
+        participant_uid: uid.into(),
+        permission,
+        onboarding: false,
+    };
+    let shaped = |kind: CeremonyKind, edit: &dyn Fn(&mut crate::record::Hosting)| {
+        let (record, mut request) = sample::verified_hosting("lp-1", kind).unwrap();
+        edit(&mut request.hosting);
+        check_against_record(&request, &record)
+    };
+    shaped(CeremonyKind::HostingAdd, &|_| {}).unwrap();
+    assert!(shaped(CeremonyKind::HostingAdd, &|h| h.hosts.push(host("PAR::fourth::1220eeee", 2))).is_err(), "two more");
+    assert!(shaped(CeremonyKind::HostingAdd, &|h| { h.hosts.remove(0); }).is_err(), "one swapped");
+    assert!(shaped(CeremonyKind::HostingAdd, &|h| h.confirmation_threshold = 4).is_err(), "a threshold above the hosts");
+    shaped(CeremonyKind::HostingRemove, &|_| {}).unwrap();
+    assert!(shaped(CeremonyKind::HostingRemove, &|h| h.hosts = vec![host("PAR::taken::1220dddd", 2)]).is_err(), "swapped");
+    assert!(shaped(CeremonyKind::HostingRemove, &|h| h.hosts[0].permission = 3).is_err(), "no confirming host");
+    shaped(CeremonyKind::HostingThreshold, &|_| {}).unwrap();
+    assert!(shaped(CeremonyKind::HostingThreshold, &|h| h.confirmation_threshold = 1).is_err(), "the same threshold");
+    assert!(shaped(CeremonyKind::HostingThreshold, &|h| h.confirmation_threshold = 0).is_err(), "a zero threshold");
+    assert!(shaped(CeremonyKind::HostingThreshold, &|h| h.confirmation_threshold = 3).is_err(), "above the hosts");
+    assert!(
+        shaped(CeremonyKind::HostingThreshold, &|h| h.hosts[1] = host("PAR::taken::1220dddd", 2)).is_err(),
+        "a host swapped under a threshold change"
+    );
+    assert!(
+        shaped(CeremonyKind::HostingThreshold, &|h| h.hosts.push(h.hosts[0].clone())).is_err(),
+        "a host listed twice"
+    );
+}
+
+#[test]
+fn a_hosting_request_names_the_record_s_hosts_before_it() {
+    let (record, request) = sample::verified_hosting("lp-1", CeremonyKind::HostingRemove).unwrap();
+    verify_request(&request).unwrap();
+    check_against_record(&request, &record).unwrap();
+
+    let mut unnamed = request.clone();
+    unnamed.hosting_before = None;
+    assert!(verify_request(&unnamed).is_err(), "no hosts before");
+    let mut dressed = request.clone();
+    if let Some(before) = dressed.hosting_before.as_mut() {
+        before.hosts[1].participant_uid = "PAR::taken::1220dddd".into();
+    }
+    verify_request(&dressed).unwrap();
+    assert!(check_against_record(&dressed, &record).is_err(), "hosts before that the record does not name");
+
+    let (_, mut rotation) = sample::verified_op_rotation("lp-1").unwrap();
+    rotation.hosting_before = Some(rotation.hosting.clone());
+    assert!(verify_request(&rotation).is_err(), "an op rotation names no hosts before it");
 }
 
 #[test]
@@ -234,7 +337,13 @@ fn the_chain_anchors_the_roots_to_the_namespace() {
     provisioning.party_id = format!("lp-1::1220{}", "b".repeat(64));
     assert!(provisioning.check_chain().is_err(), "another namespace");
 
-    assert!(sample::record().unwrap().check_chain().is_err(), "a placeholder op-cert");
+    sample::record().unwrap().check_chain().unwrap();
+    let mut placeholder = record.clone();
+    placeholder.op_cert = Some(crate::record::OpCert {
+        canonical_b64: STANDARD.encode(b"op-cert"),
+        root_signature_b64: STANDARD.encode(b"sig"),
+    });
+    assert!(placeholder.check_chain().is_err(), "a placeholder op-cert");
 }
 
 fn encoded(txs: &[Vec<u8>]) -> Vec<String> {
@@ -343,28 +452,6 @@ fn the_verified_samples_close() {
 }
 
 #[test]
-fn a_hosting_change_carries_only_its_transaction() {
-    let record = sample::composite_record("lp-1").unwrap();
-    let ops = record.op_keys.current.public_keys().unwrap();
-    let mut request = sample::ceremony_request(&record, CeremonyKind::HostingAdd);
-    request.hosting = sample::one_host();
-    request.new_ptp_serial = Some(2);
-    let tx = topology::fixtures::make_composite_p2p(&request.party_id, 2, &ops, &sample::active_host(), 1).0;
-    request.topology_transactions_b64 = encoded(&[tx]);
-    verify_request(&request).unwrap();
-
-    let mut other = request.clone();
-    other.hosting.confirmation_threshold = 2;
-    assert!(verify_request(&other).is_err(), "other hosts than the transaction's");
-    let mut other = request.clone();
-    other.op_cert_canonical_b64 = record.op_cert.as_ref().map(|c| c.canonical_b64.clone());
-    assert!(verify_request(&other).is_err(), "an op-cert");
-    let mut other = request.clone();
-    other.party_id = format!("lp-2::{}", record.party_id.split_once("::").unwrap().1);
-    assert!(verify_request(&other).is_err(), "another party");
-}
-
-#[test]
 fn a_carried_entry_must_reach_the_control_service_within_its_day() {
     let made: u64 = 1_800_000_000;
     let (record, mut request) = sample::genesis("lp-1", made as i64).unwrap();
@@ -405,6 +492,9 @@ fn a_recovery_holds_its_op_cert_stage_and_closes_on_the_change() {
     verify_request(&second).unwrap();
     assert_eq!(recovery_stage(&second), Some(RecoveryStage::Change));
     let (json, response) = sample::ceremony_response(&second).unwrap();
+    let mut unanswered = record.clone();
+    unanswered.ceremony_response = None;
+    assert!(close(&unanswered, &json, &response).is_err(), "no answer to the first stage");
     let closed = close(&record, &json, &response).unwrap();
     assert_eq!(closed.state, PartyState::Active);
     assert_eq!(closed.ceremony_order, None);
@@ -452,4 +542,44 @@ fn a_recovery_s_first_stage_carries_only_the_new_pair_s_op_cert() {
     let mut other = request.clone();
     other.keys.new_op_p384_spki = Some(sample::p384_spki_hex(61).unwrap());
     assert!(check_against_record(&other, &record).is_err(), "another pending pair");
+}
+
+#[test]
+fn a_recovery_s_second_stage_carries_the_op_cert_of_its_first() {
+    let (record, second) = sample::verified_op_recovery_change("lp-1").unwrap();
+    check_against_record(&second, &record).unwrap();
+    let mut other = record.clone();
+    let (_, mut first) = sample::op_recovery("lp-1").unwrap();
+    let cert = sample::op_cert_canonical(&record, &record.root_keys.current, &next_pair(), 1, 2).unwrap();
+    let mut reissued = OperationalKeyCert::parse_canonical(&cert).unwrap();
+    reissued.issued_at = reissued.issued_at.saturating_add(60);
+    first.op_cert_canonical_b64 = Some(STANDARD.encode(reissued.canonical_bytes().unwrap()));
+    other.ceremony_response = Some(sample::ceremony_response(&first).unwrap().1);
+    let refused = check_against_record(&second, &other).unwrap_err();
+    assert!(refused.to_string().contains("another op-cert"), "{refused:#}");
+}
+
+#[test]
+fn records_bound_their_root_links_and_refuse_a_pending_key_equal_to_the_current() {
+    let (record, request) = sample::verified_root_rotation("lp-1").unwrap();
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    let closed = close(&record, &json, &response).unwrap();
+    let mut long = closed.clone();
+    long.root_links = vec![closed.root_links[0].clone(); message_signing::agent_session::MAX_ROOT_ROTATION_LINKS + 1];
+    assert!(long.check().is_err(), "too many root links");
+
+    let mut same = sample::composite_record("lp-1").unwrap();
+    same.op_keys.pending = Some(same.op_keys.current.clone());
+    assert!(same.check().is_err(), "the pending pair is the current one");
+    let mut half = sample::composite_record("lp-1").unwrap();
+    let mut pending = next_pair();
+    pending.mldsa65_spki = half.op_keys.current.mldsa65_spki.clone();
+    half.op_keys.pending = Some(pending);
+    assert!(half.check().is_err(), "a pending pair repeating one key");
+    let mut roots = sample::composite_record("lp-1").unwrap();
+    roots.root_keys.pending = Some(roots.root_keys.current.clone());
+    assert!(roots.check().is_err(), "the pending roots are the current ones");
+    let mut quote = sample::composite_record("lp-1").unwrap();
+    quote.quote_key.pending = Some(quote.quote_key.current.clone());
+    assert!(quote.check().is_err(), "the pending quote key is the current one");
 }

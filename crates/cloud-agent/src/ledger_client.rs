@@ -14,7 +14,8 @@ use agent_logic::secret::IntoSealedPartyKey;
 use agent_logic::secret::Secret;
 use agent_control::HeadRef;
 use agent_logic::signer::{
-    AgentSigner, Authorization, FeeConsent, JwtRequest, OwnRequestBytes, Spend, TxContext, TxHash,
+    AgentSigner, Authorization, FeeConsent, JwtRequest, LedgerSignatures, OwnRequestBytes, Spend, TxContext,
+    TxHash,
 };
 use agent_logic::transport::{self, ChannelOpts, StreamEnd};
 use anyhow::{anyhow, bail, Context, Result};
@@ -1538,6 +1539,7 @@ impl DAppProviderClient {
                 agent_logic::out!("Hash: {}", hash_status);
                 let checks = dry_run_signing_checks(
                     self.signer.guard(),
+                    self.signer.strict(),
                     &self.signing,
                     &self.party_id,
                     expectation,
@@ -1665,6 +1667,11 @@ impl DAppProviderClient {
                 expectation_json: &expectation_json,
                 own_request: OwnRequestBytes::Ledger(&own_request),
                 transaction_id: &prepared.transaction_id,
+                command_id: &prepared.command_id,
+                ledger_signatures: LedgerSignatures {
+                    prepare: prepared.response_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                    fees: prepared.fees_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                },
             };
             let consent = FeeConsent::Transaction {
                 party_id: &self.party_id,
@@ -1672,7 +1679,10 @@ impl DAppProviderClient {
                 fees_json: &prepared.fees_json,
             };
             let fee = needs_fee_consent(&self.signer, &prepared.fees_json).then_some(&consent);
-            let signed = self.signer.sign_transaction_with_fees(&authorization, &hash_to_sign, &context, fee)?;
+            let signed = self
+                .signer
+                .sign_transaction_with_fees_async(&authorization, &hash_to_sign, &context, fee)
+                .await?;
             let request = crate::control::OwnRequest::Ledger(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
@@ -2217,7 +2227,7 @@ impl DAppProviderClient {
                 .context("the ledger service's fee signature is not base64")?;
             let multi = self
                 .signer
-                .sign_pay_fee_consent_multi(&authorization, &consent, &server_signature)?;
+                .sign_attested_fee_consent_multi(&authorization, &consent, &server_signature)?;
             let protos = multi
                 .into_iter()
                 .map(|d| MessageSignature {
@@ -2817,12 +2827,12 @@ enum DryRunContent {
     Checked(std::result::Result<(), crate::control::intent::ContentRefusal>),
 }
 
-/// The checks a signature of this transaction would pass first, shown by a dry run, which
-/// signs nothing: the content check of a linked agent and the packages check of every
-/// signature. A dry run is never directed.
+/// The checks a signature of this transaction would pass first, which a dry run shows and signs
+/// nothing: the content check when `strict`, and the packages check. A dry run is never directed.
 #[allow(clippy::too_many_arguments)]
 async fn dry_run_signing_checks(
     guard: &agent_logic::signer::ControlGuard,
+    strict: bool,
     settings: &crate::control::SigningSettings,
     party_id: &str,
     expectation: &OperationExpectation,
@@ -2831,7 +2841,7 @@ async fn dry_run_signing_checks(
     facts: &Result<TxFacts, String>,
     prepared_transaction: &[u8],
 ) -> [String; 2] {
-    let content = if guard.strict() {
+    let content = if strict {
         match crate::control::platform_parties() {
             Ok(platform) => DryRunContent::Checked(crate::control::intent::check_before_signing(
                 party_id,
@@ -3772,6 +3782,7 @@ impl AtomicProviderClient {
                 }
                 let checks = dry_run_signing_checks(
                     self.signer.guard(),
+                    self.signer.strict(),
                     &self.signing,
                     &self.party_id,
                     expectation,
@@ -3886,6 +3897,11 @@ impl AtomicProviderClient {
                 expectation_json: &expectation_json,
                 own_request: OwnRequestBytes::Atomic(&own_request),
                 transaction_id: &prepared.transaction_id,
+                command_id: &prepared.command_id,
+                ledger_signatures: LedgerSignatures {
+                    prepare: prepared.response_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                    fees: prepared.fees_signature.as_ref().map_or("", |s| s.signature.as_str()),
+                },
             };
             let consent = FeeConsent::Transaction {
                 party_id: &self.party_id,
@@ -3893,7 +3909,10 @@ impl AtomicProviderClient {
                 fees_json: &prepared.fees_json,
             };
             let fee = needs_fee_consent(&self.signer, &prepared.fees_json).then_some(&consent);
-            let signed = self.signer.sign_transaction_with_fees(&authorization, &hash_to_sign, &context, fee)?;
+            let signed = self
+                .signer
+                .sign_transaction_with_fees_async(&authorization, &hash_to_sign, &context, fee)
+                .await?;
             let request = crate::control::OwnRequest::Atomic(req.params.as_ref());
             crate::control_survey::record_signed_observed(expectation, &self.party_id, request, &verification, &facts, strict, &prepared_bytes);
 
@@ -5649,7 +5668,7 @@ mod bounded_io_tests {
         }
 
         /// The checks a dry run shows for `body`, read as a matched hash.
-        async fn dry_run_lines(guard: &ControlGuard, me: &str, expectation: &OperationExpectation, body: &[u8]) -> [String; 2] {
+        async fn dry_run_lines(guard: &ControlGuard, strict: bool, me: &str, expectation: &OperationExpectation, body: &[u8]) -> [String; 2] {
             let matched = tx_verifier::VerificationResult {
                 accepted: true,
                 computed_hash: [7u8; 32],
@@ -5664,7 +5683,7 @@ mod bounded_io_tests {
             let facts = tx_verifier::facts::extract_facts(body, me).map_err(|e| e.to_string());
             let settings = crate::control::SigningSettings::default();
             let request = crate::control::OwnRequest::Ledger(None);
-            dry_run_signing_checks(guard, &settings, me, expectation, request, &matched, &facts, body).await
+            dry_run_signing_checks(guard, strict, &settings, me, expectation, request, &matched, &facts, body).await
         }
 
         #[tokio::test]
@@ -5678,15 +5697,18 @@ mod bounded_io_tests {
             // A root outside the model is refused, as its signature would be.
             let unknown = prepared(&["0"], vec![("0", N::Ex(exercise(("Foo.Bar", "Baz"), "Baz_Run", &me, record(vec![]), &[])))], &[&me]);
             assert_eq!(
-                dry_run_lines(&guard, &me, &split, &unknown).await,
+                dry_run_lines(&guard, true, &me, &split, &unknown).await,
                 ["Content check: REFUSED: templates outside the model: Foo.Bar:Baz".to_string(), "Packages: ALLOWED".to_string()]
             );
             // The agent's own output passes; an unlinked agent has no content check.
             let own = root_creating(&me, &[("0a", &me, "1.0")]);
-            let [passed, _] = dry_run_lines(&guard, &me, &split, &own).await;
+            let [passed, _] = dry_run_lines(&guard, true, &me, &split, &own).await;
             assert_eq!(passed, "Content check: PASSED");
-            let [unlinked, _] = dry_run_lines(&ControlGuard::unlinked(public), &me, &split, &unknown).await;
+            let [unlinked, _] = dry_run_lines(&ControlGuard::unlinked(public), false, &me, &split, &unknown).await;
             assert_eq!(unlinked, "Content check: not applied (agent not linked)");
+            // With a remote signer the check applies, linked or not, as it does to a real signature.
+            let [remote, _] = dry_run_lines(&ControlGuard::unlinked(public), true, &me, &split, &unknown).await;
+            assert_eq!(remote, "Content check: REFUSED: templates outside the model: Foo.Bar:Baz");
 
             // The dry run itself still answers without signing or executing anything.
             let executes = Arc::new(AtomicU32::new(0));

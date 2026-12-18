@@ -38,7 +38,7 @@ pub const MAX_OP_CERT_BYTES: usize = 8 * 1024;
 pub const MAX_ROOT_SIGNATURES: usize = 16;
 /// Largest hash a root signature covers.
 pub const MAX_ROOT_SIGNED_HASH_BYTES: usize = 64;
-/// Largest server signature over a fee schedule.
+/// Largest signature of the ledger service.
 pub const MAX_SERVER_SIGNATURE_BYTES: usize = 4 * 1024;
 /// Most fees one quote carries.
 pub const MAX_LP_FEES: usize = 8;
@@ -191,6 +191,17 @@ fn check_transaction(tx: &proto::TransactionIntent) -> Result<(), Refusal> {
     if let Some(fees) = &tx.fees_json {
         present("fees_json", fees.len(), MAX_FEES_JSON_BYTES)?;
     }
+    field("command_id", &tx.command_id)?;
+    present(
+        "prepare_signature",
+        tx.prepare_signature.len(),
+        MAX_SERVER_SIGNATURE_BYTES,
+    )?;
+    bounded(
+        "fees_signature",
+        tx.fees_signature.len(),
+        MAX_SERVER_SIGNATURE_BYTES,
+    )?;
     Ok(())
 }
 
@@ -205,7 +216,7 @@ fn check_fee_consent(consent: &proto::FeeConsentIntent) -> Result<FeeConsentKind
         field(name, value)?;
     }
     present("fees_json", consent.fees_json.len(), MAX_FEES_JSON_BYTES)?;
-    bounded(
+    present(
         "server_signature",
         consent.server_signature.len(),
         MAX_SERVER_SIGNATURE_BYTES,
@@ -218,11 +229,6 @@ fn check_fee_consent(consent: &proto::FeeConsentIntent) -> Result<FeeConsentKind
             present("session_id", consent.session_id.len(), MAX_FIELD_BYTES)?;
             present("proposal_id", consent.proposal_id.len(), MAX_FIELD_BYTES)?;
             present("fee_type", consent.fee_type.len(), MAX_FIELD_BYTES)?;
-            present(
-                "server_signature",
-                consent.server_signature.len(),
-                MAX_SERVER_SIGNATURE_BYTES,
-            )?;
         }
     }
     Ok(kind)
@@ -461,13 +467,21 @@ mod tests {
             own_request: None,
             transaction_id: "tx-1".into(),
             fees_json: None,
+            command_id: "cmd-1".into(),
+            prepare_signature: vec![1u8; 64],
+            fees_signature: Vec::new(),
         };
         assert!(parse_sign_request(&request(sign_request::Intent::Transaction(tx.clone())).encode_to_vec()).is_err());
         let with_request = proto::TransactionIntent {
             own_request: Some(transaction_intent::OwnRequest::LedgerRequest(vec![8u8])),
             ..tx
         };
-        assert!(parse_sign_request(&request(sign_request::Intent::Transaction(with_request)).encode_to_vec()).is_ok());
+        assert!(parse_sign_request(&request(sign_request::Intent::Transaction(with_request.clone())).encode_to_vec()).is_ok());
+        let unsigned = proto::TransactionIntent {
+            prepare_signature: Vec::new(),
+            ..with_request
+        };
+        assert!(parse_sign_request(&request(sign_request::Intent::Transaction(unsigned)).encode_to_vec()).is_err());
 
         let consent = proto::FeeConsentIntent {
             kind: "PayFeeAuthorization".into(),
@@ -485,6 +499,15 @@ mod tests {
         };
         let parsed = parse_sign_request(&request(sign_request::Intent::FeeConsent(signed)).encode_to_vec()).unwrap();
         assert!(matches!(parsed.intent, Intent::FeeConsent(FeeConsentKind::PayFee, _)));
+        let unsigned_transaction_consent = proto::FeeConsentIntent {
+            kind: "TxFeesAuthorization".into(),
+            transaction_id: "tx-1".into(),
+            ..consent.clone()
+        };
+        assert!(
+            parse_sign_request(&request(sign_request::Intent::FeeConsent(unsigned_transaction_consent)).encode_to_vec())
+                .is_err()
+        );
         let unknown = proto::FeeConsentIntent {
             kind: "OffChainAuthorization".into(),
             ..consent

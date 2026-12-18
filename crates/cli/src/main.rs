@@ -466,6 +466,21 @@ fn main() -> Result<()> {
     }
 }
 
+/// Refuses, before any key is read, a command that loads the agent's own keys while the
+/// operational signer holds them.
+fn held_by_signer(command: &Commands, get: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    let (name, instead) = match command {
+        Commands::Key { .. } => ("key", "use `cloud-agent ceremony status` or `cloud-agent ceremony run`"),
+        Commands::Hosting { .. } => ("hosting", "use `cloud-agent ceremony status` or `cloud-agent ceremony run`"),
+        Commands::Onboard { .. } => ("onboard", "its onboarding runs as a ceremony of the signer's record"),
+        _ => return Ok(()),
+    };
+    if matches!(agent_logic::signer::SignerMode::from_lookup(get)?, agent_logic::signer::SignerMode::Remote { .. }) {
+        bail!("`cloud-agent {name}` does not run here: the operational signer holds this agent's keys; {instead}");
+    }
+    Ok(())
+}
+
 /// Default Tokio async worker threads when `TOKIO_WORKER_THREADS` is unset.
 ///
 /// Guarantees multi-threaded execution (2 async workers) across 2-vCPU shared hosts
@@ -759,6 +774,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     if flags.dry_run && matches!(cli.command, Commands::Agent { .. }) {
         anyhow::bail!(cloud_agent::AGENT_DRY_RUN_REFUSAL);
     }
+    held_by_signer(&cli.command, &|name| std::env::var(name).ok())?;
 
     // Handle commands that don't need config first
     if let Commands::GeneratePrivateKey { key_spec } = &cli.command {
@@ -2131,6 +2147,24 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("cloud-agent").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn key_hosting_and_onboard_refuse_while_the_operational_signer_holds_the_keys() {
+        let remote = |name: &str| (name == "SIGNER_MODE").then(|| "remote".to_owned());
+        let local = |_: &str| None;
+        for args in [
+            &["key", "status"][..],
+            &["hosting", "status"][..],
+            &["onboard", "--network", "devnet", "--agent-name", "lp-1", "--invite-code", "INV-1"][..],
+        ] {
+            let cli = parse(args).unwrap();
+            let err = held_by_signer(&cli.command, &remote).unwrap_err().to_string();
+            assert!(err.contains("the operational signer holds this agent's keys"), "{args:?}: {err}");
+            held_by_signer(&cli.command, &local).unwrap();
+        }
+        held_by_signer(&parse(&["ceremony", "status"]).unwrap().command, &remote).unwrap();
+        held_by_signer(&parse(&["info", "party"]).unwrap().command, &remote).unwrap();
     }
 
     // A dry-run agent used to place real orders before any settlement step ran dry

@@ -1,14 +1,17 @@
 //! Typed confirmations for control changes, read from the terminal within a bound.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read as _, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow, bail};
+use agent_logic::secret::Zeroizing;
+use anyhow::{Result, anyhow, bail, ensure};
 
 /// Longest wait for a typed answer.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
+/// Longest line that holds a secret, in bytes; its buffer is sized once.
+const SECRET_LINE_BYTES: usize = 256;
 
 /// Where typed answers come from.
 #[allow(clippy::double_must_use)]
@@ -18,6 +21,10 @@ pub trait Prompter: Send + Sync {
     fn interactive(&self) -> bool;
     /// One line without its newline; `None` when nothing arrived within `timeout`.
     async fn line(&self, timeout: Duration) -> Result<Option<String>>;
+    /// One line that holds a secret, in a buffer wiped once dropped.
+    async fn secret_line(&self, timeout: Duration) -> Result<Option<Zeroizing<String>>> {
+        Ok(self.line(timeout).await?.map(Zeroizing::new))
+    }
 }
 
 /// The process's stdin.
@@ -46,6 +53,37 @@ impl Prompter for Terminal {
             Ok(Ok(Err(e))) => bail!("could not read the terminal: {e}"),
             Ok(Ok(Ok(line))) if line.is_empty() => Ok(None),
             Ok(Ok(Ok(line))) => Ok(Some(line.trim_end_matches(['\r', '\n']).to_string())),
+        }
+    }
+
+    async fn secret_line(&self, timeout: Duration) -> Result<Option<Zeroizing<String>>> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("control-prompt".into())
+            .spawn(move || {
+                let mut line = Zeroizing::new(String::with_capacity(SECRET_LINE_BYTES));
+                let read = std::io::stdin()
+                    .lock()
+                    .take(SECRET_LINE_BYTES as u64)
+                    .read_line(&mut line)
+                    .map(|_| line);
+                let _ = tx.send(read);
+            })
+            .map_err(|e| anyhow!("could not read the terminal: {e}"))?;
+        match tokio::time::timeout(timeout, rx).await {
+            Err(_) => Ok(None),
+            Ok(Err(_)) => bail!("the terminal read stopped"),
+            Ok(Ok(Err(e))) => bail!("could not read the terminal: {e}"),
+            Ok(Ok(Ok(line))) if line.is_empty() => Ok(None),
+            Ok(Ok(Ok(mut line))) => {
+                ensure!(
+                    line.ends_with('\n') || line.len() < SECRET_LINE_BYTES,
+                    "a line longer than {SECRET_LINE_BYTES} bytes"
+                );
+                let kept = line.trim_end_matches(['\r', '\n']).len();
+                line.truncate(kept);
+                Ok(Some(line))
+            }
         }
     }
 }

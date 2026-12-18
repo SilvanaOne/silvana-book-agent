@@ -65,8 +65,17 @@ pub fn keys() -> Result<LocalKeys> {
     Ok(keys)
 }
 
-/// An active devnet LP with the default linked rules, no market and a placeholder op cert.
+/// An active devnet LP under the sample roots, with the default linked rules, no market and the
+/// op-cert the roots sign for it.
 pub fn record() -> Result<PartyRecord> {
+    let mut record = unsigned_record()?;
+    record.party_id = format!("lp-1::{}", namespace()?);
+    record.op_cert = Some(op_cert(&record)?);
+    Ok(record)
+}
+
+/// [`record`] before its party id and op-cert are set: a placeholder op-cert.
+fn unsigned_record() -> Result<PartyRecord> {
     let rules_bytes = agent_control::DEFAULT_LINKED_RULES.encode()?;
     let rules = String::from_utf8(rules_bytes.clone())?
         .lines()
@@ -125,7 +134,7 @@ pub fn record() -> Result<PartyRecord> {
         count_caps: CountCaps {
             issue_tickets_per_day: 50,
             split_holdings_per_day: 50,
-            session_certs_per_hour: 4,
+            session_certs_per_hour: 12,
         },
         markets: Vec::new(),
         venue_provider: format!("provider::1220{}", "d".repeat(64)),
@@ -196,7 +205,7 @@ pub fn op_cert(record: &PartyRecord) -> Result<OpCert> {
 
 /// `record` as party `hint::<namespace>`, with the op-cert the sample roots sign for it.
 pub fn composite_record(hint: &str) -> Result<PartyRecord> {
-    let mut record = record()?;
+    let mut record = unsigned_record()?;
     record.party_id = format!("{hint}::{}", namespace()?);
     record.op_cert = Some(op_cert(&record)?);
     Ok(record)
@@ -283,6 +292,7 @@ pub fn ceremony_request(record: &PartyRecord, kind: CeremonyKind) -> CeremonyReq
             new_op_mldsa65_spki: None,
         },
         hosting: record.hosting.clone(),
+        hosting_before: None,
         created_at_unix: 1_800_000_100,
     }
 }
@@ -413,11 +423,92 @@ pub fn op_recovery(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
     Ok((record, request))
 }
 
-/// [`verified_op_rotation`] ordered as a recovery: its second stage, which `verify_request` accepts.
+/// [`verified_op_rotation`] ordered as a recovery: its second stage, which `verify_request` accepts,
+/// with the record holding the roots' answer to the first stage.
 pub fn verified_op_recovery_change(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
     let (mut record, mut request) = verified_op_rotation(hint)?;
     record.ceremony_order = Some(CeremonyKind::OpRecovery);
     request.kind = CeremonyKind::OpRecovery;
+    let (_, first) = op_recovery(hint)?;
+    record.ceremony_response = Some(ceremony_response(&first)?.1);
+    Ok((record, request))
+}
+
+/// A composite record ordering a hosting change of `kind` from [`one_host`], and a request
+/// `verify_request` accepts: the hosting transaction and the op-cert at the next serial.
+pub fn verified_hosting(hint: &str, kind: CeremonyKind) -> Result<(PartyRecord, CeremonyRequest)> {
+    let mut record = composite_record(hint)?;
+    record.hosting = Hosting {
+        hosts: vec![silvana_host(), other_host()],
+        confirmation_threshold: 1,
+    };
+    record.ceremony_order = Some(kind);
+    let mut hosting = record.hosting.clone();
+    match kind {
+        CeremonyKind::HostingAdd => hosting.hosts.push(third_host()),
+        CeremonyKind::HostingRemove => hosting.hosts.truncate(1),
+        _ => hosting.confirmation_threshold = 2,
+    }
+    let serial = record
+        .ptp_serial
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("serial overflow"))?;
+    let ops = record.op_keys.current.public_keys()?;
+    let listed: Vec<(String, i32, i32)> = hosting
+        .hosts
+        .iter()
+        .map(|h| (h.participant_uid.clone(), h.permission, 4))
+        .collect();
+    let tx = fixtures::party_to_participant(&record.party_id, serial, &ops, &listed, hosting.confirmation_threshold);
+    let cert = op_cert_canonical(&record, &record.root_keys.current, &record.op_keys.current, record.dnd_serial, serial)?;
+    let mut request = ceremony_request(&record, kind);
+    request.new_ptp_serial = Some(serial);
+    request.hosting_before = Some(record.hosting.clone());
+    request.hosting = hosting;
+    request.topology_transactions_b64 = encoded(&[tx]);
+    request.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
+    Ok((record, request))
+}
+
+fn host(uid: &str) -> Host {
+    Host {
+        participant_uid: uid.into(),
+        permission: 2,
+        onboarding: false,
+    }
+}
+
+fn silvana_host() -> Host {
+    host("PAR::silvana::1220aaaa")
+}
+
+fn other_host() -> Host {
+    host("PAR::other::1220bbbb")
+}
+
+fn third_host() -> Host {
+    host("PAR::third::1220cccc")
+}
+
+/// A composite record in provisioning that orders its onboarding, and a request `verify_request`
+/// accepts: the four onboarding transactions and the op-cert at serials 1 and 1.
+pub fn verified_onboarding(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
+    let mut record = composite_record(hint)?;
+    record.state = PartyState::Provisioning;
+    record.ceremony_order = Some(CeremonyKind::Onboarding);
+    record.op_cert = None;
+    record.dnd_serial = 0;
+    record.ptp_serial = 0;
+    record.hosting = one_host();
+    let roots = record.root_keys.current.public_keys()?;
+    let ops = record.op_keys.current.public_keys()?;
+    let transactions = fixtures::onboarding(&record.party_id, &roots, &ops, &active_host(), 1);
+    let cert = op_cert_canonical(&record, &record.root_keys.current, &record.op_keys.current, 1, 1)?;
+    let mut request = ceremony_request(&record, CeremonyKind::Onboarding);
+    request.dnd_serial = 1;
+    request.ptp_serial = 1;
+    request.topology_transactions_b64 = encoded(&transactions);
+    request.op_cert_canonical_b64 = Some(STANDARD.encode(cert));
     Ok((record, request))
 }
 

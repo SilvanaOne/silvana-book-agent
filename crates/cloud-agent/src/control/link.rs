@@ -318,8 +318,13 @@ async fn link_code_descriptor(
 }
 
 /// The first entry of an agent whose roots sign offline, built from a link code as `control link`
-/// builds it and shown; a genesis ceremony signs it.
-pub async fn genesis_entry(ctx: &ControlContext, rpc: &ControlRpc, out: &mut dyn Write, code: &str) -> Result<PendingEntry> {
+/// builds it and shown, with the pins shown beside it; a genesis ceremony signs it.
+pub async fn genesis_entry(
+    ctx: &ControlContext,
+    rpc: &ControlRpc,
+    out: &mut dyn Write,
+    code: &str,
+) -> Result<(PendingEntry, Vec<(&'static str, Option<String>)>)> {
     let (commitment, bytes, decoded) = link_code_descriptor(ctx, rpc, code).await?;
     let rp = RpPolicy::for_network(ctx.network);
     let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
@@ -338,7 +343,7 @@ pub async fn genesis_entry(ctx: &ControlContext, rpc: &ControlRpc, out: &mut dyn
     }
     super::pins::write_offer(out, &planned.pins);
     drop(prepared);
-    Ok(entry)
+    Ok((entry, planned.pins))
 }
 
 /// `control link --code LNK-…`: the first controllers, from a code naming this agent.

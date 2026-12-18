@@ -18,13 +18,13 @@ use super::{
     build_candidate_op_cert_bundle, confirm_ptp_change, connect_topology_client_with_timeout,
     control_rotation_preflight, current_ptp, descriptor_for, discover_staged_rotations, ensure_composite_env,
     ensure_env_update_reads_back, ensure_next_serial, ensure_reads_back, execute_outcome,
-    finalize_operational_rotation, format_staged_env_body, keep_both_keys, live_fps_for_kind,
+    finalize_operational_rotation, format_recovery_staged_body, keep_both_keys, live_fps_for_kind,
     load_composite_sealed_from_lookup, load_op_cert_bundle_for_root_chain, lookup_from_file_vars,
     merge_root_keys_file_into_sealed, refused_before_submission, sorted_unique_fps, staged_note, sync_parent_dir,
     topology_target, verify_operational_rotation_tx, write_file_mode_0600, write_new_key_file,
 };
 use crate::ceremony::recovery::RECOVERY_SCOPES;
-use crate::control::prompt::Terminal;
+use crate::control::prompt::{Terminal, Yes, confirm_typed};
 
 /// The new operational pair, as `.env` and the staged file hold it.
 struct NewPair {
@@ -200,6 +200,11 @@ pub(super) async fn run(
         &signer,
         &signer,
     )?;
+    println!(
+        "The new operational keys open a recovery session for {party_id} at DND serial {dnd} and PTP serial \
+         {target_ptp}. It ends the party's other sessions: a running agent stops signing until the recovery finishes."
+    );
+    confirm_typed(&Terminal, &mut std::io::stdout(), "open recovery session", Yes::Refused).await?;
     let key = signer.public_key();
     SessionManager::set_composite_op_cert(&key, bundle);
     SessionManager::set_session_scopes(&key, RECOVERY_SCOPES);
@@ -301,8 +306,8 @@ pub(super) async fn run(
     let (staged_path, op_cert_backup) = match &staged {
         Some(st) => {
             let backup = backup_op_cert_if_missing(op_cert_file, st.stage_ts)?;
-            if st.hinted_serials != Some((state.dnd_serial, prep.next_serial)) {
-                let body = format_staged_env_body(state.dnd_serial, prep.next_serial, false, &new_op_pairs);
+            if !st.recovery || st.hinted_serials != Some((state.dnd_serial, prep.next_serial)) {
+                let body = format_recovery_staged_body(state.dnd_serial, prep.next_serial, &new_op_pairs);
                 write_file_mode_0600(&st.path, body.as_bytes())?;
                 sync_parent_dir(&st.path)?;
                 ensure_reads_back(&st.path, &new_op_pairs)?;
@@ -317,7 +322,7 @@ pub(super) async fn run(
                 .as_secs();
             let backup = backup_op_cert(op_cert_file, ts)?;
             let path = PathBuf::from(format!("{}.staged-op.{ts}", env_file.display()));
-            let body = format_staged_env_body(state.dnd_serial, prep.next_serial, false, &new_op_pairs);
+            let body = format_recovery_staged_body(state.dnd_serial, prep.next_serial, &new_op_pairs);
             write_new_key_file(&path, body.as_bytes(), &new_op_pairs)?;
             println!("{}", staged_note(kind, &path));
             (path, backup)

@@ -145,11 +145,13 @@ struct PartyUsage {
     entries: Vec<UsageEntry>,
 }
 
-/// A claimed request: its body's digest and, once finished, its response.
+/// A claimed request: its body's digest and, once finished, its response; a retryable claim
+/// failed before its answer, and its body may run again.
 struct Claimed {
     body_sha384: [u8; 48],
     response: Option<Vec<u8>>,
     at_micros: i64,
+    retryable: bool,
 }
 
 /// How long claims and signed-transaction records are kept.
@@ -252,7 +254,12 @@ impl GateStore for MemoryStore {
         let claimed = self.lock().map(|mut inner| {
             inner.claims.retain(|_, c| in_window(c.at_micros, now_micros, KEEP_SECS));
             let key = (party.as_str().to_owned(), request_id);
-            match inner.claims.get(&key) {
+            match inner.claims.get_mut(&key) {
+                Some(claimed) if claimed.body_sha384 == body_sha384 && claimed.retryable => {
+                    claimed.retryable = false;
+                    claimed.at_micros = now_micros;
+                    Claim::New
+                }
                 Some(claimed) if claimed.body_sha384 == body_sha384 => {
                     Claim::Same(claimed.response.clone())
                 }
@@ -264,6 +271,7 @@ impl GateStore for MemoryStore {
                             body_sha384,
                             response: None,
                             at_micros: now_micros,
+                            retryable: false,
                         },
                     );
                     Claim::New
@@ -275,7 +283,9 @@ impl GateStore for MemoryStore {
 
     fn unclaim(&self, party: &PartyId, request_id: [u8; 16]) -> impl Future<Output = Result<()>> + Send {
         let done = self.lock().map(|mut inner| {
-            inner.claims.remove(&(party.as_str().to_owned(), request_id));
+            if let Some(claimed) = inner.claims.get_mut(&(party.as_str().to_owned(), request_id)) {
+                claimed.retryable = true;
+            }
         });
         std::future::ready(done)
     }

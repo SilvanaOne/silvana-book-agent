@@ -98,7 +98,8 @@ pub fn generate_record() -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
 
 /// A record written as hex; whitespace is ignored.
 pub fn record_from_hex(text: &str) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
-    let digits: Zeroizing<String> = Zeroizing::new(text.chars().filter(|c| !c.is_ascii_whitespace()).collect());
+    let mut digits = Zeroizing::new(String::with_capacity(text.len()));
+    digits.extend(text.chars().filter(|c| !c.is_ascii_whitespace()));
     let mut record = Zeroizing::new([0u8; SEED_RECORD_LEN]);
     hex::decode_to_slice(digits.as_str(), record.as_mut_slice())
         .map_err(|_| anyhow!("a seed record is {} hex digits", SEED_RECORD_LEN.saturating_mul(2)))?;
@@ -106,9 +107,26 @@ pub fn record_from_hex(text: &str) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
     Ok(record)
 }
 
-/// A record as one line of lowercase hex.
+/// A record as one line of lowercase hex, in a buffer with room left for a newline.
 pub fn record_to_hex(record: &[u8; SEED_RECORD_LEN]) -> Zeroizing<String> {
-    Zeroizing::new(hex::encode(record))
+    let mut text = Zeroizing::new(String::with_capacity(RECORD_HEX_CAPACITY));
+    push_hex(&mut text, record);
+    text
+}
+
+/// The record's 176 hex digits and a newline.
+const RECORD_HEX_CAPACITY: usize = 177;
+/// A sheet line: its number, 4 groups of 2 bytes and the check byte, apart by 2, 1 and 2 spaces.
+const SHEET_LINE_CHARS: usize = 27;
+
+/// Appends `bytes` as lowercase hex to `out`, sized by the caller so that it never grows.
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    for byte in bytes {
+        let mut pair = Zeroizing::new([0u8; 2]);
+        if hex::encode_to_slice([*byte], pair.as_mut_slice()).is_ok() {
+            pair.iter().for_each(|digit| out.push(char::from(*digit)));
+        }
+    }
 }
 
 fn line_check(line: u8, bytes: &[u8]) -> u8 {
@@ -124,8 +142,15 @@ pub fn sheet_lines(record: &[u8; SEED_RECORD_LEN]) -> Vec<Zeroizing<String>> {
         .chunks(SHEET_LINE_BYTES)
         .zip(1u8..)
         .map(|(bytes, n)| {
-            let groups: Vec<String> = bytes.chunks(2).map(hex::encode).collect();
-            Zeroizing::new(format!("{n:02}  {}  {:02x}", groups.join(" "), line_check(n, bytes)))
+            let mut line = Zeroizing::new(String::with_capacity(SHEET_LINE_CHARS));
+            line.push_str(&format!("{n:02}"));
+            for (i, group) in bytes.chunks(2).enumerate() {
+                line.push_str(if i == 0 { "  " } else { " " });
+                push_hex(&mut line, group);
+            }
+            line.push_str("  ");
+            push_hex(&mut line, &[line_check(n, bytes)]);
+            line
         })
         .collect()
 }
@@ -152,27 +177,53 @@ pub fn sheet_line(raw: &str) -> Result<Option<(u8, Zeroizing<[u8; SHEET_LINE_BYT
 
 /// A record typed back from its sheet, line by line.
 pub fn record_from_sheet(text: &str) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
-    let mut record = Zeroizing::new([0u8; SEED_RECORD_LEN]);
-    let mut seen = [false; SHEET_LINES];
+    let mut sheet = SheetRecord::default();
     for raw in text.lines() {
-        let Some((n, bytes)) = sheet_line(raw)? else {
-            continue;
-        };
-        let index = usize::from(n).saturating_sub(1);
-        let slot = seen.get_mut(index).ok_or_else(|| anyhow!("line {n} is not a sheet line"))?;
+        if let Some((n, bytes)) = sheet_line(raw)? {
+            sheet.put(n, &bytes)?;
+        }
+    }
+    sheet.finish()
+}
+
+/// A record gathered from its sheet lines, each given once, without a copy of the typed text.
+pub struct SheetRecord {
+    record: Zeroizing<[u8; SEED_RECORD_LEN]>,
+    seen: [bool; SHEET_LINES],
+}
+
+impl Default for SheetRecord {
+    fn default() -> Self {
+        Self { record: Zeroizing::new([0u8; SEED_RECORD_LEN]), seen: [false; SHEET_LINES] }
+    }
+}
+
+impl SheetRecord {
+    /// Places line `n`; a line given twice is refused.
+    pub fn put(&mut self, n: u8, bytes: &[u8; SHEET_LINE_BYTES]) -> Result<()> {
+        let index = usize::from(n)
+            .checked_sub(1)
+            .ok_or_else(|| anyhow!("line {n} is not a sheet line"))?;
+        let slot = self.seen.get_mut(index).ok_or_else(|| anyhow!("line {n} is not a sheet line"))?;
         ensure!(!*slot, "line {n} appears twice");
         *slot = true;
         let offset = index.saturating_mul(SHEET_LINE_BYTES);
-        let dst = record
+        let dst = self
+            .record
             .get_mut(offset..)
             .ok_or_else(|| anyhow!("line {n} is not a sheet line"))?;
         copy_into(dst, bytes.iter().copied());
+        Ok(())
     }
-    if let Some(missing) = seen.iter().position(|s| !s) {
-        bail!("line {} is missing", missing.saturating_add(1));
+
+    /// The record once every line is in and its magic and checksum hold.
+    pub fn finish(self) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
+        if let Some(missing) = self.seen.iter().position(|s| !s) {
+            bail!("line {} is missing", missing.saturating_add(1));
+        }
+        parts(&self.record)?;
+        Ok(self.record)
     }
-    parts(&record)?;
-    Ok(record)
 }
 
 impl RootSeed {
@@ -264,6 +315,29 @@ mod tests {
         shuffled.reverse();
         assert_eq!(record_from_sheet(&shuffled.join("\n")).unwrap().as_slice(), a.as_slice());
         RootSeed::open(&a).unwrap();
+    }
+
+    #[test]
+    fn the_sheet_and_the_hex_keep_their_format_and_lines_are_placed_once() {
+        let record = fixed();
+        let lines = sheet_lines(&record);
+        for (line, (bytes, n)) in lines.iter().zip(record.chunks(SHEET_LINE_BYTES).zip(1u8..)) {
+            let groups: Vec<String> = bytes.chunks(2).map(hex::encode).collect();
+            let before = format!("{n:02}  {}  {:02x}", groups.join(" "), line_check(n, bytes));
+            assert_eq!(line.as_str(), before);
+            assert_eq!(line.len(), SHEET_LINE_CHARS);
+        }
+        let text = record_to_hex(&record);
+        assert_eq!(text.as_str(), hex::encode(record.as_slice()));
+        assert!(text.capacity() >= RECORD_HEX_CAPACITY && text.len() < RECORD_HEX_CAPACITY);
+
+        let mut sheet = SheetRecord::default();
+        let line = [0u8; SHEET_LINE_BYTES];
+        assert!(sheet.put(0, &line).unwrap_err().to_string().contains("line 0"));
+        assert!(sheet.put(12, &line).unwrap_err().to_string().contains("line 12"));
+        sheet.put(3, &line).unwrap();
+        assert!(sheet.put(3, &line).unwrap_err().to_string().contains("twice"));
+        assert!(sheet.finish().unwrap_err().to_string().contains("line 1 is missing"));
     }
 
     #[test]

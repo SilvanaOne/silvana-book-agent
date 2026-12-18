@@ -1,5 +1,6 @@
 //! The signing pipeline over five seams: keys, store, caller check, approvals and clock.
-//! Every backend call runs under its own timeout; a refusal leaves only as its code.
+//! Every backend call runs under its own timeout and the call's deadline; a refusal leaves only
+//! as its code.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -28,12 +29,15 @@ pub const FEE_CONSENT_WINDOW_MICROS: i64 = 1_800_000_000;
 /// How often usage is read again after a concurrent request reserved first.
 pub const RESERVE_ATTEMPTS: usize = 3;
 
-/// How long each kind of backend call may take.
+/// How long each kind of backend call may take, and a whole call up to its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeouts {
     pub key: Duration,
     pub store: Duration,
     pub approval: Duration,
+    /// A release and an unclaim may follow it, each within `store`: a host's own limit must
+    /// exceed `call` by both.
+    pub call: Duration,
 }
 
 impl Default for Timeouts {
@@ -42,7 +46,26 @@ impl Default for Timeouts {
             key: Duration::from_secs(2),
             store: Duration::from_secs(1),
             approval: Duration::from_secs(1),
+            call: Duration::from_secs(7),
         }
+    }
+}
+
+/// When a call must have its answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Deadline(tokio::time::Instant);
+
+impl Deadline {
+    /// `limit` from now; a limit past the clock's range leaves no time.
+    pub fn after(limit: Duration) -> Self {
+        let now = tokio::time::Instant::now();
+        Self(now.checked_add(limit).unwrap_or(now))
+    }
+
+    /// `limit`, or less when the deadline comes first; `None` once it passed.
+    fn cap(self, limit: Duration) -> Option<Duration> {
+        let left = self.0.saturating_duration_since(tokio::time::Instant::now());
+        (!left.is_zero()).then(|| limit.min(left))
     }
 }
 
@@ -93,7 +116,8 @@ pub trait GateStore: Send + Sync {
         body_sha384: [u8; 48],
         now_micros: i64,
     ) -> impl Future<Output = Result<Claim>> + Send;
-    /// Forgets a claim whose call failed for a reason a retry may not meet.
+    /// Lets the same body run again after its call failed for a reason a retry may not meet;
+    /// the id stays claimed by that body, so another body is still `Other`.
     fn unclaim(&self, party: &PartyId, request_id: [u8; 16]) -> impl Future<Output = Result<()>> + Send;
     /// Keeps the encoded response an identical retry gets.
     fn finish(
@@ -380,6 +404,19 @@ async fn bounded<T>(limit: Duration, what: &str, call: impl Future<Output = Resu
     }
 }
 
+/// As [`bounded`], and never past `deadline`.
+async fn before<T>(
+    deadline: Deadline,
+    limit: Duration,
+    what: &str,
+    call: impl Future<Output = Result<T>>,
+) -> Result<T, Refusal> {
+    match deadline.cap(limit) {
+        Some(limit) => bounded(limit, what, call).await,
+        None => Err(Refusal::new(RefusalCode::Unavailable, format!("{what}: the call's deadline passed"))),
+    }
+}
+
 fn spki(name: &str, hex_spki: &str) -> Result<Vec<u8>, Refusal> {
     hex::decode(hex_spki).map_err(|_| internal(format!("the record's {name} is not hex")))
 }
@@ -411,16 +448,26 @@ where
     }
 
     /// The party's record, when the caller may use the party's keys.
-    async fn record(&self, caller: &Caller, network: Network, party: &PartyId) -> Result<PartyRecord, Refusal> {
+    async fn record(
+        &self,
+        caller: &Caller,
+        network: Network,
+        party: &PartyId,
+        deadline: Deadline,
+    ) -> Result<PartyRecord, Refusal> {
         let deny = |reason: &str| Refusal::new(RefusalCode::Caller, reason.to_owned());
-        let record = bounded(
+        let record = before(
+            deadline,
             self.timeouts.store,
             "party record",
             self.store.party_record(network, party),
         )
         .await?
         .ok_or_else(|| deny("no record for the party"))?;
-        record.check().map_err(|e| internal(format!("party record: {e:#}")))?;
+        record
+            .check()
+            .and_then(|()| record.check_chain())
+            .map_err(|e| internal(format!("party record: {e:#}")))?;
         if record.party().ok().as_ref() != Some(party) || record.network().ok() != Some(network) {
             return Err(deny("the record is another party's"));
         }
@@ -453,15 +500,17 @@ where
         body: &[u8],
         trace: &mut Trace,
     ) -> Result<proto::SignResponse, Refusal> {
+        let deadline = Deadline::after(self.timeouts.call);
         let now = self.now()?;
         let parsed = request::parse_sign_request(body)?;
         trace.party = Some(parsed.party.as_str().to_owned());
         trace.request_id = Some(hex::encode(parsed.request_id));
         trace.intent = Some(parsed.intent.kind().as_str());
         trace.ceremony = parsed.intent.kind().is_ceremony();
-        let record = self.record(caller, parsed.network, &parsed.party).await?;
+        let record = self.record(caller, parsed.network, &parsed.party, deadline).await?;
         trace.rules_sha256 = Some(record.rules_sha256.clone());
-        let claim = bounded(
+        let claim = before(
+            deadline,
             self.timeouts.store,
             "claim",
             self.store
@@ -488,7 +537,7 @@ where
                 ));
             }
         }
-        match self.claimed(&parsed, &record, now, trace).await {
+        match self.claimed(&parsed, &record, now, deadline, trace).await {
             Ok(response) => {
                 self.keep(&parsed, &response, trace).await;
                 Ok(response)
@@ -530,6 +579,7 @@ where
         parsed: &ParsedRequest,
         record: &PartyRecord,
         now: i64,
+        deadline: Deadline,
         trace: &mut Trace,
     ) -> Result<proto::SignResponse, Refusal> {
         let env = Env {
@@ -545,13 +595,13 @@ where
             ..
         } = &recomputed.subject
         {
-            self.signed_lately(&parsed.party, transaction_id, now).await?;
+            self.signed_lately(&parsed.party, transaction_id, now, deadline).await?;
         }
         let rules = record
             .rules()
             .map_err(|e| internal(format!("rules: {e:#}")))?;
-        let reserved = self.reserve(parsed, record, &rules, &recomputed, now, trace).await?;
-        match self.signatures(record, &recomputed).await {
+        let reserved = self.reserve(parsed, record, &rules, &recomputed, now, deadline, trace).await?;
+        match self.signatures(record, &recomputed, deadline).await {
             Ok(signed) => {
                 if let Subject::Transaction(tx) = &recomputed.subject
                     && let Err(e) = bounded(
@@ -585,11 +635,18 @@ where
     }
 
     /// A standalone transaction fee consent follows a transaction signed here lately.
-    async fn signed_lately(&self, party: &PartyId, transaction_id: &str, now: i64) -> Result<(), Refusal> {
+    async fn signed_lately(
+        &self,
+        party: &PartyId,
+        transaction_id: &str,
+        now: i64,
+        deadline: Deadline,
+    ) -> Result<(), Refusal> {
         let since = now
             .checked_sub(FEE_CONSENT_WINDOW_MICROS)
             .ok_or_else(|| internal("the clock is out of range"))?;
-        let signed_at = bounded(
+        let signed_at = before(
+            deadline,
             self.timeouts.store,
             "transaction lookup",
             self.store.transaction_signed_at(party, transaction_id),
@@ -607,6 +664,7 @@ where
 
     /// Decides under the usage the store holds and reserves the usage the signature adds;
     /// returns the usage reserved, if any.
+    #[allow(clippy::too_many_arguments)]
     async fn reserve(
         &self,
         parsed: &ParsedRequest,
@@ -614,10 +672,12 @@ where
         rules: &agent_control::Rules,
         recomputed: &Recomputed,
         now: i64,
+        deadline: Deadline,
         trace: &mut Trace,
     ) -> Result<Option<Usage>, Refusal> {
         for _ in 0..RESERVE_ATTEMPTS {
-            let (snapshot, version) = bounded(
+            let (snapshot, version) = before(
+                deadline,
                 self.timeouts.store,
                 "usage",
                 self.store.usage(&parsed.party, now),
@@ -638,7 +698,8 @@ where
                 }
                 Verdict::Refuse(refusal) => return Err(refusal),
                 Verdict::RulesRefuse { refusal, usage } => {
-                    let approval = bounded(
+                    let approval = before(
+                        deadline,
                         self.timeouts.approval,
                         "approval",
                         self.approvals.approval(
@@ -662,7 +723,8 @@ where
             if usage.amounts.is_empty() && usage.counts.is_empty() {
                 return Ok(None);
             }
-            let reserved = bounded(
+            let reserved = before(
+                deadline,
                 self.timeouts.store,
                 "reserve",
                 self.store
@@ -679,34 +741,62 @@ where
         ))
     }
 
-    /// Every signature the request needs, each checked before it is returned.
-    async fn signatures(&self, record: &PartyRecord, recomputed: &Recomputed) -> Result<proto::Signed, Refusal> {
+    /// Every signature the request needs, each checked before it is returned; the operational
+    /// and fee pairs are signed together.
+    async fn signatures(
+        &self,
+        record: &PartyRecord,
+        recomputed: &Recomputed,
+        deadline: Deadline,
+    ) -> Result<proto::Signed, Refusal> {
         let mut signed = proto::Signed::default();
-        if let Some(op) = &recomputed.op {
-            let (keys, serial) = match op.slot {
-                OpSlot::Current => (&record.op_keys.current, Some(record.ptp_serial)),
-                OpSlot::Pending => (
-                    record
-                        .op_keys
-                        .pending
-                        .as_ref()
-                        .ok_or_else(|| internal("no pending operational pair"))?,
-                    record.ptp_serial.checked_add(1),
-                ),
-            };
-            let (p384, mldsa65) = self.sign_pair(keys, &op.message).await?;
+        let op = match &recomputed.op {
+            Some(op) => {
+                let (keys, serial) = match op.slot {
+                    OpSlot::Current => (&record.op_keys.current, Some(record.ptp_serial)),
+                    OpSlot::Pending => (
+                        record
+                            .op_keys
+                            .pending
+                            .as_ref()
+                            .ok_or_else(|| internal("no pending operational pair"))?,
+                        record.ptp_serial.checked_add(1),
+                    ),
+                };
+                let serial = serial.ok_or_else(|| internal("the topology serial overflows"))?;
+                Some((keys, serial, op.message.as_slice()))
+            }
+            None => None,
+        };
+        let (op_pair, fee_pair) = tokio::join!(
+            async {
+                match op {
+                    Some((keys, serial, message)) => Some(self.sign_pair(keys, message, deadline).await.map(|pair| (pair, serial))),
+                    None => None,
+                }
+            },
+            async {
+                match &recomputed.fee {
+                    Some(message) => Some(self.sign_pair(&record.op_keys.current, message, deadline).await),
+                    None => None,
+                }
+            },
+        );
+        if let Some(op_pair) = op_pair {
+            let ((p384, mldsa65), serial) = op_pair?;
             signed.p384_der = p384;
             signed.mldsa65 = mldsa65;
-            signed.ptp_serial = serial.ok_or_else(|| internal("the topology serial overflows"))?;
+            signed.ptp_serial = serial;
         }
-        if let Some(message) = &recomputed.fee {
-            let (p384, mldsa65) = self.sign_pair(&record.op_keys.current, message).await?;
+        if let Some(fee_pair) = fee_pair {
+            let (p384, mldsa65) = fee_pair?;
             signed.fee_p384_der = p384;
             signed.fee_mldsa65 = mldsa65;
         }
         if let Some(canonical) = &recomputed.quote {
-            let key = &record.quote_key.current;
-            let der = bounded(
+            let key = quote_signing_key(record);
+            let der = before(
+                deadline,
                 self.timeouts.key,
                 "quote key",
                 self.keys.sign_quote(&key.key_ref, canonical),
@@ -721,17 +811,24 @@ where
     }
 
     /// Both halves of an operational signature, made together and checked.
-    async fn sign_pair(&self, keys: &OpKeys, message: &[u8]) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
+    async fn sign_pair(
+        &self,
+        keys: &OpKeys,
+        message: &[u8],
+        deadline: Deadline,
+    ) -> Result<(Vec<u8>, Vec<u8>), Refusal> {
         let [p384_key, mldsa65_key] = keys
             .public_keys()
             .map_err(|e| internal(format!("operational keys: {e:#}")))?;
         let (p384, mldsa65) = tokio::join!(
-            bounded(
+            before(
+                deadline,
                 self.timeouts.key,
                 "p384 key",
                 self.keys.sign_p384(&keys.p384_ref, message)
             ),
-            bounded(
+            before(
+                deadline,
                 self.timeouts.key,
                 "mldsa65 key",
                 self.keys.sign_mldsa65(&keys.mldsa65_ref, &mldsa65_key, message)
@@ -753,7 +850,7 @@ where
     /// The party's public keys, certificates, state and the signer's ticket thresholds.
     pub async fn get_keys(&self, caller: &Caller, request: &proto::GetKeysRequest) -> Result<proto::GetKeysResponse, Refusal> {
         let (network, party) = request::scope(&request.network, &request.party_id)?;
-        let record = self.record(caller, network, &party).await?;
+        let record = self.record(caller, network, &party, Deadline::after(self.timeouts.call)).await?;
         keys_response(&record, &self.thresholds)
     }
 
@@ -789,11 +886,12 @@ where
         request: &proto::CeremonyRequest,
         trace: &mut Trace,
     ) -> Result<Vec<u8>, Refusal> {
+        let deadline = Deadline::after(self.timeouts.call);
         let now = self.now()?;
         let (request_id, network, party) = request::parse_ceremony_request(request)?;
         trace.party = Some(party.as_str().to_owned());
         trace.request_id = Some(hex::encode(request_id));
-        let record = self.record(caller, network, &party).await?;
+        let record = self.record(caller, network, &party, deadline).await?;
         let document = CeremonyRequest::from_json(&request.request_json)
             .map_err(|e| Refusal::new(RefusalCode::Malformed, format!("{e:#}")))?;
         let ordered = record.ceremony_order == Some(document.kind)
@@ -810,7 +908,8 @@ where
             .and_then(|()| crate::ceremony::check_against_record(&document, &record))
             .map_err(|e| Refusal::new(RefusalCode::Ceremony, format!("{e:#}")))?;
         let sha256 = document_sha256(&request.request_json);
-        bounded(
+        before(
+            deadline,
             self.timeouts.store,
             "ceremony",
             self.store
@@ -827,7 +926,7 @@ where
         request: &proto::GetCeremonyRequest,
     ) -> Result<proto::GetCeremonyResponse, Refusal> {
         let (network, party) = request::scope(&request.network, &request.party_id)?;
-        let record = self.record(caller, network, &party).await?;
+        let record = self.record(caller, network, &party, Deadline::after(self.timeouts.call)).await?;
         let wanted = hex::encode(&request.request_sha256);
         let response_json = match &record.ceremony_response {
             Some(response) if response.request_sha256 == wanted => serde_json::to_vec(response)
@@ -835,6 +934,15 @@ where
             _ => Vec::new(),
         };
         Ok(proto::GetCeremonyResponse { response_json })
+    }
+}
+
+/// The key quotes are signed with: the pending one while it rotates in, which is the key the
+/// party's venues move to first.
+pub fn quote_signing_key(record: &PartyRecord) -> &crate::record::QuoteKey {
+    match (&record.state, &record.quote_key.pending) {
+        (PartyState::RotatingQuote, Some(pending)) => pending,
+        _ => &record.quote_key.current,
     }
 }
 

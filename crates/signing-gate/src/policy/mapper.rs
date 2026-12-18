@@ -122,11 +122,13 @@ impl std::fmt::Display for MapError {
     }
 }
 
-/// An intent, and the instrument pairs of DvPs that no market of the record lists.
+/// An intent, the instrument pairs of DvPs that no market of the record lists, and why a
+/// proposal or acceptance has no one market.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mapped {
     pub intent: Intent,
     pub unlisted: Vec<String>,
+    pub no_market: Option<String>,
 }
 
 fn amount(value: Decimal) -> Result<Amount, MapError> {
@@ -169,8 +171,14 @@ fn trades(kind: OperationKind) -> bool {
     )
 }
 
-/// The one market of the DvPs, and every pair no market lists.
-fn dvp_market(facts: &TxFacts, record: &PartyRecord) -> (Option<MarketId>, Vec<String>) {
+/// The kinds that carry their DvP's terms, so they must trade in exactly one market; an
+/// allocation and a fee payment name no instruments pair.
+fn names_its_market(kind: OperationKind) -> bool {
+    matches!(kind, OperationKind::ProposeDvp | OperationKind::AcceptDvp)
+}
+
+/// The markets of the DvPs, and every pair no market lists.
+fn dvp_markets(facts: &TxFacts, record: &PartyRecord) -> (Vec<MarketId>, Vec<String>) {
     let mut markets: Vec<MarketId> = Vec::new();
     let mut unlisted: Vec<String> = Vec::new();
     for dvp in &facts.dvp {
@@ -196,11 +204,7 @@ fn dvp_market(facts: &TxFacts, record: &PartyRecord) -> (Option<MarketId>, Vec<S
             }
         }
     }
-    let one = match markets.as_slice() {
-        [one] if unlisted.is_empty() => Some(one.clone()),
-        _ => None,
-    };
-    (one, unlisted)
+    (markets, unlisted)
 }
 
 /// The market of the one venue a creation makes, checked against the record.
@@ -237,7 +241,12 @@ fn needs_fields(kind: OperationKind) -> bool {
     use OperationKind as K;
     matches!(
         kind,
-        K::IssueTickets | K::SplitHoldings | K::CreateAtomicDvpVenue | K::UpdateVenueKey
+        K::IssueTickets
+            | K::SplitHoldings
+            | K::CreateAtomicDvpVenue
+            | K::UpdateVenueKey
+            | K::RetireVenue
+            | K::CancelTickets
     )
 }
 
@@ -281,12 +290,23 @@ pub fn intent_of(
         seen(instrument(&dvp.delivery.instrument_admin, &dvp.delivery.instrument_id)?);
         seen(instrument(&dvp.payment.instrument_admin, &dvp.payment.instrument_id)?);
     }
-    let (market, unlisted) = if trades(kind) {
-        dvp_market(facts, record)
+    let (market, unlisted, no_market) = if trades(kind) {
+        let (markets, unlisted) = dvp_markets(facts, record);
+        let no_market = match markets.len() {
+            _ if !unlisted.is_empty() || !names_its_market(kind) => None,
+            0 => Some(format!("{} names no market", kind.name())),
+            1 => None,
+            n => Some(format!("{} spans {n} markets", kind.name())),
+        };
+        let market = match markets.as_slice() {
+            [one] if unlisted.is_empty() => Some(one.clone()),
+            _ => None,
+        };
+        (market, unlisted, no_market)
     } else if kind == OperationKind::CreateAtomicDvpVenue {
-        (Some(venue_market(facts, record)?), Vec::new())
+        (Some(venue_market(facts, record)?), Vec::new(), None)
     } else {
-        (None, Vec::new())
+        (None, Vec::new(), None)
     };
     Ok(Mapped {
         intent: Intent {
@@ -299,6 +319,7 @@ pub fn intent_of(
             ..Intent::new(kind)
         },
         unlisted,
+        no_market,
     })
 }
 
@@ -371,14 +392,54 @@ pub(crate) mod tests {
             delivery: quantity(&market.base, "10"),
             payment: quantity(&market.quote, "2.5"),
         });
-        let (one, unlisted) = dvp_market(&facts, &record);
-        assert_eq!(one, Some(MarketId::parse("CC-USDCx").unwrap()));
+        let (markets, unlisted) = dvp_markets(&facts, &record);
+        assert_eq!(markets, vec![MarketId::parse("CC-USDCx").unwrap()]);
         assert!(unlisted.is_empty());
         facts.dvp[0].delivery = quantity(&market.quote, "10");
         facts.dvp[0].payment = quantity(&market.base, "2.5");
-        let (one, unlisted) = dvp_market(&facts, &record);
-        assert!(one.is_none());
+        let (markets, unlisted) = dvp_markets(&facts, &record);
+        assert!(markets.is_empty());
         assert_eq!(unlisted, vec!["USDCx/Amulet".to_owned()]);
+    }
+
+    #[test]
+    fn a_proposal_or_acceptance_trades_in_exactly_one_market() {
+        let mut record = record_with_market();
+        let other = Instrument {
+            admin: format!("registry::1220{}", "e".repeat(64)),
+            id: "TOK".into(),
+        };
+        record.markets.push(crate::record::Market {
+            market_id: "TOK-USDCx".into(),
+            pair_name: "TOK/USDCx".into(),
+            base: other.clone(),
+            quote: record.markets[0].quote.clone(),
+        });
+        let terms = |base: &Instrument| DvpTerms {
+            proposal_id: Some("p".into()),
+            buyer: "b".into(),
+            seller: "s".into(),
+            delivery: quantity(base, "10"),
+            payment: quantity(&record.markets[0].quote, "2.5"),
+        };
+        let propose = expectation(r#"{"ProposeDvp":{"proposer":"a","counterparty":"b","proposal_id":"p","synchronizer_id":"s"}}"#);
+        let allocate = expectation(r#"{"Allocate":{"party":"a","proposal_id":"p","dvp_cid":"d"}}"#);
+        let mapped = |e: &OperationExpectation, dvp: Vec<DvpTerms>| {
+            let facts = TxFacts {
+                dvp,
+                ..TxFacts::default()
+            };
+            intent_of(e, &facts, tx_verifier::Coverage::Fields, &record).unwrap()
+        };
+        let one = mapped(&propose, vec![terms(&record.markets[0].base)]);
+        assert_eq!((one.intent.market, one.no_market), (Some(MarketId::parse("CC-USDCx").unwrap()), None));
+        let none = mapped(&propose, Vec::new());
+        assert_eq!(none.intent.market, None);
+        assert!(none.no_market.is_some_and(|reason| reason.contains("names no market")));
+        let two = mapped(&propose, vec![terms(&record.markets[0].base), terms(&other)]);
+        assert!(two.no_market.is_some_and(|reason| reason.contains("spans 2 markets")));
+        let allocation = mapped(&allocate, Vec::new());
+        assert_eq!((allocation.intent.market, allocation.no_market), (None, None), "an allocation names no pair");
     }
 
     #[test]
@@ -406,10 +467,19 @@ pub(crate) mod tests {
         let mut facts = TxFacts::default();
         facts.venues.push(venue(&party, &provider, &market.pair_name));
         assert_eq!(venue_market(&facts, &record), Ok(MarketId::parse("CC-USDCx").unwrap()));
+        let mut swapped = venue(&party, &provider, &market.pair_name);
+        std::mem::swap(&mut swapped.terms.base, &mut swapped.terms.quote);
+        let mut other_base = venue(&party, &provider, &market.pair_name);
+        other_base.terms.base.admin = provider.clone();
+        let mut other_quote = venue(&party, &provider, &market.pair_name);
+        other_quote.terms.quote.id = "OTHER".into();
         for wrong in [
             venue(&provider, &provider, &market.pair_name),
             venue(&party, &party, &market.pair_name),
             venue(&party, &provider, "CC/OTHER"),
+            swapped,
+            other_base,
+            other_quote,
         ] {
             facts.venues[0] = wrong;
             assert!(venue_market(&facts, &record).is_err());

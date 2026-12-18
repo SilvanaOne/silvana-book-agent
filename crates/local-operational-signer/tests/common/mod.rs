@@ -5,7 +5,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,7 +16,7 @@ use agent_control::{
 };
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
-use agent_logic::signer::{AgentSigner, Authorization, OwnRequestBytes, RemoteComposite, TxContext};
+use agent_logic::signer::{AgentSigner, Authorization, LedgerSignatures, OwnRequestBytes, RemoteComposite, TxContext};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
@@ -41,7 +41,7 @@ pub const CALLER: &str = "lp-01-signer";
 pub const NEXT_OP_P384_SEED: u8 = 31;
 pub const NEXT_OP_MLDSA65_SEED: u8 = 32;
 pub const NEXT_QUOTE_SEED: u8 = 33;
-/// The ledger service key that signs pay-fee schedules.
+/// The ledger service key that signs prepare responses and fee schedules.
 pub const LEDGER_SEED: [u8; 32] = [4; 32];
 /// When the test control logs begin: an hour before the signer's clock, read once.
 pub static LOG_START: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
@@ -100,6 +100,8 @@ impl Signer {
         let dir = std::env::temp_dir().join(format!("los-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("records")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(dir.join("records"), fs::Permissions::from_mode(0o700)).unwrap();
         let keys = dir.join("keys");
         fs::DirBuilder::new().mode(0o700).create(&keys).unwrap();
         if current_op {
@@ -124,6 +126,7 @@ impl Signer {
             keys,
             caller: CALLER.into(),
             allow_uids: Vec::new(),
+            allow_own_uid: true,
             thresholds: TicketThresholds::parse(thresholds).unwrap(),
         };
         let (stop, stopped) = oneshot::channel::<()>();
@@ -160,7 +163,9 @@ impl Signer {
     pub fn put(&self, record: &PartyRecord) {
         let (hint, _) = record.party_id.split_once("::").unwrap();
         let json = serde_json::to_string_pretty(record).unwrap();
-        fs::write(self.dir.join("records").join(format!("{hint}.json")), json).unwrap();
+        let path = self.dir.join("records").join(format!("{hint}.json"));
+        fs::write(&path, json).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
     pub fn raw(&self) -> Raw {
@@ -337,7 +342,7 @@ pub fn ledger_public_key() -> [u8; 32] {
         .unwrap()
 }
 
-/// The ledger service's signature of a pay-fee schedule.
+/// The ledger service's signature of `canonical`.
 pub fn ledger_signature(canonical: &[u8]) -> Vec<u8> {
     STANDARD
         .decode(message_signing::sign_canonical(&LEDGER_SEED, canonical).signature_b64)
@@ -347,6 +352,13 @@ pub fn ledger_signature(canonical: &[u8]) -> Vec<u8> {
 /// A fee schedule of one agent fee.
 pub fn fees(amount: &str) -> String {
     format!(r#"[{{"type":"agent","desc":"Agent fee","amount":"{amount}"}}]"#)
+}
+
+/// What the ledger service's prepare response adds: its command id and signatures, base64.
+pub struct Attested {
+    pub command_id: String,
+    pub prepare: String,
+    pub fees: String,
 }
 
 /// One captured transaction as the agent hands it to its signer.
@@ -373,6 +385,47 @@ pub fn pins() -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(format!("{}/pins.json", FIXTURES[0])).unwrap()).unwrap()
 }
 
+/// The fee fields of an atomic prepare request, read with their field numbers.
+#[derive(Clone, PartialEq, prost::Message)]
+struct AtomicRequest {
+    #[prost(message, optional, tag = "10")]
+    settle: Option<SettleParams>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct SettleParams {
+    #[prost(message, repeated, tag = "18")]
+    lp_fees: Vec<FeeSpec>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+struct FeeSpec {
+    #[prost(string, tag = "1")]
+    receiver: String,
+    #[prost(string, tag = "2")]
+    instrument_admin: String,
+    #[prost(string, tag = "3")]
+    instrument_id: String,
+    #[prost(string, tag = "4")]
+    amount: String,
+}
+
+/// The fees a settle's request signed, as the agent's expectation lists them.
+fn settle_fees(request: &[u8]) -> serde_json::Value {
+    use prost::Message as _;
+    let fees = AtomicRequest::decode(request).unwrap().settle.unwrap().lp_fees;
+    fees.into_iter()
+        .map(|f| {
+            serde_json::json!({
+                "receiver": f.receiver,
+                "instrument_admin": f.instrument_admin,
+                "instrument_id": f.instrument_id,
+                "amount": f.amount,
+            })
+        })
+        .collect()
+}
+
 fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
     assert_eq!(from.len(), to.len(), "a swap keeps the length");
     let mut out = Vec::with_capacity(haystack.len());
@@ -392,7 +445,8 @@ fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
 }
 
 impl Tx {
-    /// The capture `fixture_id` of `kind`.
+    /// The capture `fixture_id` of `kind`, completed as the agent sends it: an Allocate with its
+    /// recorded terms and operator, a settle with its request's signed fees and the fee pin.
     pub fn captured(kind: &str, fixture_id: &str) -> Self {
         for dir in FIXTURES {
             let Ok(body) = fs::read_to_string(format!("{dir}/{kind}.jsonl")) else {
@@ -405,14 +459,25 @@ impl Tx {
                 }
                 let server_hash_b64 = text(&line, "server_hash_base64");
                 let hash: [u8; 32] = STANDARD.decode(&server_hash_b64).unwrap().try_into().unwrap();
+                let mut expectation = line["expectation"].clone();
+                let recorded = line.get("recorded_terms").filter(|t| !t.is_null());
+                if let (Some(allocate), Some(terms)) = (expectation.get_mut("Allocate"), recorded) {
+                    allocate["terms"] = terms.clone();
+                    allocate["settlement_operator"] = pins()["settlement_operator"].clone();
+                }
+                let request = STANDARD.decode(text(&line, "request")).unwrap();
+                if let Some(settle) = expectation.get_mut("AtomicDvpSettle") {
+                    settle["expected_fees"] = settle_fees(&request);
+                    settle["fee_party"] = pins()["party_fee"].clone();
+                }
                 return Self {
                     id: fixture_id.to_owned(),
                     party: text(&line, "party"),
                     path: text(&line, "path"),
                     scheme: text(&line, "hashing_scheme_version"),
                     prepared: STANDARD.decode(text(&line, "prepared_transaction")).unwrap(),
-                    request: STANDARD.decode(text(&line, "request")).unwrap(),
-                    expectation: line["expectation"].clone(),
+                    request,
+                    expectation,
                     fees_json: text(&line, "fees_json"),
                     server_hash_b64,
                     hash,
@@ -460,8 +525,31 @@ impl Tx {
         serde_json::to_string(&self.expectation).unwrap()
     }
 
-    /// What the agent hands its signer; `expectation_json` must outlive it.
-    pub fn context<'a>(&'a self, expectation_json: &'a str, transaction_id: &'a str) -> TxContext<'a> {
+    /// The ledger service's prepare response for these bytes under `transaction_id`.
+    pub fn attested(&self, transaction_id: &str) -> Attested {
+        let command_id = format!("cmd-{}", self.id);
+        let prepare = message_signing::canonical_prepare_response(
+            transaction_id,
+            &self.server_hash_b64,
+            &command_id,
+            &self.prepared,
+            &self.scheme,
+        );
+        let fees = message_signing::canonical_tx_fees_authorization(&self.party, transaction_id, &self.fees_json);
+        Attested {
+            command_id,
+            prepare: message_signing::sign_canonical(&LEDGER_SEED, &prepare).signature_b64,
+            fees: message_signing::sign_canonical(&LEDGER_SEED, &fees).signature_b64,
+        }
+    }
+
+    /// What the agent hands its signer; `expectation_json` and `attested` must outlive it.
+    pub fn context<'a>(
+        &'a self,
+        expectation_json: &'a str,
+        transaction_id: &'a str,
+        attested: &'a Attested,
+    ) -> TxContext<'a> {
         TxContext {
             prepared_transaction: &self.prepared,
             hashing_scheme_version: &self.scheme,
@@ -472,11 +560,17 @@ impl Tx {
                 _ => OwnRequestBytes::Atomic(&self.request),
             },
             transaction_id,
+            command_id: &attested.command_id,
+            ledger_signatures: LedgerSignatures {
+                prepare: &attested.prepare,
+                fees: &attested.fees,
+            },
         }
     }
 
     /// The intent a raw client sends, with the fee consent when `with_fees`.
     pub fn intent(&self, transaction_id: &str, with_fees: bool) -> sign_request::Intent {
+        let attested = self.attested(transaction_id);
         sign_request::Intent::Transaction(proto::TransactionIntent {
             prepared_transaction: self.prepared.clone(),
             hashing_scheme_version: self.scheme.clone(),
@@ -488,6 +582,9 @@ impl Tx {
             }),
             transaction_id: transaction_id.to_owned(),
             fees_json: with_fees.then(|| self.fees_json.clone()),
+            command_id: attested.command_id,
+            prepare_signature: STANDARD.decode(attested.prepare).unwrap(),
+            fees_signature: STANDARD.decode(attested.fees).unwrap(),
         })
     }
 

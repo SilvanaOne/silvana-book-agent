@@ -52,6 +52,8 @@ const CREATE_VENUE_CHOICE: &str = "AtomicDVPService_CreateVenue";
 const ISSUE_TICKETS_CHOICE: &str = "AtomicDVPService_IssueTickets";
 const SPLIT_HOLDINGS_CHOICE: &str = "AtomicDVPService_SplitHoldings";
 const UPDATE_KEY_CHOICE: &str = "AtomicDVP_UpdateKey";
+const RETIRE_CHOICE: &str = "AtomicDVP_Retire";
+const CANCEL_TICKETS_CHOICE: &str = "AtomicDVPService_CancelTickets";
 
 /// Venue, ticket and split upkeep: the LP's one choice on the service or its venue, with
 /// no value leaving the LP; every finding observes first.
@@ -72,6 +74,12 @@ pub(super) fn inspect_atomic_upkeep(
         }
         OperationExpectation::UpdateVenueKey { lp_party, venue_cid, .. } => {
             ("UpdateVenueKey", lp_party, format!("venue {}", short(venue_cid, 16)))
+        }
+        OperationExpectation::RetireVenue { lp_party, venue_cid } => {
+            ("RetireVenue", lp_party, format!("venue {}", short(venue_cid, 16)))
+        }
+        OperationExpectation::CancelTickets { lp_party, ticket_count } => {
+            ("CancelTickets", lp_party, format!("{ticket_count} tickets"))
         }
         _ => return Err(wrong_expectation("atomic upkeep")),
     };
@@ -104,6 +112,8 @@ fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation
         E::UpdateVenueKey { lp_party, venue_cid, .. } => {
             (lp_party, VENUE_TEMPLATE, UPDATE_KEY_CHOICE, Some(venue_cid.as_str()))
         }
+        E::RetireVenue { lp_party, venue_cid } => (lp_party, VENUE_TEMPLATE, RETIRE_CHOICE, Some(venue_cid.as_str())),
+        E::CancelTickets { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, CANCEL_TICKETS_CHOICE, None),
         _ => return vec![format!("{op}: not an upkeep expectation")],
     };
     let mut found = Vec::new();
@@ -148,8 +158,20 @@ fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation
     if !split && (!facts.consumed.is_empty() || !facts.inflows.is_empty()) {
         found.push(format!("{op}: the transaction moves the LP's holdings"));
     }
+    let cancel = matches!(expectation, E::CancelTickets { .. });
+    if !cancel && !facts.archived_tickets.is_empty() {
+        found.push(format!("{op}: the transaction archives {} ticket(s)", facts.archived_tickets.len()));
+    }
     match expectation {
         E::IssueTickets { ticket_count, .. } => found.extend(ticket_findings(facts, lp, *ticket_count)),
+        E::CancelTickets { ticket_count, .. } => {
+            if facts.archived_tickets.len() != *ticket_count {
+                found.push(format!(
+                    "CancelTickets: the transaction archives {} tickets, not the requested {ticket_count}",
+                    facts.archived_tickets.len()
+                ));
+            }
+        }
         E::SplitHoldings { instrument_id, input_cids, .. } => {
             found.extend(split_findings(facts, instrument_id, input_cids));
         }

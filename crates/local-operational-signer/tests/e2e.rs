@@ -5,7 +5,8 @@ mod common;
 
 use std::sync::Arc;
 
-use agent_control::Amount;
+use agent_control::policy::Allowlist;
+use agent_control::{Amount, PartyId};
 use agent_logic::config::AtomicQuoteKey;
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
@@ -22,6 +23,7 @@ use rust_decimal::Decimal;
 use signing_gate::local::sample;
 use signing_gate::record::{
     CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySubject, Instrument, Market, OpKeys, PartyRecord, PartyState,
+    PolicyMode, QuoteKey,
 };
 
 const DVP_HINT: &str = "cdeb978c2afbb64e";
@@ -33,6 +35,7 @@ const REPLAY: u32 = 3;
 const PARTY_STATE: u32 = 4;
 const PAUSED: u32 = 5;
 const CONTENT: u32 = 6;
+const POLICY: u32 = 7;
 const CAP: u32 = 8;
 const CEREMONY: u32 = 9;
 const QUOTE: u32 = 10;
@@ -87,7 +90,8 @@ fn sign_tx(
     hash: TxHash,
 ) -> anyhow::Result<agent_logic::signer::SignedTransaction> {
     let expectation = tx.expectation_json();
-    let context = tx.context(&expectation, transaction_id);
+    let attested = tx.attested(transaction_id);
+    let context = tx.context(&expectation, transaction_id, &attested);
     let consent = FeeConsent::Transaction {
         party_id: &record.party_id,
         transaction_id,
@@ -106,9 +110,11 @@ fn own_hash(tx: &Tx) -> TxHash {
 #[test]
 fn every_transaction_kind_signs_with_its_fee_consent() {
     let m = moved();
+    let split = on_dvp_party("split_cc", "split_cc-1");
+    let preapproval = on_dvp_party("request_preapproval", "request_preapproval-1");
     let signer = Signer::start("tx", &[&m.dvp, &m.venue], "");
     for (record, txs) in [
-        (&m.dvp, vec![&m.propose, &m.accept]),
+        (&m.dvp, vec![&m.propose, &m.accept, &split, &preapproval]),
         (&m.venue, vec![&m.create, &m.issue, &m.split, &m.update]),
     ] {
         let agent = signer.agent(record);
@@ -128,13 +134,56 @@ fn every_transaction_kind_signs_with_its_fee_consent() {
                 transaction_id: &transaction_id,
                 fees_json: &tx.fees_json,
             };
+            let server = ledger_signature(&consent.canonical());
             let again = agent
                 .signer
-                .sign_fee_consent_multi(&agent.authorization(), &consent)
+                .sign_attested_fee_consent_multi(&agent.authorization(), &consent, &server)
                 .unwrap_or_else(|e| panic!("{}: standalone consent: {e:#}", tx.id));
             assert_eq!(again.len(), 2);
         }
     }
+}
+
+#[test]
+fn a_record_that_moves_under_the_agent_stops_its_signing_until_the_keys_are_read_again() {
+    let m = moved();
+    let mut record = m.dvp.clone();
+    let signer = Signer::start("moved-record", &[&record], "");
+    let agent = signer.agent(&record);
+    sign_tx(&agent, &record, &m.propose, "tx-moved-1", own_hash(&m.propose)).unwrap();
+    record.ptp_serial += 1;
+    record.op_cert = Some(sample::op_cert(&record).unwrap());
+    signer.put(&record);
+    let err = sign_tx(&agent, &record, &m.propose, "tx-moved-2", own_hash(&m.propose)).err().unwrap();
+    assert!(format!("{err:#}").contains("signed at another serial"), "{err:#}");
+    assert!(agent.remote.keys_changed());
+    let err = sign_tx(&agent, &record, &m.propose, "tx-moved-3", own_hash(&m.propose)).err().unwrap();
+    assert!(format!("{err:#}").contains("keys changed since they were read"), "{err:#}");
+    assert_eq!(code(&err), None, "refused here, without asking the signer");
+    agent.remote.refresh().unwrap();
+    assert!(!agent.remote.keys_changed());
+    sign_tx(&agent, &record, &m.propose, "tx-moved-4", own_hash(&m.propose)).unwrap();
+}
+
+#[test]
+fn a_new_op_cert_for_the_same_pair_is_taken_up_and_another_pair_stops_the_agent() {
+    let m = moved();
+    let mut record = m.dvp.clone();
+    let signer = Signer::start("reread", &[&record], "");
+    let agent = signer.agent(&record);
+    record.ptp_serial += 1;
+    record.op_cert = Some(sample::op_cert(&record).unwrap());
+    signer.put(&record);
+    let bundle = agent.block_on(agent.remote.reread_op_cert_async()).unwrap().expect("an op-cert");
+    assert_eq!(bundle.to_parsed().unwrap().0.ptp_serial, record.ptp_serial);
+    assert_eq!(agent.remote.keys().ptp_serial, record.ptp_serial);
+    sign_tx(&agent, &record, &m.propose, "tx-reread-1", own_hash(&m.propose)).unwrap();
+    record.op_keys.current = next_op_keys();
+    record.op_cert = Some(sample::op_cert(&record).unwrap());
+    signer.put(&record);
+    let err = agent.block_on(agent.remote.reread_op_cert_async()).unwrap_err();
+    assert!(format!("{err:#}").contains("keys changed"), "{err:#}");
+    assert!(agent.remote.keys_changed());
 }
 
 #[test]
@@ -179,6 +228,19 @@ fn a_transaction_signs_only_as_the_signer_rebuilds_it() {
     let mut stranger = request(&m.dvp, 4, m.propose.intent("tx-5", false));
     stranger.party_id = format!("{DVP_HINT}::1220{}", "a".repeat(64));
     assert_eq!(refused(&raw.sign(stranger)), Some(CALLER_CODE), "another party");
+
+    let mut relabeled = m.propose.intent("tx-6", true);
+    if let sign_request::Intent::Transaction(t) = &mut relabeled {
+        t.transaction_id = "tx-7".into();
+    }
+    let response = raw.sign(request(&m.dvp, 5, relabeled));
+    assert_eq!(refused(&response), Some(CONTENT), "an id the ledger service did not give this transaction");
+    let mut repriced = m.propose.intent("tx-8", true);
+    if let sign_request::Intent::Transaction(t) = &mut repriced {
+        t.fees_json = Some(fees("9"));
+    }
+    let response = raw.sign(request(&m.dvp, 6, repriced));
+    assert_eq!(refused(&response), Some(CONTENT), "fees the ledger service did not sign");
 }
 
 #[test]
@@ -208,6 +270,120 @@ fn lock_and_multicall_kinds_and_foreign_venue_keys_are_refused() {
     }
 }
 
+/// A capture of the DvP party's hint moved onto it.
+fn on_dvp_party(kind: &str, fixture_id: &str) -> Tx {
+    let party = format!("{DVP_HINT}::{}", sample::namespace().unwrap());
+    Tx::captured(kind, fixture_id).moved(&party, &[])
+}
+
+fn with_rules(record: &mut PartyRecord, edit: impl FnOnce(&mut agent_control::Rules)) {
+    let mut rules = record.rules().unwrap();
+    edit(&mut rules);
+    let bytes = rules.encode().unwrap();
+    record.rules = String::from_utf8(bytes.clone()).unwrap().lines().map(str::to_owned).collect();
+    record.rules_sha256 = hex::encode(Sha256::digest(&bytes));
+}
+
+#[test]
+fn allocations_sign_only_as_the_terms_the_agent_recorded_state_them() {
+    let m = moved();
+    let signer = Signer::start("allocate", &[&m.dvp], "");
+    let agent = signer.agent(&m.dvp);
+    let keys = op_keys(&m.dvp);
+    for id in ["allocate-1", "allocate-2", "allocate-3", "allocate-4", "allocate-5"] {
+        let tx = on_dvp_party("allocate", id);
+        let signed = sign_tx(&agent, &m.dvp, &tx, &format!("tx-{id}"), own_hash(&tx))
+            .unwrap_or_else(|e| panic!("{id}: {e:#}"));
+        for (signature, key) in signed.party_signatures.iter().zip(&keys) {
+            message_signing::verify_canton_hash_signature(key, &tx.hash, &signature.signature).unwrap();
+        }
+    }
+
+    let bought = on_dvp_party("allocate", "allocate-1");
+    let altered = |edit: &dyn Fn(&mut serde_json::Value)| {
+        let mut tx = bought.clone();
+        edit(&mut tx.expectation["Allocate"]);
+        tx
+    };
+    let operator = format!("operator::1220{}", "c".repeat(64));
+    for (what, tx) in [
+        ("no recorded terms", altered(&|a| a["terms"] = serde_json::Value::Null)),
+        ("another price", altered(&|a| a["terms"]["payment"]["amount"] = "40.1287".into())),
+        ("another proposal's terms", altered(&|a| a["terms"]["proposal_id"] = "01a20b79-0000-7000-8000-000000000000".into())),
+        ("another operator", altered(&|a| a["settlement_operator"] = operator.as_str().into())),
+    ] {
+        let err = sign_tx(&agent, &m.dvp, &tx, "tx-altered", own_hash(&tx)).err().unwrap();
+        assert_eq!(code(&err), Some(CONTENT), "{what}: {err:#}");
+    }
+}
+
+#[test]
+fn prepaid_traffic_pays_only_the_pinned_party() {
+    let m = moved();
+    let prepay = on_dvp_party("prepay_traffic", "prepay_traffic-1");
+    let signer = Signer::start("prepay", &[&m.dvp], "");
+    let agent = signer.agent(&m.dvp);
+    sign_tx(&agent, &m.dvp, &prepay, "tx-prepay-1", own_hash(&prepay)).unwrap();
+
+    let mut elsewhere = m.dvp.clone();
+    let pinned = elsewhere.platform.prepaid_traffic.clone().unwrap();
+    let (hint, _) = pinned.split_once("::").unwrap();
+    elsewhere.platform.prepaid_traffic = Some(format!("{hint}::1220{}", "d".repeat(64)));
+    signer.put(&elsewhere);
+    let err = sign_tx(&agent, &elsewhere, &prepay, "tx-prepay-2", own_hash(&prepay)).err().unwrap();
+    assert_eq!(code(&err), Some(CONTENT), "{err:#}");
+}
+
+#[test]
+fn transfers_sign_only_to_listed_receivers_once_the_rules_take_undirected_ones() {
+    let m = moved();
+    let cc = on_dvp_party("transfer_cc", "transfer_cc-2");
+    let cip56 = on_dvp_party("transfer_cip56", "transfer_cip56-2");
+    let receiver = cc.expectation["TransferCc"]["receiver_party"].as_str().unwrap().to_owned();
+    let signer = Signer::start("transfer", &[&m.dvp], "");
+    let agent = signer.agent(&m.dvp);
+    let attempt = |record: &PartyRecord, round: u32| -> Vec<Option<u32>> {
+        signer.put(record);
+        [&cc, &cip56]
+            .into_iter()
+            .map(|tx| {
+                let transaction_id = format!("tx-{}-{round}", tx.id);
+                sign_tx(&agent, record, tx, &transaction_id, own_hash(tx)).err().map(|e| code(&e).unwrap_or(0))
+            })
+            .collect()
+    };
+    assert_eq!(attempt(&m.dvp, 1), [Some(POLICY), Some(POLICY)], "the sample rules take directed transfers only");
+
+    let mut listed = m.dvp.clone();
+    with_rules(&mut listed, |rules| {
+        rules.transfers.directed_only = false;
+        rules.transfers.recipients = Allowlist {
+            any: false,
+            items: vec![PartyId::parse(&receiver).unwrap()],
+        };
+    });
+    assert_eq!(attempt(&listed, 2), [None, None], "a listed receiver");
+
+    let mut unlisted = listed.clone();
+    let someone = PartyId::parse(&format!("someone::1220{}", "e".repeat(64))).unwrap();
+    with_rules(&mut unlisted, |rules| rules.transfers.recipients.items = vec![someone]);
+    assert_eq!(attempt(&unlisted, 3), [Some(POLICY), Some(POLICY)], "a receiver not listed");
+
+    let mut observing = m.dvp.clone();
+    observing.policy_mode = PolicyMode::Observe;
+    assert_eq!(attempt(&observing, 4), [None, None], "observe mode signs past the rules");
+}
+
+#[test]
+fn a_settle_is_the_taker_s_and_never_signed_for_a_liquidity_provider() {
+    let dvp = moved().dvp;
+    let settle = on_dvp_party("atomic_dvp_settle", "atomic_dvp_settle-4");
+    let signer = Signer::start("settle", &[&dvp], "");
+    let agent = signer.agent(&dvp);
+    let err = sign_tx(&agent, &dvp, &settle, "tx-settle", own_hash(&settle)).err().unwrap();
+    assert_eq!(code(&err), Some(POLICY), "a settle whose content checks out: {err:#}");
+}
+
 fn pay_fee(agent: &Agent, record: &PartyRecord, session: &str, amount: &str) -> anyhow::Result<()> {
     let fees = fees(amount);
     let consent = FeeConsent::PayFee {
@@ -220,7 +396,7 @@ fn pay_fee(agent: &Agent, record: &PartyRecord, session: &str, amount: &str) -> 
     let server = ledger_signature(&consent.canonical());
     agent
         .signer
-        .sign_pay_fee_consent_multi(&agent.authorization(), &consent, &server)
+        .sign_attested_fee_consent_multi(&agent.authorization(), &consent, &server)
         .map(|signatures| assert_eq!(signatures.len(), 2))
 }
 
@@ -242,7 +418,7 @@ fn fee_consents_need_the_server_s_signature_or_a_transaction_signed_here() {
     let forged = ledger_signature(b"another schedule");
     let err = agent
         .signer
-        .sign_pay_fee_consent_multi(&agent.authorization(), &consent, &forged)
+        .sign_attested_fee_consent_multi(&agent.authorization(), &consent, &forged)
         .err().unwrap();
     assert_eq!(code(&err), Some(CONTENT), "a schedule the server did not sign: {err:#}");
     let unsigned = proto::FeeConsentIntent {
@@ -264,6 +440,12 @@ fn fee_consents_need_the_server_s_signature_or_a_transaction_signed_here() {
     let err = agent
         .signer
         .sign_fee_consent_multi(&agent.authorization(), &standalone)
+        .err().unwrap();
+    assert!(code(&err).is_none(), "refused before the signer: {err:#}");
+    let server = ledger_signature(&standalone.canonical());
+    let err = agent
+        .signer
+        .sign_attested_fee_consent_multi(&agent.authorization(), &standalone, &server)
         .err().unwrap();
     assert_eq!(code(&err), Some(CONTENT), "a transaction the signer did not sign: {err:#}");
 }
@@ -410,6 +592,38 @@ fn quoting_party(hint: &str) -> PartyRecord {
     record.quote_limits.max_validity_secs = 300;
     record.quote_limits.max_per_minute = 3;
     record
+}
+
+#[test]
+fn quotes_follow_the_key_the_signer_signs_with_and_stop_once_it_changes_under_the_agent() {
+    let mut record = quoting_party("rotating-quoter");
+    record.quote_limits.max_per_minute = 10;
+    let (current, next) = (sample::quote_spki_hex(sample::QUOTE_SEED).unwrap(), sample::quote_spki_hex(NEXT_QUOTE_SEED).unwrap());
+    let signer = Signer::start("rotating-quotes", &[&record], "USDCx=50");
+    let usdcx = record.markets[0].clone();
+    // A rotation that begins under a running agent: it notices and signs no more.
+    let running = signer.agent(&record);
+    let quotes = Quotes::new(&running);
+    quotes.ask(&record, &usdcx, "q-1", "15.5", "", 60).unwrap();
+    record.quote_key.pending = Some(QuoteKey { key_ref: "quote-next".into(), spki: next.clone() });
+    record.state = PartyState::RotatingQuote;
+    signer.put(&record);
+    let err = quotes.ask(&record, &usdcx, "q-2", "15.5", "", 60).unwrap_err();
+    assert!(format!("{err:#}").contains("another key than the agent read"), "{err:#}");
+    assert!(running.remote.keys_changed());
+    // Started during the rotation, the agent quotes with the pending key, and on once it is closed.
+    let agent = signer.agent(&record);
+    let quotes = Quotes::new(&agent);
+    assert_eq!(quotes.signer.pub_spki_hex(), next);
+    let der = quotes.ask(&record, &usdcx, "q-3", "15.5", "", 60).unwrap();
+    let canonical = atomic_quote::build_canonical_message(&quote_fields(&record, &usdcx, "q-3", "15.5", "", 60)).unwrap();
+    assert!(!atomic_quote::verify_quote(&der, &canonical, &current));
+    record.quote_key.previous = Some(record.quote_key.current.clone());
+    record.quote_key.current = record.quote_key.pending.take().unwrap();
+    record.state = PartyState::Active;
+    signer.put(&record);
+    quotes.ask(&record, &usdcx, "q-4", "15.5", "", 60).unwrap();
+    assert!(!agent.remote.keys_changed());
 }
 
 #[test]

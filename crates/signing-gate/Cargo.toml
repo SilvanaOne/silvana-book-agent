@@ -32,4 +32,4 @@ tx-verifier = { path = "../tx-verifier" }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

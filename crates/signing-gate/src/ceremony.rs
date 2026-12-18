@@ -265,6 +265,10 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
     let carries_link = request.root_link_canonical_b64.is_some();
     let carries_cert = request.op_cert_canonical_b64.is_some();
     let entry = entry_bytes(request)?;
+    ensure!(
+        request.hosting_before.is_some() == is_hosting(request.kind),
+        "only a hosting change names the hosts before it"
+    );
     match (request.kind, new_ops, new_roots) {
         (K::Onboarding, _, _) => {
             topology::verify_composite_onboarding_txs(&hashed, None, &request.party_id, &roots, &ops, &hosts, threshold)?;
@@ -313,9 +317,15 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
             let [(tx, hash)] = hashed.as_slice() else {
                 bail!("a hosting change has one transaction");
             };
+            let before = request
+                .hosting_before
+                .as_ref()
+                .ok_or_else(|| anyhow!("a hosting change names the hosts before it"))?;
+            check_hosting_change(request.kind, before, &request.hosting)?;
             topology::verify_hosting_update_tx(tx, hash, &request.party_id, next_ptp, &ops, &hosts, threshold)?;
             check_serials(request, None, Some(next_ptp))?;
-            ensure!(!carries_cert && !carries_link && entry.is_none(), "a hosting change carries only its transaction");
+            check_op_cert(request, &roots, &ops, request.dnd_serial, next_ptp)?;
+            ensure!(!carries_link && entry.is_none(), "a hosting change carries only its transaction and op-cert");
         }
         _ => bail!("the request's keys do not fit a {}", request.kind.as_str()),
     }
@@ -439,17 +449,89 @@ pub fn check_against_record(request: &CeremonyRequest, record: &PartyRecord) -> 
             "the request starts from other serials"
         );
     }
-    let names_hosts = !is_hosting(request.kind) && recovery_stage(request) != Some(RecoveryStage::OpCert);
-    if names_hosts {
+    if is_hosting(request.kind) {
+        let before = request
+            .hosting_before
+            .as_ref()
+            .ok_or_else(|| anyhow!("a hosting change names the hosts before it"))?;
+        ensure!(same_hosting(before, &record.hosting), "the request names other hosts before the change");
+        check_hosting_change(request.kind, &record.hosting, &request.hosting)?;
+    } else if recovery_stage(request) != Some(RecoveryStage::OpCert) {
         ensure!(same_hosting(&request.hosting, &record.hosting), "the request names other hosts");
+    }
+    if recovery_stage(request) == Some(RecoveryStage::Change) {
+        check_first_stage_answer(request, record)?;
     }
     Ok(())
 }
 
+/// A recovery's second stage carries the op-cert the roots certified in its first stage, whose
+/// answer the record holds.
+fn check_first_stage_answer(request: &CeremonyRequest, record: &PartyRecord) -> Result<()> {
+    let held = record
+        .ceremony_response
+        .as_ref()
+        .ok_or_else(|| anyhow!("the record holds no answer of the roots to the recovery's first stage"))?;
+    let canonical = request
+        .op_cert_canonical_b64
+        .as_deref()
+        .ok_or_else(|| anyhow!("a recovery carries an op-cert"))?;
+    let covers = hex::encode(Sha256::digest(decode("op_cert_canonical_b64", canonical)?));
+    let certified = held.signatures.iter().any(|s| {
+        s.subject == CeremonySubject::OpCert && s.signer == RootSlot::Current && s.covers.eq_ignore_ascii_case(&covers)
+    });
+    ensure!(certified, "the second stage carries another op-cert than the roots certified in the first");
+    Ok(())
+}
+
+/// The confirming hosts of a hosting, by participant.
+fn confirming(hosting: &Hosting) -> usize {
+    hosting
+        .hosts
+        .iter()
+        .filter(|h| h.permission == topology::PARTICIPANT_PERMISSION_CONFIRMATION)
+        .count()
+}
+
+/// A hosting change of `kind` from `before`: one host more, one fewer, or the same hosts under
+/// another threshold; at least one host confirms, and the threshold fits them.
+fn check_hosting_change(kind: CeremonyKind, before: &Hosting, after: &Hosting) -> Result<()> {
+    let hosts = |hosting: &Hosting| {
+        hosting
+            .expected_hosts()
+            .into_iter()
+            .map(|h| (h.participant_uid, h.permission, h.onboarding))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let (old, new) = (hosts(before), hosts(after));
+    ensure!(new.len() == after.hosts.len(), "the request lists a host twice");
+    let uids = new.iter().map(|(uid, _, _)| uid).collect::<HashSet<_>>();
+    ensure!(uids.len() == new.len(), "the request lists a participant twice");
+    let shaped = match kind {
+        CeremonyKind::HostingAdd => old.is_subset(&new) && new.len() == old.len().saturating_add(1),
+        CeremonyKind::HostingRemove => new.is_subset(&old) && old.len() == new.len().saturating_add(1),
+        CeremonyKind::HostingThreshold => {
+            old == new && before.confirmation_threshold != after.confirmation_threshold
+        }
+        _ => false,
+    };
+    ensure!(shaped, "the request is not a {} of the hosts before it", kind.as_str());
+    let confirming = u32::try_from(confirming(after)).unwrap_or(u32::MAX);
+    ensure!(confirming >= 1, "no host would confirm for the party");
+    ensure!(
+        (1..=confirming).contains(&after.confirmation_threshold),
+        "the threshold {} does not fit {confirming} confirming hosts",
+        after.confirmation_threshold
+    );
+    Ok(())
+}
+
 /// Checks a response the record may hold while its ceremony stays open: one that answers a request
-/// of the ordered ceremony. Only a recovery's first stage is held without closing.
+/// of the ordered ceremony, which the request itself must be. Only a recovery's first stage is
+/// held without closing.
 pub fn check_held(record: &PartyRecord, request_json: &[u8], response: &CeremonyResponse) -> Result<CeremonyRequest> {
     let request = check_response(request_json, response)?;
+    verify_request(&request)?;
     check_against_record(&request, record)?;
     Ok(request)
 }
@@ -573,7 +655,15 @@ pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyRespo
         }
         CeremonyKind::Genesis => {}
         CeremonyKind::HostingAdd | CeremonyKind::HostingRemove | CeremonyKind::HostingThreshold => {
+            let (cert, parsed) = new_op_cert(&request, response, RootSlot::Current)?;
+            let ptp_serial = next_serial(record.ptp_serial)?;
+            ensure!(
+                parsed.dnd_serial == record.dnd_serial && parsed.ptp_serial == ptp_serial,
+                "the op-cert certifies other serials"
+            );
             next.hosting = request.hosting.clone();
+            next.op_cert = Some(cert);
+            next.ptp_serial = ptp_serial;
         }
     }
     next.state = PartyState::Active;

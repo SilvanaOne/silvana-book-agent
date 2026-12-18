@@ -151,6 +151,16 @@ pub struct TxContext<'a> {
     pub expectation_json: &'a str,
     pub own_request: OwnRequestBytes<'a>,
     pub transaction_id: &'a str,
+    pub command_id: &'a str,
+    /// The ledger service's base64 signatures of its prepare response and of the response's fees.
+    pub ledger_signatures: LedgerSignatures<'a>,
+}
+
+/// The ledger service's base64 signatures from a prepare response.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LedgerSignatures<'a> {
+    pub prepare: &'a str,
+    pub fees: &'a str,
 }
 
 /// The agent's own prepare request, encoded.
@@ -1247,6 +1257,12 @@ impl AgentSigner {
         Ok(self.message_signature(&signature))
     }
 
+    /// [`Self::sign_session_cert`] for async callers.
+    pub async fn sign_session_cert_async(&self, canonical: &[u8]) -> Result<MessageSignatureData> {
+        let (signature, _) = self.sign_full_async(&SigningIntent::SessionCert(canonical)).await?;
+        Ok(self.message_signature(&signature))
+    }
+
     /// The `ed25519-sha256-v1`, `ecdsa-p384-sha256-v1`, or `ml-dsa-65-sha256-v1` signature of a
     /// request canonical. Uses the active 1-hour `ML-DSA-65` session key for operational RPCs
     /// (`Prepare*`, `Execute*`, `PayFee`) and always uses the root party key for onboarding RPCs.
@@ -1343,22 +1359,13 @@ impl AgentSigner {
             );
         }
         if self.is_remote() {
-            let (signature, fee_signature) = self.sign_full(&SigningIntent::Transaction {
+            let signed = self.sign_full(&SigningIntent::Transaction {
                 hash,
                 authorization,
                 context: Some(context),
                 fee,
             })?;
-            let fee_signatures = match (fee, fee_signature) {
-                (None, None) => None,
-                (Some(_), Some(signature)) => Some(self.message_signatures(&signature)?),
-                _ => bail!("signing failed: the fee consent was not signed with the transaction"),
-            };
-            return Ok(SignedTransaction {
-                signature: String::new(),
-                party_signatures: self.canton_signatures(&signature)?,
-                fee_signatures,
-            });
+            return self.remotely_signed(fee, signed);
         }
         let (signature, party_signatures) = if self.is_composite() {
             (String::new(), self.sign_transaction_multi(authorization, hash)?)
@@ -1372,6 +1379,53 @@ impl AgentSigner {
         Ok(SignedTransaction {
             signature,
             party_signatures,
+            fee_signatures,
+        })
+    }
+
+    /// [`Self::sign_transaction_with_fees`] for async callers: a remote signer's answer is
+    /// awaited, so their worker is free meanwhile.
+    pub async fn sign_transaction_with_fees_async(
+        &self,
+        authorization: &Authorization,
+        hash: &TxHash,
+        context: &TxContext<'_>,
+        fee: Option<&FeeConsent<'_>>,
+    ) -> Result<SignedTransaction> {
+        if !self.is_remote() {
+            return self.sign_transaction_with_fees(authorization, hash, context, fee);
+        }
+        if let Some(consent) = fee {
+            ensure!(
+                matches!(consent, FeeConsent::Transaction { transaction_id, .. } if *transaction_id == context.transaction_id),
+                "signing refused: the fee consent is for another transaction"
+            );
+        }
+        let signed = self
+            .sign_full_async(&SigningIntent::Transaction {
+                hash,
+                authorization,
+                context: Some(context),
+                fee,
+            })
+            .await?;
+        self.remotely_signed(fee, signed)
+    }
+
+    /// A remote signer's transaction signature and, when `fee` asked for one, its fee consent's.
+    fn remotely_signed(
+        &self,
+        fee: Option<&FeeConsent<'_>>,
+        (signature, fee_signature): (Vec<u8>, Option<Vec<u8>>),
+    ) -> Result<SignedTransaction> {
+        let fee_signatures = match (fee, fee_signature) {
+            (None, None) => None,
+            (Some(_), Some(signature)) => Some(self.message_signatures(&signature)?),
+            _ => bail!("signing failed: the fee consent was not signed with the transaction"),
+        };
+        Ok(SignedTransaction {
+            signature: String::new(),
+            party_signatures: self.canton_signatures(&signature)?,
             fee_signatures,
         })
     }
@@ -1423,9 +1477,9 @@ impl AgentSigner {
         self.message_signatures(&signature)
     }
 
-    /// [`Self::sign_fee_consent_multi`] of a pay-fee schedule, carrying the ledger service's
-    /// signature of it, which a remote signer checks.
-    pub fn sign_pay_fee_consent_multi(
+    /// [`Self::sign_fee_consent_multi`] carrying the ledger service's signature of the fee
+    /// schedule, which a remote signer checks.
+    pub fn sign_attested_fee_consent_multi(
         &self,
         authorization: &Authorization,
         consent: &FeeConsent<'_>,
@@ -1786,6 +1840,33 @@ impl AgentSigner {
             "signing refused: the guard is for another key"
         );
         let opened = use_backend(&self.backend, Some((rules, intent)))?;
+        self.signed(intent, opened)
+    }
+
+    /// [`Self::sign_full`] for async callers: a remote signer's answer is awaited, so their
+    /// worker is free meanwhile; local keys sign as `sign_full` does.
+    async fn sign_full_async(&self, intent: &SigningIntent<'_>) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let Some(remote) = self.remote() else {
+            return self.sign_full(intent);
+        };
+        ensure!(
+            self.guard.public_key() == self.public_key,
+            "signing refused: the guard is for another key"
+        );
+        Rules::Guard(&self.guard).check(intent)?;
+        let (public_key, signature, fee_signature) = remote.sign_intent_async(intent).await?;
+        self.signed(
+            intent,
+            Opened {
+                public_key,
+                signature: Some(signature),
+                fee_signature,
+            },
+        )
+    }
+
+    /// The signature `opened` holds for `intent`, made by this signer's key.
+    fn signed(&self, intent: &SigningIntent<'_>, opened: Opened) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
         ensure!(
             opened.public_key == self.public_key,
             "signing refused: the key changed"
@@ -1876,7 +1957,7 @@ impl QuoteSigner {
                 quote_id: intent.quote_id,
             }])
             .await?;
-        match self.use_quote_key(&authorization, intent, fields) {
+        match self.use_quote_key(&authorization, intent, fields).await {
             Ok(signature) => Ok(signature),
             Err(e) => {
                 self.guard.release(authorization).await;
@@ -1886,7 +1967,7 @@ impl QuoteSigner {
     }
 
     /// Opens the quote key: the only place its scalar is exposed.
-    fn use_quote_key(
+    async fn use_quote_key(
         &self,
         authorization: &Authorization,
         intent: &QuoteIntent<'_>,
@@ -1904,7 +1985,7 @@ impl QuoteSigner {
             "signing refused: not the canonical of this quote"
         );
         match self.key.remote_signer() {
-            Some(remote) => remote.sign_quote(fields, &canonical),
+            Some(remote) => remote.sign_quote_async(fields, &canonical).await,
             None => {
                 let scalar = self.key.scalar()?;
                 atomic_quote::sign_quote_scalar(&scalar, &canonical)

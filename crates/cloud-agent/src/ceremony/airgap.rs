@@ -5,6 +5,7 @@ use std::io::{Read as _, Write};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use agent_control::{EntryBody, LogEntry, UtcTime};
 use agent_logic::secret::Zeroizing;
 use agent_logic::signer::root_seed::{self, RootSeed, SEED_RECORD_LEN, SHEET_LINES};
 use agent_logic::signer::session::OpCertBundle;
@@ -17,8 +18,8 @@ use serde::{Deserialize, Serialize};
 use signing_gate::ceremony::{self, RecoveryStage, Signable};
 use signing_gate::request::MAX_CEREMONY_JSON_BYTES;
 use signing_gate::record::{
-    CEREMONY_SCHEMA, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject, PartyRecord, RootKeys,
-    RootSlot, document_sha256, spki,
+    CEREMONY_SCHEMA, CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject, Hosting,
+    PartyRecord, RootKeys, RootSlot, document_sha256, spki,
 };
 
 use crate::control::prompt::{PROMPT_TIMEOUT, Prompter, Terminal, Yes, confirm_typed};
@@ -49,6 +50,7 @@ pub enum AirgapCommands {
         from_sheet: bool,
     },
     /// Check a ceremony request, show what it changes, and sign it once `sign serial <N>` is typed
+    /// (for a genesis, `sign owner <account>`)
     Sign {
         /// The request file
         #[arg(long = "in", value_name = "FILE")]
@@ -158,16 +160,32 @@ fn ensure_absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Writes `path` whole or not at all: a synced file beside it, linked in place so that an existing
+/// file is never replaced, then the folder synced.
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(mode)
-        .open(path)
-        .with_context(|| format!("{} (an existing file is never replaced)", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
+    let name = path.file_name().ok_or_else(|| anyhow!("{} names no file", path.display()))?;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut temp_name = std::ffi::OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{}.tmp", std::process::id()));
+    let temp = dir.join(temp_name);
+    let linked = (|| -> Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&temp)
+            .with_context(|| format!("{} (an existing file is never replaced)", temp.display()))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::hard_link(&temp, path).with_context(|| format!("{} (an existing file is never replaced)", path.display()))
+    })();
+    let removed = fs::remove_file(&temp);
+    linked?;
+    removed.with_context(|| format!("{} was written, but its copy {} is left: delete it", path.display(), temp.display()))?;
+    fs::File::open(dir)
+        .and_then(|folder| folder.sync_all())
+        .with_context(|| format!("folder {}", dir.display()))
 }
 
 /// A plain file of at most `max` bytes.
@@ -176,7 +194,10 @@ fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Zeroizing<Vec<u8>>>
     ensure!(meta.is_file(), "{what} {} is not a plain file", path.display());
     ensure!(meta.len() <= max, "{what} {} is larger than {max} bytes", path.display());
     let file = fs::File::open(path).with_context(|| format!("{what} {}", path.display()))?;
-    let mut bytes = Zeroizing::new(Vec::new());
+    // Sized once from the file, so that no copy of a seed is left behind by a growing buffer.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(
+        usize::try_from(meta.len().min(max).saturating_add(1)).unwrap_or_default(),
+    ));
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("{what} {}", path.display()))?;
@@ -219,22 +240,19 @@ fn describe_root(public: &RootPub, out: &mut dyn Write) -> Result<()> {
 async fn type_sheet(prompter: &dyn Prompter, out: &mut dyn Write) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
     ensure!(prompter.interactive(), "no terminal to type the sheet on");
     writeln!(out, "Type the {SHEET_LINES} lines of the sheet as written, number and check included.")?;
-    let mut text = Zeroizing::new(String::new());
+    let mut sheet = root_seed::SheetRecord::default();
     for n in 1..=SHEET_LINES {
         let mut accepted = false;
         for _ in 0..SHEET_LINE_TRIES {
             write!(out, "line {n:02}: ")?;
             out.flush()?;
-            let line = Zeroizing::new(
-                prompter
-                    .line(PROMPT_TIMEOUT)
-                    .await?
-                    .ok_or_else(|| anyhow!("no line typed within {PROMPT_TIMEOUT:?}"))?,
-            );
+            let line = prompter
+                .secret_line(PROMPT_TIMEOUT)
+                .await?
+                .ok_or_else(|| anyhow!("no line typed within {PROMPT_TIMEOUT:?}"))?;
             match root_seed::sheet_line(&line) {
-                Ok(Some((typed, _))) if usize::from(typed) == n => {
-                    text.push_str(&line);
-                    text.push('\n');
+                Ok(Some((typed, bytes))) if usize::from(typed) == n => {
+                    sheet.put(typed, &bytes)?;
                     accepted = true;
                     break;
                 }
@@ -245,7 +263,7 @@ async fn type_sheet(prompter: &dyn Prompter, out: &mut dyn Write) -> Result<Zero
         }
         ensure!(accepted, "line {n} was not typed correctly in {SHEET_LINE_TRIES} tries");
     }
-    root_seed::record_from_sheet(&text)
+    sheet.finish()
 }
 
 /// Makes a root pair in `dir`, or the next pair with `next`; `from_sheet` restores the pair from
@@ -334,9 +352,95 @@ fn subject(subject: CeremonySubject) -> &'static str {
     }
 }
 
-/// The serial typed to confirm: the namespace's or the hosting's next serial, else 1.
-fn confirmation_serial(request: &CeremonyRequest) -> u32 {
-    request.new_dnd_serial.or(request.new_ptp_serial).unwrap_or(1)
+/// What is typed to confirm: a genesis names its owner account, any other ceremony the namespace's
+/// or the hosting's next serial.
+fn confirmation_phrase(request: &CeremonyRequest) -> Result<String> {
+    if request.kind == CeremonyKind::Genesis {
+        let entry = decoded_entry(request)?.ok_or_else(|| anyhow!("genesis carries its entry"))?;
+        let EntryBody::Link(link) = entry.body() else {
+            bail!("a genesis entry links an owner");
+        };
+        return Ok(format!("sign owner {}", link.owner_account.get()));
+    }
+    Ok(format!("sign serial {}", request.new_dnd_serial.or(request.new_ptp_serial).unwrap_or(1)))
+}
+
+/// `text` with every character unsafe on a terminal replaced.
+fn shown(text: &str) -> String {
+    text.chars().map(|c| if signing_gate::text::is_log_unsafe(c) { '?' } else { c }).collect()
+}
+
+fn hosts_text(hosting: &Hosting) -> String {
+    let hosts: Vec<String> = hosting
+        .hosts
+        .iter()
+        .map(|host| {
+            let onboarding = if host.onboarding { ", onboarding" } else { "" };
+            format!("{} ({}{onboarding})", shown(&host.participant_uid), permission(host.permission))
+        })
+        .collect();
+    let listed = if hosts.is_empty() { "none".to_owned() } else { hosts.join(", ") };
+    format!("{listed}; threshold {}", hosting.confirmation_threshold)
+}
+
+fn utc(time: UtcTime) -> String {
+    u64::try_from(time.unix_secs()).map_or_else(|_| "before 1970".to_owned(), ceremony::utc_text)
+}
+
+fn decoded_entry(request: &CeremonyRequest) -> Result<Option<LogEntry>> {
+    ceremony::entry_bytes(request)?
+        .map(|bytes| {
+            LogEntry::decode(&bytes).map_err(|e| anyhow!("the request's control entry does not decode: {}", e.code_name()))
+        })
+        .transpose()
+}
+
+/// What the carried control entry says: for a link its owner, controllers and end, for a key
+/// rotation the new agent key and serial.
+fn describe_entry(request: &CeremonyRequest, out: &mut dyn Write) -> Result<()> {
+    let Some(entry) = decoded_entry(request)? else {
+        return Ok(());
+    };
+    let body = entry.body();
+    writeln!(
+        out,
+        "  entry:       {} #{}, made {}, effective {}",
+        body.kind().as_str(),
+        entry.seq(),
+        utc(entry.created_at()),
+        utc(entry.effective_at())
+    )?;
+    match body {
+        EntryBody::Link(link) => {
+            writeln!(out, "  owner:       account {}", link.owner_account.get())?;
+            writeln!(out, "  link ends:   {}", utc(link.expires_at))?;
+            for controller in &link.controllers {
+                writeln!(
+                    out,
+                    "  controller:  {} ({}), {} key {}, may {}",
+                    controller.label().as_str(),
+                    controller.id().fingerprint(),
+                    controller.controller_type().as_str(),
+                    short_hash(controller.key().key_bytes()),
+                    controller.capabilities()
+                )?;
+            }
+        }
+        EntryBody::RotateAgentKey(rotation) => writeln!(
+            out,
+            "  new agent:   key {} at serial {}",
+            short_hash(rotation.new_agent_key.as_bytes()),
+            rotation.topology_serial
+        )?,
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The first 8 bytes of SHA-256, in hex.
+fn short_hash(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(bytes).get(..8).unwrap_or_default())
 }
 
 fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], out: &mut dyn Write) -> Result<()> {
@@ -373,15 +477,22 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
     if let (Some(p384), Some(mldsa65)) = (&keys.new_op_p384_spki, &keys.new_op_mldsa65_spki) {
         writeln!(out, "  new op keys: {}", fingerprints(p384, mldsa65)?)?;
     }
-    for host in &request.hosting.hosts {
-        let onboarding = if host.onboarding { ", onboarding" } else { "" };
-        writeln!(out, "  host:        {} ({}{onboarding})", host.participant_uid, permission(host.permission))?;
+    match &request.hosting_before {
+        Some(before) => {
+            writeln!(out, "  hosts now:   {}", hosts_text(before))?;
+            writeln!(out, "  hosts after: {}", hosts_text(&request.hosting))?;
+        }
+        None if matches!(request.kind, CeremonyKind::Genesis | CeremonyKind::RootRotation) => writeln!(
+            out,
+            "  hosts:       {} (as the request names them; no transaction here lists them)",
+            hosts_text(&request.hosting)
+        )?,
+        None => writeln!(out, "  hosts:       {}", hosts_text(&request.hosting))?,
     }
-    writeln!(out, "  threshold:   {}", request.hosting.confirmation_threshold)?;
     for signable in signables {
         writeln!(out, "  signs:       {} {}", subject(signable.subject), signable.covers)?;
     }
-    Ok(())
+    describe_entry(request, out)
 }
 
 /// When the request's control entry must reach the rpc. This machine's clock may be off, so a
@@ -414,8 +525,8 @@ fn cross_check(root: &RootSeed, message: &[u8], p384_der: &[u8], mldsa65: &[u8])
         .map_err(|_| anyhow!("the second check refused an ML-DSA-65 signature"))
 }
 
-/// Checks a request, shows its summary, and once `sign serial <N>` is typed signs everything its
-/// kind needs; writes the response and returns its SHA-256.
+/// Checks a request, shows its summary, and once its phrase is typed signs everything its kind
+/// needs; writes the response and returns its SHA-256.
 pub async fn sign(files: &SignFiles<'_>, prompter: &dyn Prompter, out: &mut dyn Write) -> Result<String> {
     ensure_absent(files.response)?;
     let max = u64::try_from(MAX_CEREMONY_JSON_BYTES).unwrap_or(u64::MAX);
@@ -443,7 +554,7 @@ pub async fn sign(files: &SignFiles<'_>, prompter: &dyn Prompter, out: &mut dyn 
     summarize(&request, &request_sha256, &signables, out)?;
     let now = agent_logic::clock::unix_now().map_or(0, |since| since.as_secs());
     write_entry_due(&request, now, out)?;
-    let phrase = format!("sign serial {}", confirmation_serial(&request));
+    let phrase = confirmation_phrase(&request)?;
     confirm_typed(prompter, out, &phrase, Yes::Refused).await?;
 
     let mut signatures = Vec::new();

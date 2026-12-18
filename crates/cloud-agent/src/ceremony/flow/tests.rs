@@ -93,25 +93,6 @@ fn state(ptp: u32, ops: &[PartyPublicKey; 2], hosts: &[&str], threshold: u32) ->
 }
 
 #[test]
-fn the_record_order_names_each_kind() {
-    use CeremonyKind as K;
-    for kind in [
-        K::Onboarding,
-        K::OpRotation,
-        K::OpRecovery,
-        K::RootRotation,
-        K::Genesis,
-        K::HostingAdd,
-        K::HostingRemove,
-        K::HostingThreshold,
-    ] {
-        assert_eq!(kind_of(kind.as_str()).unwrap(), kind);
-    }
-    assert!(kind_of("rotation").is_err());
-    assert!(kind_of("").is_err());
-}
-
-#[test]
 fn the_run_flags_name_the_hosting_change() {
     assert_eq!(HostingChange::from_flags(None, None), None);
     assert_eq!(
@@ -161,8 +142,10 @@ fn a_recovery_carries_its_first_stage_s_op_cert_into_the_change() {
     let change = op_recovery_change_request(&start, &next_ops(), &tx, None, &op_cert).unwrap();
     assert_eq!(ceremony::recovery_stage(&change), Some(ceremony::RecoveryStage::Change));
     assert_eq!(change.op_cert_canonical_b64.as_deref(), Some(op_cert.as_str()));
-    let (recovering, _) = sample::verified_op_recovery_change("lp-1").unwrap();
+    let (mut recovering, _) = sample::verified_op_recovery_change("lp-1").unwrap();
     ceremony::check_against_record(&first, &recovering).unwrap();
+    assert!(ceremony::check_against_record(&change, &recovering).is_err(), "another first stage's answer");
+    recovering.ceremony_response = Some(sample::ceremony_response(&first).unwrap().1);
     ceremony::check_against_record(&change, &recovering).unwrap();
     let (json, response) = sample::ceremony_response(&change).unwrap();
     let closed = ceremony::close(&recovering, &json, &response).unwrap();
@@ -210,7 +193,21 @@ fn a_hosting_change_names_the_hosts_after_it() {
     let tx = fixtures::party_to_participant(&record.party_id, 2, &ops, &listed(&[A]), 1);
     let request = hosting_request(&start, CeremonyKind::HostingRemove, removed.clone(), &tx).unwrap();
     assert_eq!(request.hosting, removed);
+    assert_eq!(request.hosting_before.as_ref(), Some(&start.hosting));
     assert_eq!(request.new_ptp_serial, Some(2));
+    let canonical = STANDARD.decode(request.op_cert_canonical_b64.as_deref().unwrap()).unwrap();
+    let cert = OperationalKeyCert::parse_canonical(&canonical).unwrap();
+    assert_eq!((cert.dnd_serial, cert.ptp_serial), (record.dnd_serial, 2));
+    assert_eq!([cert.op_p384_public_key, cert.op_mldsa65_public_key], ops);
+
+    let mut ordered = record.clone();
+    ordered.hosting = start.hosting.clone();
+    ordered.ceremony_order = Some(CeremonyKind::HostingRemove);
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    let closed = ceremony::close(&ordered, &json, &response).unwrap();
+    assert_eq!((closed.hosting.clone(), closed.ptp_serial), (removed.clone(), 2));
+    closed.check_chain().unwrap();
+
     let both = fixtures::party_to_participant(&record.party_id, 2, &ops, &listed(&[A, B]), 1);
     assert!(
         hosting_request(&start, CeremonyKind::HostingRemove, removed, &both).is_err(),
@@ -445,4 +442,165 @@ fn the_run_flags_fit_the_order() {
     unlinked.check(CeremonyKind::RootRotation).unwrap();
     assert!(unlinked.check(CeremonyKind::Genesis).is_err());
     RunFlags::default().check(CeremonyKind::HostingRemove).unwrap();
+}
+
+#[test]
+fn a_retired_serial_says_whether_the_kept_request_was_submitted() {
+    let dir = std::env::temp_dir().join(format!("flow-moved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = dir.join("request.json");
+    let retired = || anyhow!("open session: status PermissionDenied: session certificate is bound to a retired topology serial");
+
+    let unsure = moved_past(retired(), Some(&kept)).to_string();
+    assert!(unsure.contains("Check the change"), "{unsure}");
+    let marker = submitted_marker(&kept);
+    assert_eq!(marker, dir.join("request.submitted"));
+    mark_submitted(&marker).unwrap();
+    let first = std::fs::read(&marker).unwrap();
+    mark_submitted(&marker).unwrap();
+    assert_eq!(std::fs::read(&marker).unwrap(), first, "a marker is written once");
+    let landed = moved_past(retired(), Some(&kept)).to_string();
+    assert!(landed.contains("was submitted") && landed.contains("Close the ceremony"), "{landed}");
+    assert!(moved_past(retired(), None).to_string().contains("Check the change"));
+    assert_eq!(moved_past(anyhow!("connection refused"), Some(&kept)).to_string(), "connection refused");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn only_a_busy_or_unreachable_signer_is_asked_again() {
+    let refusal = |code: RefusalCode| anyhow::Error::from(SignerRefusal { code: code.as_u32() });
+    assert!(refused(&refusal(RefusalCode::Caller)));
+    assert!(refused(&refusal(RefusalCode::Ceremony)));
+    assert!(!refused(&refusal(RefusalCode::Unavailable)));
+    assert!(!refused(&anyhow!("the operational signer failed (Unavailable)")));
+}
+
+#[test]
+fn a_genesis_finishes_only_with_the_pins_its_preparation_showed() {
+    use super::super::entry::{ShownPins, ensure_pins_shown};
+
+    let dir = std::env::temp_dir().join(format!("ceremony-pins-{}-{}", std::process::id(), NOW));
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = dir.join("abc.json");
+    assert!(shown_pins(&kept).unwrap().is_none());
+    let shown: ShownPins = [
+        ("PARTY_FEE".to_string(), Some(A.to_string())),
+        ("PARTY_PREPAID_TRAFFIC".to_string(), None),
+    ]
+    .into_iter()
+    .collect();
+    keep(&pins_file(&kept), &serde_json::to_vec_pretty(&shown).unwrap()).unwrap();
+    let read = shown_pins(&kept).unwrap().unwrap();
+    assert_eq!(read, shown);
+
+    ensure_pins_shown(&[("PARTY_FEE", Some(A.to_string()))], Some(&read)).unwrap();
+    ensure_pins_shown(&[], Some(&read)).unwrap();
+    ensure_pins_shown(&[("PARTY_PREPAID_TRAFFIC", None)], Some(&read)).unwrap();
+    let other = ensure_pins_shown(&[("PARTY_FEE", Some(B.to_string()))], Some(&read)).unwrap_err();
+    assert!(other.to_string().contains("names PARTY_FEE otherwise"), "{other}");
+    let unseen = ensure_pins_shown(&[("PARTY_TRAFFIC_FEE", Some(A.to_string()))], Some(&read)).unwrap_err();
+    assert!(unseen.to_string().contains("PARTY_TRAFFIC_FEE"), "{unseen}");
+    ensure_pins_shown(&[], None).unwrap();
+    let lost = ensure_pins_shown(&[("PARTY_FEE", Some(A.to_string()))], None).unwrap_err();
+    assert!(lost.to_string().contains("not kept beside its request"), "{lost}");
+
+    std::fs::write(pins_file(&kept), b"[1]").unwrap();
+    assert!(shown_pins(&kept).unwrap_err().to_string().contains("does not hold the pins"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_kept_request_is_finished_again_only_for_the_order_keys_and_change_of_now() {
+    use super::super::recovery::Pinned;
+
+    fn pair(keys: [PartyPublicKey; 2]) -> Pair {
+        let [PartyPublicKey::EcP384(p384), PartyPublicKey::MlDsa65(mldsa65)] = keys else {
+            panic!("not a composite pair");
+        };
+        (p384, mldsa65)
+    }
+    let record = record();
+    let party = Pinned {
+        network: &record.network,
+        party_id: &record.party_id,
+        roots: pair(record.root_keys.current.public_keys().unwrap()),
+    };
+    let (op_p384, op_mldsa65) = pair(record.op_keys.current.public_keys().unwrap());
+    let ordered = |order: CeremonyKind| RemoteKeys {
+        op_p384,
+        op_mldsa65,
+        op_pending: None,
+        root_pending: None,
+        quote_spki_hex: None,
+        quote_spki_pending_hex: None,
+        op_cert: None,
+        dnd_serial: record.dnd_serial,
+        ptp_serial: record.ptp_serial,
+        party_state: signing_gate::record::PartyState::Active,
+        ceremony_order: Some(order),
+        thresholds: Default::default(),
+    };
+    let none = RunFlags::default();
+    let threshold = |t: u32| RunFlags {
+        change: Some(HostingChange::Threshold { confirmation_threshold: t }),
+        ..RunFlags::default()
+    };
+
+    let (_, rotation) = op_rotation(&record);
+    let mut keys = ordered(CeremonyKind::OpRotation);
+    assert!(!ordered_now(&rotation, &party, &keys, &none, None), "no pending pair");
+    keys.op_pending = Some(pair(next_ops()));
+    assert!(ordered_now(&rotation, &party, &keys, &none, None));
+    assert!(!ordered_now(&rotation, &party, &keys, &threshold(1), None), "a hosting flag");
+    let mut moved = ordered(CeremonyKind::OpRotation);
+    moved.op_pending = keys.op_pending;
+    moved.ptp_serial = record.ptp_serial.saturating_add(1);
+    assert!(!ordered_now(&rotation, &party, &moved, &none, None), "the record moved on");
+    let mut other = rotation.clone();
+    other.party_id = B.into();
+    assert!(!ordered_now(&other, &party, &keys, &none, None), "another party");
+    keys.ceremony_order = Some(CeremonyKind::RootRotation);
+    assert!(!ordered_now(&rotation, &party, &keys, &none, None), "another order");
+
+    let roots = root_rotation_request(&start(&record), &next_roots(), &root_rotation_transactions(&record, 2), None).unwrap();
+    let mut keys = ordered(CeremonyKind::RootRotation);
+    keys.root_pending = Some(pair(next_roots().public_keys().unwrap()));
+    assert!(ordered_now(&roots, &party, &keys, &none, None));
+    keys.root_pending = Some(pair(record.root_keys.current.public_keys().unwrap()));
+    assert!(!ordered_now(&roots, &party, &keys, &none, None), "other pending roots");
+
+    let first = op_recovery_op_cert_request(&start(&record), &next_ops()).unwrap();
+    let op_cert = first.op_cert_canonical_b64.clone().unwrap();
+    let tx = fixtures::party_to_participant(&record.party_id, 2, &next_ops(), &sample::active_host(), 1);
+    let change = op_recovery_change_request(&start(&record), &next_ops(), &tx, None, &op_cert).unwrap();
+    let mut keys = ordered(CeremonyKind::OpRecovery);
+    keys.op_pending = Some(pair(next_ops()));
+    assert!(ordered_now(&change, &party, &keys, &none, Some(&op_cert)));
+    assert!(!ordered_now(&change, &party, &keys, &none, Some("another")), "another first stage");
+    assert!(!ordered_now(&first, &party, &keys, &none, Some(&op_cert)), "the first stage itself");
+
+    let mut both = start(&record);
+    both.hosting = Hosting { hosts: vec![host(A), host(B)], confirmation_threshold: 2 };
+    let ops = both.ops.clone();
+    let listed_both = fixtures::party_to_participant(&record.party_id, 2, &ops, &listed(&[A, B]), 1);
+    let lowered = Hosting { hosts: vec![host(A), host(B)], confirmation_threshold: 1 };
+    let lowering = hosting_request(&both, CeremonyKind::HostingThreshold, lowered, &listed_both).unwrap();
+    let keys = ordered(CeremonyKind::HostingThreshold);
+    assert!(ordered_now(&lowering, &party, &keys, &threshold(1), None));
+    assert!(!ordered_now(&lowering, &party, &keys, &threshold(2), None), "another threshold");
+    assert!(!ordered_now(&lowering, &party, &keys, &none, None), "no flag");
+
+    let only_a = fixtures::party_to_participant(&record.party_id, 2, &ops, &listed(&[A]), 1);
+    let removed = Hosting { hosts: vec![host(A)], confirmation_threshold: 1 };
+    let removal = hosting_request(&both, CeremonyKind::HostingRemove, removed, &only_a).unwrap();
+    let keys = ordered(CeremonyKind::HostingRemove);
+    let remove = |uid: &str, t: Option<u32>| RunFlags {
+        change: Some(HostingChange::Remove { participant_uid: uid.into(), confirmation_threshold: t }),
+        ..RunFlags::default()
+    };
+    assert!(ordered_now(&removal, &party, &keys, &remove(B, None), None));
+    assert!(ordered_now(&removal, &party, &keys, &remove(&format!(" PAR::{B}"), Some(1)), None));
+    assert!(!ordered_now(&removal, &party, &keys, &remove(A, None), None), "another host");
+    assert!(!ordered_now(&removal, &party, &keys, &remove(B, Some(2)), None), "another threshold");
 }

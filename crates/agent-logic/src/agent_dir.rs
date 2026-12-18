@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// The file a moved folder names its old location in.
 pub const MOVED_FROM_FILE: &str = "moved_from.json";
+/// The file the agent holds locked while it runs from a folder.
+pub const AGENT_LOCK_FILE: &str = "agent.lock";
 /// Suffix of the copy a move builds before renaming it into place.
 pub const MOVING_SUFFIX: &str = ".migrating";
 /// Longest wait for the locks a move takes.
@@ -56,6 +58,27 @@ pub fn current() -> Option<PathBuf> {
         .get()
         .cloned()
         .or_else(|| std::env::current_dir().ok())
+}
+
+/// The run lock of the agent folder `dir`, taken without waiting: `None` while another process
+/// holds it. It is released when the file is dropped or its process ends.
+pub fn try_agent_lock(dir: &Path) -> Result<Option<File>> {
+    let path = dir.join(AGENT_LOCK_FILE);
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let handle = options
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    match handle.try_lock() {
+        Ok(()) => Ok(Some(handle)),
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -556,6 +579,25 @@ mod tests {
         assert!(lock_folder(&root, Some(Instant::now())).is_err());
         drop(folder);
         assert!(lock_folder(&root, Some(Instant::now())).is_ok());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_holder_has_the_run_lock_until_it_lets_go_and_a_move_skips_it() {
+        let root = temp_dir("run-lock");
+        let held = try_agent_lock(&root).unwrap().expect("a free lock is taken");
+        assert!(try_agent_lock(&root).unwrap().is_none(), "a second holder is refused");
+        drop(held);
+        let again = try_agent_lock(&root).unwrap().expect("the lock is free once its holder lets go");
+        assert!(skipped(OsStr::new(AGENT_LOCK_FILE)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(root.join(AGENT_LOCK_FILE)).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(again);
+        assert!(try_agent_lock(&root.join("none")).is_err(), "a missing folder is an error");
         let _ = fs::remove_dir_all(&root);
     }
 }

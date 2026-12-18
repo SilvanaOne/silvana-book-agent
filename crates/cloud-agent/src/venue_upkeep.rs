@@ -144,13 +144,9 @@ pub enum Outcome {
     WoundDown,
 }
 
-/// The key every venue should carry: the pending quote key while one is set, else the current one.
+/// The key every venue should carry: the one the signer signs quotes with.
 pub fn target_key(keys: &RemoteKeys) -> Option<&str> {
-    pick(keys.quote_spki_hex.as_deref(), keys.quote_spki_pending_hex.as_deref())
-}
-
-fn pick<'a>(current: Option<&'a str>, pending: Option<&'a str>) -> Option<&'a str> {
-    pending.or(current)
+    keys.quote_signing_spki_hex()
 }
 
 /// What the pass does in the signer's party state.
@@ -161,20 +157,18 @@ enum Plan {
     Retired,
 }
 
-fn plan(party_state: &str) -> Plan {
-    if party_state == PartyState::Retired.as_str() {
-        Plan::Retired
-    } else if party_state == PartyState::Retiring.as_str() {
-        Plan::WindDown
-    } else {
-        Plan::Align
+fn plan(party_state: PartyState) -> Plan {
+    match party_state {
+        PartyState::Retired => Plan::Retired,
+        PartyState::Retiring => Plan::WindDown,
+        _ => Plan::Align,
     }
 }
 
 /// Remote mode's pass before RFQ V2 starts, from the signer's keys and state.
 pub async fn start_pass(config: &BaseConfig, keys: &RemoteKeys) -> Result<Outcome> {
     let flags = Flags::default();
-    match plan(&keys.party_state) {
+    match plan(keys.party_state) {
         Plan::Retired => Err(anyhow!("the party is retired")),
         Plan::WindDown => {
             let mut client = crate::atomic_swap::create_atomic_client(config).await?;
@@ -231,17 +225,37 @@ mod tests {
 
     #[test]
     fn the_party_state_decides_the_pass() {
-        assert_eq!(plan("RETIRING"), Plan::WindDown);
-        assert_eq!(plan("RETIRED"), Plan::Retired);
-        for state in ["ACTIVE", "ROTATING_QUOTE", "ROTATING_OP", "PROVISIONING", ""] {
-            assert_eq!(plan(state), Plan::Align, "{state}");
+        assert_eq!(plan(PartyState::Retiring), Plan::WindDown);
+        assert_eq!(plan(PartyState::Retired), Plan::Retired);
+        use PartyState as S;
+        for state in [S::Active, S::RotatingQuote, S::RotatingOp, S::RotatingRoot, S::Provisioning] {
+            assert_eq!(plan(state), Plan::Align, "{state:?}");
         }
     }
 
     #[test]
-    fn venues_follow_the_pending_key_while_one_is_set() {
-        assert_eq!(pick(Some("30aa"), None), Some("30aa"));
-        assert_eq!(pick(Some("30aa"), Some("30bb")), Some("30bb"));
-        assert_eq!(pick(None, None), None);
+    fn venues_follow_the_pending_quote_key_only_while_it_rotates_in() {
+        let mut keys = agent_logic::signer::RemoteKeys {
+            op_p384: [0; message_signing::P384_SPKI_LEN],
+            op_mldsa65: [0; message_signing::ML_DSA_65_SPKI_LEN],
+            op_pending: None,
+            root_pending: None,
+            quote_spki_hex: Some("30aa".into()),
+            quote_spki_pending_hex: None,
+            op_cert: None,
+            dnd_serial: 1,
+            ptp_serial: 1,
+            party_state: PartyState::Active,
+            ceremony_order: None,
+            thresholds: Default::default(),
+        };
+        assert_eq!(target_key(&keys), Some("30aa"));
+        keys.quote_spki_pending_hex = Some("30bb".into());
+        assert_eq!(target_key(&keys), Some("30aa"), "a pending key outside its rotation is not used");
+        keys.party_state = PartyState::RotatingQuote;
+        assert_eq!(target_key(&keys), Some("30bb"));
+        keys.quote_spki_hex = None;
+        keys.quote_spki_pending_hex = None;
+        assert_eq!(target_key(&keys), None);
     }
 }

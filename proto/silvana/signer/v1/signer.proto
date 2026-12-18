@@ -49,6 +49,10 @@ message TransactionIntent {
   string transaction_id = 6;
   // When set, the transaction's fee consent is signed in the same call.
   optional string fees_json = 7;
+  string command_id = 9;
+  // The ledger service's signatures of its prepare response and of the response's fees.
+  bytes prepare_signature = 10;
+  bytes fees_signature = 11;
 }
 
 // A fee consent that is not signed together with its transaction.
@@ -60,7 +64,7 @@ message FeeConsentIntent {
   string proposal_id = 4;
   string fee_type = 5;
   string fees_json = 6;
-  // PayFeeAuthorization: the ledger service's signature over the fee schedule.
+  // The ledger service's signature over the fee schedule.
   bytes server_signature = 7;
 }
 

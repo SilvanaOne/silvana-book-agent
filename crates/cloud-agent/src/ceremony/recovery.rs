@@ -23,7 +23,8 @@ use signing_gate::record::{
 use super::entry::Control;
 use super::flow::{
     CeremonyCommands, HostingChange, MAX_WAIT_HOURS, Online, Pair, RunFlags, Start, ceremony_folder, finished,
-    hand_over_and_finish, held_response, hours_text, keep, keys_of, now_unix, op_recovery_op_cert_request,
+    hand_over_and_finish, held_response, hours_text, keep, kept_requests, keys_of, now_unix,
+    op_recovery_op_cert_request,
     read_document, request_bytes, wait_for_response,
 };
 use crate::DAppProviderClient;
@@ -121,6 +122,8 @@ async fn pending_online(
         folder: ceremony_folder(),
         control,
         recovery_op_cert: Some(op_cert),
+        step_lock: None,
+        shown_pins: None,
     })
 }
 
@@ -140,7 +143,7 @@ pub(crate) struct Pinned<'a> {
 }
 
 impl<'a> Pinned<'a> {
-    fn of(remote: &'a RemoteComposite) -> Self {
+    pub(crate) fn of(remote: &'a RemoteComposite) -> Self {
         let (p384, mldsa65) = remote.root_spkis();
         Self {
             network: remote.network().as_str(),
@@ -214,27 +217,9 @@ struct Kept {
 /// The kept first stages of the recovery the record orders now, each with the roots' answer if
 /// kept beside it or held by the signer, which is then kept too.
 fn kept_first_stages(remote: &RemoteComposite, folder: &Path, keys: &RemoteKeys) -> Result<Vec<Kept>> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Ok(Vec::new());
-    };
     let party = Pinned::of(remote);
     let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let named = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !named {
-            continue;
-        }
-        let Ok(json) = read_document(&path) else {
-            continue;
-        };
-        let Ok(request) = CeremonyRequest::from_json(&json) else {
-            continue;
-        };
+    for (path, json, request) in kept_requests(folder) {
         if !first_stage_of(&request, &party, keys) {
             continue;
         }
@@ -343,7 +328,15 @@ pub async fn run_command(
             let keys = remote.refresh()?;
             let (first, response) = answered_first_stage(&remote, &ceremony_folder(), &keys, wait_hours, out).await?;
             let bundle = recovery_bundle(&first, &response, keys.op_cert.as_ref())?;
+            let lock = super::daemon::step_lock(
+                CeremonyKind::OpRecovery,
+                "run `cloud-agent ceremony run` again, which goes on from the answered first stage",
+            )?;
             let mut online = pending_online(&config, env_file, Arc::clone(&remote), bundle).await?;
+            online.step_lock = lock;
+            if online.finish_answered(&RunFlags::default(), out).await? {
+                return Ok(());
+            }
             writeln!(out, "The new pair opened its recovery session; preparing the second stage.")?;
             let request = online.prepare(&RunFlags::default(), out).await?;
             hand_over_and_finish(&mut online, &request, wait_hours, out).await
@@ -370,10 +363,15 @@ pub async fn run_command(
                     .ok_or_else(|| anyhow!("the signer holds no response to this request yet"))?,
             };
             ceremony::check_response(&json, &response)?;
+            let lock = super::daemon::step_lock(
+                CeremonyKind::OpRecovery,
+                &format!("run `cloud-agent ceremony finish --request {}` again", request.display()),
+            )?;
             let keys = remote.refresh()?;
             let bundle = recovery_bundle(&parsed, &response, keys.op_cert.as_ref())?;
             let mut online = pending_online(&config, env_file, remote, bundle).await?;
-            let finished_request = online.finish(&json, &response, out).await?;
+            online.step_lock = lock;
+            let finished_request = online.finish(&json, &response, &request, out).await?;
             finished(&finished_request, out)
         }
     }

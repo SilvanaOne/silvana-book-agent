@@ -1280,7 +1280,9 @@ pub fn inspect_observing(
         OperationExpectation::IssueTickets { .. }
         | OperationExpectation::SplitHoldings { .. }
         | OperationExpectation::CreateAtomicDvpVenue { .. }
-        | OperationExpectation::UpdateVenueKey { .. } => {
+        | OperationExpectation::UpdateVenueKey { .. }
+        | OperationExpectation::RetireVenue { .. }
+        | OperationExpectation::CancelTickets { .. } => {
             atomic::inspect_atomic_upkeep(bytes, expectation, &mut would_refuse)
         }
         OperationExpectation::BatchPayCc { .. } => multicall::inspect_batch_pay(bytes, expectation, &mut would_refuse),

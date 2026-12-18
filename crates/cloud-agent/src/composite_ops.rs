@@ -2254,6 +2254,7 @@ const MIN_ROTATION_REFETCH_ATTEMPTS: usize = 3;
 const STAGED_DND_SERIAL_PREFIX: &str = "# SILVANA_STAGED_DND_SERIAL=";
 const STAGED_PTP_SERIAL_PREFIX: &str = "# SILVANA_STAGED_PTP_SERIAL=";
 const STAGED_DETACH_ROOT_MARKER: &str = "# SILVANA_STAGED_DETACH_ROOT=1";
+const STAGED_RECOVERY_MARKER: &str = "# SILVANA_STAGED_RECOVERY=1";
 
 /// Copies `op_cert` to `<op_cert>.bak.<stage_ts>` only if that backup does not already exist
 /// (used when resuming/recovering a rotation whose initial run already created the backup).
@@ -2292,9 +2293,26 @@ fn format_staged_env_body(
     out
 }
 
+/// A recovery's staged file: the rotation format, marked so that only `recover-operational`
+/// finishes it, as the old operational keys take no part.
+fn format_recovery_staged_body(dnd_serial: u32, ptp_serial: u32, pairs: &[(&str, &str)]) -> Zeroizing<String> {
+    let body = format_staged_env_body(dnd_serial, ptp_serial, false, pairs);
+    let mut out = Zeroizing::new(String::with_capacity(
+        STAGED_RECOVERY_MARKER.len().saturating_add(1).saturating_add(body.len()),
+    ));
+    out.push_str(STAGED_RECOVERY_MARKER);
+    out.push('\n');
+    out.push_str(&body);
+    out
+}
+
 fn parse_staged_detach_requested(body: &str) -> bool {
     body.lines()
         .any(|line| line.trim() == STAGED_DETACH_ROOT_MARKER)
+}
+
+fn parse_staged_recovery(body: &str) -> bool {
+    body.lines().any(|line| line.trim() == STAGED_RECOVERY_MARKER)
 }
 
 fn parse_staged_serial_hints(body: &str) -> Option<(u32, u32)> {
@@ -2334,6 +2352,8 @@ struct StagedRotation {
     stage_ts: u64,
     hinted_serials: Option<(u32, u32)>,
     detach_requested: bool,
+    /// Written by `recover-operational`, which alone finishes it.
+    recovery: bool,
     p384_priv: Zeroizing<String>,
     p384_pub: String,
     mldsa_priv: Zeroizing<String>,
@@ -2483,6 +2503,7 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
         .map_err(|_| anyhow!("staged key file {} is not UTF-8 text", path.display()))?;
     let hinted_serials = parse_staged_serial_hints(body);
     let detach_requested = parse_staged_detach_requested(body);
+    let recovery = parse_staged_recovery(body);
     let vars = crate::env::FileVars::from_body(&bytes)
         .with_context(|| format!("cannot parse staged key file {}", path.display()))?;
 
@@ -2522,6 +2543,11 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
             });
         (inferred_kind, inferred_ts)
     };
+    ensure!(
+        !recovery || kind == RotationKind::Operational,
+        "{} is marked as a recovery of the operational keys but holds root keys",
+        path.display()
+    );
 
     let (p384_priv_var, p384_pub_var, mldsa_priv_var, mldsa_pub_var) = match kind {
         RotationKind::Root => (
@@ -2582,6 +2608,7 @@ fn load_staged_rotation(path: &Path, explicit_kind: Option<(RotationKind, u64)>)
         stage_ts,
         hinted_serials,
         detach_requested,
+        recovery,
         p384_priv,
         p384_pub,
         mldsa_priv,
@@ -5095,6 +5122,7 @@ pub async fn run_key_command(
             let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
             let reused_staged = match existing_staged.as_slice() {
                 [] => None,
+                [st] if st.recovery => bail!("{}", recovery_staged_refusal(st)),
                 [st] if st.kind != RotationKind::Operational => {
                     bail!(
                         "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
@@ -5589,6 +5617,7 @@ pub async fn run_key_command(
             let party_id_hint = lookup_from_file_vars(&vars, "PARTY_AGENT").unwrap_or_default();
             let reused_staged = match existing_staged.as_slice() {
                 [] => None,
+                [st] if st.recovery => bail!("{}", recovery_staged_refusal(st)),
                 [st] if st.kind != RotationKind::Root => {
                     bail!(
                         "found unfinished staged {} rotation file {}; run `cloud-agent key finish-staged` \
@@ -6281,7 +6310,23 @@ async fn finalize_root_rotation(
     Ok(())
 }
 
+/// Why a recovery's staged file is finished only by `recover-operational`.
+fn recovery_staged_refusal(staged: &StagedRotation) -> String {
+    format!(
+        "{} holds the keys of an unfinished recovery, which the old operational keys take no part \
+         in: run `cloud-agent key recover-operational`, which goes on from that file",
+        staged.path.display()
+    )
+}
+
 fn format_finish_staged_hint(staged: &StagedRotation, root_is_detached: bool) -> String {
+    if staged.recovery {
+        let mut cmd = String::from("cloud-agent key recover-operational");
+        if root_is_detached {
+            cmd.push_str(" --root-keys-file <ROOT_KEYS_FILE>");
+        }
+        return cmd;
+    }
     let mut cmd = format!(
         "cloud-agent key finish-staged --staged-file {}",
         staged.path.display()
@@ -6497,6 +6542,7 @@ async fn finish_staged_rotation(
             }
         }
     };
+    ensure!(!staged.recovery, "{}", recovery_staged_refusal(&staged));
 
     let vars = crate::env::FileVars::load_if_exists(env_file)?;
     let env_already_matches = staged.env_already_matches(&vars);
@@ -9087,6 +9133,69 @@ mod tests {
         assert_eq!(found[1].stage_ts, 1797450700);
         assert_eq!(found[1].hinted_serials, Some((2, 3)));
         assert!(!found[1].detach_requested);
+        assert!(!found[0].recovery && !found[1].recovery);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_s_staged_file_is_marked_and_points_only_at_recover_operational() {
+        let dir = TempDir::new("staged-recovery");
+        let env = dir.0.join(".env");
+        std::fs::write(&env, "PARTY_AGENT_KEY_SPEC=composite\n").unwrap();
+        let (p384_priv, p384_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (mldsa_priv, mldsa_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let op_pairs = [
+            ("PARTY_AGENT_OP_P384_PRIVATE_KEY", p384_priv.as_str()),
+            ("PARTY_AGENT_OP_P384_PUBLIC_KEY", p384_pub.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY", mldsa_priv.as_str()),
+            ("PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY", mldsa_pub.as_str()),
+        ];
+        let path = dir.0.join(".env.staged-op.1797450800");
+        std::fs::write(&path, format_recovery_staged_body(2, 4, &op_pairs).as_bytes()).unwrap();
+
+        let found = discover_staged_rotations(&env).unwrap();
+        let [st] = found.as_slice() else { panic!("one staged file, not {}", found.len()) };
+        assert!(st.recovery);
+        assert_eq!(st.kind, RotationKind::Operational);
+        assert_eq!(st.hinted_serials, Some((2, 4)));
+        assert_eq!(format_finish_staged_hint(st, false), "cloud-agent key recover-operational");
+        assert_eq!(
+            format_finish_staged_hint(st, true),
+            "cloud-agent key recover-operational --root-keys-file <ROOT_KEYS_FILE>"
+        );
+        for explicit in [None, Some(path.as_path())] {
+            let err = finish_staged_rotation(
+                &dir.0,
+                &env,
+                &dir.0.join("op-cert.json"),
+                explicit,
+                None,
+                None,
+                false,
+                false,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("run `cloud-agent key recover-operational`"), "{err}");
+        }
+        assert!(path.exists(), "the refusal leaves the staged keys where they are");
+
+        std::fs::write(&path, format_staged_env_body(2, 4, false, &op_pairs).as_bytes()).unwrap();
+        assert!(!load_staged_rotation(&path, None).unwrap().recovery);
+
+        let (root_priv, root_pub) = agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384).unwrap();
+        let (root_mldsa_priv, root_mldsa_pub) =
+            agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::MlDsa65).unwrap();
+        let root_pairs = [
+            ("PARTY_AGENT_ROOT_P384_PRIVATE_KEY", root_priv.as_str()),
+            ("PARTY_AGENT_ROOT_P384_PUBLIC_KEY", root_pub.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY", root_mldsa_priv.as_str()),
+            ("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY", root_mldsa_pub.as_str()),
+        ];
+        let root_path = dir.0.join(".env.staged-root.1797450900");
+        std::fs::write(&root_path, format_recovery_staged_body(2, 4, &root_pairs).as_bytes()).unwrap();
+        let err = load_staged_rotation(&root_path, None).err().unwrap().to_string();
+        assert!(err.contains("holds root keys"), "{err}");
     }
 
     #[test]

@@ -20,7 +20,7 @@ use orderbook_proto::signer::{self as proto, sign_request, sign_response, submit
 use sha2::Digest as _;
 use signing_gate::kind::FeeConsentKind;
 use signing_gate::policy::tickets::TicketThresholds;
-use signing_gate::record::CeremonyKind;
+use signing_gate::record::{CeremonyKind, PartyState};
 use signing_gate::refusal::RefusalCode;
 use signing_gate::request::MAX_SIGN_REQUEST_BYTES;
 use tokio::net::UnixStream;
@@ -48,9 +48,11 @@ pub const PRIVATE_KEY_ENV_VARS: [&str; 6] = [
 const MAX_IN_FLIGHT: usize = 8;
 const ATTEMPTS: u32 = 3;
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
-const CALL_LIMIT: Duration = Duration::from_secs(20);
+const CALL_LIMIT: Duration = Duration::from_secs(31);
 const SETUP_LIMIT: Duration = Duration::from_secs(5);
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// How much longer a caller waits than the call it bounds.
+const REPLY_SLACK: Duration = Duration::from_millis(50);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const QUOTE_SPKI_LEN: usize = 88;
 
@@ -127,6 +129,26 @@ impl fmt::Display for SignerRefusal {
 
 impl std::error::Error for SignerRefusal {}
 
+/// The signer holds a request for an approval: nothing was signed yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub ticket: String,
+    pub expires_at_unix: i64,
+}
+
+impl fmt::Display for PendingApproval {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ticket: String = self
+            .ticket
+            .chars()
+            .map(|c| if signing_gate::text::is_log_unsafe(c) { '?' } else { c })
+            .collect();
+        write!(f, "the operational signer holds the request for an approval (ticket {ticket}); nothing was signed")
+    }
+}
+
+impl std::error::Error for PendingApproval {}
+
 /// What `GetKeys` served for the party, checked against the pinned roots.
 #[derive(Clone, Debug)]
 pub struct RemoteKeys {
@@ -141,9 +163,19 @@ pub struct RemoteKeys {
     pub op_cert: Option<OpCertBundle>,
     pub dnd_serial: u32,
     pub ptp_serial: u32,
-    pub party_state: String,
-    pub ceremony_order: Option<String>,
+    pub party_state: PartyState,
+    pub ceremony_order: Option<CeremonyKind>,
     pub thresholds: TicketThresholds,
+}
+
+impl RemoteKeys {
+    /// The quote key the signer signs quotes with: the pending one while it rotates in.
+    pub fn quote_signing_spki_hex(&self) -> Option<&str> {
+        match (self.party_state, self.quote_spki_pending_hex.as_deref()) {
+            (PartyState::RotatingQuote, Some(pending)) => Some(pending),
+            _ => self.quote_spki_hex.as_deref(),
+        }
+    }
 }
 
 struct ReleaseSlot(Arc<AtomicUsize>);
@@ -204,12 +236,8 @@ impl Runtime {
         })
     }
 
-    /// Runs `fut` on this runtime and waits for it at most `limit`.
-    fn run<T, F>(&self, limit: Duration, fut: F) -> Result<T>
-    where
-        T: Send + 'static,
-        F: Future<Output = Result<T>> + Send + 'static,
-    {
+    /// A place in the queue of calls; refused while it is full.
+    fn reserve(&self) -> Result<ReleaseSlot> {
         let mut cur = self.in_flight.load(Ordering::Acquire);
         loop {
             ensure!(cur < MAX_IN_FLIGHT, "the operational signer queue is full");
@@ -219,20 +247,28 @@ impl Runtime {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => break,
+                Ok(_) => return Ok(ReleaseSlot(Arc::clone(&self.in_flight))),
                 Err(next) => cur = next,
             }
         }
-        let slot = ReleaseSlot(Arc::clone(&self.in_flight));
+    }
+
+    /// Spawns `fut` here, bounded by `limit` and skipped once the returned guard drops before it
+    /// starts; `reply` gets its result.
+    fn spawn<T, F>(&self, limit: Duration, fut: F, reply: impl FnOnce(Result<T>) + Send + 'static) -> Result<CancelOnDrop>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let slot = self.reserve()?;
         let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let guard = CancelOnDrop(Arc::clone(&cancelled));
         let deadline = Instant::now()
             .checked_add(limit)
             .ok_or_else(|| anyhow!("operational signer deadline overflow"))?;
-        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
         self.handle.spawn(async move {
-            let _slot = slot;
             if cancelled.load(Ordering::Acquire) {
+                drop(slot);
                 return;
             }
             let deadline = tokio::time::Instant::from_std(deadline);
@@ -240,9 +276,23 @@ impl Runtime {
                 Ok(result) => result,
                 Err(_) => Err(anyhow!("the operational signer did not answer within {limit:?}")),
             };
-            let _ = reply_tx.send(result);
+            drop(slot);
+            reply(result);
         });
-        match reply_rx.recv_timeout(limit.saturating_add(Duration::from_millis(50))) {
+        Ok(guard)
+    }
+
+    /// Runs `fut` on this runtime and waits for it at most `limit`, blocking the calling thread.
+    fn run<T, F>(&self, limit: Duration, fut: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let _cancel = self.spawn(limit, fut, move |result| {
+            let _ = reply_tx.send(result);
+        })?;
+        match reply_rx.recv_timeout(limit.saturating_add(REPLY_SLACK)) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 Err(anyhow!("the operational signer did not answer within {limit:?}"))
@@ -250,6 +300,23 @@ impl Runtime {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 Err(anyhow!("the operational signer call failed"))
             }
+        }
+    }
+
+    /// [`Self::run`] for async callers, whose worker is free while the signer answers.
+    async fn run_async<T, F>(&self, limit: Duration, fut: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T>> + Send + 'static,
+    {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let _cancel = self.spawn(limit, fut, move |result| {
+            let _ = reply_tx.send(result);
+        })?;
+        match tokio::time::timeout(limit.saturating_add(REPLY_SLACK), reply_rx).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(anyhow!("the operational signer call failed")),
+            Err(_) => Err(anyhow!("the operational signer did not answer within {limit:?}")),
         }
     }
 }
@@ -478,7 +545,20 @@ impl Scope {
             )),
             _ => bail!("the operational signer serves half of a pending root pair"),
         };
+        let party_state = PartyState::parse(&response.party_state)
+            .ok_or_else(|| anyhow!("the operational signer serves an unknown party state"))?;
+        let ceremony_order = match optional(&response.ceremony_order) {
+            None => None,
+            Some(order) => Some(
+                CeremonyKind::parse(&order)
+                    .ok_or_else(|| anyhow!("the operational signer serves an unknown ceremony order"))?,
+            ),
+        };
         let op_cert = if response.op_cert_canonical.is_empty() {
+            ensure!(
+                party_state == PartyState::Provisioning,
+                "the operational signer serves operational keys without the op-cert that ties them to the roots"
+            );
             None
         } else {
             let bundle = OpCertBundle {
@@ -507,8 +587,8 @@ impl Scope {
             op_cert,
             dnd_serial: response.dnd_serial,
             ptp_serial: response.ptp_serial,
-            party_state: response.party_state,
-            ceremony_order: optional(&response.ceremony_order),
+            party_state,
+            ceremony_order,
             thresholds: TicketThresholds::from_map(&response.ticket_threshold_amounts)
                 .map_err(|e| anyhow!("the operational signer serves malformed ticket thresholds: {e:#}"))?,
         })
@@ -568,7 +648,7 @@ impl Scope {
     /// under `bundle`, the op-cert the roots certified for it.
     fn recovery_view(&self, keys: RemoteKeys, bundle: &OpCertBundle) -> Result<RemoteKeys> {
         ensure!(
-            keys.ceremony_order.as_deref() == Some(CeremonyKind::OpRecovery.as_str()),
+            keys.ceremony_order == Some(CeremonyKind::OpRecovery),
             "the signer's record orders no op recovery"
         );
         let (op_p384, op_mldsa65) = keys
@@ -600,6 +680,8 @@ pub struct RemoteComposite {
     runtime: Runtime,
     /// The op-cert of a recovery's pending pair, which this view signs as.
     recovery: Option<OpCertBundle>,
+    /// Set once the signer signed with other keys or serials than the ones last read.
+    keys_changed: AtomicBool,
 }
 
 impl fmt::Debug for RemoteComposite {
@@ -669,6 +751,7 @@ impl RemoteComposite {
             channel,
             runtime,
             recovery,
+            keys_changed: AtomicBool::new(false),
         }))
     }
 
@@ -710,12 +793,41 @@ impl RemoteComposite {
             None => keys,
         });
         *crate::sync::write(&self.keys) = Arc::clone(&keys);
+        self.keys_changed.store(false, Ordering::Release);
         Ok(keys)
+    }
+
+    /// Whether the signer signed with other keys or serials than the ones last read; until they
+    /// are read again, nothing more is signed.
+    pub fn keys_changed(&self) -> bool {
+        self.keys_changed.load(Ordering::Acquire)
+    }
+
+    fn ensure_keys_current(&self) -> Result<()> {
+        ensure!(
+            !self.keys_changed(),
+            "signing refused: the operational signer's keys changed since they were read; start the agent again"
+        );
+        Ok(())
     }
 
     /// The composite agent key of the keys last read.
     pub fn agent_key(&self) -> Result<AgentKey> {
         agent_key_of(&self.scope, &self.keys())
+    }
+
+    fn sign_request(
+        &self,
+        intent: sign_request::Intent,
+        root_signatures: Vec<proto::RootSignature>,
+    ) -> Result<proto::SignRequest> {
+        Ok(proto::SignRequest {
+            request_id: crate::clock::uuid_v4()?.into_bytes().to_vec(),
+            network: self.scope.network.as_str().to_owned(),
+            party_id: self.scope.party_id.clone(),
+            intent: Some(intent),
+            root_signatures,
+        })
     }
 
     fn sign(&self, intent: sign_request::Intent) -> Result<proto::Signed> {
@@ -727,49 +839,55 @@ impl RemoteComposite {
         intent: sign_request::Intent,
         root_signatures: Vec<proto::RootSignature>,
     ) -> Result<proto::Signed> {
-        let request = proto::SignRequest {
-            request_id: crate::clock::uuid_v4()?.into_bytes().to_vec(),
-            network: self.scope.network.as_str().to_owned(),
-            party_id: self.scope.party_id.clone(),
-            intent: Some(intent),
-            root_signatures,
-        };
-        let response = self
-            .runtime
-            .run(CALL_LIMIT, call_sign(self.channel.clone(), request))?;
-        match response.outcome {
-            Some(sign_response::Outcome::Signed(signed)) => Ok(signed),
-            Some(sign_response::Outcome::Refused(refused)) => Err(SignerRefusal { code: refused.code }.into()),
-            Some(sign_response::Outcome::Pending(_)) => {
-                bail!("the operational signer holds the request for an approval; nothing was signed")
-            }
-            None => bail!("the operational signer answered nothing"),
-        }
+        let request = self.sign_request(intent, root_signatures)?;
+        signed_outcome(self.runtime.run(CALL_LIMIT, call_sign(self.channel.clone(), request))?)
+    }
+
+    async fn sign_async(&self, intent: sign_request::Intent) -> Result<proto::Signed> {
+        let request = self.sign_request(intent, Vec::new())?;
+        signed_outcome(self.runtime.run_async(CALL_LIMIT, call_sign(self.channel.clone(), request)).await?)
     }
 
     /// Signs `intent` with the operational pair; returns the composite signature of the
     /// message and, for a transaction with its fee consent, of the fee message.
     pub(super) fn sign_intent(&self, intent: &SigningIntent<'_>) -> Result<(AgentKey, Vec<u8>, Option<Vec<u8>>)> {
+        self.ensure_keys_current()?;
         let (request, fee_message) = proto_intent(intent)?;
         let keys = self.keys();
         let agent_key = agent_key_of(&self.scope, &keys)?;
         let signed = self.sign(request)?;
-        ensure!(
-            signed.ptp_serial == keys.ptp_serial,
-            "the operational signer signed at another serial; nothing was used"
-        );
-        let signature = op_signature(&keys, &intent.message(), &signed.p384_der, &signed.mldsa65)?;
-        let fee = match fee_message {
-            None => {
-                ensure!(
-                    signed.fee_p384_der.is_empty() && signed.fee_mldsa65.is_empty(),
-                    "the operational signer signed a fee consent that was not asked for"
-                );
-                None
-            }
-            Some(message) => Some(op_signature(&keys, &message, &signed.fee_p384_der, &signed.fee_mldsa65)?),
-        };
+        let (signature, fee) = self.checked(&keys, intent, fee_message, &signed)?;
         Ok((agent_key, signature, fee))
+    }
+
+    /// [`Self::sign_intent`] for async callers, whose worker is free while the signer answers.
+    pub(super) async fn sign_intent_async(
+        &self,
+        intent: &SigningIntent<'_>,
+    ) -> Result<(AgentKey, Vec<u8>, Option<Vec<u8>>)> {
+        self.ensure_keys_current()?;
+        let (request, fee_message) = proto_intent(intent)?;
+        let keys = self.keys();
+        let agent_key = agent_key_of(&self.scope, &keys)?;
+        let signed = self.sign_async(request).await?;
+        let (signature, fee) = self.checked(&keys, intent, fee_message, &signed)?;
+        Ok((agent_key, signature, fee))
+    }
+
+    /// The signatures in `signed`, which must be the pair of `keys` at their serial; otherwise the
+    /// keys changed under the agent, which then signs nothing more until they are read again.
+    fn checked(
+        &self,
+        keys: &RemoteKeys,
+        intent: &SigningIntent<'_>,
+        fee_message: Option<Vec<u8>>,
+        signed: &proto::Signed,
+    ) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+        let checked = signed_by(keys, intent, fee_message, signed);
+        if checked.is_err() {
+            self.keys_changed.store(true, Ordering::Release);
+        }
+        checked
     }
 
     /// Hands a ceremony request to the signer, which keeps it while the record orders that
@@ -856,19 +974,122 @@ impl RemoteComposite {
 
     /// Signs a quote: the signer rebuilds its canonical from the fields; DER hex.
     pub fn sign_quote(&self, fields: &CanonicalQuoteFields<'_>, canonical: &str) -> Result<String> {
+        self.ensure_keys_current()?;
         let keys = self.keys();
-        let spki = keys
-            .quote_spki_hex
-            .as_deref()
-            .ok_or_else(|| anyhow!("the operational signer holds no quote key"))?;
+        quote_key_of(&keys)?;
         let signed = self.sign(sign_request::Intent::Quote(quote_intent(fields)))?;
-        let der_hex = hex::encode(&signed.secp256k1_der);
-        ensure!(
-            atomic_quote::verify_quote(&der_hex, canonical, spki),
-            "the quote signature does not verify against the quote key"
-        );
-        Ok(der_hex)
+        match verified_quote(&keys, canonical, &signed) {
+            Some(der_hex) => Ok(der_hex),
+            None => Err(self.quote_mismatch(&keys, self.read_keys())),
+        }
     }
+
+    /// [`Self::sign_quote`] for async callers, whose worker is free while the signer answers.
+    pub async fn sign_quote_async(&self, fields: &CanonicalQuoteFields<'_>, canonical: &str) -> Result<String> {
+        self.ensure_keys_current()?;
+        let keys = self.keys();
+        quote_key_of(&keys)?;
+        let signed = self.sign_async(sign_request::Intent::Quote(quote_intent(fields))).await?;
+        match verified_quote(&keys, canonical, &signed) {
+            Some(der_hex) => Ok(der_hex),
+            None => Err(self.quote_mismatch(&keys, self.read_keys_async().await)),
+        }
+    }
+
+    /// A quote that does not verify under the key `keys` sign quotes with: when the signer's record
+    /// now names another, the keys changed under the agent, which then signs nothing more.
+    fn quote_mismatch(&self, keys: &RemoteKeys, now: Result<RemoteKeys>) -> anyhow::Error {
+        match now {
+            Ok(now) if now.quote_signing_spki_hex() != keys.quote_signing_spki_hex() => {
+                self.keys_changed.store(true, Ordering::Release);
+                anyhow!("the operational signer signs quotes with another key than the agent read: its keys changed")
+            }
+            _ => anyhow!("the quote signature does not verify against the quote key"),
+        }
+    }
+
+    /// The op-cert the signer's record holds now, adopted with its serials when it is for the same
+    /// operational pair; another pair means the keys changed under the agent. None in a recovery.
+    pub async fn reread_op_cert_async(&self) -> Result<Option<OpCertBundle>> {
+        if self.recovery.is_some() {
+            return Ok(None);
+        }
+        self.ensure_keys_current()?;
+        let now = self.read_keys_async().await?;
+        let held = self.keys();
+        if (now.op_p384, now.op_mldsa65) != (held.op_p384, held.op_mldsa65) {
+            self.keys_changed.store(true, Ordering::Release);
+            bail!("the operational signer's keys changed: the agent stops");
+        }
+        let bundle = now.op_cert.clone();
+        *crate::sync::write(&self.keys) = Arc::new(now);
+        Ok(bundle)
+    }
+
+    /// The party's keys as the signer serves them now, leaving the ones last read in place.
+    fn read_keys(&self) -> Result<RemoteKeys> {
+        let response = self.runtime.run(CALL_LIMIT, call_get_keys(self.channel.clone(), self.scope.keys_request()))?;
+        self.scope.check(response)
+    }
+
+    async fn read_keys_async(&self) -> Result<RemoteKeys> {
+        let response = self
+            .runtime
+            .run_async(CALL_LIMIT, call_get_keys(self.channel.clone(), self.scope.keys_request()))
+            .await?;
+        self.scope.check(response)
+    }
+}
+
+/// The quote signature in `signed` when it verifies under the key `keys` sign quotes with.
+fn verified_quote(keys: &RemoteKeys, canonical: &str, signed: &proto::Signed) -> Option<String> {
+    let der_hex = hex::encode(&signed.secp256k1_der);
+    let spki = keys.quote_signing_spki_hex()?;
+    atomic_quote::verify_quote(&der_hex, canonical, spki).then_some(der_hex)
+}
+
+fn quote_key_of(keys: &RemoteKeys) -> Result<&str> {
+    keys.quote_signing_spki_hex()
+        .ok_or_else(|| anyhow!("the operational signer holds no quote key"))
+}
+
+/// What a `Sign` answer gives: the signatures, else the refusal or the pending approval.
+fn signed_outcome(response: proto::SignResponse) -> Result<proto::Signed> {
+    match response.outcome {
+        Some(sign_response::Outcome::Signed(signed)) => Ok(signed),
+        Some(sign_response::Outcome::Refused(refused)) => Err(SignerRefusal { code: refused.code }.into()),
+        Some(sign_response::Outcome::Pending(pending)) => Err(PendingApproval {
+            ticket: pending.ticket,
+            expires_at_unix: pending.expires_at_unix,
+        }
+        .into()),
+        None => bail!("the operational signer answered nothing"),
+    }
+}
+
+/// The operational pair's signatures in `signed` over `intent`, and over `fee_message` when asked.
+fn signed_by(
+    keys: &RemoteKeys,
+    intent: &SigningIntent<'_>,
+    fee_message: Option<Vec<u8>>,
+    signed: &proto::Signed,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    ensure!(
+        signed.ptp_serial == keys.ptp_serial,
+        "the operational signer signed at another serial; nothing was used"
+    );
+    let signature = op_signature(keys, &intent.message(), &signed.p384_der, &signed.mldsa65)?;
+    let fee = match fee_message {
+        None => {
+            ensure!(
+                signed.fee_p384_der.is_empty() && signed.fee_mldsa65.is_empty(),
+                "the operational signer signed a fee consent that was not asked for"
+            );
+            None
+        }
+        Some(message) => Some(op_signature(keys, &message, &signed.fee_p384_der, &signed.fee_mldsa65)?),
+    };
+    Ok((signature, fee))
 }
 
 /// Both halves must verify over `message` under `pair`.
@@ -964,6 +1185,11 @@ fn proto_intent(intent: &SigningIntent<'_>) -> Result<(sign_request::Intent, Opt
                 OwnRequestBytes::Ledger(raw) => transaction_intent::OwnRequest::LedgerRequest(raw.to_vec()),
                 OwnRequestBytes::Atomic(raw) => transaction_intent::OwnRequest::AtomicRequest(raw.to_vec()),
             };
+            let ledger_signature = |b64: &str| {
+                STANDARD
+                    .decode(b64)
+                    .map_err(|_| anyhow!("signing refused: the ledger service's signature is not base64"))
+            };
             let intent = sign_request::Intent::Transaction(proto::TransactionIntent {
                 prepared_transaction: context.prepared_transaction.to_vec(),
                 hashing_scheme_version: context.hashing_scheme_version.to_owned(),
@@ -972,6 +1198,9 @@ fn proto_intent(intent: &SigningIntent<'_>) -> Result<(sign_request::Intent, Opt
                 own_request: Some(own_request),
                 transaction_id: context.transaction_id.to_owned(),
                 fees_json,
+                command_id: context.command_id.to_owned(),
+                prepare_signature: ledger_signature(context.ledger_signatures.prepare)?,
+                fees_signature: ledger_signature(context.ledger_signatures.fees)?,
             });
             return Ok((intent, fee_message));
         }
@@ -979,7 +1208,12 @@ fn proto_intent(intent: &SigningIntent<'_>) -> Result<(sign_request::Intent, Opt
             consent,
             server_signature,
             ..
-        } => sign_request::Intent::FeeConsent(fee_consent_intent(consent, *server_signature)),
+        } => {
+            let server_signature = server_signature.ok_or_else(|| {
+                anyhow!("signing refused: the operational signer needs the ledger service's signature of the fees")
+            })?;
+            sign_request::Intent::FeeConsent(fee_consent_intent(consent, server_signature))
+        }
         SigningIntent::SessionCert(bytes) => sign_request::Intent::SessionCert(canonical(bytes)),
         SigningIntent::ControlEntry(signable) => {
             ensure!(
@@ -1007,8 +1241,8 @@ fn proto_intent(intent: &SigningIntent<'_>) -> Result<(sign_request::Intent, Opt
     Ok((intent, None))
 }
 
-fn fee_consent_intent(consent: &FeeConsent<'_>, server_signature: Option<&[u8]>) -> proto::FeeConsentIntent {
-    let server_signature = server_signature.map(<[u8]>::to_vec).unwrap_or_default();
+fn fee_consent_intent(consent: &FeeConsent<'_>, server_signature: &[u8]) -> proto::FeeConsentIntent {
+    let server_signature = server_signature.to_vec();
     match *consent {
         FeeConsent::Transaction {
             transaction_id,
@@ -1073,7 +1307,7 @@ fn quote_intent(fields: &CanonicalQuoteFields<'_>) -> proto::QuoteIntent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::signer::{Authorization, TxContext, TxHash};
+    use crate::signer::{Authorization, LedgerSignatures, TxContext, TxHash};
     use std::collections::HashMap;
 
     fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -1116,6 +1350,53 @@ mod tests {
         assert_eq!(SignerRefusal { code: 99 }.kind(), None);
     }
 
+    #[test]
+    fn a_pending_answer_is_its_own_error_with_its_ticket_in_safe_text() {
+        let response = proto::SignResponse {
+            outcome: Some(sign_response::Outcome::Pending(proto::Pending {
+                ticket: "t-1\u{1b}[2J".into(),
+                expires_at_unix: 1_800_000_000,
+            })),
+        };
+        let err = signed_outcome(response).unwrap_err();
+        let pending = err.downcast_ref::<PendingApproval>().expect("a pending answer");
+        assert_eq!((pending.ticket.as_str(), pending.expires_at_unix), ("t-1\u{1b}[2J", 1_800_000_000));
+        assert_eq!(
+            err.to_string(),
+            "the operational signer holds the request for an approval (ticket t-1?[2J); nothing was signed"
+        );
+    }
+
+    #[test]
+    fn every_attempt_fits_in_one_call() {
+        let pauses: Duration = (1..ATTEMPTS).map(|n| RETRY_PAUSE.saturating_mul(n)).sum();
+        assert!(ATTEMPT_TIMEOUT.saturating_mul(ATTEMPTS).saturating_add(pauses) <= CALL_LIMIT);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_awaited_call_leaves_the_caller_s_runtime_free_and_is_bounded() {
+        let runtime = Runtime::start().unwrap();
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&ticks);
+        let ticker = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(7)
+        };
+        assert_eq!(runtime.run_async(Duration::from_secs(5), slow).await.unwrap(), 7);
+        assert!(ticks.load(Ordering::Relaxed) >= 10, "the caller's runtime ran on while the signer answered");
+        ticker.abort();
+        let never = std::future::pending::<Result<()>>();
+        let err = runtime.run_async(Duration::from_millis(100), never).await.unwrap_err();
+        assert!(err.to_string().contains("did not answer within"), "{err}");
+        assert_eq!(runtime.in_flight.load(Ordering::Acquire), 0, "a bounded call gives its place back");
+    }
+
     fn context<'a>(transaction_id: &'a str) -> TxContext<'a> {
         TxContext {
             prepared_transaction: b"tx",
@@ -1124,6 +1405,8 @@ mod tests {
             expectation_json: "{}",
             own_request: OwnRequestBytes::Atomic(b"req"),
             transaction_id,
+            command_id: "cmd-1",
+            ledger_signatures: LedgerSignatures { prepare: "AQI=", fees: "AwQ=" },
         }
     }
 
@@ -1142,17 +1425,41 @@ mod tests {
         let sign_request::Intent::Transaction(t) = intent else { panic!("not a transaction") };
         assert_eq!((t.transaction_id.as_str(), t.fees_json.as_deref()), ("tx-1", Some("[]")));
         assert!(matches!(t.own_request, Some(transaction_intent::OwnRequest::AtomicRequest(_))));
+        assert_eq!((t.command_id.as_str(), t.prepare_signature, t.fees_signature), ("cmd-1", vec![1, 2], vec![3, 4]));
         assert_eq!(fee, Some(signing_gate::bytes::canonical_message(&own.canonical())));
         assert!(proto_intent(&tx(&local, Some(&ctx), None)).unwrap().1.is_none());
 
+        let garbled = TxContext {
+            ledger_signatures: LedgerSignatures { prepare: "not base64!", fees: "" },
+            ..context("tx-1")
+        };
         for (what, intent) in [
             ("server hash", tx(&fallback, Some(&ctx), None)),
             ("no context", tx(&local, None, None)),
             ("another transaction's fee", tx(&local, Some(&ctx), Some(&other))),
             ("a pay-fee consent", tx(&local, Some(&ctx), Some(&pay))),
+            ("a garbled ledger signature", tx(&local, Some(&garbled), None)),
         ] {
             assert!(proto_intent(&intent).is_err(), "{what}");
         }
+    }
+
+    #[test]
+    fn a_fee_consent_alone_carries_the_ledger_service_signature() {
+        let auth = Authorization::unrestricted(1);
+        let consent = FeeConsent::Transaction { party_id: "p::1220", transaction_id: "tx-1", fees_json: "[]" };
+        let canonical = consent.canonical();
+        let alone = |server_signature| SigningIntent::FeeConsent {
+            canonical: &canonical,
+            authorization: &auth,
+            consent: &consent,
+            server_signature,
+        };
+        let err = proto_intent(&alone(None)).unwrap_err().to_string();
+        assert!(err.contains("ledger service's signature"), "{err}");
+        let (intent, _) = proto_intent(&alone(Some(&[9u8; 64]))).unwrap();
+        let sign_request::Intent::FeeConsent(c) = intent else { panic!("not a fee consent") };
+        assert_eq!((c.kind.as_str(), c.transaction_id.as_str(), c.server_signature), ("TxFeesAuthorization", "tx-1", vec![9u8; 64]));
     }
 
     #[test]

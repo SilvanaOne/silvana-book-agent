@@ -66,6 +66,9 @@ pub struct TxFacts {
     pub venues: Vec<CreatedVenue>,
     /// Every settlement ticket the transaction creates outside rolled-back nodes, in node order.
     pub tickets: Vec<CreatedTicket>,
+    /// Every settlement ticket a consuming choice archives outside rolled-back nodes, by contract
+    /// id, in node order.
+    pub archived_tickets: Vec<String>,
     /// Created or exercised templates outside the model, as `module:entity`, sorted.
     pub unmodelled: Vec<String>,
     /// The non-empty memos of root transfers, in root order: a `TransferFactory_Transfer`
@@ -338,6 +341,9 @@ pub fn extract_facts(
                 }
                 if e.consuming && consumed.insert(e.contract_id.as_str()) {
                     consumed_in_order.push(e.contract_id.as_str());
+                    if model == Some(Model::Ticket) {
+                        facts.archived_tickets.push(e.contract_id.clone());
+                    }
                 }
                 if model == Some(Model::Venue) && e.choice_id == SETTLE_CHOICE {
                     if facts.atomic_settle.is_some() {
@@ -2973,6 +2979,58 @@ mod tests {
             assert_eq!(f.venues, venues, "{choice}");
             assert_eq!(f.tickets, tickets, "{choice}");
         }
+    }
+
+    #[test]
+    fn a_venue_retire_and_a_ticket_cancel_check_their_fields() {
+        use crate::types::{Coverage, OperationExpectation};
+        use prost::Message as _;
+        let ticket = |cid: &str| {
+            with_cid(
+                create(
+                    ident(TICKET_T.0, TICKET_T.1),
+                    record(vec![("lp", party(P)), ("ticketId", text(cid))]),
+                    &[P],
+                ),
+                cid,
+            )
+        };
+        let cancel = with_input_contract(
+            prepared(
+                &["0"],
+                vec![
+                    exercise_node("0", service_root("AtomicDVPService_CancelTickets", &["1", "2"])),
+                    fetch_node("1", fetch(ident(TICKET_T.0, TICKET_T.1), "tk1", &[P])),
+                    exercise_node("2", spend("tk1", TICKET_T)),
+                ],
+                vec![],
+                &[P],
+            ),
+            ticket("tk1"),
+        );
+        let mut retire_root = root(("AtomicDVP", "AtomicDVP"), "AtomicDVP_Retire", &[]);
+        retire_root.contract_id = "v1".into();
+        retire_root.consuming = true;
+        let retire = with_input_contract(
+            prepared(&["0"], vec![exercise_node("0", retire_root)], vec![], &[P]),
+            venue_contract("v1", "30aa"),
+        );
+        assert_eq!(facts(&cancel).archived_tickets, vec!["tk1".to_string()]);
+        assert!(facts(&retire).archived_tickets.is_empty() && facts(&retire).venues.is_empty());
+
+        let findings = |p: &PreparedTransaction, e: &OperationExpectation| {
+            crate::inspector::inspect_observing(&p.encode_to_vec(), e, false).unwrap().1
+        };
+        let retire_venue = |cid: &str| OperationExpectation::RetireVenue { lp_party: P.into(), venue_cid: cid.into() };
+        let cancel_tickets = |n: usize| OperationExpectation::CancelTickets { lp_party: P.into(), ticket_count: n };
+        assert_eq!(retire_venue("v1").coverage(), Coverage::Fields);
+        assert_eq!(cancel_tickets(1).coverage(), Coverage::Fields);
+        assert!(findings(&retire, &retire_venue("v1")).is_empty(), "{:?}", findings(&retire, &retire_venue("v1")));
+        assert!(findings(&cancel, &cancel_tickets(1)).is_empty(), "{:?}", findings(&cancel, &cancel_tickets(1)));
+        assert!(!findings(&cancel, &cancel_tickets(2)).is_empty(), "another count");
+        assert!(!findings(&retire, &retire_venue("v2")).is_empty(), "another venue");
+        assert!(!findings(&retire, &cancel_tickets(1)).is_empty(), "a retire is no cancel");
+        assert!(!findings(&cancel, &retire_venue("v1")).is_empty(), "a cancel is no retire");
     }
 
     /// The venue `cid` of P with provider Q for TOK/CC, under the quote key `key`.

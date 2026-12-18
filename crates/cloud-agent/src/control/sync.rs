@@ -686,9 +686,8 @@ pub async fn sign_and_upload(
     Ok(head)
 }
 
-/// Uploads an entry the roots co-signed offline, as it is: the rpc takes it up to a day after it was
-/// made, so it must have [`ROOT_SIGNED_MARGIN_SECS`] of that left. Appended locally once accepted;
-/// a re-run resumes the same entry left pending.
+/// Uploads an entry the roots co-signed offline, as it is, with [`ROOT_SIGNED_MARGIN_SECS`] left of the
+/// day the rpc takes it in; appended locally once accepted, and a re-run resumes it.
 pub async fn upload_root_signed(
     ctx: &ControlContext,
     rpc: &ControlRpc,

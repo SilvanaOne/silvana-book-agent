@@ -8,8 +8,8 @@ pub mod tickets;
 use std::collections::BTreeMap;
 
 use agent_control::{
-    Amount, EvalContext, InstrumentId, InstrumentRef, Intent, OperationKind, PartyId, ReasonCode,
-    Rules, UsageDelta, UsageTotals, UtcTime, evaluate,
+    Amount, DEFAULT_LINKED_RULES, EvalContext, InstrumentId, InstrumentRef, Intent, OperationKind,
+    PartyId, ReasonCode, Rules, UsageDelta, UsageTotals, UtcTime, check_packages, evaluate,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
@@ -113,7 +113,7 @@ pub enum Verdict {
     },
     /// An invariant refused; nothing overrides it.
     Refuse(Refusal),
-    /// The rules refused; an approval could override it, recording only `usage`'s counts.
+    /// The rules refused; an approval could override it, recording `usage`.
     RulesRefuse { refusal: Refusal, usage: Usage },
 }
 
@@ -139,22 +139,13 @@ pub fn decide(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Verdict {
         Ok(Judged {
             usage,
             rules: Some(refusal),
-        }) => {
-            let counts_only = Usage {
-                amounts: Vec::new(),
-                counts: usage.counts,
-            };
-            match input.record.policy_mode {
-                PolicyMode::Enforce => Verdict::RulesRefuse {
-                    refusal,
-                    usage: counts_only,
-                },
-                PolicyMode::Observe => Verdict::Sign {
-                    usage: counts_only,
-                    observed: Some(refusal),
-                },
-            }
-        }
+        }) => match input.record.policy_mode {
+            PolicyMode::Enforce => Verdict::RulesRefuse { refusal, usage },
+            PolicyMode::Observe => Verdict::Sign {
+                usage,
+                observed: Some(refusal),
+            },
+        },
     }
 }
 
@@ -205,11 +196,17 @@ fn judge(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Result<Judged, Ref
             if !live {
                 return Err(state_refusal(state, "a fee consent"));
             }
+            if *kind == FeeConsentKind::PayFee && state == PartyState::Retiring {
+                return Err(state_refusal(state, "a trade's fee consent"));
+            }
             fee_consent(input, *kind, fees_json)
         }
-        Subject::SessionCert => {
+        Subject::SessionCert { order } => {
             if !live {
                 return Err(state_refusal(state, "a session certificate"));
+            }
+            if *order && state == PartyState::Retiring {
+                return Err(state_refusal(state, "a session that places orders"));
             }
             within_count(input, Counter::SessionCerts)?;
             Ok(Judged {
@@ -287,6 +284,20 @@ fn transaction(input: &PolicyInput<'_>, tx: &TransactionSubject) -> Result<Judge
             format!("no market lists {}", mapped.unlisted.join(", ")),
         ));
     }
+    if judged.rules.is_none()
+        && let Some(reason) = mapped.no_market
+    {
+        judged.rules = Some(refusal(RefusalCode::Policy, reason));
+    }
+    if judged.rules.is_none()
+        && let Some(used) = &tx.packages
+        && let Err(package) = check_packages(input.rules, used)
+    {
+        judged.rules = Some(refusal(
+            RefusalCode::Policy,
+            format!("package {package} is outside the rules"),
+        ));
+    }
     judged.usage.counts.extend(counter);
     Ok(judged)
 }
@@ -337,9 +348,25 @@ fn rules_verdict(input: &PolicyInput<'_>, intent: &Intent) -> Result<Judged, Ref
         return Err(refusal(RefusalCode::Paused, reason));
     }
     Ok(Judged {
-        usage: Usage::default(),
+        usage: Usage {
+            amounts: usage_regardless(&ctx, intent),
+            counts: Vec::new(),
+        },
         rules: Some(refusal(code_of(decision.reason), reason)),
     })
+}
+
+/// What `intent` adds to the usage whatever the rules decide: the evaluator's tally under rules
+/// that allow everything, for an operation signed past a refusal.
+fn usage_regardless(ctx: &EvalContext<'_>, intent: &Intent) -> Vec<agent_control::UsageDelta> {
+    let open = Rules {
+        transfers: agent_control::policy::TransferRules {
+            directed_only: false,
+            ..DEFAULT_LINKED_RULES.transfers
+        },
+        ..DEFAULT_LINKED_RULES
+    };
+    evaluate(&open, ctx, intent, None).usage
 }
 
 fn code_of(reason: ReasonCode) -> RefusalCode {
@@ -399,6 +426,187 @@ pub fn fee_total_cc(fees_json: &str) -> Result<Amount, Refusal> {
 mod tests {
     use super::*;
     use crate::record::tests::sample_record;
+    use std::collections::BTreeSet;
+    use tx_verifier::facts::{FlowKind, TxFacts, ValueFlow};
+    use tx_verifier::{HashCheck, VerificationResult};
+
+    const NOW: i64 = 1_800_000_000_000_000;
+
+    fn decided(record: &PartyRecord, recomputed: &Recomputed) -> Verdict {
+        let rules = record.rules().unwrap();
+        let party = record.party().unwrap();
+        let usage = UsageSnapshot::default();
+        let thresholds = TicketThresholds::default();
+        let input = PolicyInput {
+            record,
+            rules: &rules,
+            party: &party,
+            now_micros: NOW,
+            usage: &usage,
+            thresholds: &thresholds,
+        };
+        decide(&input, recomputed)
+    }
+
+    fn with_rules(record: &mut PartyRecord, edit: impl FnOnce(&mut Rules)) {
+        use sha2::Digest as _;
+        let mut rules = record.rules().unwrap();
+        edit(&mut rules);
+        let bytes = rules.encode().unwrap();
+        record.rules = String::from_utf8(bytes.clone()).unwrap().lines().map(str::to_owned).collect();
+        record.rules_sha256 = hex::encode(sha2::Sha256::digest(&bytes));
+    }
+
+    /// Rules as an LP's: a traffic cap and fee caps, so maintenance and locks are limited.
+    fn lp_rules(record: &mut PartyRecord) {
+        with_rules(record, |rules| {
+            rules.maintenance.traffic_cc_per_day = Some(Amount::parse("100").unwrap());
+            rules.fees.cc_per_consent = Some(Amount::parse("5").unwrap());
+            rules.fees.cc_per_day = Some(Amount::parse("500").unwrap());
+        });
+    }
+
+    fn transaction(
+        expectation: &str,
+        facts: TxFacts,
+        coverage: tx_verifier::Coverage,
+        packages: Option<BTreeSet<agent_control::PackageId>>,
+    ) -> Recomputed {
+        Recomputed {
+            op: None,
+            fee: None,
+            quote: None,
+            subject: Subject::Transaction(Box::new(TransactionSubject {
+                expectation: serde_json::from_str(expectation).unwrap(),
+                verification: VerificationResult {
+                    accepted: true,
+                    computed_hash: [1; 32],
+                    summary: String::new(),
+                    warnings: Vec::new(),
+                    rejection_reason: None,
+                    burn_holding_cids: Vec::new(),
+                    hash_check: HashCheck::Match,
+                    coverage,
+                    would_refuse: Vec::new(),
+                },
+                facts,
+                transaction_id: "tx-1".into(),
+                fees_json: None,
+                packages,
+            })),
+        }
+    }
+
+    fn signs(verdict: &Verdict) -> bool {
+        matches!(verdict, Verdict::Sign { observed: None, .. })
+    }
+
+    #[test]
+    fn a_retiring_party_retires_its_venue_and_cancels_its_tickets_under_enforced_rules() {
+        let mut record = sample_record();
+        lp_rules(&mut record);
+        record.state = PartyState::Retiring;
+        let lp = record.party_id.clone();
+        let retire = format!(r#"{{"RetireVenue":{{"lp_party":"{lp}","venue_cid":"v1"}}}}"#);
+        let cancel = format!(r#"{{"CancelTickets":{{"lp_party":"{lp}","ticket_count":2}}}}"#);
+        for expectation in [&retire, &cancel] {
+            let checked = transaction(expectation, TxFacts::default(), tx_verifier::Coverage::Fields, None);
+            let verdict = decided(&record, &checked);
+            assert!(signs(&verdict), "{expectation}: {verdict:?}");
+            let unchecked = transaction(expectation, TxFacts::default(), tx_verifier::Coverage::Unverified, None);
+            assert!(decided(&record, &unchecked).refusal().is_some(), "{expectation}: unchecked fields");
+        }
+        record.state = PartyState::Active;
+        let verdict = decided(&record, &transaction(&retire, TxFacts::default(), tx_verifier::Coverage::Fields, None));
+        assert_eq!(verdict.refusal().map(|r| r.code), Some(RefusalCode::PartyState), "only while retiring");
+    }
+
+    #[test]
+    fn the_rules_packages_bound_what_a_transaction_uses() {
+        let mut record = sample_record();
+        let allowed = agent_control::PackageId::parse(&"02".repeat(32)).unwrap();
+        let other = agent_control::PackageId::parse(&"03".repeat(32)).unwrap();
+        with_rules(&mut record, |rules| {
+            rules.packages = agent_control::policy::Allowlist {
+                any: false,
+                items: vec![allowed],
+            };
+        });
+        let lp = record.party_id.clone();
+        let issue = format!(r#"{{"IssueTickets":{{"lp_party":"{lp}","ticket_count":2}}}}"#);
+        let used = |ids: &[agent_control::PackageId]| Some(ids.iter().copied().collect::<BTreeSet<_>>());
+        let fine = transaction(&issue, TxFacts::default(), tx_verifier::Coverage::Fields, used(&[allowed]));
+        assert!(signs(&decided(&record, &fine)));
+        let refused = transaction(&issue, TxFacts::default(), tx_verifier::Coverage::Fields, used(&[allowed, other]));
+        let verdict = decided(&record, &refused);
+        assert!(matches!(&verdict, Verdict::RulesRefuse { refusal, .. } if refusal.code == RefusalCode::Policy && refusal.reason.contains("package")), "{verdict:?}");
+    }
+
+    #[test]
+    fn a_refused_operation_signed_anyway_counts_its_amounts() {
+        let mut record = sample_record();
+        let lp = record.party_id.clone();
+        let receiver = format!("other::1220{}", "a".repeat(64));
+        let transfer = format!(
+            r#"{{"TransferCc":{{"sender_party":"{lp}","receiver_party":"{receiver}","amount":"100","command_id":"c"}}}}"#
+        );
+        let facts = TxFacts {
+            outflows: vec![ValueFlow {
+                to: receiver,
+                instrument_admin: record.cc.admin.clone(),
+                instrument_id: record.cc.id.clone(),
+                amount: rust_decimal::Decimal::from(100),
+                kind: FlowKind::Holding,
+            }],
+            ..TxFacts::default()
+        };
+        let recomputed = transaction(&transfer, facts, tx_verifier::Coverage::Fields, None);
+        let counted = |usage: &Usage| usage.amounts.iter().any(|d| d.amount == Amount::parse("100").unwrap());
+        match decided(&record, &recomputed) {
+            Verdict::RulesRefuse { refusal, usage } => {
+                assert!(refusal.reason.contains("DirectedOnly"), "{refusal:?}");
+                assert!(counted(&usage), "an approval records the amounts: {usage:?}");
+            }
+            other => panic!("not a rules refusal: {other:?}"),
+        }
+        record.policy_mode = PolicyMode::Observe;
+        match decided(&record, &recomputed) {
+            Verdict::Sign { usage, observed: Some(_) } => assert!(counted(&usage), "{usage:?}"),
+            other => panic!("not signed under observation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_retiring_party_places_no_orders_and_pays_no_trade_fees() {
+        let mut record = sample_record();
+        record.state = PartyState::Retiring;
+        let session = |order: bool| Recomputed {
+            op: None,
+            fee: None,
+            quote: None,
+            subject: Subject::SessionCert { order },
+        };
+        assert_eq!(decided(&record, &session(true)).refusal().map(|r| r.code), Some(RefusalCode::PartyState));
+        assert!(signs(&decided(&record, &session(false))));
+        let consent = |kind: FeeConsentKind| Recomputed {
+            op: None,
+            fee: None,
+            quote: None,
+            subject: Subject::FeeConsent {
+                kind,
+                transaction_id: "tx-1".into(),
+                fees_json: "[]".into(),
+            },
+        };
+        assert_eq!(
+            decided(&record, &consent(FeeConsentKind::PayFee)).refusal().map(|r| r.code),
+            Some(RefusalCode::PartyState)
+        );
+        assert!(signs(&decided(&record, &consent(FeeConsentKind::Transaction))));
+        record.state = PartyState::Active;
+        assert!(signs(&decided(&record, &session(true))));
+        assert!(signs(&decided(&record, &consent(FeeConsentKind::PayFee))));
+    }
 
     #[test]
     fn fee_totals_are_exact_and_strict() {
@@ -442,7 +650,9 @@ mod tests {
             )
         };
         assert!(input(&usage).is_ok());
-        usage.counts.insert(Counter::SessionCerts, 4);
+        usage.counts.insert(Counter::SessionCerts, 11);
+        assert!(input(&usage).is_ok());
+        usage.counts.insert(Counter::SessionCerts, 12);
         assert_eq!(input(&usage).unwrap_err().code, RefusalCode::Cap);
         assert_eq!(Counter::Quotes.window_secs(), 60);
     }

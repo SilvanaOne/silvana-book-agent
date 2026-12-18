@@ -22,6 +22,9 @@ use signing_gate::record::{CeremonyKind, CeremonyRequest, CeremonyResponse, Cere
 use super::flow::{current_op_pair, new_op_pair};
 use crate::control::{ControlContext, ControlRpc, link, pins, sync};
 
+/// The platform parties a genesis's preparation showed, kept beside its request.
+pub type ShownPins = std::collections::BTreeMap<String, Option<String>>;
+
 /// What prepare does for an agent that is not linked in agent control.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unlinked {
@@ -98,20 +101,22 @@ impl Control {
         Ok(Some(pending.signable().bytes().to_vec()))
     }
 
-    /// The first entry, from the owner's link code.
-    pub async fn genesis_entry(&self, code: &str, out: &mut dyn Write) -> Result<Vec<u8>> {
+    /// The first entry, from the owner's link code, and the pins its preparation showed.
+    pub async fn genesis_entry(&self, code: &str, out: &mut dyn Write) -> Result<(Vec<u8>, ShownPins)> {
         let (ctx, rpc) = self.open().await?;
-        let entry = link::genesis_entry(&ctx, &rpc, out, code).await?;
-        Ok(entry.signable().bytes().to_vec())
+        let (entry, offer) = link::genesis_entry(&ctx, &rpc, out, code).await?;
+        let shown = offer.into_iter().map(|(key, value)| (key.to_owned(), value)).collect();
+        Ok((entry.signable().bytes().to_vec(), shown))
     }
 
     /// Completes the request's entry with the roots' and the signer's halves and uploads it. A re-run
-    /// resumes an upload left pending and skips an entry the local log holds.
+    /// resumes an upload left pending and skips an entry the local log holds. `shown`: a genesis's pins.
     pub async fn finish_entry(
         &self,
         remote: &RemoteComposite,
         request: &CeremonyRequest,
         response: &CeremonyResponse,
+        shown: Option<&ShownPins>,
         out: &mut dyn Write,
     ) -> Result<()> {
         let Some(bytes) = ceremony::entry_bytes(request)? else {
@@ -128,6 +133,14 @@ impl Control {
             return Ok(());
         }
         let (ctx, rpc) = self.open().await?;
+        let offer = match ctx.env_file.as_deref() {
+            Some(env_file) if target.seq == 1 => {
+                let offer = pins::for_link(env_file, &ctx.config.orderbook_grpc_url).await;
+                ensure_pins_shown(&offer, shown)?;
+                offer
+            }
+            _ => Vec::new(),
+        };
         let lock = ctx.store.lock().await?;
         let resumed = ctx
             .store
@@ -149,7 +162,6 @@ impl Control {
         if head.seq == 1 {
             link::write_signed_times(out, signed.entry());
             if let Some(env_file) = ctx.env_file.as_deref() {
-                let offer = pins::for_link(env_file, &ctx.config.orderbook_grpc_url).await;
                 pins::write_after_link(out, env_file, &offer);
             }
             let _ = writeln!(
@@ -160,6 +172,24 @@ impl Control {
         }
         Ok(())
     }
+}
+
+/// Refuses a genesis whose pins are not the ones its preparation showed: the agent config changed.
+pub fn ensure_pins_shown(offer: &[(&'static str, Option<String>)], shown: Option<&ShownPins>) -> Result<()> {
+    if offer.is_empty() {
+        return Ok(());
+    }
+    let shown = shown.ok_or_else(|| {
+        anyhow!("the platform parties shown when the genesis was prepared are not kept beside its request: prepare it again")
+    })?;
+    for (key, value) in offer {
+        ensure!(
+            shown.get(*key).is_some_and(|kept| kept == value),
+            "the agent config names {key} otherwise than when the genesis was prepared: check the platform \
+             parties, then prepare the genesis again"
+        );
+    }
+    Ok(())
 }
 
 /// Refuses an entry that does not follow `head`: another entry landed since it was prepared.

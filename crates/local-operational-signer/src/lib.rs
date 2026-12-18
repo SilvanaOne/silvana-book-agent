@@ -9,12 +9,15 @@ pub mod store;
 
 use std::fs;
 use std::future::Future;
+use std::io;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use orderbook_proto::signer::{self as proto, operational_signer_server::{OperationalSigner, OperationalSignerServer}};
 use prost::Message as _;
 use signing_gate::gate::{Caller, Gate, NoApprovals, RecordCaller, SystemClock, Timeouts, Trace};
@@ -22,9 +25,12 @@ use signing_gate::local::LocalKeys;
 use signing_gate::policy::tickets::TicketThresholds;
 use signing_gate::refusal::{Refusal, RefusalCode};
 use signing_gate::request::MAX_SIGN_REQUEST_BYTES;
-use tokio::net::UnixListener;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::UnixListenerStream;
-use tonic::transport::server::UdsConnectInfo;
+use tonic::transport::server::{Connected, UdsConnectInfo};
 use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
@@ -36,6 +42,10 @@ pub type LocalGate = Gate<LocalKeys, FileStore, RecordCaller, NoApprovals, Syste
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const STREAMS_PER_CONNECTION: usize = 32;
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// Connections open at once; more are closed as they arrive.
+const MAX_CONNECTIONS: usize = 64;
+/// How long a signer already on the socket has to answer before it counts as there.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Where the signer listens and what it serves.
 #[derive(Clone, Debug)]
@@ -47,6 +57,9 @@ pub struct Config {
     pub caller: String,
     /// Peers allowed in; empty allows only the signer's own uid.
     pub allow_uids: Vec<u32>,
+    /// Lets the signer's own uid call it. A caller of that uid could rewrite the records and
+    /// read the keys, so the agent should run as another user.
+    pub allow_own_uid: bool,
     pub thresholds: TicketThresholds,
 }
 
@@ -86,7 +99,20 @@ impl Service {
 }
 
 fn status(refusal: &Refusal) -> Status {
-    Status::permission_denied(refusal.to_string())
+    match refusal.code {
+        RefusalCode::Unavailable => Status::unavailable(refusal.to_string()),
+        _ => Status::permission_denied(refusal.to_string()),
+    }
+}
+
+/// Runs `work` to its end even when the call that asked for it is dropped, so that the gate
+/// releases what it reserved; the gate's own deadline bounds it.
+async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'static) -> Result<T, Status> {
+    let runtime = tokio::runtime::Handle::try_current().map_err(|_| Status::unavailable("no runtime"))?;
+    runtime
+        .spawn(work)
+        .await
+        .map_err(|_| Status::unavailable("the signing task stopped"))
 }
 
 fn log(rpc: &'static str, trace: &Trace) {
@@ -120,8 +146,13 @@ impl OperationalSigner for Service {
     async fn sign(&self, request: Request<proto::SignRequest>) -> Result<Response<proto::SignResponse>, Status> {
         let caller = self.caller(&request)?;
         let body = request.into_inner().encode_to_vec();
-        let (response, trace) = self.gate.sign(&caller, &body).await;
-        log("sign", &trace);
+        let gate = Arc::clone(&self.gate);
+        let response = detached(async move {
+            let (response, trace) = gate.sign(&caller, &body).await;
+            log("sign", &trace);
+            response
+        })
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -149,8 +180,14 @@ impl OperationalSigner for Service {
         request: Request<proto::CeremonyRequest>,
     ) -> Result<Response<proto::SubmitCeremonyResponse>, Status> {
         let caller = self.caller(&request)?;
-        let (response, trace) = self.gate.submit_ceremony(&caller, request.get_ref()).await;
-        log("submit_ceremony", &trace);
+        let gate = Arc::clone(&self.gate);
+        let request = request.into_inner();
+        let response = detached(async move {
+            let (response, trace) = gate.submit_ceremony(&caller, &request).await;
+            log("submit_ceremony", &trace);
+            response
+        })
+        .await?;
         Ok(Response::new(response))
     }
 
@@ -169,28 +206,128 @@ impl OperationalSigner for Service {
     }
 }
 
-/// Binds `path` with mode 0660, replacing a stale socket no one answers on.
-pub fn bind(path: &Path) -> Result<UnixListener> {
+/// This process's effective uid: the peer credentials of a socket pair it holds both ends of.
+pub fn own_uid() -> Result<u32> {
+    tokio::runtime::Handle::try_current().map_err(|_| anyhow!("the signer's uid is read inside its runtime"))?;
+    let (one, _other) = UnixStream::pair().context("socket pair")?;
+    Ok(one.peer_cred().context("the signer's own credentials")?.uid())
+}
+
+/// Refuses a file or folder that `owner` does not own, or that group or others may write.
+pub fn ensure_owned(path: &Path, meta: &fs::Metadata, owner: u32, what: &str) -> Result<()> {
+    ensure!(meta.uid() == owner, "{what} {} is not owned by the signer's user", path.display());
+    ensure!(meta.mode() & 0o022 == 0, "{what} {} may be written by group or others", path.display());
+    Ok(())
+}
+
+/// Binds `path` with mode 0600, or 0660 when `shared` with other uids, in a folder only `owner`
+/// may write; a stale socket no one answers on is replaced.
+pub async fn bind(path: &Path, owner: u32, shared: bool) -> Result<UnixListener> {
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let meta = fs::metadata(folder).with_context(|| format!("socket folder {}", folder.display()))?;
+    ensure!(meta.is_dir(), "{} is not a folder", folder.display());
+    ensure_owned(folder, &meta, owner, "socket folder")?;
     if let Ok(meta) = fs::symlink_metadata(path) {
         if !meta.file_type().is_socket() {
             bail!("{} exists and is not a socket", path.display());
         }
-        if std::os::unix::net::UnixStream::connect(path).is_ok() {
+        if !matches!(tokio::time::timeout(PROBE_TIMEOUT, UnixStream::connect(path)).await, Ok(Err(_))) {
             bail!("another signer answers on {}", path.display());
         }
         fs::remove_file(path).with_context(|| format!("stale socket {}", path.display()))?;
     }
     let listener = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))
+    let meta = fs::symlink_metadata(path).with_context(|| format!("socket {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_socket() && meta.uid() == owner,
+        "{} is not the socket just bound",
+        path.display()
+    );
+    let mode = if shared { 0o660 } else { 0o600 };
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
         .with_context(|| format!("socket mode of {}", path.display()))?;
     Ok(listener)
 }
 
-/// The gate over `config`'s keys and records.
-pub fn gate(config: &Config) -> Result<LocalGate> {
+/// A connection from an allowed uid; its slot frees when it closes.
+pub struct Peer {
+    stream: UnixStream,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Connected for Peer {
+    type ConnectInfo = UdsConnectInfo;
+
+    fn connect_info(&self) -> Self::ConnectInfo {
+        self.stream.connect_info()
+    }
+}
+
+impl AsyncRead for Peer {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for Peer {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
+
+/// Lets an accepted connection in only from an allowed uid and while a slot is free; any other is
+/// closed before a byte of it is read.
+fn admit(accepted: io::Result<UnixStream>, uids: &[u32], slots: &Arc<Semaphore>) -> Option<io::Result<Peer>> {
+    let stream = match accepted {
+        Ok(stream) => stream,
+        Err(e) => return Some(Err(e)),
+    };
+    let uid = stream.peer_cred().ok().map(|cred| cred.uid());
+    if !uid.is_some_and(|uid| uids.contains(&uid)) {
+        warn!(?uid, "closed a connection from outside the allowed uids");
+        return None;
+    }
+    match Arc::clone(slots).try_acquire_owned() {
+        Ok(slot) => Some(Ok(Peer { stream, _slot: slot })),
+        Err(_) => {
+            warn!("closed a connection: {MAX_CONNECTIONS} are open");
+            None
+        }
+    }
+}
+
+/// A semaphore of `n` permits, `n` in `1..=MAX_CONNECTIONS`.
+#[expect(clippy::disallowed_methods, reason = "the signer's one validated construction site")]
+fn slots(n: usize) -> Result<Arc<Semaphore>> {
+    ensure!((1..=MAX_CONNECTIONS).contains(&n), "{n} connection slots outside 1..={MAX_CONNECTIONS}");
+    Ok(Arc::new(Semaphore::new(n)))
+}
+
+/// The gate over `config`'s keys and records, which `owner` must own.
+pub fn gate(config: &Config, owner: u32) -> Result<LocalGate> {
     Ok(Gate {
         keys: keys::load(&config.keys)?,
-        store: FileStore::new(config.records.clone()),
+        store: FileStore::new(config.records.clone(), owner),
         auth: RecordCaller,
         approvals: NoApprovals,
         clock: SystemClock,
@@ -201,25 +338,56 @@ pub fn gate(config: &Config) -> Result<LocalGate> {
 
 /// Serves until `shutdown` resolves, then removes the socket.
 pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) -> Result<()> {
-    let gate = gate(&config)?;
-    let listener = bind(&config.socket)?;
-    let own_uid = fs::metadata(&config.socket)?.uid();
+    let own = own_uid()?;
     let uids = if config.allow_uids.is_empty() {
-        vec![own_uid]
+        vec![own]
     } else {
         config.allow_uids.clone()
     };
+    ensure!(
+        config.allow_own_uid || !uids.contains(&own),
+        "the signer's own uid {own} is allowed in, so its callers could rewrite its records and read its keys: \
+         run the agent as another user and pass --allow-uid with its uid, or pass --allow-own-uid"
+    );
+    store::ensure_records(&config.records, own)?;
+    let gate = gate(&config, own)?;
+    let shared = uids.iter().any(|uid| *uid != own);
+    let listener = bind(&config.socket, own, shared).await?;
     info!(socket = %config.socket.display(), ?uids, caller = ?config.caller, "operational signer listening");
-    let service = OperationalSignerServer::new(Service::new(gate, config.caller.clone(), uids))
+    let service = OperationalSignerServer::new(Service::new(gate, config.caller.clone(), uids.clone()))
         .max_decoding_message_size(MAX_SIGN_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
+    let slots = slots(MAX_CONNECTIONS)?;
+    let incoming = UnixListenerStream::new(listener).filter_map(move |accepted| admit(accepted, &uids, &slots));
     let served = tonic::transport::Server::builder()
         .timeout(REQUEST_TIMEOUT)
         .concurrency_limit_per_connection(STREAMS_PER_CONNECTION)
         .add_service(service)
-        .serve_with_incoming_shutdown(UnixListenerStream::new(listener), shutdown)
+        .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
     let removed = fs::remove_file(&config.socket);
     served.map_err(|e| anyhow!("signer server: {e}"))?;
     removed.with_context(|| format!("remove {}", config.socket.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connections_are_let_in_by_uid_and_while_a_slot_is_free() {
+        let own = own_uid().unwrap();
+        let slots = slots(1).unwrap();
+        let (stranger, _s) = UnixStream::pair().unwrap();
+        assert!(admit(Ok(stranger), &[own.wrapping_add(1)], &slots).is_none(), "another uid is closed");
+        assert!(matches!(admit(Err(io::Error::other("accept")), &[own], &slots), Some(Err(_))));
+        let (first, _f) = UnixStream::pair().unwrap();
+        let first = admit(Ok(first), &[own], &slots);
+        assert!(matches!(first, Some(Ok(_))));
+        let (second, _s2) = UnixStream::pair().unwrap();
+        assert!(admit(Ok(second), &[own], &slots).is_none(), "no slot is free");
+        drop(first);
+        let (third, _t) = UnixStream::pair().unwrap();
+        assert!(matches!(admit(Ok(third), &[own], &slots), Some(Ok(_))), "the slot frees on close");
+    }
 }
