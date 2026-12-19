@@ -1027,43 +1027,44 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
 
     scrub_private_key_env();
 
-    // A `usdcx` command that reads Ethereum needs an endpoint: ETHEREUM_RPC_URL, else the
-    // network's public one, used at once and written to the env file (with a comment
-    // recommending a private endpoint) so it can be seen and replaced there.
+    // A `usdcx` command that reads Ethereum uses the node ETHEREUM_RPC_URL names, else the rpc.
     if let Commands::Usdcx { network, command, .. } = &cli.command
         && command.needs_ethereum()
-        && let Some(eth) = cloud_agent::usdcx::eth_network(network.as_deref(), &base_config)
+        && cloud_agent::usdcx::eth_network(network.as_deref(), &base_config).is_some()
     {
         use cloud_agent::usdcx::rpc;
-        let current = std::env::var("ETHEREUM_RPC_URL").ok();
+        let mut current = std::env::var("ETHEREUM_RPC_URL").ok();
+        let mut noted = false;
         if rpc::is_unset(current.as_deref()) {
-            // An empty variable in the environment hides an endpoint in the env file: that one is used.
+            // An empty variable in the environment hides a node in the env file: that one is used.
             let in_file = env_file.as_deref().and_then(|file| {
                 cloud_agent::read_env_value(file, "ETHEREUM_RPC_URL")
-                    .filter(|v| !v.trim().is_empty())
+                    .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
                     .map(|value| (file, value))
             });
-            match in_file {
-                Some((file, value)) => {
-                    use_ethereum_rpc(&value);
-                    agent_logic::errln!("{}", rpc::hidden_note(&value, file));
-                }
-                None => {
-                    let written = rpc::write_default(env_file.as_deref(), eth, flags.dry_run);
-                    use_ethereum_rpc(eth.public_rpc);
-                    agent_logic::errln!("{}", rpc::command_note(eth, &written, env_file.as_deref()));
-                }
+            if let Some((file, value)) = in_file {
+                use_ethereum_rpc(&value);
+                agent_logic::errln!("{}", rpc::hidden_note(&value, file));
+                current = Some(value);
             }
         } else if cli.env_file.is_some()
-            && current.as_deref().map(|v| v.trim().trim_end_matches('/')) == Some(eth.public_rpc)
+            && let rpc::InEffect::Public(old) = rpc::in_effect(current.as_deref())
             && let Some(exported) = SHELL_ETHEREUM_RPC
                 .get()
                 .cloned()
                 .flatten()
-                .filter(|v| !v.trim().is_empty() && v.trim().trim_end_matches('/') != eth.public_rpc)
+                .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
         {
-            // An explicit env file wins over the shell: say so when its default hides an export.
-            agent_logic::errln!("{}", rpc::override_note(eth, &exported, env_file.as_deref()));
+            // An explicit env file wins over the shell: say so when its old default hides an export.
+            agent_logic::errln!("{}", rpc::override_note(old, &exported, env_file.as_deref()));
+            noted = true;
+        }
+        if !noted && !flags.dry_run && rpc::direct_endpoint(current.as_deref()).is_none() {
+            let old = match rpc::in_effect(current.as_deref()) {
+                rpc::InEffect::Public(old) => Some(old),
+                rpc::InEffect::Unset | rpc::InEffect::Custom(_) => None,
+            };
+            agent_logic::errln!("{}", rpc::command_note(old));
         }
     }
 
@@ -1071,12 +1072,6 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     // anything runs; it lives only in memory and is zeroized on drop.
     let eth_key = match &cli.command {
         Commands::Usdcx { command, .. } if command.needs_ethereum_key() && !flags.dry_run => {
-            if std::env::var("ETHEREUM_RPC_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
-                bail!(
-                    "ETHEREUM_RPC_URL is required to send the deposit from here — or use \
-                     --print-only to send it from a wallet"
-                );
-            }
             Some(prompt_ethereum_key()?)
         }
         _ => None,

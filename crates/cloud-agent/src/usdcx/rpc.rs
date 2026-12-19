@@ -1,62 +1,25 @@
-//! The Ethereum JSON-RPC endpoint of the bridge commands: `ETHEREUM_RPC_URL`,
-//! else the network's public endpoint. The default is also written to the
-//! agent's env file, with a comment recommending a private endpoint, so it
-//! can be seen and replaced there; using it never waits on that write.
+//! The Ethereum endpoint of the bridge commands: the node `ETHEREUM_RPC_URL` names, else the
+//! orderbook rpc, which relays fixed requests. The old public default counts as unset.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use std::path::Path;
 
-use super::chain::EthNetwork;
-use crate::EnvDefault;
+use super::chain::{EthNetwork, MAINNET, TESTNET};
 
 /// The variable that names the endpoint.
 pub const RPC_ENV: &str = "ETHEREUM_RPC_URL";
-
-/// The comment written above the default in the env file.
-pub fn env_comment(eth: &EthNetwork) -> [String; 3] {
-    [
-        "Ethereum JSON-RPC endpoint for the USDCx bridge (usdcx deposit, burn and track)."
-            .to_string(),
-        "A public endpoint, set by default. For reliability replace it with your own,".to_string(),
-        format!("for example Alchemy: {}", eth.rpc_hint),
-    ]
-}
 
 /// Whether a value of `ETHEREUM_RPC_URL` leaves it unset.
 pub fn is_unset(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim().is_empty())
 }
 
-/// What became of the env file when the default was needed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Written {
-    /// The default and its comment were appended.
-    Added,
-    /// Nothing was written, for this reason.
-    Not(String),
-}
-
-/// Writes the default to `env_file` unless the file sets the variable
-/// already. It never fails: an error becomes the reason in [`Written::Not`].
-pub fn write_default(env_file: Option<&Path>, eth: &EthNetwork, dry_run: bool) -> Written {
-    let Some(file) = env_file else {
-        return Written::Not("there is no env file".to_string());
-    };
-    if dry_run {
-        return Written::Not("dry run: the env file is not changed".to_string());
-    }
-    let comment = env_comment(eth);
-    let lines = comment.each_ref().map(String::as_str);
-    match crate::add_env_default(file, RPC_ENV, eth.public_rpc, &lines) {
-        Ok(EnvDefault::Added) => Written::Added,
-        Ok(EnvDefault::Blank) => Written::Not("it is empty in the env file".to_string()),
-        Ok(EnvDefault::Present) => Written::Not(
-            "the env file sets it, but an empty ETHEREUM_RPC_URL in the environment hides it"
-                .to_string(),
-        ),
-        Ok(EnvDefault::ReadOnly) => Written::Not("the env file is read-only".to_string()),
-        Err(e) => Written::Not(format!("the env file could not be written: {e:#}")),
+/// The node to use directly; `None` sends Ethereum requests through the rpc.
+pub fn direct_endpoint(value: Option<&str>) -> Option<&str> {
+    match in_effect(value) {
+        InEffect::Custom(_) => value.map(str::trim),
+        InEffect::Unset | InEffect::Public(_) => None,
     }
 }
 
@@ -102,42 +65,28 @@ pub fn hidden_note(value: &str, env_file: &Path) -> String {
     )
 }
 
-/// The note when an explicit env file's public endpoint overrides another
-/// endpoint exported in the environment.
-pub fn override_note(eth: &EthNetwork, exported: &str, env_file: Option<&Path>) -> String {
+/// The note when an explicit env file's old public default (`old`) hides another endpoint
+/// exported in the environment.
+pub fn override_note(old: &str, exported: &str, env_file: Option<&Path>) -> String {
     let file = env_file.map_or_else(|| "the env file".to_string(), |f| f.display().to_string());
     format!(
-        "ETHEREUM_RPC_URL in {file} (the public endpoint {}) overrides the one in your \
-         environment ({}), because an explicit env file wins: replace it in the file to use yours",
-        eth.public_rpc,
+        "ETHEREUM_RPC_URL in {file} (the old public default {old}) hides the node in your \
+         environment ({}), because an explicit env file wins: Ethereum goes through the rpc; \
+         remove it from the file to use yours",
         host_of(exported)
     )
 }
 
-/// The note a bridge command prints when it uses the default because
-/// `ETHEREUM_RPC_URL` is unset.
-pub fn command_note(eth: &EthNetwork, written: &Written, env_file: Option<&Path>) -> String {
-    let advice = format!(
-        "for reliability use your own endpoint, for example Alchemy: {}",
-        eth.rpc_hint
-    );
-    match (written, env_file) {
-        (Written::Added, Some(file)) => format!(
-            "ETHEREUM_RPC_URL was not set: using the public endpoint {}, now written to {} — {advice}",
-            eth.public_rpc,
-            file.display()
+/// The note a bridge command prints when Ethereum goes through the rpc; `old` is the old
+/// public default `ETHEREUM_RPC_URL` holds, if it does.
+pub fn command_note(old: Option<&str>) -> String {
+    let own = "set ETHEREUM_RPC_URL to use your own node";
+    match old {
+        Some(old) => format!(
+            "Ethereum: through the orderbook rpc (ETHEREUM_RPC_URL is the old public default \
+             {old}, which is not used) — {own}"
         ),
-        (Written::Not(why), Some(file)) => format!(
-            "ETHEREUM_RPC_URL is not set ({why}): using the public endpoint {} for this run; set \
-             ETHEREUM_RPC_URL in {} to change it — {advice}",
-            eth.public_rpc,
-            file.display()
-        ),
-        (_, None) => format!(
-            "ETHEREUM_RPC_URL is not set: using the public endpoint {} for this run; set \
-             ETHEREUM_RPC_URL to change it — {advice}",
-            eth.public_rpc
-        ),
+        None => format!("Ethereum: through the orderbook rpc — {own}"),
     }
 }
 
@@ -145,74 +94,52 @@ pub fn command_note(eth: &EthNetwork, written: &Written, env_file: Option<&Path>
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InEffect<'a> {
     Unset,
-    /// The network's public default.
-    Public,
+    /// A public endpoint onboarding once wrote as the default, of either network.
+    Public(&'a str),
     /// Another endpoint: only its host is ever shown.
     Custom(&'a str),
 }
 
-pub fn in_effect<'a>(value: Option<&'a str>, eth: &EthNetwork) -> InEffect<'a> {
+pub fn in_effect(value: Option<&str>) -> InEffect<'_> {
     match value.map(str::trim) {
         None | Some("") => InEffect::Unset,
-        Some(v) if v.trim_end_matches('/') == eth.public_rpc => InEffect::Public,
+        Some(v) if is_old_default(v) => InEffect::Public(v.trim_end_matches('/')),
         Some(v) => InEffect::Custom(host_of(v)),
     }
 }
 
-/// Onboarding's line on the endpoint; `written` is what became of the env
-/// file when the variable was unset.
-pub fn onboarding_line(
-    eth: &EthNetwork,
-    in_effect: InEffect<'_>,
-    written: Option<&Written>,
-    env_file: &Path,
-) -> String {
-    let advice = format!(
-        "for reliability replace it with your own endpoint, for example Alchemy: {}",
-        eth.rpc_hint
-    );
-    match (in_effect, written) {
-        (InEffect::Custom(host), _) => format!("Ethereum RPC: ETHEREUM_RPC_URL is set ({host})."),
-        (InEffect::Public, _) => format!(
-            "Ethereum RPC: ETHEREUM_RPC_URL in {} is the public endpoint {} — {advice}.",
+/// Whether `value` is the public endpoint of either network (case and a trailing `/` aside).
+fn is_old_default(value: &str) -> bool {
+    let bare = value.trim().trim_end_matches('/');
+    [MAINNET.public_rpc, TESTNET.public_rpc]
+        .iter()
+        .any(|public| bare.eq_ignore_ascii_case(public))
+}
+
+/// Onboarding's line on the endpoint.
+pub fn onboarding_line(eth: &EthNetwork, in_effect: InEffect<'_>, env_file: &Path) -> String {
+    match in_effect {
+        InEffect::Custom(host) => {
+            format!("Ethereum: your node, ETHEREUM_RPC_URL is set ({host}).")
+        }
+        InEffect::Public(old) => format!(
+            "Ethereum: through the orderbook rpc. ETHEREUM_RPC_URL in {} is the old public default \
+             {old}, which is not used: remove it, or set your own node, for example Alchemy: {}.",
             env_file.display(),
-            eth.public_rpc
+            eth.rpc_hint
         ),
-        (InEffect::Unset, Some(Written::Added)) => format!(
-            "Ethereum RPC: wrote ETHEREUM_RPC_URL={} (a public endpoint) to {} — {advice}.",
-            eth.public_rpc,
-            env_file.display()
-        ),
-        (InEffect::Unset, Some(Written::Not(why))) => format!(
-            "Ethereum RPC: ETHEREUM_RPC_URL is not set ({why}); the bridge commands use the public \
-             endpoint {} until it is set in {} — {advice}.",
-            eth.public_rpc,
-            env_file.display()
-        ),
-        (InEffect::Unset, None) => format!(
-            "Ethereum RPC: ETHEREUM_RPC_URL is not set; the bridge commands use the public \
-             endpoint {} — {advice}.",
-            eth.public_rpc
+        InEffect::Unset => format!(
+            "Ethereum: through the orderbook rpc. To use your own node set ETHEREUM_RPC_URL in {}, \
+             for example Alchemy: {}.",
+            env_file.display(),
+            eth.rpc_hint
         ),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::chain::{MAINNET, TESTNET};
     use super::*;
-
-    fn temp_env(name: &str, body: Option<&str>) -> std::path::PathBuf {
-        let mut bytes = [0u8; 8];
-        let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
-        let dir = std::env::temp_dir().join(format!("usdcx-rpc-{name}-{}", hex::encode(bytes)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(".env");
-        if let Some(body) = body {
-            std::fs::write(&file, body).unwrap();
-        }
-        file
-    }
 
     #[test]
     fn unset_means_missing_or_blank() {
@@ -220,63 +147,6 @@ mod tests {
         assert!(is_unset(Some("")));
         assert!(is_unset(Some("  ")));
         assert!(!is_unset(Some("https://x")));
-    }
-
-    #[test]
-    fn the_default_is_written_once_with_its_comment() {
-        let file = temp_env("write", Some("PARTY_AGENT=p\nAGENT_CONTROL_HEAD=h"));
-        assert_eq!(write_default(Some(&file), &MAINNET, false), Written::Added);
-        let text = std::fs::read_to_string(&file).unwrap();
-        assert_eq!(
-            text,
-            "PARTY_AGENT=p\nAGENT_CONTROL_HEAD=h\n\
-             # Ethereum JSON-RPC endpoint for the USDCx bridge (usdcx deposit, burn and track).\n\
-             # A public endpoint, set by default. For reliability replace it with your own,\n\
-             # for example Alchemy: https://eth-mainnet.g.alchemy.com/v2/<your-api-key>\n\
-             ETHEREUM_RPC_URL=https://ethereum-rpc.publicnode.com\n"
-        );
-        // A second run finds it and adds nothing.
-        assert!(matches!(
-            write_default(Some(&file), &MAINNET, false),
-            Written::Not(_)
-        ));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
-    }
-
-    #[test]
-    fn nothing_is_written_on_a_dry_run_a_blank_line_or_without_a_file() {
-        let file = temp_env("dry", Some("A=1\n"));
-        assert!(matches!(
-            write_default(Some(&file), &TESTNET, true),
-            Written::Not(_)
-        ));
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A=1\n");
-        let blank = temp_env("blank", Some("ETHEREUM_RPC_URL=\n"));
-        assert_eq!(
-            write_default(Some(&blank), &TESTNET, false),
-            Written::Not("it is empty in the env file".to_string())
-        );
-        assert_eq!(
-            std::fs::read_to_string(&blank).unwrap(),
-            "ETHEREUM_RPC_URL=\n"
-        );
-        assert_eq!(
-            write_default(None, &TESTNET, false),
-            Written::Not("there is no env file".to_string())
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_read_only_env_file_is_left_alone() {
-        use std::os::unix::fs::PermissionsExt;
-        let file = temp_env("ro", Some("A=1\n"));
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
-        assert_eq!(
-            write_default(Some(&file), &MAINNET, false),
-            Written::Not("the env file is read-only".to_string())
-        );
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A=1\n");
     }
 
     #[test]
@@ -295,7 +165,7 @@ mod tests {
             "x https://node.example y"
         );
         assert_eq!(redact_url("text", ""), "text");
-        let note = override_note(&MAINNET, url, Some(Path::new("/agent/.env")));
+        let note = override_note(MAINNET.public_rpc, url, Some(Path::new("/agent/.env")));
         assert!(note.contains("(eth-mainnet.g.alchemy.com)") && !note.contains("SECRETKEY"));
         let hidden = hidden_note(url, Path::new("/agent/.env"));
         assert!(hidden.contains("unset the empty variable") && !hidden.contains("SECRETKEY"));
@@ -318,51 +188,47 @@ mod tests {
     #[test]
     fn onboarding_reports_the_endpoint_in_effect() {
         let env = Path::new("/agent/.env");
-        assert_eq!(in_effect(None, &MAINNET), InEffect::Unset);
-        assert_eq!(in_effect(Some(" "), &MAINNET), InEffect::Unset);
+        assert_eq!(in_effect(None), InEffect::Unset);
+        assert_eq!(in_effect(Some(" ")), InEffect::Unset);
         assert_eq!(
-            in_effect(Some("https://ethereum-rpc.publicnode.com/"), &MAINNET),
-            InEffect::Public
+            in_effect(Some("https://ethereum-rpc.publicnode.com/")),
+            InEffect::Public("https://ethereum-rpc.publicnode.com")
         );
-        let custom = in_effect(
-            Some("https://eth-mainnet.g.alchemy.com/v2/SECRET"),
-            &MAINNET,
-        );
+        let custom = in_effect(Some("https://eth-mainnet.g.alchemy.com/v2/SECRET"));
         assert_eq!(custom, InEffect::Custom("eth-mainnet.g.alchemy.com"));
-        let line = onboarding_line(&MAINNET, custom, None, env);
+        let line = onboarding_line(&MAINNET, custom, env);
         assert_eq!(
             line,
-            "Ethereum RPC: ETHEREUM_RPC_URL is set (eth-mainnet.g.alchemy.com)."
+            "Ethereum: your node, ETHEREUM_RPC_URL is set (eth-mainnet.g.alchemy.com)."
         );
         assert!(!line.contains("SECRET"));
-        let added = onboarding_line(&MAINNET, InEffect::Unset, Some(&Written::Added), env);
-        assert!(added.starts_with(
-            "Ethereum RPC: wrote ETHEREUM_RPC_URL=https://ethereum-rpc.publicnode.com (a public endpoint) to /agent/.env"
-        ));
-        assert!(added.contains("https://eth-mainnet.g.alchemy.com/v2/<your-api-key>"));
-        let public = onboarding_line(&TESTNET, InEffect::Public, None, env);
-        assert!(
-            public.contains("is the public endpoint https://ethereum-sepolia-rpc.publicnode.com")
-        );
+        let unset = onboarding_line(&MAINNET, InEffect::Unset, env);
+        assert!(unset.starts_with("Ethereum: through the orderbook rpc. To use your own node set ETHEREUM_RPC_URL in /agent/.env"));
+        assert!(unset.contains("https://eth-mainnet.g.alchemy.com/v2/<your-api-key>"));
+        let public = onboarding_line(&TESTNET, InEffect::Public(TESTNET.public_rpc), env);
+        assert!(public.contains("is the old public default https://ethereum-sepolia-rpc.publicnode.com, which is not used"));
         assert!(public.contains("https://eth-sepolia.g.alchemy.com/v2/<your-api-key>"));
     }
 
     #[test]
-    fn commands_say_which_endpoint_they_use_and_where_to_change_it() {
-        let env = Path::new("/agent/.env");
-        let added = command_note(&MAINNET, &Written::Added, Some(env));
-        assert!(added.starts_with(
-            "ETHEREUM_RPC_URL was not set: using the public endpoint https://ethereum-rpc.publicnode.com, now written to /agent/.env"
-        ));
-        let not = command_note(
-            &MAINNET,
-            &Written::Not("dry run: the env file is not changed".into()),
-            Some(env),
-        );
-        assert!(
-            not.contains("(dry run: the env file is not changed)") && not.contains("for this run")
-        );
-        let no_file = command_note(&TESTNET, &Written::Not("there is no env file".into()), None);
-        assert!(no_file.contains("https://ethereum-sepolia-rpc.publicnode.com for this run"));
+    fn only_a_node_of_ones_own_is_used_directly() {
+        let key = "https://eth-mainnet.g.alchemy.com/v2/SECRET";
+        assert_eq!(direct_endpoint(Some(&format!(" {key} "))), Some(key));
+        assert_eq!(direct_endpoint(None), None);
+        assert_eq!(direct_endpoint(Some(" ")), None);
+        assert_eq!(direct_endpoint(Some("https://ethereum-rpc.publicnode.com")), None);
+        assert_eq!(direct_endpoint(Some("https://ethereum-sepolia-rpc.publicnode.com/")), None);
+        assert_eq!(direct_endpoint(Some("HTTPS://Ethereum-RPC.publicnode.com")), None);
+        // Only the exact old defaults count: a path or another host is a node of one's own.
+        let mine = "https://ethereum-rpc.publicnode.com/mine";
+        assert_eq!(direct_endpoint(Some(mine)), Some(mine));
+    }
+
+    #[test]
+    fn commands_say_that_ethereum_goes_through_the_rpc() {
+        let unset = command_note(None);
+        assert_eq!(unset, "Ethereum: through the orderbook rpc — set ETHEREUM_RPC_URL to use your own node");
+        let public = command_note(Some(TESTNET.public_rpc));
+        assert!(public.contains("the old public default https://ethereum-sepolia-rpc.publicnode.com, which is not used"));
     }
 }

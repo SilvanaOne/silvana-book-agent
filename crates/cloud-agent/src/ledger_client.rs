@@ -308,7 +308,7 @@ struct AuthIdentity {
 
 /// Authentication interceptor for gRPC requests with automatic JWT refresh
 #[derive(Clone)]
-struct AuthInterceptor {
+pub(crate) struct AuthInterceptor {
     identity: Option<AuthIdentity>,
 }
 
@@ -595,6 +595,22 @@ pub struct SubmitOptions<'a> {
     pub pre_sign: Option<PreSign<'a>>,
 }
 
+/// The USDCx relay client: the channel and token of a [`DAppProviderClient`].
+#[cfg(feature = "usdcx")]
+pub(crate) type UsdcxRelayClient =
+    orderbook_proto::orderbook::usdcx_relay_service_client::UsdcxRelayServiceClient<
+        tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
+    >;
+
+#[cfg(feature = "usdcx")]
+fn relay_client(channel: Channel, interceptor: AuthInterceptor) -> UsdcxRelayClient {
+    orderbook_proto::orderbook::usdcx_relay_service_client::UsdcxRelayServiceClient::with_interceptor(
+        channel,
+        interceptor,
+    )
+    .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
+}
+
 /// Client for the DAppProviderService gRPC API (CIP-0103). Clones share the
 /// channel and the token.
 #[derive(Clone)]
@@ -602,6 +618,8 @@ pub struct DAppProviderClient {
     client: DAppProviderServiceClient<
         tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
     >,
+    #[cfg(feature = "usdcx")]
+    usdcx_relay: UsdcxRelayClient,
     bounds: CallBounds,
     /// The party id whose JWT this client carries. Used to bind fees
     /// authorization signatures to a specific party.
@@ -629,11 +647,15 @@ impl DAppProviderClient {
     ) -> Result<Self> {
         let channel =
             Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), AuthInterceptor { identity: None });
         let client =
             DAppProviderServiceClient::with_interceptor(channel, AuthInterceptor { identity: None })
                 .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(request_timeout_secs),
             party_id: String::new(),
             signer: AgentSigner::anonymous()?,
@@ -693,10 +715,14 @@ impl DAppProviderClient {
         .await?;
         let channel = Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), interceptor.clone());
         let client = DAppProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(request_timeout_secs),
             party_id: party_id.to_string(),
             signer,
@@ -729,6 +755,12 @@ impl DAppProviderClient {
         self.bounds.call
     }
 
+    /// The USDCx relay of the rpc, on this client's channel and token.
+    #[cfg(feature = "usdcx")]
+    pub(crate) fn usdcx_relay(&self) -> UsdcxRelayClient {
+        self.usdcx_relay.clone()
+    }
+
     /// Attach an auto-topup trigger. After every successful submit, the
     /// trigger nudges the background topup runner (non-blocking). Call
     /// this only on the client used by the agent's main loop — never on
@@ -754,10 +786,14 @@ impl DAppProviderClient {
     ) -> Result<Self> {
         let signer = agent_logic::signer::resolve(private_key)?;
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), interceptor.clone());
         let client = DAppProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(None),
             party_id: party_id.to_string(),
             signer,
@@ -6608,6 +6644,8 @@ mod composite_execute_v2_tests {
                 channel.clone(),
                 AuthInterceptor { identity: None },
             ),
+            #[cfg(feature = "usdcx")]
+            usdcx_relay: relay_client(channel.clone(), AuthInterceptor { identity: None }),
             bounds: CallBounds::for_request_secs(None),
             party_id: party_id.to_string(),
             signer: signer.clone(),

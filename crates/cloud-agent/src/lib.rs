@@ -3771,7 +3771,7 @@ fn struct_field_string(
 }
 
 /// The raw value a .env line sets for `key`, if it sets it: the one key matcher of
-/// [`read_env_value`], [`upsert_env_value`] and [`add_env_default`] (trimmed, optionally
+/// [`read_env_value`] and [`upsert_env_value`] (trimmed, optionally
 /// exported; comments and longer keys set nothing).
 pub(crate) fn env_line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let line = line.trim();
@@ -3922,61 +3922,6 @@ fn comment_out_env_keys(env_file: &std::path::Path, keys: &[&str]) -> Result<()>
         .context("Failed to write .env file")
 }
 
-/// What [`add_env_default`] found in the env file, or did to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvDefault {
-    /// A line already sets the key; nothing was written.
-    Present,
-    /// A line sets the key to an empty value; nothing was written.
-    Blank,
-    /// The file is read-only; nothing was written.
-    ReadOnly,
-    /// The comment and the `key=value` line were appended.
-    Added,
-}
-
-/// Appends `comment` (each line as `# …`) and `key=value` to the env file, unless a line
-/// already sets `key` (also blank, indented or exported) or the file is read-only. The file
-/// is appended to in place, never replaced, so a value another process rewrites meanwhile
-/// (a linked agent's control marker) is kept. A missing file is created 0600.
-pub fn add_env_default(env_file: &std::path::Path, key: &str, value: &str, comment: &[&str]) -> Result<EnvDefault> {
-    use std::io::Write as _;
-    let content = match std::fs::read_to_string(env_file) {
-        Ok(content) => agent_logic::secret::Zeroizing::new(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            agent_logic::secret::Zeroizing::new(String::new())
-        }
-        Err(e) => return Err(e).context("Failed to read .env file"),
-    };
-    if let Some(found) = content.lines().find_map(|line| env_line_value(line, key)) {
-        let blank = found.trim().trim_matches(['"', '\'']).trim().is_empty();
-        return Ok(if blank { EnvDefault::Blank } else { EnvDefault::Present });
-    }
-    if std::fs::metadata(env_file).is_ok_and(|meta| meta.permissions().readonly()) {
-        return Ok(EnvDefault::ReadOnly);
-    }
-    let mut block = String::new();
-    if !content.is_empty() && !content.ends_with('\n') {
-        block.push('\n');
-    }
-    for line in comment {
-        block.push_str("# ");
-        block.push_str(line);
-        block.push('\n');
-    }
-    block.push_str(key);
-    block.push('=');
-    block.push_str(value);
-    block.push('\n');
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(env_file).context("Failed to open .env file")?;
-    file.write_all(block.as_bytes()).context("Failed to write .env file")?;
-    file.sync_all().context("Failed to sync .env file")?;
-    Ok(EnvDefault::Added)
-}
 
 /// Write all server config values from GetAgentConfigResponse to .env; the platform parties are
 /// pinned only where the env sets none and used by this process at once. Returns how they stand.
@@ -6731,18 +6676,15 @@ fn usdcx_onboarding_network(
         .map_err(|_| "skipped: Digital Asset's bridge runs on MainNet and TestNet only")
 }
 
-/// The Ethereum RPC of the bridge commands, on a network with the bridge (also with
-/// `--no-usdcx`, which leaves out only the agreement): the public default is written to the
-/// env file when the env sets none, and the endpoint in effect is reported (a private one by
-/// its host only).
+/// Reports the Ethereum endpoint of the bridge commands on a network with the bridge (a node by
+/// its host only); the env file is not changed.
 #[cfg(feature = "usdcx")]
 fn onboarding_ethereum_rpc(env_file: &std::path::Path, synchronizer_id: Option<&str>, current: Option<&str>) {
     let Some(eth) = onboarding_eth_network(synchronizer_id) else {
         return;
     };
-    let in_effect = usdcx::rpc::in_effect(current, eth);
-    let written = (in_effect == usdcx::rpc::InEffect::Unset).then(|| usdcx::rpc::write_default(Some(env_file), eth, false));
-    println!("\n{}", usdcx::rpc::onboarding_line(eth, in_effect, written.as_ref(), env_file));
+    let in_effect = usdcx::rpc::in_effect(current);
+    println!("\n{}", usdcx::rpc::onboarding_line(eth, in_effect, env_file));
 }
 
 /// The Ethereum network of the bridge for the recorded synchronizer; none off MainNet and TestNet.
@@ -10537,7 +10479,7 @@ mod onboard_key_tests {
 
     #[cfg(feature = "usdcx")]
     #[test]
-    fn onboarding_writes_the_ethereum_rpc_only_on_a_network_with_the_bridge() {
+    fn onboarding_leaves_the_ethereum_rpc_alone() {
         use tx_verifier::usdcx::{MAINNET, TESTNET};
         let public = |id: Option<&str>| onboarding_eth_network(id).map(|n| n.public_rpc);
         assert_eq!(public(Some(MAINNET.synchronizer_id)), Some("https://ethereum-rpc.publicnode.com"));
@@ -10546,22 +10488,14 @@ mod onboard_key_tests {
         assert_eq!(public(Some(&other)), None);
         assert_eq!(public(Some(" ")), None);
         assert_eq!(public(None), None);
-        // Unset: the public default is written, with its comment, once.
+        // Unset: Ethereum goes through the rpc and nothing is written.
         let env = scratch_env(Some("PARTY_AGENT=p::1220\n"));
         onboarding_ethereum_rpc(&env, Some(MAINNET.synchronizer_id), None);
-        assert_eq!(read_env_value(&env, "ETHEREUM_RPC_URL").as_deref(), Some("https://ethereum-rpc.publicnode.com"));
-        let written = std::fs::read_to_string(&env).unwrap();
-        assert!(written.contains("# for example Alchemy: https://eth-mainnet.g.alchemy.com/v2/<your-api-key>\n"));
-        onboarding_ethereum_rpc(&env, Some(MAINNET.synchronizer_id), Some("https://ethereum-rpc.publicnode.com"));
-        assert_eq!(std::fs::read_to_string(&env).unwrap(), written);
-        // An endpoint the env sets is kept, and off the bridge's networks nothing is written.
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "PARTY_AGENT=p::1220\n");
         let mine = "ETHEREUM_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/k\n";
         let custom = scratch_env(Some(mine));
         onboarding_ethereum_rpc(&custom, Some(MAINNET.synchronizer_id), Some("https://eth-mainnet.g.alchemy.com/v2/k"));
         assert_eq!(std::fs::read_to_string(&custom).unwrap(), mine);
-        let devnet = scratch_env(Some("A=1\n"));
-        onboarding_ethereum_rpc(&devnet, Some(&other), None);
-        assert_eq!(std::fs::read_to_string(&devnet).unwrap(), "A=1\n");
     }
 
     #[test]
