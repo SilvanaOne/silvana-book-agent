@@ -1,5 +1,6 @@
 //! Whole-transaction facts read from prepared transaction bytes: root exercises,
-//! value flows, DvP terms, settle terms, package ids and templates outside the model.
+//! value flows, locks, DvP terms, settle terms, recurring payment requests, package ids
+//! and templates outside the model.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -32,6 +33,14 @@ pub const SERVICE_TEMPLATE: &str = "AtomicDVP:AtomicDVPService";
 const DVP_MODULE: &str = "Utility.Settlement.App.V1.Model.Dvp";
 /// The token-standard metadata key of a transfer's reason.
 pub const REASON_META_KEY: &str = "splice.lfdecentralizedtrust.org/reason";
+/// An app's recurring payment service, as `module:entity`.
+pub const RECURRING_SERVICE_TEMPLATE: &str =
+    "RecurringPaymentAppService:RecurringPaymentAppService";
+/// The one choice of a recurring payment service in the model: a user's CC locked for the
+/// app, and the prepaid request created.
+pub const LOCK_FUNDS_CHOICE: &str = "RecurringPaymentAppService_LockFundsForRequest";
+/// The read-only choice of a mining round, the one choice of it in the model.
+const ROUND_FETCH_CHOICE: &str = "OpenMiningRound_Fetch";
 
 /// The facts of one prepared transaction, as seen by one party.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,6 +83,78 @@ pub struct TxFacts {
     /// The non-empty memos of root transfers, in root order: a `TransferFactory_Transfer`
     /// reason, or a `TransferPreapproval_Send` / `_SendV2` description.
     pub memos: Vec<String>,
+    /// When the participant prepared the transaction, from its metadata, in microseconds
+    /// since the epoch; `None` when unset.
+    pub prepared_at_micros: Option<i64>,
+    /// Every lock the transaction puts on an amulet of the party outside rolled-back nodes,
+    /// and does not consume, in node order.
+    pub locks: Vec<LockFact>,
+    /// Every recurring payment request the transaction creates outside rolled-back nodes,
+    /// in node order.
+    pub recurring_requests: Vec<RecurringRequestFact>,
+    /// Every exercise of a recurring payment service outside rolled-back nodes, in node order.
+    pub recurring_services: Vec<RecurringServiceFact>,
+    /// Every read of a mining round through its fetch choice outside rolled-back nodes, in
+    /// node order.
+    pub round_reads: Vec<RoundRead>,
+}
+
+impl TxFacts {
+    /// Whether the transaction creates a recurring payment request or exercises a recurring
+    /// payment service, as only a subscription request does.
+    pub fn has_recurring_payment(&self) -> bool {
+        !self.recurring_requests.is_empty() || !self.recurring_services.is_empty()
+    }
+}
+
+/// A lock on an amulet of the party.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockFact {
+    /// The locked amulet.
+    pub contract_id: String,
+    /// The amulet's DSO, the admin of its instrument.
+    pub instrument_admin: String,
+    pub amount: Decimal,
+    /// Every holder of the lock, as the lock lists them.
+    pub holders: Vec<String>,
+    /// `expiresAt`, in microseconds since the epoch; `None` when the record leaves it out.
+    pub expires_at_micros: Option<i64>,
+}
+
+/// A recurring payment request, as created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecurringRequestFact {
+    pub contract_id: String,
+    pub user: String,
+    pub app: String,
+    pub amount_per_day_usd: Decimal,
+    pub limit_usd: Decimal,
+    /// `None` for a pay-as-you-go request.
+    pub required_locked_amount_usd: Option<Decimal>,
+    pub locked_amulet_cid: Option<String>,
+    /// The CC locked.
+    pub locked_amount: Option<Decimal>,
+    /// `lockExpiresAt`, in microseconds since the epoch.
+    pub lock_expires_at_micros: Option<i64>,
+}
+
+/// An exercise of a recurring payment service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecurringServiceFact {
+    pub contract_id: String,
+    pub choice: String,
+    /// The service's app, from its input contract; `None` when the transaction does not
+    /// carry it.
+    pub app: Option<String>,
+}
+
+/// A mining round read through its fetch choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoundRead {
+    pub contract_id: String,
+    /// The round's `amuletPrice`, in USD per CC, from its input contract; `None` when the
+    /// transaction does not carry it.
+    pub amulet_price: Option<Decimal>,
 }
 
 /// One root exercise.
@@ -291,6 +372,9 @@ pub fn extract_facts(
             .map(|s| s.command_id.clone())
             .unwrap_or_default(),
         root_nodes: tx.roots.len(),
+        prepared_at_micros: i64::try_from(metadata.preparation_time)
+            .ok()
+            .filter(|t| *t > 0),
         ..TxFacts::default()
     };
     let mut unmodelled = BTreeSet::new();
@@ -300,6 +384,8 @@ pub fn extract_facts(
     let mut consumed = HashSet::new();
     let mut consumed_in_order = Vec::new();
     let mut creates: Vec<(Model, &Create)> = Vec::new();
+    let mut service_exercises: Vec<&Exercise> = Vec::new();
+    let mut round_exercises: Vec<&Exercise> = Vec::new();
     for visit in &visits {
         match visit.node {
             NodeType::Create(c) => {
@@ -313,8 +399,9 @@ pub fn extract_facts(
                     created_live.insert(c.contract_id.as_str());
                 }
                 let (id, name) = template(c.template_id.as_ref())?;
-                // The provider alone creates the service, so a create of it is never modelled.
-                match model_of(id).filter(|_| name != SERVICE_TEMPLATE) {
+                // The provider or app alone creates its service, and the DSO a round, so a
+                // create of one is never modelled.
+                match model_of(id).filter(|model| !exercised_only(*model, &name)) {
                     None => {
                         unmodelled.insert(name);
                     }
@@ -324,7 +411,7 @@ pub fn extract_facts(
             }
             NodeType::Exercise(e) => {
                 let (id, name) = template(e.template_id.as_ref())?;
-                let model = model_of(id);
+                let model = model_of(id).filter(|model| exercise_modelled(*model, e));
                 if visit.root {
                     facts.roots.push(ExerciseFact {
                         template: name.clone(),
@@ -350,6 +437,11 @@ pub fn extract_facts(
                         return Err(malformed("the transaction runs more than one settle"));
                     }
                     facts.atomic_settle = Some(settle_facts(e, metadata)?);
+                }
+                match model {
+                    Some(Model::RecurringService) => service_exercises.push(e),
+                    Some(Model::MiningRound) => round_exercises.push(e),
+                    _ => {}
                 }
             }
             NodeType::Fetch(_) | NodeType::Rollback(_) => {}
@@ -386,6 +478,19 @@ pub fn extract_facts(
         .filter(|cid| !created_live.contains(cid) && !inputs.contains_key(cid))
         .collect();
     facts.unlisted_inputs = unlisted.into_iter().map(str::to_string).collect();
+    for e in service_exercises {
+        facts.recurring_services.push(RecurringServiceFact {
+            contract_id: e.contract_id.clone(),
+            choice: e.choice_id.clone(),
+            app: service_app(&inputs, &e.contract_id)?,
+        });
+    }
+    for e in round_exercises {
+        facts.round_reads.push(RoundRead {
+            contract_id: e.contract_id.clone(),
+            amulet_price: round_price(&inputs, &e.contract_id)?,
+        });
+    }
 
     // A contract consumed in the same transaction moves value only through what
     // its consuming choice creates, which is read on its own.
@@ -477,11 +582,18 @@ pub fn extract_facts(
                 });
                 None
             }
+            Model::RecurringRequest => {
+                facts
+                    .recurring_requests
+                    .push(recurring_request(&c.contract_id, arg)?);
+                None
+            }
             _ => None,
         };
         facts.outflows.extend(flow);
     }
     for (cid, arg) in locks {
+        facts.locks.extend(lock_fact(arg, cid, party)?);
         facts
             .outflows
             .extend(locked_amulet(arg, cid, party, &backing)?);
@@ -641,6 +753,13 @@ enum Model {
     Venue,
     /// A settlement ticket, which moves no value.
     Ticket,
+    /// A recurring payment request: only created, never exercised.
+    RecurringRequest,
+    /// An app's recurring payment service: only its funds lock for a request is exercised,
+    /// which moves value only through the contracts it creates.
+    RecurringService,
+    /// A mining round: only read, through its fetch choice.
+    MiningRound,
     /// Moves value only through the contracts it creates.
     Neutral,
     /// Activity markers and reward coupons.
@@ -787,6 +906,17 @@ const MODELS: &[(&str, &str, Model)] = &[
         Model::Neutral,
     ),
     ("MultiCall", "MultiCall", Model::Neutral),
+    (
+        "RecurringPaymentRequest",
+        "RecurringPaymentRequest",
+        Model::RecurringRequest,
+    ),
+    (
+        "RecurringPaymentAppService",
+        "RecurringPaymentAppService",
+        Model::RecurringService,
+    ),
+    ("Splice.Round", "OpenMiningRound", Model::MiningRound),
     ("Splice.Amulet", "FeaturedAppActivityMarker", Model::Ignored),
     ("Splice.Amulet", "AppRewardCoupon", Model::Ignored),
     ("Splice.Amulet", "ValidatorRewardCoupon", Model::Ignored),
@@ -804,11 +934,39 @@ const MODELS: &[(&str, &str, Model)] = &[
     ),
 ];
 
+/// The modules of the templates the facts model, for the package pass's check that each belongs
+/// to a package the table knows.
+#[cfg(test)]
+pub(crate) fn model_modules() -> Vec<&'static str> {
+    let mut modules: Vec<&'static str> = MODELS.iter().map(|(module, _, _)| *module).collect();
+    modules.push(DVP_MODULE);
+    modules
+}
+
 fn model_of(id: &Identifier) -> Option<Model> {
     MODELS
         .iter()
         .find(|(module, entity, _)| id.module_name == *module && id.entity_name == *entity)
         .map(|&(_, _, model)| model)
+}
+
+/// Whether contracts of `model`, named `name`, are only exercised in the model, never created.
+fn exercised_only(model: Model, name: &str) -> bool {
+    name == SERVICE_TEMPLATE || matches!(model, Model::RecurringService | Model::MiningRound)
+}
+
+/// Whether the model covers exercise `e` on a contract of `model`: a recurring payment
+/// request is never exercised, a recurring payment service only locks funds for a request,
+/// and a mining round is only read, by a fetch that runs nothing.
+fn exercise_modelled(model: Model, e: &Exercise) -> bool {
+    match model {
+        Model::RecurringRequest => false,
+        Model::RecurringService => e.choice_id == LOCK_FUNDS_CHOICE,
+        Model::MiningRound => {
+            !e.consuming && e.choice_id == ROUND_FETCH_CHOICE && e.children.is_empty()
+        }
+        _ => true,
+    }
 }
 
 fn template(id: Option<&Identifier>) -> Result<(&Identifier, String), FactsError> {
@@ -968,6 +1126,97 @@ fn locked_amulet(
         amount: amount_field(record_field(amulet, "amount")?, "initialAmount")?,
         kind,
     }))
+}
+
+/// The lock on a locked amulet of the party, every holder kept; another owner's is none.
+fn lock_fact(arg: &Record, cid: &str, party: &str) -> Result<Option<LockFact>, FactsError> {
+    let amulet = record_field(arg, "amulet")?;
+    if party_field(amulet, "owner")? != party {
+        return Ok(None);
+    }
+    let lock = record_field(arg, "lock")?;
+    let holders = list_field(lock, "holders")?
+        .iter()
+        .map(|h| {
+            get_party(h)
+                .map(str::to_string)
+                .ok_or_else(|| malformed("a lock holder is not a party"))
+        })
+        .collect::<Result<Vec<String>, FactsError>>()?;
+    let expires_at_micros = get_record_field(lock, "expiresAt")
+        .map(|v| timestamp_of(v, "expiresAt"))
+        .transpose()?;
+    Ok(Some(LockFact {
+        contract_id: cid.to_string(),
+        instrument_admin: party_field(amulet, "dso")?.to_string(),
+        amount: amount_field(record_field(amulet, "amount")?, "initialAmount")?,
+        holders,
+        expires_at_micros,
+    }))
+}
+
+// ============================================================================
+// Recurring payments
+// ============================================================================
+
+/// A recurring payment request's terms; a trailing `None` may be left out.
+fn recurring_request(cid: &str, arg: &Record) -> Result<RecurringRequestFact, FactsError> {
+    let locked_amulet_cid = optional_field(arg, "lockedAmuletCid")?
+        .map(|v| {
+            get_contract_id(v)
+                .map(str::to_string)
+                .ok_or_else(|| malformed("lockedAmuletCid is not a contract id"))
+        })
+        .transpose()?;
+    Ok(RecurringRequestFact {
+        contract_id: cid.to_string(),
+        user: party_field(arg, "user")?.to_string(),
+        app: party_field(arg, "app")?.to_string(),
+        amount_per_day_usd: amount_field(arg, "amountPerDayUsd")?,
+        limit_usd: amount_field(arg, "limitUsd")?,
+        required_locked_amount_usd: optional_field(arg, "requiredLockedAmountUsd")?
+            .map(|v| amount_of(v, "requiredLockedAmountUsd"))
+            .transpose()?,
+        locked_amulet_cid,
+        locked_amount: optional_field(arg, "lockedAmount")?
+            .map(|v| amount_of(v, "lockedAmount"))
+            .transpose()?,
+        lock_expires_at_micros: optional_field(arg, "lockExpiresAt")?
+            .map(|v| timestamp_of(v, "lockExpiresAt"))
+            .transpose()?,
+    })
+}
+
+/// The input contract `cid` of `model`; `None` when the transaction does not carry it.
+fn input_of<'a>(
+    inputs: &HashMap<&str, &'a Create>,
+    cid: &str,
+    model: Model,
+) -> Result<Option<&'a Record>, FactsError> {
+    let Some(&c) = inputs.get(cid) else {
+        return Ok(None);
+    };
+    let (id, name) = template(c.template_id.as_ref())?;
+    if model_of(id) != Some(model) {
+        return Err(malformed(format!(
+            "the input contract {cid} exercised as a {model:?} is a {name}"
+        )));
+    }
+    argument(c).map(Some)
+}
+
+/// The app of the recurring payment service `cid`, from its input contract.
+fn service_app(inputs: &HashMap<&str, &Create>, cid: &str) -> Result<Option<String>, FactsError> {
+    input_of(inputs, cid, Model::RecurringService)?
+        .map(|arg| party_field(arg, "app").map(str::to_string))
+        .transpose()
+}
+
+/// The CC price of the mining round `cid`, in USD, from its input contract.
+fn round_price(inputs: &HashMap<&str, &Create>, cid: &str) -> Result<Option<Decimal>, FactsError> {
+    input_of(inputs, cid, Model::MiningRound)?
+        .map(|arg| amount_field(arg, "amuletPrice"))
+        .transpose()
 }
 
 // ============================================================================
@@ -1206,9 +1455,23 @@ fn int_field(r: &Record, label: &str) -> Result<i64, FactsError> {
 }
 
 fn timestamp_field(r: &Record, label: &str) -> Result<i64, FactsError> {
-    match field(r, label)?.sum.as_ref() {
+    timestamp_of(field(r, label)?, label)
+}
+
+fn timestamp_of(v: &Value, label: &str) -> Result<i64, FactsError> {
+    match v.sum.as_ref() {
         Some(Sum::Timestamp(t)) => Ok(*t),
         _ => Err(malformed(format!("{label} is not a Timestamp"))),
+    }
+}
+
+/// The value of an `Optional` field when it is set; `None` for a `None`, or for a trailing
+/// `None` left out.
+fn optional_field<'a>(r: &'a Record, label: &str) -> Result<Option<&'a Value>, FactsError> {
+    match get_record_field(r, label).map(|v| v.sum.as_ref()) {
+        None => Ok(None),
+        Some(Some(Sum::Optional(o))) => Ok(o.value.as_deref()),
+        Some(_) => Err(malformed(format!("{label} is not an Optional"))),
     }
 }
 
@@ -1265,8 +1528,11 @@ fn valid_party<'a>(r: &'a Record, label: &str) -> Result<&'a str, FactsError> {
 
 /// A non-negative numeric, parsed exactly.
 fn amount_field(r: &Record, label: &str) -> Result<Decimal, FactsError> {
-    let text = get_numeric(field(r, label)?)
-        .ok_or_else(|| malformed(format!("{label} is not a numeric")))?;
+    amount_of(field(r, label)?, label)
+}
+
+fn amount_of(v: &Value, label: &str) -> Result<Decimal, FactsError> {
+    let text = get_numeric(v).ok_or_else(|| malformed(format!("{label} is not a numeric")))?;
     let amount = parse_exact(text)
         .ok_or_else(|| malformed(format!("{label} {text} is not an exact decimal")))?;
     if amount < Decimal::ZERO {
@@ -3855,6 +4121,327 @@ mod tests {
                     let _ = package_ids(&b);
                     let _ = extract_facts(&b, P);
                 }
+            }
+        }
+    }
+
+    const APP: &str = "app::1220ab";
+    const RECURRING_T: (&str, &str) = ("RecurringPaymentAppService", "RecurringPaymentAppService");
+    const REQUEST_T: (&str, &str) = ("RecurringPaymentRequest", "RecurringPaymentRequest");
+    const ROUND_T: (&str, &str) = ("Splice.Round", "OpenMiningRound");
+    const EXPIRES: i64 = 1_800_000_000_000_000;
+    const PREPARED: i64 = 1_797_408_000_000_000;
+
+    fn timestamp(t: i64) -> Value {
+        Value {
+            sum: Some(Sum::Timestamp(t)),
+        }
+    }
+
+    /// A locked amulet of `owner` held by `holders` until `expires`.
+    fn locked_until(
+        cid: &str,
+        owner: &str,
+        amount: &str,
+        holders: &[&str],
+        expires: i64,
+    ) -> Create {
+        let lock = record(vec![
+            ("holders", list(holders.iter().map(|h| party(h)).collect())),
+            ("expiresAt", timestamp(expires)),
+            ("optContext", optional(Some(text("RecurringPayment")))),
+        ]);
+        let arg = record(vec![
+            ("amulet", amulet_value(owner, amount)),
+            ("lock", lock),
+        ]);
+        with_cid(
+            create(ident("Splice.Amulet", "LockedAmulet"), arg, &[DSO, owner]),
+            cid,
+        )
+    }
+
+    /// P's request to APP: prepaid when `locked` names the locked USD, amulet, CC and
+    /// expiry; pay-as-you-go, with its trailing `None`s left out, otherwise.
+    fn request_create(cid: &str, locked: Option<(&str, &str, &str, i64)>) -> Create {
+        let mut fields = vec![
+            ("dso", party(DSO)),
+            ("user", party(P)),
+            ("app", party(APP)),
+            ("amountPerDayUsd", numeric("1.5")),
+            ("limitUsd", numeric("30")),
+        ];
+        let some = |v: Value| optional(Some(v));
+        match locked {
+            Some((usd, amulet, cc, expires)) => fields.extend([
+                ("requiredLockedAmountUsd", some(numeric(usd))),
+                ("description", some(text("d"))),
+                ("reference", some(text("r"))),
+                ("lockedAmuletCid", some(contract_id(amulet))),
+                ("lockedAmount", some(numeric(cc))),
+                ("lockExpiresAt", some(timestamp(expires))),
+            ]),
+            None => fields.push(("requiredLockedAmountUsd", optional(None))),
+        }
+        with_cid(
+            create(ident(REQUEST_T.0, REQUEST_T.1), record(fields), &[P]),
+            cid,
+        )
+    }
+
+    /// P locks 2000 CC (10 USD at 0.005) for APP through APP's service: the round read, the
+    /// lock, the change and the request; the service and the round are input contracts.
+    fn lock_funds_tx() -> PreparedTransaction {
+        let mut svc = root(RECURRING_T, LOCK_FUNDS_CHOICE, &["1", "2", "3", "4"]);
+        svc.contract_id = "svc".into();
+        let mut read = root(ROUND_T, ROUND_FETCH_CHOICE, &[]);
+        read.contract_id = "round".into();
+        let mut p = prepared(
+            &["0"],
+            vec![
+                exercise_node("0", svc),
+                exercise_node("1", read),
+                create_node("2", locked_until("lk", P, "2000", &[APP], EXPIRES)),
+                create_node("3", amulet("ch", P, "98")),
+                create_node(
+                    "4",
+                    request_create("rq", Some(("10", "lk", "2000", EXPIRES))),
+                ),
+            ],
+            vec![],
+            &[P],
+        );
+        p.metadata.as_mut().unwrap().preparation_time = PREPARED as u64;
+        let service = record(vec![("dso", party(DSO)), ("app", party(APP))]);
+        let round = record(vec![("dso", party(DSO)), ("amuletPrice", numeric("0.005"))]);
+        let p = with_input_contract(
+            p,
+            with_cid(
+                create(ident(RECURRING_T.0, RECURRING_T.1), service, &[APP]),
+                "svc",
+            ),
+        );
+        with_input_contract(
+            p,
+            with_cid(create(ident(ROUND_T.0, ROUND_T.1), round, &[DSO]), "round"),
+        )
+    }
+
+    #[test]
+    fn a_prepaid_request_reads_its_service_round_lock_and_terms() {
+        let f = facts(&lock_funds_tx());
+        assert!(f.unmodelled.is_empty(), "{f:?}");
+        assert_eq!(f.prepared_at_micros, Some(PREPARED));
+        assert_eq!(
+            f.recurring_services,
+            vec![RecurringServiceFact {
+                contract_id: "svc".into(),
+                choice: LOCK_FUNDS_CHOICE.into(),
+                app: Some(APP.into()),
+            }]
+        );
+        assert_eq!(
+            f.round_reads,
+            vec![RoundRead {
+                contract_id: "round".into(),
+                amulet_price: Some(dec("0.005")),
+            }]
+        );
+        assert_eq!(
+            f.locks,
+            vec![LockFact {
+                contract_id: "lk".into(),
+                instrument_admin: DSO.into(),
+                amount: dec("2000"),
+                holders: vec![APP.into()],
+                expires_at_micros: Some(EXPIRES),
+            }]
+        );
+        assert_eq!(
+            f.recurring_requests,
+            vec![RecurringRequestFact {
+                contract_id: "rq".into(),
+                user: P.into(),
+                app: APP.into(),
+                amount_per_day_usd: dec("1.5"),
+                limit_usd: dec("30"),
+                required_locked_amount_usd: Some(dec("10")),
+                locked_amulet_cid: Some("lk".into()),
+                locked_amount: Some(dec("2000")),
+                lock_expires_at_micros: Some(EXPIRES),
+            }]
+        );
+        assert!(f.has_recurring_payment());
+        // the lock is the one outflow, to its holder; the change is the party's
+        assert_eq!(
+            f.outflows,
+            vec![flow(APP, DSO, "Amulet", "2000", FlowKind::Lock)]
+        );
+        assert_eq!(f.inflows, vec![held("ch", DSO, "Amulet", "98")]);
+        // without the input contracts the service's app and the round's price are unknown
+        let mut bare = lock_funds_tx();
+        bare.metadata.as_mut().unwrap().input_contracts.clear();
+        let f = facts(&bare);
+        assert_eq!(f.recurring_services[0].app, None);
+        assert_eq!(f.round_reads[0].amulet_price, None);
+    }
+
+    #[test]
+    fn a_lock_keeps_every_holder_and_its_expiry() {
+        let f = facts(&transfer_tx(vec![
+            locked_until("l1", P, "2.0", &[X, P], EXPIRES),
+            locked("l2", P, "1.0", &[P]),
+            locked_until("l3", Q, "3.0", &[P], EXPIRES),
+        ]));
+        let lock = |cid: &str, amount: &str, holders: &[&str], expires: Option<i64>| LockFact {
+            contract_id: cid.into(),
+            instrument_admin: DSO.into(),
+            amount: dec(amount),
+            holders: holders.iter().map(|h| h.to_string()).collect(),
+            expires_at_micros: expires,
+        };
+        // another owner's locked amulet is no lock of the party
+        assert_eq!(
+            f.locks,
+            vec![
+                lock("l1", "2", &[X, P], Some(EXPIRES)),
+                lock("l2", "1", &[P], None)
+            ]
+        );
+        assert!(!f.has_recurring_payment());
+        let mut bad = locked_until("l4", P, "2.0", &[X], EXPIRES);
+        if let Some(Sum::Record(r)) = bad.argument.as_mut().and_then(|a| a.sum.as_mut())
+            && let Some(Sum::Record(lock)) = r.fields[1].value.as_mut().and_then(|v| v.sum.as_mut())
+        {
+            lock.fields[1].value = Some(text("soon"));
+        }
+        assert!(malformed_reason(&transfer_tx(vec![bad])).contains("expiresAt"));
+    }
+
+    #[test]
+    fn a_payasyougo_request_may_leave_its_trailing_nones_out() {
+        let p = prepared(
+            &["0"],
+            vec![create_node("0", request_create("rq", None))],
+            vec![],
+            &[P],
+        );
+        let f = facts(&p);
+        assert!(
+            f.unmodelled.is_empty() && f.outflows.is_empty() && f.locks.is_empty(),
+            "{f:?}"
+        );
+        assert_eq!(f.prepared_at_micros, None);
+        let [request] = f.recurring_requests.as_slice() else {
+            panic!("{f:?}")
+        };
+        assert_eq!(
+            (
+                &request.user,
+                &request.app,
+                request.amount_per_day_usd,
+                request.limit_usd
+            ),
+            (&P.to_string(), &APP.to_string(), dec("1.5"), dec("30"))
+        );
+        assert_eq!(request.required_locked_amount_usd, None);
+        assert_eq!(request.locked_amulet_cid, None);
+        assert_eq!(request.locked_amount, None);
+        assert_eq!(request.lock_expires_at_micros, None);
+        // a lock term that is not an Optional is malformed
+        let mut bad = request_create("rq", None);
+        if let Some(Sum::Record(r)) = bad.argument.as_mut().and_then(|a| a.sum.as_mut()) {
+            r.fields.push(v2::RecordField {
+                label: "lockedAmount".into(),
+                value: Some(numeric("1")),
+            });
+        }
+        let bad = prepared(&["0"], vec![create_node("0", bad)], vec![], &[P]);
+        assert!(malformed_reason(&bad).contains("lockedAmount"));
+    }
+
+    #[test]
+    fn recurring_contracts_are_modelled_only_as_a_request_uses_them() {
+        let service = || record(vec![("dso", party(DSO)), ("app", party(APP))]);
+        let mut accept = root(REQUEST_T, "RecurringPaymentRequest_Accept", &[]);
+        accept.consuming = true;
+        let collect = root(RECURRING_T, "RecurringPaymentAppService_MultiCall", &[]);
+        let mut consuming_read = root(ROUND_T, ROUND_FETCH_CHOICE, &[]);
+        consuming_read.consuming = true;
+        let p = prepared(
+            &["0", "1", "2", "3", "4"],
+            vec![
+                create_node(
+                    "0",
+                    with_cid(
+                        create(ident(RECURRING_T.0, RECURRING_T.1), service(), &[APP]),
+                        "s1",
+                    ),
+                ),
+                create_node(
+                    "1",
+                    with_cid(
+                        create(ident(ROUND_T.0, ROUND_T.1), record(vec![]), &[DSO]),
+                        "r1",
+                    ),
+                ),
+                exercise_node("2", accept),
+                exercise_node("3", collect),
+                exercise_node("4", consuming_read),
+            ],
+            vec![],
+            &[P],
+        );
+        let f = facts(&p);
+        assert_eq!(
+            f.unmodelled,
+            [
+                RECURRING_SERVICE_TEMPLATE,
+                "RecurringPaymentRequest:RecurringPaymentRequest",
+                "Splice.Round:OpenMiningRound"
+            ]
+        );
+        assert!(
+            f.recurring_services.is_empty() && f.round_reads.is_empty(),
+            "{f:?}"
+        );
+        // a round read that runs anything is no read
+        let mut busy = root(ROUND_T, ROUND_FETCH_CHOICE, &["n1"]);
+        busy.contract_id = "round".into();
+        let p = prepared(
+            &["0"],
+            vec![
+                exercise_node("0", busy),
+                create_node("n1", amulet("c1", P, "1")),
+            ],
+            vec![],
+            &[P],
+        );
+        assert_eq!(facts(&p).unmodelled, ["Splice.Round:OpenMiningRound"]);
+        // an input of another template under a service exercise is malformed
+        let mut swapped = lock_funds_tx();
+        for input in &mut swapped.metadata.as_mut().unwrap().input_contracts {
+            if let Some(InputContract::V1(c)) = input.contract.as_mut()
+                && c.contract_id == "svc"
+            {
+                c.template_id = Some(ident(ROUND_T.0, ROUND_T.1));
+            }
+        }
+        assert!(malformed_reason(&swapped).contains("is a Splice.Round:OpenMiningRound"));
+    }
+
+    #[test]
+    fn recurring_readers_of_mangled_bytes_never_panic() {
+        let bytes = encode(&lock_funds_tx());
+        assert!(extract_facts(&bytes, P).is_ok());
+        for n in 0..bytes.len() {
+            let _ = extract_facts(&bytes[..n], P);
+        }
+        for i in 0..bytes.len() {
+            for mask in [0x01u8, 0x80, 0xff] {
+                let mut b = bytes.clone();
+                b[i] ^= mask;
+                let _ = extract_facts(&b, P);
             }
         }
     }

@@ -5,6 +5,9 @@
 //! - [`structure`] checks the shape every transaction must have, whatever the operation: each
 //!   node reached once, only the operation's node kinds and number of roots, the agent alone
 //!   in `act_as`, the agent's synchronizer ([`RefusalKind::Structure`])
+//! - [`packages`] checks the package ids the transaction names against the ids this release
+//!   knows (package pinning); in this release its rules only report what they find, in
+//!   [`VerificationResult::packages`]
 //! - The inspector checks the operation's fields against the expectation; an operation it
 //!   does not check is refused ([`Coverage::Unverified`], [`RefusalKind::Unverified`]): only
 //!   PayFee, which no server builds any more
@@ -25,6 +28,7 @@ pub mod decode;
 pub mod facts;
 pub mod hasher;
 pub mod inspector;
+pub mod packages;
 pub mod structure;
 pub mod synchronizer;
 #[cfg(test)]
@@ -34,6 +38,7 @@ pub mod types;
 pub mod usdcx;
 mod usdcx_inspect;
 
+pub use packages::{PackageFinding, PackagePolicy, PackageReport, TrustedPackage, TrustedPackages};
 pub use synchronizer::Synchronizer;
 pub use types::{
     BatchPayTarget, CheckMode, Coverage, ExpectedDvpTerms, ExpectedFee, ExpectedQuantity, HashCheck,
@@ -45,8 +50,9 @@ use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use tracing::{debug, error, warn};
 
-/// How strictly the checks are enforced, and the synchronizer the transaction must run on. The
-/// hash check does not depend on it: a hash that does not match refuses in every mode.
+/// How strictly the checks are enforced, the synchronizer the transaction must run on, and the
+/// packages it may use. The hash check does not depend on it: a hash that does not match refuses
+/// in every mode.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifyMode {
     /// Every operation is strict and enforces every check (a linked agent).
@@ -55,6 +61,9 @@ pub struct VerifyMode {
     pub setting: VerifySetting,
     /// The agent's synchronizer. The default knows none, so it refuses every transaction.
     pub synchronizer: Synchronizer,
+    /// The package pass: the release table and the operator's trusted packages
+    /// (`[trusted_packages]`); the default trusts none besides the table.
+    pub packages: PackagePolicy,
 }
 
 impl VerifyMode {
@@ -62,7 +71,12 @@ impl VerifyMode {
     /// that is not linked, its field checks only observed, on the same synchronizer. The hash
     /// must still match.
     pub fn forced(&self) -> VerifyMode {
-        VerifyMode { strict_all: false, setting: VerifySetting::Observe, synchronizer: self.synchronizer.clone() }
+        VerifyMode {
+            strict_all: false,
+            setting: VerifySetting::Observe,
+            synchronizer: self.synchronizer.clone(),
+            packages: self.packages.clone(),
+        }
     }
 
     /// How `expectation`'s newer checks act: `strict_all` and a strict operation enforce
@@ -163,6 +177,31 @@ pub fn verify_and_hash_with(
             hash_check: HashCheck::Uncomputed { reason: "the structural checks refused the transaction".to_string() },
             coverage,
             would_refuse,
+            packages: PackageReport::default(),
+        });
+    }
+
+    // Step 1b: the package ids against the ids this release knows; in this release every rule
+    // only reports ([`packages::RULE_MODES`]), and a rule that refuses refuses in every mode
+    let packages = packages::check(&prepared, expectation, &mode.synchronizer, &mode.packages);
+    if let Some(reason) = mode.packages.refusal(&packages) {
+        return Ok(VerificationResult {
+            accepted: false,
+            computed_hash: [0u8; 32],
+            summary: format!(
+                "{} REJECTED: a package the transaction uses is refused",
+                expectation.name()
+            ),
+            warnings: Vec::new(),
+            rejection_reason: Some(reason),
+            refusal: Some(RefusalKind::Structure),
+            burn_holding_cids: Vec::new(),
+            hash_check: HashCheck::Uncomputed {
+                reason: "the package checks refused the transaction".to_string(),
+            },
+            coverage,
+            would_refuse,
+            packages,
         });
     }
 
@@ -194,6 +233,7 @@ pub fn verify_and_hash_with(
             hash_check: refused_unhashed(),
             coverage,
             would_refuse,
+            packages,
         });
     }
     warnings.extend(inspection.warnings);
@@ -212,6 +252,7 @@ pub fn verify_and_hash_with(
                 hash_check: refused_unhashed(),
                 coverage,
                 would_refuse,
+                packages,
             });
         }
         for reason in observed {
@@ -247,6 +288,7 @@ pub fn verify_and_hash_with(
                 hash_check: HashCheck::Match,
                 coverage,
                 would_refuse,
+                packages,
             });
         }
         Ok(hash) => {
@@ -272,6 +314,7 @@ pub fn verify_and_hash_with(
         hash_check,
         coverage,
         would_refuse,
+        packages,
     })
 }
 
@@ -293,6 +336,7 @@ fn unverified_refusal(expectation: &OperationExpectation) -> VerificationResult 
         hash_check: HashCheck::Uncomputed { reason: "the operation is not verified".to_string() },
         coverage: Coverage::Unverified,
         would_refuse: Vec::new(),
+        packages: PackageReport::default(),
     }
 }
 
@@ -538,7 +582,8 @@ mod tests {
     }
     const VARIANTS: usize = 30;
 
-    fn every_expectation() -> Vec<OperationExpectation> {
+    /// One expectation of every operation.
+    pub(crate) fn every_expectation() -> Vec<OperationExpectation> {
         use OperationExpectation::*;
         let s = || String::from("x");
         let net = || String::from("mainnet");
@@ -682,7 +727,15 @@ mod tests {
         }
         // What `--force` signs: the transaction verified again with the check observed, its hash matched
         let forced_mode = unlinked(VerifySetting::Enforce).forced();
-        assert_eq!(forced_mode, VerifyMode { strict_all: false, setting: VerifySetting::Observe, synchronizer: sync() });
+        assert_eq!(
+            forced_mode,
+            VerifyMode {
+                strict_all: false,
+                setting: VerifySetting::Observe,
+                synchronizer: sync(),
+                packages: PackagePolicy::default()
+            }
+        );
         assert_eq!(forced_mode.check_mode(&exp), CheckMode::Observe);
         let forced = verify(&bytes, &h, &exp, forced_mode.clone());
         assert!(forced.accepted && forced.refusal.is_none(), "{forced:?}");

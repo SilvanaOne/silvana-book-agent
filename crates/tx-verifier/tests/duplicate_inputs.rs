@@ -103,6 +103,7 @@ fn a_copy_listed_first_never_stands_in_for_the_preapproval_the_hash_covers() {
         strict_all,
         setting,
         synchronizer: synchronizer.clone(),
+        packages: Default::default(),
     };
     let preapproval = root_contract(&original);
     // What the hash covers: the preapproval of another receiver, refused on its own

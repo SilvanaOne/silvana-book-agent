@@ -1515,13 +1515,6 @@ impl DAppProviderClient {
                 }
             };
 
-            info!(
-                "Transaction prepared: id={}, command_id={}, traffic={}",
-                prepared.transaction_id,
-                prepared.command_id,
-                prepared.traffic_estimate.as_ref().map(|t| t.total_bytes).unwrap_or(0),
-            );
-
             // 2. Verify transaction and compute hash, reading its facts alongside
             //    (the bytes stay for the pre-sign hook)
             let prepared_bytes: Arc<[u8]> = std::mem::take(&mut prepared.prepared_transaction).into();
@@ -1535,6 +1528,19 @@ impl DAppProviderClient {
                 self.party_id.clone(),
             )
             .await;
+            log_prepared(
+                &format!(
+                    "Transaction prepared: id={}, command_id={}, traffic={}",
+                    prepared.transaction_id,
+                    prepared.command_id,
+                    prepared
+                        .traffic_estimate
+                        .as_ref()
+                        .map(|t| t.total_bytes)
+                        .unwrap_or(0),
+                ),
+                verification.as_ref().ok().map(|v| &v.packages),
+            );
             let mut verification = verification?;
 
             for w in &verification.warnings {
@@ -2731,6 +2737,27 @@ async fn verify_with_facts(
     )
 }
 
+/// Logs the line of a transaction just prepared and verified, `line` followed by what the
+/// package pass found (`package_findings=`): a warning when it found more than anchored
+/// packages, else information. `packages` is `None` when the verification failed.
+fn log_prepared(line: &str, packages: Option<&tx_verifier::PackageReport>) {
+    let text = prepared_line(line, packages);
+    if packages.is_some_and(tx_verifier::PackageReport::needs_warning) {
+        warn!("{text}");
+    } else {
+        info!("{text}");
+    }
+}
+
+/// The text of [`log_prepared`]: `line, package_findings=<count and findings>`, or
+/// `package_findings=unchecked` when the pass did not run.
+fn prepared_line(line: &str, packages: Option<&tx_verifier::PackageReport>) -> String {
+    match packages {
+        Some(report) => format!("{line}, package_findings={report}"),
+        None => format!("{line}, package_findings=unchecked"),
+    }
+}
+
 /// The refusal of `--force` for a linked agent.
 pub const FORCE_REFUSED_WHEN_LINKED: &str = "--force is refused for a linked agent";
 
@@ -3784,11 +3811,6 @@ impl AtomicProviderClient {
                 }
             };
 
-            info!(
-                "Atomic transaction prepared: id={}, command_id={}",
-                prepared.transaction_id, prepared.command_id,
-            );
-
             // 2. Verify transaction and compute hash, reading its facts alongside
             //    (the bytes stay for the pre-sign hook)
             let prepared_bytes: Arc<[u8]> = std::mem::take(&mut prepared.prepared_transaction).into();
@@ -3802,6 +3824,13 @@ impl AtomicProviderClient {
                 self.party_id.clone(),
             )
             .await;
+            log_prepared(
+                &format!(
+                    "Atomic transaction prepared: id={}, command_id={}",
+                    prepared.transaction_id, prepared.command_id
+                ),
+                verification.as_ref().ok().map(|v| &v.packages),
+            );
             let mut verification = verification?;
 
             for w in &verification.warnings {
@@ -5154,6 +5183,55 @@ mod bounded_io_tests {
     }
 
     #[test]
+    fn the_prepared_line_carries_the_package_findings() {
+        use tx_verifier::packages::{FindingKind, Location, PackageFinding, PackageReport, Rule};
+        let line = "Transaction prepared: id=t1, command_id=c1, traffic=0";
+        assert_eq!(
+            prepared_line(line, None),
+            format!("{line}, package_findings=unchecked")
+        );
+        let mut report = PackageReport {
+            checked: true,
+            findings: Vec::new(),
+        };
+        assert_eq!(
+            prepared_line(line, Some(&report)),
+            format!("{line}, package_findings=0")
+        );
+        let id = "ab".repeat(32);
+        let anchored = PackageFinding {
+            rule: Rule::DsoAnchor,
+            at: Location::Node("4".into()),
+            kind: FindingKind::Anchored,
+            template: "Splice.Amulet:Amulet".into(),
+            package_id: id.clone(),
+            package_name: Some("splice-amulet".into()),
+            known_as: None,
+        };
+        report.findings.push(anchored.clone());
+        assert!(
+            !report.needs_warning(),
+            "an anchored package alone is information"
+        );
+        assert_eq!(
+            prepared_line(line, Some(&report)),
+            format!(
+                "{line}, package_findings=1 [R2 node 4 anchored Splice.Amulet:Amulet {id} splice-amulet]"
+            )
+        );
+        report.findings.push(PackageFinding {
+            rule: Rule::Inputs,
+            at: Location::Input,
+            kind: FindingKind::InputUnknown,
+            ..anchored
+        });
+        assert!(report.needs_warning());
+        assert!(prepared_line(line, Some(&report)).ends_with(&format!(
+            "; R3 input input-unknown Splice.Amulet:Amulet {id} splice-amulet]"
+        )));
+    }
+
+    #[test]
     fn a_refusal_before_signing_is_never_ambiguous_whatever_its_text() {
         use crate::control::intent::{ContentRefusal, PackageRefusal, SignatureRefusal, UnmatchedHash};
         let text = format!("{ATOMIC_EXECUTE_AMBIGUOUS} {EXECUTE_OUTCOME_UNKNOWN}");
@@ -5413,6 +5491,7 @@ mod bounded_io_tests {
             hash_check,
             coverage: tx_verifier::Coverage::Fields,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 
@@ -5719,6 +5798,7 @@ mod bounded_io_tests {
                 hash_check: HashCheck::Match,
                 coverage: tx_verifier::Coverage::Fields,
                 would_refuse: Vec::new(),
+                packages: Default::default(),
             };
             let facts = tx_verifier::facts::extract_facts(body, me).map_err(|e| e.to_string());
             let settings = crate::test_util::signing_settings();

@@ -251,7 +251,8 @@ pub async fn create_v1_client(config: &BaseConfig) -> Result<DAppProviderClient>
 /// it RECEIVES (registry transfer factories only return a one-step Completed
 /// context when the receiver is preapproved). CC needs none (the two-step
 /// in-tx accept is forced by design). Returns `true` when a preapproval was
-/// created, `false` when already present / not needed.
+/// created, or under `--dry-run`, which creates none, was missing; `false` when
+/// already present / not needed.
 pub async fn ensure_receiver_preapproval(
     config: &BaseConfig,
     client: &mut DAppProviderClient,
@@ -279,6 +280,13 @@ pub async fn ensure_receiver_preapproval(
             on_chain_id, admin
         );
         return Ok(false);
+    }
+    if dry_run {
+        info!(
+            "Receiver preapproval for {} (admin {}) is missing; a dry run creates none",
+            on_chain_id, admin
+        );
+        return Ok(true);
     }
 
     // Operator resolution mirrors `run_preapproval`: match the faucet

@@ -382,3 +382,47 @@ pub(super) fn creates_below<'a>(
         })
         .collect())
 }
+
+/// Every template this file names, the allowlists' included.
+#[cfg(test)]
+pub(super) fn named_templates() -> Vec<Template> {
+    let allowlists = [
+        &CC_TRANSFER,
+        &CC_SPLIT,
+        &REGISTRY_TRANSFER,
+        &REGISTRY_SELF_TRANSFER,
+        &CC_TRANSFER_OFFER,
+        &CC_SELF_TRANSFER,
+        &REGISTRY_TRANSFER_OFFER,
+        &ALLOCATION,
+    ];
+    let mut all = vec![
+        AMULET,
+        LOCKED_AMULET,
+        AMULET_EVENT_LOG,
+        AMULET_ALLOCATION,
+        AMULET_RULES,
+        CC_PREAPPROVAL,
+        EXTERNAL_AMULET_RULES,
+        TRANSFER_FACTORY,
+        ALLOCATION_FACTORY_API,
+        HOLDING,
+        REGISTRY_ALLOCATION_FACTORY,
+        TRANSFER_RULE,
+        EXECUTED_TRANSFER,
+        LEG_ALLOCATION,
+        CREDENTIAL,
+        USER_SERVICE,
+        DVP_PROPOSAL,
+        DVP,
+        MULTICALL,
+        AMULET_TRANSFER_INSTRUCTION,
+        TRANSFER_OFFER,
+    ];
+    all.extend(REWARD_RECORDS);
+    for below in allowlists {
+        all.extend(below.creates.iter().copied());
+        all.extend(below.choices.iter().filter_map(|c| c.template));
+    }
+    all
+}

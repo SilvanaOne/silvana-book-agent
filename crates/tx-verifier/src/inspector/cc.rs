@@ -9,9 +9,9 @@ use proto_v2::interactive::DamlTransaction;
 /// The longest `executeBefore` window of a direct CC transfer, in microseconds.
 const CC_TRANSFER_WINDOW_MICROS: i64 = 600 * 1_000_000;
 
-const AMULET_MODULE: &str = "Splice.Amulet";
-const AMULET_RULES_MODULE: &str = "Splice.AmuletRules";
-const TRANSFER_INSTRUCTION_MODULE: &str = "Splice.Api.Token.TransferInstructionV1";
+pub(super) const AMULET_MODULE: &str = "Splice.Amulet";
+pub(super) const AMULET_RULES_MODULE: &str = "Splice.AmuletRules";
+pub(super) const TRANSFER_INSTRUCTION_MODULE: &str = "Splice.Api.Token.TransferInstructionV1";
 
 /// The context entries a CC transfer may name.
 const CC_CONTEXT_KEYS: [&str; 5] = [

@@ -1675,6 +1675,7 @@ pub(crate) mod burn_desk {
                 hash_check: HashCheck::Match,
                 coverage: Coverage::Fields,
                 would_refuse: Vec::new(),
+                packages: Default::default(),
             };
             let facts =
                 tx_verifier::facts::extract_facts(&bytes, &self.party).map_err(|e| e.to_string());

@@ -586,6 +586,10 @@ pub struct VerificationResult {
     pub coverage: Coverage,
     /// What [`CheckMode::Enforce`] would have refused; only an observed operation has any.
     pub would_refuse: Vec<WouldRefuse>,
+    /// What the package pass found ([`crate::packages`]); unchecked when the structural checks
+    /// refused the transaction first. In this release its findings never refuse: the agent logs
+    /// them with the transaction.
+    pub packages: crate::packages::PackageReport,
 }
 
 /// Result of transaction field inspection (before hashing)

@@ -2182,6 +2182,27 @@ async fn dry_run_refuses_control_execute_before_anything_is_recorded() {
     assert!(refused.contains("--dry-run"), "{refused}");
     assert!(crate::control::refuse_dry_run(&options, &ControlCommands::Commands).is_ok());
     assert!(crate::control::refuse_dry_run(&ControlOptions::default(), &execute).is_ok());
+    // every other command that records, signs or sends is refused too; reading is not
+    let show = ControlCommands::Show {
+        json: false,
+        offline: true,
+    };
+    assert!(crate::control::refuse_dry_run(&options, &show).is_ok());
+    for command in [
+        ControlCommands::Sync,
+        ControlCommands::Restore,
+        ControlCommands::DiscardPending,
+    ] {
+        let refused = crate::control::refuse_dry_run(&options, &command)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("--dry-run cannot run `control ")
+                && refused.contains("nothing was recorded"),
+            "{refused}"
+        );
+        assert!(crate::control::refuse_dry_run(&ControlOptions::default(), &command).is_ok());
+    }
     // The whole command stops at once: no config, store or rpc is touched.
     let mut config = BaseConfig::test_minimal().unwrap();
     config.orderbook_grpc_url = "http://127.0.0.1:9".into();

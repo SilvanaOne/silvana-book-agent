@@ -20,7 +20,7 @@ pub const SYNCHRONIZER: &str = "global-domain::1220be58c29e65de40bf273be1dc2b266
 
 /// An agent of the captured records' network: linked (`strict_all`) or not, under `setting`.
 pub fn mode(strict_all: bool, setting: VerifySetting) -> VerifyMode {
-    VerifyMode { strict_all, setting, synchronizer: Synchronizer::expected(SYNCHRONIZER) }
+    VerifyMode { strict_all, setting, synchronizer: Synchronizer::expected(SYNCHRONIZER), packages: Default::default() }
 }
 
 /// Records name no capture host: each `source` is a neutral label.

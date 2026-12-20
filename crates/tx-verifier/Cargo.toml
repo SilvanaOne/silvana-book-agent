@@ -20,3 +20,7 @@ rust_decimal = "1.36"
 
 [build-dependencies]
 prost-build.workspace = true
+
+[dev-dependencies]
+# tests/package_table.rs reads packages.toml
+toml = "1"

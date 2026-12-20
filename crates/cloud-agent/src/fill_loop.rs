@@ -34,6 +34,8 @@ use agent_logic::rpc_client::OrderbookRpcClient;
 use agent_logic::state::{SavedFillState, UnresolvedKind, UnresolvedRound};
 use agent_logic::clock;
 use agent_logic::num::Px;
+use orderbook_proto::orderbook::{AcceptQuoteResponse, RequestQuotesResponse};
+use orderbook_proto::rfqv2::{AcceptQuoteAtomicResponse, RequestQuotesV2Response};
 use orderbook_proto::settlement::{DvpStepStatusEnum, GetSettlementStatusResponse, SettlementStage};
 use orderbook_proto::SettlementProposalMessage;
 use tx_verifier::{ExpectedDvpTerms, ExpectedQuantity};
@@ -92,6 +94,85 @@ pub struct FillParams {
     pub fee_tokens: Vec<String>,
     /// Each round offers only the fee tokens that can still pay the fee after its pay leg.
     pub prune_fee_tokens: bool,
+    /// `--dry-run`: show one round's quotes and stop; no quote is accepted, nothing is
+    /// submitted and no state is saved.
+    pub dry_run: bool,
+}
+
+/// How long LPs have to answer an RFQ, and an LP to confirm an atomic accept, in seconds.
+const RFQ_TIMEOUT_SECS: u32 = 15;
+
+/// The RFQ calls of a round; the orderbook client in production.
+trait Rfq {
+    async fn quotes(
+        &mut self,
+        market_id: &str,
+        direction: &str,
+        quantity: &str,
+    ) -> Result<RequestQuotesResponse>;
+    async fn accept(&mut self, rfq_id: &str, quote_id: &str) -> Result<AcceptQuoteResponse>;
+    async fn atomic_quotes(
+        &mut self,
+        market_id: &str,
+        direction: &str,
+        quantity: &str,
+        fee_tokens: Vec<String>,
+    ) -> Result<RequestQuotesV2Response>;
+    async fn accept_atomic(
+        &mut self,
+        rfq_id: &str,
+        quote_id: &str,
+    ) -> Result<AcceptQuoteAtomicResponse>;
+}
+
+impl Rfq for OrderbookClient {
+    async fn quotes(
+        &mut self,
+        market_id: &str,
+        direction: &str,
+        quantity: &str,
+    ) -> Result<RequestQuotesResponse> {
+        self.request_quotes(
+            market_id,
+            direction,
+            quantity,
+            vec![],
+            Some(RFQ_TIMEOUT_SECS),
+        )
+        .await
+    }
+
+    async fn accept(&mut self, rfq_id: &str, quote_id: &str) -> Result<AcceptQuoteResponse> {
+        self.accept_quote(rfq_id, quote_id).await
+    }
+
+    async fn atomic_quotes(
+        &mut self,
+        market_id: &str,
+        direction: &str,
+        quantity: &str,
+        fee_tokens: Vec<String>,
+    ) -> Result<RequestQuotesV2Response> {
+        self.request_quotes_atomic(
+            market_id,
+            direction,
+            quantity,
+            None,
+            vec![],
+            Some(RFQ_TIMEOUT_SECS),
+            fee_tokens,
+        )
+        .await
+    }
+
+    async fn accept_atomic(
+        &mut self,
+        rfq_id: &str,
+        quote_id: &str,
+    ) -> Result<AcceptQuoteAtomicResponse> {
+        self.accept_quote_atomic(rfq_id, quote_id, Some(RFQ_TIMEOUT_SECS))
+            .await
+    }
 }
 
 /// Least a fee token must be worth, in USD, after a round's pay leg until a quote names the fee.
@@ -700,6 +781,8 @@ pub async fn run_fill_loop(
     let rt = tokio::runtime::Handle::try_current().context("the fill loop needs a tokio runtime")?;
 
     let dir_str = direction_name(params.direction);
+    // A dry run saves nothing, so a later run never takes its order for one in progress
+    let state_file = state_file.filter(|_| !params.dry_run);
     let sink = FillStateSink { path: state_file.as_deref(), party_id: &config.party_id };
     // Written before any quote, keeping what an earlier run saved
     let probe = saved_fill_state.clone().unwrap_or_else(|| fill_snapshot(&params, 0.0, params.total_amount, 0, None));
@@ -811,6 +894,20 @@ pub async fn run_fill_loop(
             );
             (remaining, filled, round)
         }
+        // Resolving debits the round's fees once its commit is proven, so a dry run does not
+        RestorePlan::Resolve {
+            proposal_id,
+            qty,
+            remaining,
+            filled,
+            round,
+        } if params.dry_run => {
+            info!(
+                "Round {} ({} base) of the saved order has an unknown outcome; a dry run leaves it unresolved",
+                proposal_id, qty
+            );
+            (remaining, filled, round)
+        }
         RestorePlan::Resolve { proposal_id, qty, remaining, filled, round } => {
             let mut status = Reauth { inner: &mut rpc_client, mint: || rpc_token(&config) };
             let saved = (remaining, filled, round);
@@ -848,7 +945,7 @@ pub async fn run_fill_loop(
         round = round.saturating_add(1);
 
         // Determine request amount
-        let mut request_amount = remaining.min(params.max_settlement);
+        let request_amount = remaining.min(params.max_settlement);
         if request_amount < params.min_settlement {
             info!(
                 "Remaining {:.6} < min settlement {:.6} — fill complete ({:.6} filled)",
@@ -918,7 +1015,7 @@ pub async fn run_fill_loop(
             let mut fees = RoundFees { offered, view, quoted_fee_usd };
             let result = atomic_round(
                 &mut client,
-                swapper,
+                swapper.as_ref(),
                 &params,
                 dir_str,
                 request_amount,
@@ -952,7 +1049,7 @@ pub async fn run_fill_loop(
                     }
                 }
                 AtomicRoundResult::DryRun => {
-                    warn!("[round {}] Dry run — atomic settle prepared+verified only, exiting", round);
+                    info!("[round {}] Dry run: quotes shown, none accepted", round);
                     break;
                 }
                 AtomicRoundResult::Abort { reason, marker } => {
@@ -967,153 +1064,30 @@ pub async fn run_fill_loop(
             continue;
         }
 
-        let rfq_response = match client
-            .request_quotes(
-                &params.market_id,
-                dir_str,
-                &format!("{:.10}", request_amount),
-                vec![],
-                Some(15),
-            )
-            .await
+        let (proposal_id, best_qty, best_quote_qty) = match v1_quote(
+            &mut client,
+            &params,
+            dir_str,
+            request_amount,
+            price_limit,
+            round,
+        )
+        .await
         {
-            Ok(resp) => resp,
-            Err(e) => {
-                warn!("[round {}] RFQ request failed: {}, waiting", round, e);
+            V1Quote::Accepted {
+                proposal_id,
+                qty,
+                quote_qty,
+            } => (proposal_id, qty, quote_qty),
+            V1Quote::Retry => {
                 interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
                 continue;
             }
-        };
-
-        info!(
-            "[round {}] RFQ {}: {} quotes, {} rejections (requested={}, responded={})",
-            round, rfq_response.rfq_id,
-            rfq_response.quotes.len(), rfq_response.rejections.len(),
-            rfq_response.lps_requested, rfq_response.lps_responded
-        );
-
-        // Filter quotes by price limit
-        let acceptable_quotes: Vec<_> = rfq_response
-            .quotes
-            .iter()
-            .filter(|q| {
-                let price: f64 = q.price.parse().unwrap_or(0.0);
-                match params.direction {
-                    FillDirection::Buy => price <= price_limit,
-                    FillDirection::Sell => price >= price_limit,
-                }
-            })
-            .collect();
-
-        let (rfq_id, best_quote_id, best_price, best_qty, best_quote_qty) = if let Some(best) =
-            pick_best_quote_opt(&acceptable_quotes, params.direction)
-        {
-            (
-                rfq_response.rfq_id.clone(),
-                best.quote_id.clone(),
-                best.price.clone(),
-                best.quantity.clone(),
-                best.quote_quantity.clone(),
-            )
-        } else {
-            // Try adapted RFQ if LPs returned size hints
-            let mut best_max: Option<f64> = None;
-            for rejection in &rfq_response.rejections {
-                if let Some(ref max_str) = rejection.max_quantity
-                    && let Ok(max_val) = max_str.parse::<f64>()
-                    && max_val >= params.min_settlement
-                {
-                    best_max = Some(match best_max {
-                        Some(current) => current.max(max_val),
-                        None => max_val,
-                    });
-                }
+            V1Quote::DryRun => break,
+            V1Quote::Stop(reason) => {
+                abort_reason = Some(reason);
+                break;
             }
-            let adapted_max = match best_max {
-                Some(v) if v < request_amount => v,
-                _ => {
-                    warn!("[round {}] No acceptable quotes within limit {}", round, Px(price_limit, 6));
-                    interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
-                    continue;
-                }
-            };
-            info!(
-                "[round {}] No quotes at limit {}. LP max={:.6}, retrying with adapted amount",
-                round, Px(price_limit, 6), adapted_max
-            );
-            request_amount = adapted_max;
-            let retry_resp = match client
-                .request_quotes(
-                    &params.market_id,
-                    dir_str,
-                    &format!("{:.10}", request_amount),
-                    vec![],
-                    Some(15),
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!("[round {}] Adapted RFQ failed: {}", round, e);
-                    interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
-                    continue;
-                }
-            };
-            let retry_quotes: Vec<_> = retry_resp
-                .quotes
-                .iter()
-                .filter(|q| {
-                    let price: f64 = q.price.parse().unwrap_or(0.0);
-                    match params.direction {
-                        FillDirection::Buy => price <= price_limit,
-                        FillDirection::Sell => price >= price_limit,
-                    }
-                })
-                .collect();
-            if let Some(best) = pick_best_quote_opt(&retry_quotes, params.direction) {
-                (
-                    retry_resp.rfq_id.clone(),
-                    best.quote_id.clone(),
-                    best.price.clone(),
-                    best.quantity.clone(),
-                    best.quote_quantity.clone(),
-                )
-            } else {
-                warn!(
-                    "[round {}] No acceptable quotes even at adapted amount {:.6}",
-                    round, request_amount
-                );
-                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
-                continue;
-            }
-        };
-
-        info!(
-            "[round {}] Accepting quote {} @ {} (qty={})",
-            round, best_quote_id, best_price, best_qty
-        );
-
-        let accept_resp = match client.accept_quote(&rfq_id, &best_quote_id).await {
-            Ok(r) if r.success => r,
-            Ok(r) => {
-                warn!("[round {}] Accept quote failed: {}", round, r.message);
-                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
-                continue;
-            }
-            Err(e) => {
-                warn!("[round {}] Accept quote error: {}", round, e);
-                interruptible_sleep(interval, &fill_shutdown, &shutdown_flag).await;
-                continue;
-            }
-        };
-
-        let proposal_id = accept_resp
-            .proposal_id
-            .ok_or_else(|| "accept_quote returned no proposal_id".to_string());
-        let Some(proposal_id) =
-            post_accept_step(proposal_id, round, interval, &fill_shutdown, &shutdown_flag).await
-        else {
-            continue;
         };
         info!("[round {}] Quote accepted, proposal={}", round, proposal_id);
 
@@ -1779,6 +1753,285 @@ fn split_market(market_id: &str) -> (String, String) {
     }
 }
 
+/// What one V1 round's quotes leave the loop.
+#[derive(Debug, PartialEq)]
+enum V1Quote {
+    /// The best quote within the limit was accepted: its proposal, base and quote quantities.
+    Accepted {
+        proposal_id: String,
+        qty: String,
+        quote_qty: String,
+    },
+    /// Nothing was accepted: the loop waits an interval and quotes again.
+    Retry,
+    /// A dry run showed the quotes and accepted none.
+    DryRun,
+    /// The loop stops, for this reason; nothing was accepted.
+    Stop(String),
+}
+
+/// The line a dry run of `buy` or `sell` ends with.
+pub const DRY_RUN_NO_QUOTE_ACCEPTED: &str =
+    "Dry run: no quote was accepted and nothing was submitted.";
+
+/// One V1 round's quotes: request them, take the best within the limit (asking again at an
+/// LP's size hint when none is) and accept it; a dry run shows them and accepts none.
+async fn v1_quote<C: Rfq>(
+    client: &mut C,
+    params: &FillParams,
+    dir_str: &str,
+    mut request_amount: f64,
+    price_limit: f64,
+    round: u32,
+) -> V1Quote {
+    let rfq_response = match client
+        .quotes(
+            &params.market_id,
+            dir_str,
+            &format!("{:.10}", request_amount),
+        )
+        .await
+    {
+        Ok(resp) => resp,
+        Err(e) if params.dry_run => return V1Quote::Stop(format!("the RFQ request failed: {e:#}")),
+        Err(e) => {
+            warn!("[round {}] RFQ request failed: {}, waiting", round, e);
+            return V1Quote::Retry;
+        }
+    };
+
+    info!(
+        "[round {}] RFQ {}: {} quotes, {} rejections (requested={}, responded={})",
+        round,
+        rfq_response.rfq_id,
+        rfq_response.quotes.len(),
+        rfq_response.rejections.len(),
+        rfq_response.lps_requested,
+        rfq_response.lps_responded
+    );
+
+    // Filter quotes by price limit
+    let within_limit = |q: &&RfqQuoteInfo| {
+        let price: f64 = q.price.parse().unwrap_or(0.0);
+        match params.direction {
+            FillDirection::Buy => price <= price_limit,
+            FillDirection::Sell => price >= price_limit,
+        }
+    };
+    let acceptable_quotes: Vec<_> = rfq_response.quotes.iter().filter(within_limit).collect();
+    if params.dry_run {
+        let best = pick_best_quote_opt(&acceptable_quotes, params.direction);
+        show_v1_quotes(&rfq_response, best, price_limit);
+        return V1Quote::DryRun;
+    }
+
+    let (rfq_id, best_quote_id, best_price, best_qty, best_quote_qty) =
+        if let Some(best) = pick_best_quote_opt(&acceptable_quotes, params.direction) {
+            (
+                rfq_response.rfq_id.clone(),
+                best.quote_id.clone(),
+                best.price.clone(),
+                best.quantity.clone(),
+                best.quote_quantity.clone(),
+            )
+        } else {
+            // Try adapted RFQ if LPs returned size hints
+            let mut best_max: Option<f64> = None;
+            for rejection in &rfq_response.rejections {
+                if let Some(ref max_str) = rejection.max_quantity
+                    && let Ok(max_val) = max_str.parse::<f64>()
+                    && max_val >= params.min_settlement
+                {
+                    best_max = Some(match best_max {
+                        Some(current) => current.max(max_val),
+                        None => max_val,
+                    });
+                }
+            }
+            let adapted_max = match best_max {
+                Some(v) if v < request_amount => v,
+                _ => {
+                    warn!(
+                        "[round {}] No acceptable quotes within limit {}",
+                        round,
+                        Px(price_limit, 6)
+                    );
+                    return V1Quote::Retry;
+                }
+            };
+            info!(
+                "[round {}] No quotes at limit {}. LP max={:.6}, retrying with adapted amount",
+                round,
+                Px(price_limit, 6),
+                adapted_max
+            );
+            request_amount = adapted_max;
+            let retry_resp = match client
+                .quotes(
+                    &params.market_id,
+                    dir_str,
+                    &format!("{:.10}", request_amount),
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!("[round {}] Adapted RFQ failed: {}", round, e);
+                    return V1Quote::Retry;
+                }
+            };
+            let retry_quotes: Vec<_> = retry_resp.quotes.iter().filter(within_limit).collect();
+            if let Some(best) = pick_best_quote_opt(&retry_quotes, params.direction) {
+                (
+                    retry_resp.rfq_id.clone(),
+                    best.quote_id.clone(),
+                    best.price.clone(),
+                    best.quantity.clone(),
+                    best.quote_quantity.clone(),
+                )
+            } else {
+                warn!(
+                    "[round {}] No acceptable quotes even at adapted amount {:.6}",
+                    round, request_amount
+                );
+                return V1Quote::Retry;
+            }
+        };
+
+    info!(
+        "[round {}] Accepting quote {} @ {} (qty={})",
+        round, best_quote_id, best_price, best_qty
+    );
+
+    let accept_resp = match client.accept(&rfq_id, &best_quote_id).await {
+        Ok(r) if r.success => r,
+        Ok(r) => {
+            warn!("[round {}] Accept quote failed: {}", round, r.message);
+            return V1Quote::Retry;
+        }
+        Err(e) => {
+            warn!("[round {}] Accept quote error: {}", round, e);
+            return V1Quote::Retry;
+        }
+    };
+    match accept_resp.proposal_id {
+        Some(proposal_id) => V1Quote::Accepted {
+            proposal_id,
+            qty: best_qty,
+            quote_qty: best_quote_qty,
+        },
+        None => {
+            warn!("[round {}] accept_quote returned no proposal_id", round);
+            V1Quote::Retry
+        }
+    }
+}
+
+/// A dry run's account of a V1 RFQ: every quote and rejection, and the quote a round would
+/// accept, which it does not.
+fn show_v1_quotes(resp: &RequestQuotesResponse, best: Option<&RfqQuoteInfo>, price_limit: f64) {
+    use crate::traffic_purchase::log_safe;
+    agent_logic::out!("--- DRY RUN ---");
+    agent_logic::out!(
+        "RFQ {}: {} quote(s), {} rejection(s); {} of {} LPs answered",
+        log_safe(&resp.rfq_id),
+        resp.quotes.len(),
+        resp.rejections.len(),
+        resp.lps_responded,
+        resp.lps_requested
+    );
+    for q in &resp.quotes {
+        agent_logic::out!(
+            "  Quote {} from {}: price {}, quantity {}, quote quantity {}, estimated fee {}",
+            log_safe(&q.quote_id),
+            log_safe(&q.lp_name),
+            log_safe(&q.price),
+            log_safe(&q.quantity),
+            log_safe(&q.quote_quantity),
+            log_safe(&q.estimated_total_fee)
+        );
+    }
+    for r in &resp.rejections {
+        let max = r
+            .max_quantity
+            .as_deref()
+            .map(|m| format!(" (at most {})", log_safe(m)))
+            .unwrap_or_default();
+        agent_logic::out!(
+            "  Rejected by {}: {}{max}",
+            log_safe(&r.lp_name),
+            log_safe(&r.reason)
+        );
+    }
+    match best {
+        Some(q) => agent_logic::out!(
+            "Best within the limit {}: quote {} from {} at {}",
+            Px(price_limit, 6),
+            log_safe(&q.quote_id),
+            log_safe(&q.lp_name),
+            log_safe(&q.price)
+        ),
+        None => agent_logic::out!("No quote is within the limit {}", Px(price_limit, 6)),
+    }
+    agent_logic::out!("{DRY_RUN_NO_QUOTE_ACCEPTED}");
+}
+
+/// [`show_v1_quotes`] for an RFQ V2 (atomic) request, with each quote's settlement fee.
+fn show_atomic_quotes(
+    resp: &RequestQuotesV2Response,
+    best: Option<&AtomicQuoteInfo>,
+    price_limit: f64,
+) {
+    use crate::traffic_purchase::log_safe;
+    let fee = |q: &AtomicQuoteInfo| match &q.settlement_fee {
+        Some(f) => format!("{} {}", log_safe(&f.amount), log_safe(&f.instrument_id)),
+        None => "none".to_string(),
+    };
+    agent_logic::out!("--- DRY RUN (atomic) ---");
+    agent_logic::out!(
+        "RFQ {}: {} quote(s), {} rejection(s); {} of {} LPs answered",
+        log_safe(&resp.rfq_id),
+        resp.quotes.len(),
+        resp.rejections.len(),
+        resp.lps_responded,
+        resp.lps_requested
+    );
+    for q in &resp.quotes {
+        agent_logic::out!(
+            "  Quote {} from {}: price {}, quantity {}, quote quantity {}, settlement fee {}",
+            log_safe(&q.quote_id),
+            log_safe(&q.lp_name),
+            log_safe(&q.price),
+            log_safe(&q.quantity),
+            log_safe(&q.quote_quantity),
+            fee(q)
+        );
+    }
+    for r in &resp.rejections {
+        let max = if r.max_quantity.is_empty() {
+            String::new()
+        } else {
+            format!(" (at most {})", log_safe(&r.max_quantity))
+        };
+        agent_logic::out!(
+            "  Rejected by {}: {}{max}",
+            log_safe(&r.lp_name),
+            log_safe(&r.reason)
+        );
+    }
+    match best {
+        Some(q) => agent_logic::out!(
+            "Best within the limit {}: quote {} from {} at {}",
+            Px(price_limit, 6),
+            log_safe(&q.quote_id),
+            log_safe(&q.lp_name),
+            log_safe(&q.price)
+        ),
+        None => agent_logic::out!("No quote is within the limit {}", Px(price_limit, 6)),
+    }
+    agent_logic::out!("{DRY_RUN_NO_QUOTE_ACCEPTED}");
+}
+
 // ============================================================================
 // RFQ V2 atomic round
 // ============================================================================
@@ -1801,9 +2054,9 @@ enum AtomicRoundResult {
 /// One atomic round: request V2 quotes → pick the best within the limit → accept → settle
 /// the envelope; `sink` and `progress` (filled, remaining) give its restart marker.
 #[allow(clippy::too_many_arguments)]
-async fn atomic_round(
-    client: &mut OrderbookClient,
-    swapper: &AtomicSwapper,
+async fn atomic_round<C: Rfq, S: AtomicSettle>(
+    client: &mut C,
+    swapper: &S,
     params: &FillParams,
     dir_str: &str,
     mut request_amount: f64,
@@ -1816,18 +2069,22 @@ async fn atomic_round(
 ) -> AtomicRoundResult {
     let fee_tokens = fees.offered.clone();
     let rfq_response = match client
-        .request_quotes_atomic(
+        .atomic_quotes(
             &params.market_id,
             dir_str,
             &format!("{:.10}", request_amount),
-            None,
-            vec![],
-            Some(15),
             fee_tokens.to_vec(),
         )
         .await
     {
         Ok(resp) => resp,
+        Err(e) if params.dry_run => {
+            let reason = format!("the atomic RFQ request failed: {e:#}");
+            return AtomicRoundResult::Abort {
+                reason,
+                marker: None,
+            };
+        }
         Err(e) => {
             warn!("[round {}] Atomic RFQ request failed: {}", round, e);
             return AtomicRoundResult::Retry;
@@ -1849,6 +2106,15 @@ async fn atomic_round(
         }
     };
     let acceptable: Vec<&AtomicQuoteInfo> = rfq_response.quotes.iter().filter(within_limit).collect();
+    // Accepting has the LP reserve its holdings and a ticket and sign, so a dry run stops here
+    if params.dry_run {
+        show_atomic_quotes(
+            &rfq_response,
+            pick_best_atomic_quote_opt(&acceptable, params.direction),
+            price_limit,
+        );
+        return AtomicRoundResult::DryRun;
+    }
 
     let (rfq_id, best) = if let Some(best) = pick_best_atomic_quote_opt(&acceptable, params.direction)
     {
@@ -1879,13 +2145,10 @@ async fn atomic_round(
         );
         request_amount = adapted_max;
         let retry_resp = match client
-            .request_quotes_atomic(
+            .atomic_quotes(
                 &params.market_id,
                 dir_str,
                 &format!("{:.10}", request_amount),
-                None,
-                vec![],
-                Some(15),
                 fee_tokens.to_vec(),
             )
             .await
@@ -1936,7 +2199,7 @@ async fn atomic_round(
         round, best.quote_id, best.price, best.quantity, best.lp_name, fee_display
     );
 
-    let accept_resp = match client.accept_quote_atomic(&rfq_id, &best.quote_id, Some(15)).await {
+    let accept_resp = match client.accept_atomic(&rfq_id, &best.quote_id).await {
         Ok(r) if r.success => r,
         Ok(r) => {
             // gRPC OK + success=false is an LP reject in the body — never a
@@ -2058,6 +2321,7 @@ mod tests {
             atomic: false,
             fee_tokens: Vec::new(),
             prune_fee_tokens: false,
+            dry_run: false,
         }
     }
 
@@ -2533,6 +2797,276 @@ mod tests {
             self.submitted.store(true, Ordering::SeqCst);
             std::future::pending().await
         }
+    }
+
+    /// Answers RFQs from a script and counts the requests and accepts.
+    #[derive(Default)]
+    struct FakeRfq {
+        quotes: Vec<RfqQuoteInfo>,
+        atomic_quotes: Vec<AtomicQuoteInfo>,
+        fail: bool,
+        requests: usize,
+        accepts: usize,
+    }
+
+    impl Rfq for FakeRfq {
+        async fn quotes(&mut self, _: &str, _: &str, _: &str) -> Result<RequestQuotesResponse> {
+            self.requests += 1;
+            anyhow::ensure!(!self.fail, "connection refused");
+            Ok(RequestQuotesResponse {
+                success: true,
+                rfq_id: "rfq-1".into(),
+                quotes: self.quotes.clone(),
+                lps_requested: 1,
+                lps_responded: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn accept(&mut self, _: &str, _: &str) -> Result<AcceptQuoteResponse> {
+            self.accepts += 1;
+            Ok(AcceptQuoteResponse {
+                success: true,
+                message: String::new(),
+                proposal_id: Some("p-1".into()),
+            })
+        }
+
+        async fn atomic_quotes(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Vec<String>,
+        ) -> Result<RequestQuotesV2Response> {
+            self.requests += 1;
+            anyhow::ensure!(!self.fail, "connection refused");
+            Ok(RequestQuotesV2Response {
+                success: true,
+                rfq_id: "rfq-2".into(),
+                quotes: self.atomic_quotes.clone(),
+                lps_requested: 1,
+                lps_responded: 1,
+                ..Default::default()
+            })
+        }
+
+        async fn accept_atomic(&mut self, _: &str, _: &str) -> Result<AcceptQuoteAtomicResponse> {
+            self.accepts += 1;
+            Ok(AcceptQuoteAtomicResponse {
+                success: true,
+                envelope: Some(AtomicQuoteEnvelope::default()),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn v1_quote_at(id: &str, price: &str) -> RfqQuoteInfo {
+        RfqQuoteInfo {
+            quote_id: id.into(),
+            lp_name: "lp-1".into(),
+            price: price.into(),
+            quantity: "10".into(),
+            quote_quantity: "1.5".into(),
+            ..Default::default()
+        }
+    }
+
+    fn atomic_quote_at(id: &str, price: &str) -> AtomicQuoteInfo {
+        AtomicQuoteInfo {
+            quote_id: id.into(),
+            lp_name: "lp-1".into(),
+            price: price.into(),
+            quantity: "10".into(),
+            quote_quantity: "1.5".into(),
+            ..Default::default()
+        }
+    }
+
+    // A dry run used to accept a real quote, so the LP proposed a DvP that nobody settled
+    #[tokio::test]
+    async fn a_dry_run_v1_round_shows_the_quotes_and_accepts_none() {
+        let dry = FillParams {
+            dry_run: true,
+            ..params()
+        };
+        let quotes = || vec![v1_quote_at("q-1", "0.15"), v1_quote_at("q-2", "0.18")];
+        let mut rfq = FakeRfq {
+            quotes: quotes(),
+            ..Default::default()
+        };
+        assert_eq!(
+            v1_quote(&mut rfq, &dry, "buy", 10.0, 0.2, 1).await,
+            V1Quote::DryRun
+        );
+        assert_eq!((rfq.requests, rfq.accepts), (1, 0));
+        // with nothing within the limit it stops too, rather than quoting again
+        let mut rfq = FakeRfq {
+            quotes: vec![v1_quote_at("q-3", "0.25")],
+            ..Default::default()
+        };
+        assert_eq!(
+            v1_quote(&mut rfq, &dry, "buy", 10.0, 0.2, 1).await,
+            V1Quote::DryRun
+        );
+        assert_eq!((rfq.requests, rfq.accepts), (1, 0));
+        // a failed RFQ ends a dry run instead of retrying it
+        let mut rfq = FakeRfq {
+            fail: true,
+            ..Default::default()
+        };
+        let failed = v1_quote(&mut rfq, &dry, "buy", 10.0, 0.2, 1).await;
+        assert!(
+            matches!(&failed, V1Quote::Stop(reason) if reason.contains("connection refused")),
+            "{failed:?}"
+        );
+        // the same quotes outside a dry run: the best one is accepted
+        let mut rfq = FakeRfq {
+            quotes: quotes(),
+            ..Default::default()
+        };
+        let accepted = V1Quote::Accepted {
+            proposal_id: "p-1".into(),
+            qty: "10".into(),
+            quote_qty: "1.5".into(),
+        };
+        assert_eq!(
+            v1_quote(&mut rfq, &params(), "buy", 10.0, 0.2, 1).await,
+            accepted
+        );
+        assert_eq!((rfq.requests, rfq.accepts), (1, 1));
+        let mut rfq = FakeRfq {
+            fail: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            v1_quote(&mut rfq, &params(), "buy", 10.0, 0.2, 1).await,
+            V1Quote::Retry
+        );
+    }
+
+    // The atomic dry run accepted a quote as well, which has the LP reserve holdings and a ticket
+    #[tokio::test]
+    async fn a_dry_run_atomic_round_accepts_no_quote_and_saves_nothing() {
+        let (_dir, path) = scratch_state_file("atomic-dry-run");
+        let sink = FillStateSink {
+            path: Some(&path),
+            party_id: "party::1",
+        };
+        let quotes = || vec![atomic_quote_at("q-1", "0.15")];
+        let dry = FillParams {
+            atomic: true,
+            dry_run: true,
+            ..params()
+        };
+        let mut rfq = FakeRfq {
+            atomic_quotes: quotes(),
+            ..Default::default()
+        };
+        let swap = FakeSwap {
+            submits: true,
+            ..Default::default()
+        };
+        let mut fees = RoundFees::default();
+        let round = atomic_round(
+            &mut rfq,
+            &swap,
+            &dry,
+            "buy",
+            10.0,
+            0.2,
+            1,
+            sink,
+            (0.0, 10.0),
+            10,
+            &mut fees,
+        )
+        .await;
+        assert!(matches!(round, AtomicRoundResult::DryRun), "{round:?}");
+        assert_eq!((rfq.requests, rfq.accepts), (1, 0));
+        assert!(
+            !swap.submitted.load(Ordering::SeqCst),
+            "nothing was submitted"
+        );
+        assert!(!path.exists(), "nothing was saved");
+        let mut rfq = FakeRfq {
+            fail: true,
+            ..Default::default()
+        };
+        let failed = atomic_round(
+            &mut rfq,
+            &swap,
+            &dry,
+            "buy",
+            10.0,
+            0.2,
+            1,
+            sink,
+            (0.0, 10.0),
+            10,
+            &mut fees,
+        )
+        .await;
+        assert!(
+            matches!(&failed, AtomicRoundResult::Abort { marker: None, .. }),
+            "{failed:?}"
+        );
+        // outside a dry run the same round accepts the quote and hands its envelope to the settle
+        let live = FillParams {
+            atomic: true,
+            ..params()
+        };
+        let mut rfq = FakeRfq {
+            atomic_quotes: quotes(),
+            ..Default::default()
+        };
+        let round = atomic_round(
+            &mut rfq,
+            &FakeSwap::default(),
+            &live,
+            "buy",
+            10.0,
+            0.2,
+            1,
+            sink,
+            (0.0, 10.0),
+            10,
+            &mut fees,
+        )
+        .await;
+        assert!(
+            matches!(round, AtomicRoundResult::Retry),
+            "the fake settle asks for a re-quote: {round:?}"
+        );
+        assert_eq!((rfq.requests, rfq.accepts), (1, 1));
+    }
+
+    // A dry run wrote the fill state before its first quote, and a later run took the order for one in progress
+    #[tokio::test]
+    async fn a_dry_run_fill_never_writes_the_state_file() {
+        let (_dir, path) = scratch_state_file("fill-dry-run");
+        let url = crate::test_util::refused_url();
+        let settler = Arc::new(MulticallSettler::for_tests(&url));
+        let config = settler.config.clone();
+        let dry = FillParams {
+            dry_run: true,
+            ..params()
+        };
+        let ended = run_fill_loop(
+            config.clone(),
+            settler.clone(),
+            dry,
+            None,
+            None,
+            Some(path.clone()),
+        )
+        .await;
+        assert!(ended.is_err(), "no server answers");
+        assert!(!path.exists(), "a dry run saves no fill state");
+        // without --dry-run the state is saved before any quote, for restart protection
+        let ended = run_fill_loop(config, settler, params(), None, None, Some(path.clone())).await;
+        assert!(ended.is_err());
+        assert!(path.exists());
     }
 
     // The loop's atomic step marks its round at the submit, and not before

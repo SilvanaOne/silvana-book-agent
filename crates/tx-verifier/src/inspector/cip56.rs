@@ -13,16 +13,16 @@ use super::tree::{
 };
 use super::*;
 
-const PREAPPROVAL_MODULE: &str = "Utility.Registry.App.V0.Model.TransferPreapproval";
-const FACTORY_MODULE: &str = "Utility.Registry.App.V0.Service.AllocationFactory";
-const TRANSFER_RULE_MODULE: &str = "Utility.Registry.V0.Rule.Transfer";
-const HOLDING_MODULE: &str = "Utility.Registry.Holding.V0.Holding";
-const CREDENTIAL_MODULE: &str = "Utility.Credential.V0.Credential";
-const RECEIPT_MODULE: &str = "Utility.Registry.V0.Holding.Transfer";
-const FEATURED_APP_RIGHT_MODULE: &str = "Splice.Api.FeaturedAppRightV1";
-const OFFER_MODULE: &str = "Utility.Registry.App.V0.Model.Transfer";
-const AMULET_MODULE: &str = "Splice.Amulet";
-const INSTRUCTION_MODULE: &str = "Splice.AmuletTransferInstruction";
+pub(super) const PREAPPROVAL_MODULE: &str = "Utility.Registry.App.V0.Model.TransferPreapproval";
+pub(super) const FACTORY_MODULE: &str = "Utility.Registry.App.V0.Service.AllocationFactory";
+pub(super) const TRANSFER_RULE_MODULE: &str = "Utility.Registry.V0.Rule.Transfer";
+pub(super) const HOLDING_MODULE: &str = "Utility.Registry.Holding.V0.Holding";
+pub(super) const CREDENTIAL_MODULE: &str = "Utility.Credential.V0.Credential";
+pub(super) const RECEIPT_MODULE: &str = "Utility.Registry.V0.Holding.Transfer";
+pub(super) const FEATURED_APP_RIGHT_MODULE: &str = "Splice.Api.FeaturedAppRightV1";
+pub(super) const OFFER_MODULE: &str = "Utility.Registry.App.V0.Model.Transfer";
+pub(super) const AMULET_MODULE: &str = "Splice.Amulet";
+pub(super) const INSTRUCTION_MODULE: &str = "Splice.AmuletTransferInstruction";
 
 /// The longest `executeBefore` window of an Amulet transfer on the CIP-56 path: the
 /// builder's 7 days, and a minute.

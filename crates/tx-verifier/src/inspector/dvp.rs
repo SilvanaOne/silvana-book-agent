@@ -14,7 +14,7 @@ use crate::types::{ExpectedDvpTerms, ExpectedQuantity, MulticallCall};
 const NO_TERMS: &str = "no recorded DvP terms: the transaction's terms are not compared";
 
 /// The module of the allocation factory interface.
-const ALLOCATION_FACTORY_MODULE: &str = "Splice.Api.Token.AllocationInstructionV1";
+pub(super) const ALLOCATION_FACTORY_MODULE: &str = "Splice.Api.Token.AllocationInstructionV1";
 
 /// ProposeDvp: the agent's own proposal.
 pub(super) fn inspect_propose_dvp(
@@ -1074,7 +1074,7 @@ fn check_dvp_proposal_gc(
 // AcceptDvp inspection (Phase B)
 // ============================================================================
 
-const DVP_MODULE: &str = "Utility.Settlement.App.V1.Model.Dvp";
+pub(super) const DVP_MODULE: &str = "Utility.Settlement.App.V1.Model.Dvp";
 
 /// The terms one leg of the accepted DvpProposal must carry.
 struct ExpectedLeg<'a> {

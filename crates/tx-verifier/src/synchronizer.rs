@@ -3,6 +3,10 @@
 //! MainNet and TestNet pin theirs here; on any other network (a DevNet, which resets, or a
 //! local one) it is the synchronizer the agent is configured with. Ids are compared as
 //! logical ids: a physical id `<logical id>::<protocol>-<serial>` names its logical one.
+//!
+//! Each network's DSO party is `DSO::` and the namespace of its synchronizer: MainNet's and
+//! TestNet's are pinned next to their synchronizers, any other network's is derived from the
+//! configured synchronizer ([`Synchronizer::dso`]).
 
 use std::sync::Arc;
 
@@ -14,6 +18,20 @@ pub const MAINNET_SYNCHRONIZER: &str =
 /// TestNet's global synchronizer, by its logical id.
 pub const TESTNET_SYNCHRONIZER: &str =
     "global-domain::1220f22a8b8f2d813c25b9a684dc4dd52b532a0174d8e73a13cdf2baabfff7518337";
+/// MainNet's DSO party: `DSO::` and the namespace of [`MAINNET_SYNCHRONIZER`].
+pub const MAINNET_DSO: &str =
+    "DSO::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc";
+/// TestNet's DSO party: `DSO::` and the namespace of [`TESTNET_SYNCHRONIZER`].
+pub const TESTNET_DSO: &str =
+    "DSO::1220f22a8b8f2d813c25b9a684dc4dd52b532a0174d8e73a13cdf2baabfff7518337";
+
+/// `DSO::<namespace>` of a synchronizer id `<identifier>::<namespace>` (a physical id names its
+/// logical one); `None` when the id has no such namespace.
+pub fn dso_of(synchronizer_id: &str) -> Option<String> {
+    let (_, namespace) = logical_synchronizer_id(synchronizer_id.trim()).split_once("::")?;
+    let fingerprint = !namespace.is_empty() && namespace.bytes().all(|b| b.is_ascii_hexdigit());
+    fingerprint.then(|| format!("DSO::{namespace}"))
+}
 
 /// The synchronizer a transaction must name.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -62,6 +80,22 @@ impl Synchronizer {
             }
             Some(_) => Self::Unknown,
             None => Self::expected(configured),
+        }
+    }
+
+    /// The DSO party of this synchronizer's network: the pinned one on MainNet and TestNet,
+    /// else `DSO::` and the configured synchronizer's namespace. `None` when no synchronizer is
+    /// known, so nothing is anchored on the DSO ([`crate::packages`]).
+    pub fn dso(&self) -> Option<String> {
+        match self {
+            Self::Expected(id) if id.as_ref() == MAINNET_SYNCHRONIZER => {
+                Some(MAINNET_DSO.to_string())
+            }
+            Self::Expected(id) if id.as_ref() == TESTNET_SYNCHRONIZER => {
+                Some(TESTNET_DSO.to_string())
+            }
+            Self::Expected(id) => dso_of(id),
+            Self::Unknown | Self::CheckedByAgent | Self::NotConfigured(_) => None,
         }
     }
 
@@ -166,5 +200,63 @@ mod tests {
             Synchronizer::Unknown
         );
         assert_eq!(Synchronizer::pinned("devnet"), None);
+    }
+
+    #[test]
+    fn the_pinned_dso_parties_are_the_namespaces_of_the_pinned_synchronizers() {
+        assert_eq!(dso_of(MAINNET_SYNCHRONIZER).as_deref(), Some(MAINNET_DSO));
+        assert_eq!(dso_of(TESTNET_SYNCHRONIZER).as_deref(), Some(TESTNET_DSO));
+        for network in ["mainnet", "testnet"] {
+            let pinned = Synchronizer::for_network(network, "");
+            let pin = Synchronizer::pinned(network).unwrap();
+            assert_eq!(pinned.dso(), dso_of(pin), "{network}");
+        }
+        assert_eq!(
+            Synchronizer::for_network("MainNet", "").dso().as_deref(),
+            Some(MAINNET_DSO)
+        );
+        assert_eq!(
+            Synchronizer::for_network("testnet", TESTNET_SYNCHRONIZER)
+                .dso()
+                .as_deref(),
+            Some(TESTNET_DSO)
+        );
+    }
+
+    #[test]
+    fn elsewhere_the_dso_is_derived_from_the_configured_synchronizer() {
+        const DEVNET: &str =
+            "global-domain::1220be58c29e65de40bf273be1dc2b266d43a9a002ea5b18955aeef7aac881bb471a";
+        let devnet = Synchronizer::for_network("devnet", &format!("{DEVNET}::37-8"));
+        assert_eq!(
+            devnet.dso().as_deref(),
+            Some("DSO::1220be58c29e65de40bf273be1dc2b266d43a9a002ea5b18955aeef7aac881bb471a")
+        );
+        let local = Synchronizer::for_network(
+            "local",
+            "global-domain::1220c09f363a27d9580dba821e5150c88626e5d1a3fdf44031abfb136a262dd7e934",
+        );
+        assert_eq!(
+            local.dso().as_deref(),
+            Some("DSO::1220c09f363a27d9580dba821e5150c88626e5d1a3fdf44031abfb136a262dd7e934")
+        );
+        // An id without a namespace gives none
+        for id in [
+            "global-domain",
+            "global-domain::",
+            "global-domain::12zz",
+            "x::12::ab",
+        ] {
+            assert_eq!(dso_of(id), None, "{id}");
+        }
+        // No synchronizer, no DSO: nothing is anchored on it
+        for none in [
+            Synchronizer::Unknown,
+            Synchronizer::CheckedByAgent,
+            Synchronizer::NotConfigured(Arc::from("unset")),
+            Synchronizer::for_network("mainnet", TESTNET_SYNCHRONIZER),
+        ] {
+            assert_eq!(none.dso(), None, "{none:?}");
+        }
     }
 }

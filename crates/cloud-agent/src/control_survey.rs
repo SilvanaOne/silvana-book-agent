@@ -85,6 +85,10 @@ pub struct Counters {
     pub hash_would_refuse: u64,
     /// Its package ids could not be read.
     pub packages_error: u64,
+    /// The package pass found a package other than an anchored one ([`tx_verifier::packages`]).
+    pub package_findings: u64,
+    /// The package pass found an anchored package: an unknown splice-amulet version the DSO signs.
+    pub packages_anchored: u64,
 }
 
 impl Counters {
@@ -107,6 +111,10 @@ impl Counters {
         self.inspector_would_refuse = self.inspector_would_refuse.saturating_add(other.inspector_would_refuse);
         self.hash_would_refuse = self.hash_would_refuse.saturating_add(other.hash_would_refuse);
         self.packages_error = self.packages_error.saturating_add(other.packages_error);
+        self.package_findings = self.package_findings.saturating_add(other.package_findings);
+        self.packages_anchored = self
+            .packages_anchored
+            .saturating_add(other.packages_anchored);
     }
 }
 
@@ -275,7 +283,8 @@ impl Survey {
     }
 
     /// Counts what the verifier said of one signed transaction of `kind`: its coverage, the
-    /// stub, its inspector warnings and what enforce would have refused.
+    /// stub, its inspector warnings, what enforce would have refused and what the package pass
+    /// found.
     pub fn record_verification(&self, kind: &'static str, verification: &VerificationResult) {
         let stub = verification.summary.starts_with(STUB_SUMMARY_PREFIX);
         let warnings = verification
@@ -290,6 +299,13 @@ impl Survey {
             stub_hits: u64::from(stub),
             inspector_warnings: u64::try_from(warnings).unwrap_or(u64::MAX),
             inspector_would_refuse: u64::from(inspector),
+            package_findings: u64::from(verification.packages.needs_warning()),
+            packages_anchored: u64::from(
+                verification
+                    .packages
+                    .count(tx_verifier::packages::FindingKind::Anchored)
+                    > 0,
+            ),
             ..Counters::default()
         };
         self.add(kind, &seen);
@@ -452,7 +468,9 @@ impl Survey {
         true
     }
 
-    /// One line with every kind's counters and packages; `None` before anything was signed.
+    /// One line with every kind's counters and packages; `None` before anything was signed. A
+    /// kind shows `package_findings=` and `packages_anchored=` once one of its transactions had
+    /// a package finding.
     pub fn summary(&self) -> Option<String> {
         let kinds: Vec<(&'static str, KindStats)> =
             sync::lock(&self.kinds).iter().map(|(kind, s)| (*kind, s.clone())).collect();
@@ -464,12 +482,17 @@ impl Survey {
             .iter()
             .map(|(kind, s)| {
                 let c = &s.counters;
+                let pinning = if c.package_findings > 0 || c.packages_anchored > 0 {
+                    format!(" package_findings={} packages_anchored={}", c.package_findings, c.packages_anchored)
+                } else {
+                    String::new()
+                };
                 format!(
                     "{kind} signed={} hash_match={} hash_mismatch={} hash_uncomputed={} \
                      facts_error={} facts_unmodelled={} outflows_to_others={} \
                      content_would_refuse={} pins_missing={} unlisted_inputs={} locked_own_holdings={} \
                      coverage_fields={} coverage_unverified={} stub_hits={} inspector_warnings={} \
-                     inspector_would_refuse={} hash_would_refuse={} \
+                     inspector_would_refuse={} hash_would_refuse={}{pinning} \
                      packages_error={} packages=[{}]",
                     c.signed,
                     c.hash_match,
@@ -759,6 +782,7 @@ mod tests {
             hash_check,
             coverage,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 
@@ -1021,6 +1045,56 @@ mod tests {
 
     fn named(n: u8, label: &str) -> NamedPackage {
         NamedPackage { id: pkg(n), label: label.into() }
+    }
+
+    #[test]
+    fn the_package_pass_is_counted_and_shown_once_it_finds_something() {
+        use tx_verifier::packages::{FindingKind, Location, PackageFinding, PackageReport, Rule};
+        let survey = Survey::new();
+        let finding = |kind: FindingKind, rule: Rule| PackageFinding {
+            rule,
+            at: Location::Node("3".into()),
+            kind,
+            template: "Splice.Amulet:Amulet".into(),
+            package_id: pkg(4),
+            package_name: Some("splice-amulet".into()),
+            known_as: None,
+        };
+        let with = |findings: Vec<PackageFinding>| VerificationResult {
+            packages: PackageReport {
+                checked: true,
+                findings,
+            },
+            ..verification(Coverage::Fields, HashCheck::Match, "ok", &[])
+        };
+        survey.record("split_cc", ME, &HashCheck::Match, &Ok(TxFacts::default()));
+        survey.record_verification("split_cc", &with(Vec::new()));
+        let line = survey.summary().unwrap();
+        assert!(
+            !line.contains("package_findings") && !line.contains("packages_anchored"),
+            "{line}"
+        );
+        survey.record_verification(
+            "split_cc",
+            &with(vec![finding(FindingKind::Anchored, Rule::DsoAnchor)]),
+        );
+        survey.record_verification(
+            "split_cc",
+            &with(vec![
+                finding(FindingKind::Anchored, Rule::DsoAnchor),
+                finding(FindingKind::Unknown, Rule::Unknown),
+                finding(FindingKind::Unknown, Rule::Unknown),
+            ]),
+        );
+        let c = counters(&survey, "split_cc");
+        assert_eq!((c.package_findings, c.packages_anchored), (1, 2));
+        let line = survey.summary().unwrap();
+        assert!(
+            line.contains(
+                " hash_would_refuse=0 package_findings=1 packages_anchored=2 packages_error=0 "
+            ),
+            "{line}"
+        );
     }
 
     #[tokio::test]

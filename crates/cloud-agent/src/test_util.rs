@@ -19,7 +19,12 @@ pub(crate) const CAPTURED_SYNCHRONIZER: &str =
 
 /// An agent on [`SYNCHRONIZER`]: linked (`strict_all`) or not, under `setting`.
 pub(crate) fn verify_mode(strict_all: bool, setting: tx_verifier::VerifySetting) -> tx_verifier::VerifyMode {
-    tx_verifier::VerifyMode { strict_all, setting, synchronizer: tx_verifier::Synchronizer::expected(SYNCHRONIZER) }
+    tx_verifier::VerifyMode {
+        strict_all,
+        setting,
+        synchronizer: tx_verifier::Synchronizer::expected(SYNCHRONIZER),
+        packages: Default::default(),
+    }
 }
 
 /// Signing settings on [`SYNCHRONIZER`], else the defaults.

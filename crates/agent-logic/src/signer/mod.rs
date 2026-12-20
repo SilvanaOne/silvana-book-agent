@@ -2503,6 +2503,7 @@ mod tests {
                 hash_check: check,
                 coverage: Coverage::Fields,
                 would_refuse: Vec::new(),
+                packages: Default::default(),
             }
         };
         let own = [0x5au8; 32];

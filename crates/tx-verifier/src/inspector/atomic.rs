@@ -70,7 +70,7 @@ const CANCEL_TICKETS_CHOICE: &str = "AtomicDVPService_CancelTickets";
 
 /// The structure of an atomic settle or upkeep transaction, refused in every mode: `party`
 /// alone in `act_as`, one root `choice` on `template` (and on contract `cid` when given), and
-/// no template the facts do not model.
+/// no template the facts do not model, nor a recurring payment request or service.
 fn atomic_structure(
     op: &str,
     facts: &TxFacts,
@@ -91,6 +91,11 @@ fn atomic_structure(
     }
     if !facts.unmodelled.is_empty() {
         return Err(format!("{op}: unmodelled templates {:?}", facts.unmodelled));
+    }
+    if facts.has_recurring_payment() {
+        return Err(format!(
+            "{op}: a recurring payment request or service exercise"
+        ));
     }
     Ok(())
 }
@@ -691,5 +696,36 @@ mod tests {
         locked[1].locked = true;
         let (facts, e) = buy_cc(fee, consumed(), locked, pays());
         assert!(!settle_findings(&facts, &e).is_empty());
+    }
+
+    #[test]
+    fn a_recurring_payment_request_is_no_part_of_an_atomic_transaction() {
+        use crate::facts::{LOCK_FUNDS_CHOICE, RecurringRequestFact, RecurringServiceFact};
+        let root = (VENUE_TEMPLATE, SETTLE_CHOICE, Some("v1"));
+        let (mut facts, _) = buy_cc((REG, "USDCx", "0.15"), vec![], vec![], vec![]);
+        assert_eq!(
+            atomic_structure("AtomicDvpSettle", &facts, USER, root),
+            Ok(())
+        );
+        facts.recurring_requests.push(RecurringRequestFact {
+            contract_id: "r1".into(),
+            user: USER.into(),
+            app: LP.into(),
+            amount_per_day_usd: dec("1"),
+            limit_usd: dec("1"),
+            required_locked_amount_usd: None,
+            locked_amulet_cid: None,
+            locked_amount: None,
+            lock_expires_at_micros: None,
+        });
+        let refused = atomic_structure("AtomicDvpSettle", &facts, USER, root).unwrap_err();
+        assert!(refused.contains("recurring payment"), "{refused}");
+        facts.recurring_requests.clear();
+        facts.recurring_services.push(RecurringServiceFact {
+            contract_id: "s1".into(),
+            choice: LOCK_FUNDS_CHOICE.into(),
+            app: Some(LP.into()),
+        });
+        assert!(atomic_structure("AtomicDvpSettle", &facts, USER, root).is_err());
     }
 }

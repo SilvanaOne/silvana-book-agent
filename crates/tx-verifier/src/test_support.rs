@@ -22,7 +22,7 @@ pub(crate) fn sync() -> crate::Synchronizer {
 
 /// An agent on the fixtures' synchronizer: linked (`strict_all`) or not, under `setting`.
 pub(crate) fn mode(strict_all: bool, setting: crate::VerifySetting) -> crate::VerifyMode {
-    crate::VerifyMode { strict_all, setting, synchronizer: sync() }
+    crate::VerifyMode { strict_all, setting, synchronizer: sync(), packages: Default::default() }
 }
 
 pub(crate) fn ident(module: &str, entity: &str) -> Identifier {

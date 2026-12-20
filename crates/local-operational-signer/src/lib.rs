@@ -117,7 +117,10 @@ async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'sta
         .map_err(|_| Status::unavailable("the signing task stopped"))
 }
 
+/// The line of one call; `packages` is what the verifier's package pass found in a transaction,
+/// and a signed request is a warning when it found more than anchored packages.
 fn log(rpc: &'static str, trace: &Trace) {
+    let packages = trace.packages_text();
     match &trace.refusal {
         Some(refusal) => warn!(
             rpc,
@@ -127,7 +130,20 @@ fn log(rpc: &'static str, trace: &Trace) {
             code = refusal.code.code_name(),
             reason = ?refusal.reason,
             replayed = trace.replayed,
+            packages = %packages,
             "refused"
+        ),
+        None if trace.packages_need_warning() => warn!(
+            rpc,
+            party = ?trace.party,
+            request_id = ?trace.request_id,
+            intent = ?trace.intent,
+            rules = ?trace.rules_sha256,
+            observed = ?trace.observed.as_ref().map(|r| &r.reason),
+            replayed = trace.replayed,
+            store_error = ?trace.store_error,
+            packages = %packages,
+            "done"
         ),
         None => info!(
             rpc,
@@ -138,6 +154,7 @@ fn log(rpc: &'static str, trace: &Trace) {
             observed = ?trace.observed.as_ref().map(|r| &r.reason),
             replayed = trace.replayed,
             store_error = ?trace.store_error,
+            packages = %packages,
             "done"
         ),
     }

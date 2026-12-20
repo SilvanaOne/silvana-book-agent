@@ -18,9 +18,9 @@ const FIXTURES: &str = concat!(
     "/../../crates/tx-verifier/tests/fixtures"
 );
 
-/// The captured transactions in tx-verifier's fixtures: 29 DevNet records and 3 LocalNet
-/// transfer offers.
-const FIXTURE_RECORDS: usize = 32;
+/// The captured transactions in tx-verifier's fixtures: 29 DevNet records, 3 LocalNet
+/// transfer offers and 2 LocalNet subscription requests.
+const FIXTURE_RECORDS: usize = 34;
 
 // ---------------------------------------------------------------------------------------
 // Canton's vectors (`protocol/hash` `NodeHashTest` and `MetadataHashTest`), built as the

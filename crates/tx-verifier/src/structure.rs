@@ -14,7 +14,9 @@
 //! - a synchronizer other than the agent's ([`Synchronizer`]).
 //!
 //! It also lists the package ids the transaction names per template and interface
-//! ([`TemplatePackages`]) for a package policy to apply; it applies none itself.
+//! ([`TemplatePackages`]) for a package policy to apply; it applies none itself. The package
+//! names each operation's transactions use ([`Shape::packages`]) are for the package pass
+//! ([`crate::packages`]), which runs right after this one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -62,12 +64,14 @@ impl NodeKind {
 }
 
 /// What every transaction of an operation looks like, as its honest builder makes it: one
-/// command, so one root, and the node kinds its choices produce. No operation's transactions
-/// contain a rollback or a lookup by key.
+/// command, so one root, the node kinds its choices produce, and the packages its nodes come
+/// from. No operation's transactions contain a rollback or a lookup by key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     pub roots: usize,
     pub kinds: &'static [NodeKind],
+    /// The package names of its nodes' templates and interfaces (package pinning, rule R1).
+    pub packages: &'static [&'static str],
 }
 
 const CREATE: &[NodeKind] = &[NodeKind::Create];
@@ -75,6 +79,152 @@ const EXERCISE: &[NodeKind] = &[NodeKind::Exercise];
 const EXERCISE_CREATE: &[NodeKind] = &[NodeKind::Exercise, NodeKind::Create];
 const EXERCISE_FETCH: &[NodeKind] = &[NodeKind::Exercise, NodeKind::Fetch];
 const ACTIONS: &[NodeKind] = &[NodeKind::Exercise, NodeKind::Create, NodeKind::Fetch];
+
+// The package names the operations' transactions use.
+const AMULET: &str = "splice-amulet";
+const WALLET: &str = "splice-wallet";
+const HOLDING_API: &str = "splice-api-token-holding-v1";
+const TRANSFER_API: &str = "splice-api-token-transfer-instruction-v1";
+const ALLOCATION_API: &str = "splice-api-token-allocation-instruction-v1";
+const EVENTS_API: &str = "splice-api-token-transfer-events-v2";
+const FEATURED_API: &str = "splice-api-featured-app-v1";
+const REGISTRY_APP: &str = "utility-registry-app-v0";
+const REGISTRY_HOLDING: &str = "utility-registry-holding-v0";
+const REGISTRY_MODEL: &str = "utility-registry-v0";
+const CREDENTIAL: &str = "utility-credential-v0";
+const SETTLEMENT: &str = "utility-settlement-app-v1";
+const MULTICALL: &str = "multicall-v1";
+const ATOMIC_DVP: &str = "atomic-dvp-v2";
+const RECURRING: &str = "recurring-payment-v2";
+const BRIDGE: &str = crate::packages::BRIDGE_PACKAGE_NAME;
+
+/// A CC payment through the token standard's transfer factory.
+const CC_PAYMENT: &[&str] = &[AMULET, TRANSFER_API, HOLDING_API, EVENTS_API];
+/// A CC split or merge on the amulet rules.
+const CC_SPLIT: &[&str] = &[AMULET, EVENTS_API];
+/// A token transfer of CC or of a registry token, with the credential read and the activity
+/// marker of a registry transfer.
+const TOKEN_TRANSFER: &[&str] = &[
+    AMULET,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    CREDENTIAL,
+    TRANSFER_API,
+    HOLDING_API,
+    EVENTS_API,
+    FEATURED_API,
+];
+/// A preapproval request: CC's (splice-wallet) or a registry's.
+const PREAPPROVAL: &[&str] = &[WALLET, REGISTRY_APP];
+/// A settlement proposal, its answers and the user service request.
+const SETTLEMENT_ONLY: &[&str] = &[SETTLEMENT];
+/// An allocation of a DvP leg, of a registry token or of CC.
+const ALLOCATION: &[&str] = &[
+    AMULET,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    CREDENTIAL,
+    ALLOCATION_API,
+    HOLDING_API,
+    EVENTS_API,
+];
+/// A multicall accepting proposals and allocating their legs.
+const MULTICALL_ALLOCATION: &[&str] = &[
+    MULTICALL,
+    SETTLEMENT,
+    AMULET,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    CREDENTIAL,
+    ALLOCATION_API,
+    TRANSFER_API,
+    HOLDING_API,
+    EVENTS_API,
+];
+/// A multicall paying several receivers in CC.
+const BATCH_PAYMENT: &[&str] = &[MULTICALL, AMULET, TRANSFER_API, HOLDING_API, EVENTS_API];
+/// A recurring payment's request, with the funds locked for a prepaid one.
+const RECURRING_PREPAID: &[&str] = &[RECURRING, AMULET, EVENTS_API];
+const RECURRING_ONLY: &[&str] = &[RECURRING];
+/// An atomic settlement: the venue and both legs, each a CC or registry token transfer.
+const ATOMIC_SETTLE: &[&str] = &[
+    ATOMIC_DVP,
+    AMULET,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    CREDENTIAL,
+    TRANSFER_API,
+    HOLDING_API,
+    EVENTS_API,
+    FEATURED_API,
+];
+/// The venue's own operations.
+const ATOMIC_ONLY: &[&str] = &[ATOMIC_DVP];
+/// A split of registry holdings through the venue service.
+const SPLIT_HOLDINGS: &[&str] = &[
+    ATOMIC_DVP,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    CREDENTIAL,
+    TRANSFER_API,
+    HOLDING_API,
+    EVENTS_API,
+    FEATURED_API,
+];
+/// A USDCx onboarding request: one create of the bridge.
+const USDCX_REQUEST: &[&str] = &[BRIDGE];
+/// The other USDCx operations: the bridge, the registry it mints and burns through, and the
+/// token-standard interfaces (no USDCx transaction has been captured yet).
+const USDCX: &[&str] = &[
+    BRIDGE,
+    REGISTRY_APP,
+    REGISTRY_HOLDING,
+    REGISTRY_MODEL,
+    HOLDING_API,
+    TRANSFER_API,
+    ALLOCATION_API,
+    EVENTS_API,
+];
+
+/// The package names `expectation`'s transactions use: their nodes' templates and interfaces.
+fn package_names(expectation: &OperationExpectation) -> &'static [&'static str] {
+    use OperationExpectation as E;
+    match expectation {
+        // PayFee is refused before any check reads it; its last shape was a CC transfer
+        E::PayFee { .. } | E::TransferCc { .. } | E::PrepayTraffic { .. } => CC_PAYMENT,
+        E::SplitCc { .. } => CC_SPLIT,
+        E::TransferCip56 { .. } | E::AcceptCip56 { .. } => TOKEN_TRANSFER,
+        E::RequestPreapproval { .. } => PREAPPROVAL,
+        E::RequestUserService { .. }
+        | E::ProposeDvp { .. }
+        | E::AcceptDvp { .. }
+        | E::CancelDvpProposal { .. }
+        | E::RejectDvpProposal { .. } => SETTLEMENT_ONLY,
+        E::Allocate { .. } => ALLOCATION,
+        E::ExecuteMulticall { .. } => MULTICALL_ALLOCATION,
+        E::BatchPayCc { .. } => BATCH_PAYMENT,
+        E::RequestRecurringPrepaid { .. } => RECURRING_PREPAID,
+        E::RequestRecurringPayasyougo { .. } => RECURRING_ONLY,
+        E::AtomicDvpSettle { .. } => ATOMIC_SETTLE,
+        E::IssueTickets { .. }
+        | E::CreateAtomicDvpVenue { .. }
+        | E::UpdateVenueKey { .. }
+        | E::RetireVenue { .. }
+        | E::CancelTickets { .. } => ATOMIC_ONLY,
+        E::SplitHoldings { .. } => SPLIT_HOLDINGS,
+        E::UsdcxRequestAgreement { .. } => USDCX_REQUEST,
+        E::UsdcxMint { .. }
+        | E::UsdcxBurn { .. }
+        | E::UsdcxReclaimHolding { .. }
+        | E::UsdcxUpdatePreApproval { .. }
+        | E::UsdcxTerminateAgreement { .. } => USDCX,
+    }
+}
 
 /// The shape of `expectation`'s transactions.
 pub fn shape(expectation: &OperationExpectation) -> Shape {
@@ -114,7 +264,11 @@ pub fn shape(expectation: &OperationExpectation) -> Shape {
         | E::UsdcxUpdatePreApproval { .. }
         | E::UsdcxTerminateAgreement { .. } => ACTIONS,
     };
-    Shape { roots: 1, kinds }
+    Shape {
+        roots: 1,
+        kinds,
+        packages: package_names(expectation),
+    }
 }
 
 /// The package ids a transaction names, per template or interface as `module:entity`.
@@ -144,7 +298,7 @@ pub struct Structure {
 }
 
 /// Every node reached from the roots, in pre-order, each with its id; each node exactly once.
-fn walk(tx: &DamlTransaction) -> Result<Vec<(&str, &NodeType)>, String> {
+pub(crate) fn walk(tx: &DamlTransaction) -> Result<Vec<(&str, &NodeType)>, String> {
     let mut index: HashMap<&str, &NodeType> = HashMap::with_capacity(tx.nodes.len());
     for node in &tx.nodes {
         let node_type =
@@ -934,6 +1088,7 @@ mod tests {
             strict_all: false,
             setting: VerifySetting::Default,
             synchronizer: h.synchronizer.clone(),
+            packages: Default::default(),
         }
     }
 

@@ -91,7 +91,7 @@ fn platform() -> PlatformParties {
 /// A linked agent on the captured records' synchronizer.
 fn captured_linked() -> VerifyMode {
     let synchronizer = tx_verifier::Synchronizer::expected(crate::test_util::CAPTURED_SYNCHRONIZER);
-    VerifyMode { strict_all: true, setting: VerifySetting::Default, synchronizer }
+    VerifyMode { strict_all: true, setting: VerifySetting::Default, synchronizer, packages: Default::default() }
 }
 
 /// The verification and content check a linked agent runs before signing the record; a

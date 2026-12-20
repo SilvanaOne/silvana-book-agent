@@ -423,6 +423,29 @@ fn upsert_env_value_rewrites_atomically_and_matches_keys_as_dotenv_does() {
 }
 
 #[test]
+fn the_trusted_packages_of_agent_toml_reach_every_verification() {
+    use tx_verifier::packages::{TrustedPackage, TrustedPackages};
+    assert!(SigningSettings::default().packages.trusted().is_empty());
+    let mut config = BaseConfig::test_minimal().unwrap();
+    config.trusted_packages = TrustedPackages::new(vec![TrustedPackage {
+        id: "ab".repeat(32),
+        name: "splice-amulet".into(),
+        version: "0.1.27".into(),
+    }])
+    .unwrap();
+    let settings = SigningSettings::from_config(&config);
+    assert_eq!(settings.packages.trusted(), &config.trusted_packages);
+    for mode in [
+        settings.verify_mode(false),
+        settings.verify_mode(true),
+        settings.forced_mode(),
+    ] {
+        assert_eq!(mode.packages, settings.packages, "{mode:?}");
+        assert_eq!(mode.packages.modes(), tx_verifier::packages::RULE_MODES);
+    }
+}
+
+#[test]
 fn the_signing_settings_carry_the_agents_synchronizer() {
     use tx_verifier::Synchronizer;
     let not_configured = |s: &Synchronizer, why: &str| matches!(s, Synchronizer::NotConfigured(w) if w.contains(why));

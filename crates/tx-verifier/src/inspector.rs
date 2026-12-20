@@ -1287,6 +1287,48 @@ fn wrong_expectation(operation: &str) -> anyhow::Error {
     anyhow::anyhow!("not a {operation} expectation")
 }
 
+/// Every module the inspectors name a template or interface by, for the package pass's check
+/// that each belongs to a package the table knows.
+#[cfg(test)]
+pub(crate) fn named_modules() -> Vec<&'static str> {
+    let mut modules: Vec<&'static str> = tree::named_templates()
+        .into_iter()
+        .map(|(module, _)| module)
+        .collect();
+    modules.extend([
+        cc::AMULET_MODULE,
+        cc::AMULET_RULES_MODULE,
+        cc::TRANSFER_INSTRUCTION_MODULE,
+        cip56::PREAPPROVAL_MODULE,
+        cip56::FACTORY_MODULE,
+        cip56::TRANSFER_RULE_MODULE,
+        cip56::HOLDING_MODULE,
+        cip56::CREDENTIAL_MODULE,
+        cip56::RECEIPT_MODULE,
+        cip56::FEATURED_APP_RIGHT_MODULE,
+        cip56::OFFER_MODULE,
+        cip56::AMULET_MODULE,
+        cip56::INSTRUCTION_MODULE,
+        dvp::ALLOCATION_FACTORY_MODULE,
+        dvp::DVP_MODULE,
+    ]);
+    // The modules the inspectors name in place
+    modules.extend([
+        "Splice.Api.Token.TransferInstructionV1",
+        "Utility.Settlement.App.V1.Service.User",
+        "Utility.Settlement.App.V1.Model.Dvp",
+        "RecurringPaymentRequest",
+        "RecurringPaymentAppService",
+        "Splice.ExternalPartyAmuletRules",
+        "Splice.Amulet",
+        "Splice.Wallet.TransferPreapproval",
+        "Utility.Registry.App.V0.Model.TransferPreapproval",
+        "Utility.Registry.App.V0.Service.AllocationFactory",
+        "MultiCall",
+    ]);
+    modules
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

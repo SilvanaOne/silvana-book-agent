@@ -598,6 +598,7 @@ mod tests {
             hash_check: HashCheck::Match,
             coverage: Coverage::Fields,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 

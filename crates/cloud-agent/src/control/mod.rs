@@ -73,13 +73,16 @@ pub fn install_platform_parties(parties: PlatformParties) {
     *agent_logic::sync::write(&PLATFORM) = Some(parties);
 }
 
-/// The agent.toml settings every signature of this process applies: `[verify]` and
-/// `[vetted_packages]`, and the agent's synchronizer; the defaults until attach installs them.
-/// The default knows no synchronizer, so nothing is signed until settings are installed.
+/// The agent.toml settings every signature of this process applies: `[verify]`,
+/// `[vetted_packages]` and `[trusted_packages]`, and the agent's synchronizer; the defaults until
+/// attach installs them. The default knows no synchronizer, so nothing is signed until settings
+/// are installed.
 #[derive(Clone, Default)]
 pub struct SigningSettings {
     pub verify: tx_verifier::VerifySetting,
     pub vetted_packages: agent_logic::config::VettedPackages,
+    /// The verifier's package pass: its release table and `[trusted_packages]`.
+    pub packages: tx_verifier::PackagePolicy,
     /// Where a refusal's package name is looked up; only on a control network.
     pub catalog: Option<Arc<dyn crate::control_survey::PackageCatalog>>,
     /// The synchronizer every signed transaction runs on: the network's pinned one on MainNet
@@ -93,6 +96,7 @@ impl std::fmt::Debug for SigningSettings {
         f.debug_struct("SigningSettings")
             .field("verify", &self.verify)
             .field("vetted_packages", &self.vetted_packages)
+            .field("trusted_packages", &self.packages.trusted().entries().len())
             .field("catalog", &self.catalog.is_some())
             .field("synchronizer", &self.synchronizer)
             .finish()
@@ -111,13 +115,19 @@ impl SigningSettings {
             .map(|catalog| Arc::new(catalog) as Arc<dyn crate::control_survey::PackageCatalog>);
         let synchronizer =
             agent_synchronizer(config.agent_network.as_deref(), &config.orderbook_grpc_url, &config.synchronizer_id);
-        Self { verify, vetted_packages: config.vetted_packages.clone(), catalog, synchronizer }
+        let packages = tx_verifier::PackagePolicy::new(config.trusted_packages.clone());
+        Self { verify, vetted_packages: config.vetted_packages.clone(), packages, catalog, synchronizer }
     }
 
     /// How a transaction is verified: by a linked agent (`strict`) or not, under `[verify]`,
-    /// on the agent's synchronizer.
+    /// on the agent's synchronizer, with its trusted packages.
     pub fn verify_mode(&self, strict: bool) -> tx_verifier::VerifyMode {
-        tx_verifier::VerifyMode { strict_all: strict, setting: self.verify, synchronizer: self.synchronizer.clone() }
+        tx_verifier::VerifyMode {
+            strict_all: strict,
+            setting: self.verify,
+            synchronizer: self.synchronizer.clone(),
+            packages: self.packages.clone(),
+        }
     }
 
     /// The verification `--force` signs after a field check's refusal ([`tx_verifier::VerifyMode::forced`]).
@@ -984,18 +994,48 @@ pub struct ControlOptions {
     pub control_dir: Option<PathBuf>,
     /// The agent's env file, for the marker.
     pub env_file: Option<PathBuf>,
-    /// `--dry-run`: nothing a controller directs is executed.
+    /// `--dry-run`: only the commands that change nothing run.
     pub dry_run: bool,
 }
 
-/// What `--dry-run` refuses outright: executing a direct command, before anything is
-/// recorded or signed.
+/// The name of a control command that records, signs or sends something, which `--dry-run`
+/// cannot hold back; `None` for one that only reads.
+fn changes_something(command: &ControlCommands) -> Option<&'static str> {
+    match command {
+        ControlCommands::Show { .. }
+        | ControlCommands::Policy {
+            command: PolicyCommands::Show { .. },
+        }
+        | ControlCommands::Commands => None,
+        ControlCommands::Link { .. } => Some("link"),
+        ControlCommands::Add { .. } => Some("add"),
+        ControlCommands::Remove { .. } => Some("remove"),
+        ControlCommands::Capabilities { .. } => Some("capabilities"),
+        ControlCommands::Policy {
+            command: PolicyCommands::Accept { .. },
+        } => Some("policy accept"),
+        ControlCommands::Execute { .. } => Some("execute"),
+        ControlCommands::Restore => Some("restore"),
+        ControlCommands::Sync => Some("sync"),
+        ControlCommands::DiscardPending => Some("discard-pending"),
+    }
+}
+
+/// What `--dry-run` refuses outright: a command that records, signs or sends, such as
+/// executing a direct command, before anything is recorded or signed.
 pub fn refuse_dry_run(options: &ControlOptions, command: &ControlCommands) -> Result<()> {
-    ensure!(
-        !(options.dry_run && matches!(command, ControlCommands::Execute { .. })),
-        "--dry-run cannot execute a direct command: nothing was recorded or signed; run it without --dry-run"
-    );
-    Ok(())
+    match changes_something(command).filter(|_| options.dry_run) {
+        Some("execute") => {
+            bail!(
+                "--dry-run cannot execute a direct command: nothing was recorded or signed; run it without --dry-run"
+            )
+        }
+        Some(name) => bail!(
+            "--dry-run cannot run `control {name}`, which records, signs or sends: nothing was recorded or signed; \
+             run it without --dry-run"
+        ),
+        None => Ok(()),
+    }
 }
 
 /// Runs one `control` command on the terminal.

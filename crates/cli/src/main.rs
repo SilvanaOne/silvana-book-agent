@@ -769,6 +769,13 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     if flags.dry_run && matches!(cli.command, Commands::Agent { .. }) {
         anyhow::bail!(cloud_agent::AGENT_DRY_RUN_REFUSAL);
     }
+    if flags.dry_run
+        && let Some(name) = dry_run_refused(&cli.command)
+    {
+        bail!(
+            "--dry-run does not apply to `{name}` commands: they would run for real; run them without --dry-run"
+        );
+    }
     held_by_signer(&cli.command, &|name| std::env::var(name).ok())?;
 
     // Handle commands that don't need config first
@@ -1110,10 +1117,11 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Activate 1-hour ML-DSA-65 session before control::attach and load_registry so
     // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
     // Skip `control` commands so `control show --offline` makes zero network calls.
+    // A dry run archives no session certificate beside the state file.
     if !matches!(command, Commands::Control { .. }) {
         agent_logic::signer::SessionManager::ensure_for_config(
             &base_config,
-            Some(std::path::Path::new("agent-state.json")),
+            (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
             None,
         )
         .await?;
@@ -1358,7 +1366,7 @@ async fn dispatch(
         Commands::Transfer { command } => Box::pin(run_transfer(base_config, command, verbose, dry_run, force, confirm)).await,
         Commands::Sign { command } => run_sign(base_config, command),
         Commands::UserService { command } => Box::pin(run_user_service(base_config, command, verbose, dry_run, force, confirm)).await,
-        Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose)).await,
+        Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose, dry_run)).await,
         Commands::Atomic { command } => Box::pin(run_atomic(base_config, command, verbose, dry_run, force, confirm, quote_for_atomic)).await,
         Commands::Usdcx { network, state_dir, yes, command } => {
             let options = UsdcxOptions { network, state_dir, yes };
@@ -1386,6 +1394,17 @@ async fn dispatch(
         | Commands::Airgap { .. } => {
             bail!("internal: command dispatched before config load")
         }
+    }
+}
+
+/// The commands that ignore `--dry-run`, so a dry run of them would change keys, hosting or
+/// the agent's registration for real; refused before anything is read or written.
+fn dry_run_refused(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Onboard { .. } => Some("onboard"),
+        Commands::Key { .. } => Some("key"),
+        Commands::Hosting { .. } => Some("hosting"),
+        _ => None,
     }
 }
 
@@ -2161,6 +2180,33 @@ mod tests {
         for args in [["--dry-run", "agent"], ["agent", "--dry-run"]] {
             let err = prepare(parse(&args).unwrap()).err().unwrap();
             assert_eq!(err.to_string(), cloud_agent::AGENT_DRY_RUN_REFUSAL, "{args:?}");
+        }
+    }
+
+    // Onboarding, key and hosting commands ignored --dry-run and ran for real under it
+    #[test]
+    fn a_dry_run_of_onboard_key_or_hosting_is_refused_before_any_setup() {
+        let onboard = [
+            "onboard",
+            "--network",
+            "devnet",
+            "--agent-name",
+            "a",
+            "--invite-code",
+            "c",
+            "--dry-run",
+        ];
+        for (args, name) in [
+            (&["--dry-run", "key", "status"][..], "key"),
+            (&["key", "rotate-operational", "--dry-run"][..], "key"),
+            (&["--dry-run", "hosting", "status"][..], "hosting"),
+            (&onboard[..], "onboard"),
+        ] {
+            let err = prepare(parse(args).unwrap()).err().unwrap().to_string();
+            assert!(
+                err.starts_with(&format!("--dry-run does not apply to `{name}` commands")),
+                "{args:?}: {err}"
+            );
         }
     }
 

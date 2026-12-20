@@ -381,6 +381,27 @@ pub struct Trace {
     pub replayed: bool,
     /// A store write after signing that failed; the response still went out.
     pub store_error: Option<String>,
+    /// What the verifier's package pass found in the transaction to sign; `None` for any other
+    /// request, and for a transaction refused before its verification answered.
+    pub packages: Option<tx_verifier::PackageReport>,
+}
+
+impl Trace {
+    /// What the package pass found, for the log line: the count and the findings, or `-` when
+    /// there was no transaction verified.
+    pub fn packages_text(&self) -> String {
+        self.packages
+            .as_ref()
+            .map_or_else(|| "-".to_string(), ToString::to_string)
+    }
+
+    /// Whether the package pass found more than anchored packages: the log line is then a
+    /// warning, even for a request that was signed.
+    pub fn packages_need_warning(&self) -> bool {
+        self.packages
+            .as_ref()
+            .is_some_and(tx_verifier::PackageReport::needs_warning)
+    }
 }
 
 fn refused(code: RefusalCode) -> proto::SignResponse {
@@ -589,6 +610,9 @@ where
             now_micros: now,
         };
         let recomputed = recompute::recompute(&env, parsed)?;
+        if let Subject::Transaction(tx) = &recomputed.subject {
+            trace.packages = Some(tx.verification.packages.clone());
+        }
         if let Subject::FeeConsent {
             kind: FeeConsentKind::Transaction,
             transaction_id,

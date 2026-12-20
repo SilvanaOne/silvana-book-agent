@@ -489,6 +489,7 @@ mod tests {
                     hash_check: HashCheck::Match,
                     coverage,
                     would_refuse: Vec::new(),
+                    packages: Default::default(),
                 },
                 facts,
                 transaction_id: "tx-1".into(),

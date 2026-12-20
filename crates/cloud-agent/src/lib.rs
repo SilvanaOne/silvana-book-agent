@@ -1693,9 +1693,10 @@ pub async fn run_fill(
     // handling — both observe the same signal; `tokio::signal::ctrl_c()` is
     // idempotent across multiple awaiters.)
     let fill_backend_shutdown = Shutdown::new();
+    // A dry run archives no session certificate beside the state file
     agent_logic::signer::SessionManager::ensure_for_config(
         &config,
-        Some(&state_file),
+        (!dry_run).then_some(state_file.as_path()),
         Some(fill_backend_shutdown.clone()),
     )
     .await?;
@@ -1722,8 +1723,8 @@ pub async fn run_fill(
     // CC-only dust merge for the fill path (no ladders here → this cache has no
     // dust thresholds, so the merge worker falls back to legacy total-count
     // consolidation on CC). Preserves the merge that previously ran via the
-    // backend constructor.
-    if config.merge_threshold.is_some() {
+    // backend constructor. Its merges are real transactions, so a dry run has none.
+    if config.merge_threshold.is_some() && !dry_run {
         crate::merge_worker::spawn_merge_worker(
             config.clone(),
             backend.holdings_cache().clone(),
@@ -1774,6 +1775,7 @@ pub async fn run_fill(
         atomic,
         fee_tokens,
         prune_fee_tokens,
+        dry_run,
     };
 
     // Keep `backend` alive so its ACS worker keeps refreshing amulets until return.
@@ -2240,6 +2242,23 @@ pub async fn run_info(config: BaseConfig, command: InfoCommands) -> Result<()> {
     Ok(())
 }
 
+/// The line a command's dry run ends with: it submitted nothing.
+pub const DRY_RUN_NOTHING_SUBMITTED: &str = "Dry run: nothing was submitted.";
+
+/// What a command prints once its transaction went through: `done` with its update id; under
+/// `--dry-run`, which submits nothing and so has no update id, that nothing was submitted.
+pub(crate) fn submitted_line(
+    dry_run: bool,
+    update_id: &str,
+    done: impl FnOnce(&str) -> String,
+) -> String {
+    if dry_run {
+        DRY_RUN_NOTHING_SUBMITTED.to_string()
+    } else {
+        done(update_id)
+    }
+}
+
 // ============================================================================
 // Preapproval commands
 // ============================================================================
@@ -2329,8 +2348,10 @@ pub async fn run_preapproval(
                 )
                 .await?;
             println!(
-                "CIP-56 preapproval created, update id: {}",
-                result.update_id
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "CIP-56 preapproval created, update id: {id}"
+                ))
             );
         }
         PreapprovalCommands::Fetch => {
@@ -2562,7 +2583,12 @@ pub async fn run_subscription(
                     force,
                 )
                 .await?;
-            println!("Recurring prepaid requested: {}", result.update_id);
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "Recurring prepaid requested: {id}"
+                ))
+            );
         }
         SubscriptionCommands::RequestPayasyougo {
             app,
@@ -2606,7 +2632,12 @@ pub async fn run_subscription(
                     force,
                 )
                 .await?;
-            println!("Recurring pay-as-you-go requested: {}", result.update_id);
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "Recurring pay-as-you-go requested: {id}"
+                ))
+            );
         }
     }
 
@@ -2772,7 +2803,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!("CC transfer sent: {}", result.update_id);
                 report_transfer_outcome(&result.created_contracts);
             }
@@ -2894,7 +2927,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!(
                     "CIP-56 transfer sent ({}): {}",
                     instrument_id, result.update_id
@@ -2932,6 +2967,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -2986,6 +3025,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -3166,7 +3209,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!("Batch pay completed: {}", result.update_id);
             }
         }
@@ -3222,6 +3267,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -6752,8 +6801,13 @@ pub async fn run_user_service(
                     force,
                 )
                 .await?;
-            println!("UserService requested: {}", result.update_id);
-            if let Some(cid) = result.contract_id {
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "UserService requested: {id}"
+                ))
+            );
+            if let Some(cid) = result.contract_id.filter(|_| !dry_run) {
                 println!("UserServiceRequest contract: {}", cid);
             }
         }
@@ -7443,7 +7497,13 @@ pub fn run_sign(config: BaseConfig, command: SignCommands) -> Result<()> {
 // Faucet commands
 // ============================================================================
 
-pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bool) -> Result<()> {
+/// Runs a faucet command; the global `--dry-run` makes it the faucet's own dry run.
+pub async fn run_faucet(
+    config: BaseConfig,
+    command: FaucetCommands,
+    verbose: bool,
+    global_dry_run: bool,
+) -> Result<()> {
     let mut client = ledger_client::DAppProviderClient::new(
         &config.orderbook_grpc_url,
         &config.party_id,
@@ -7494,7 +7554,7 @@ pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bo
                     token_admin: resolved_admin,
                     ticket,
                     amount: amount.unwrap_or_default(),
-                    dry_run,
+                    dry_run: dry_run || global_dry_run,
                     request_signature: None,
                 })
                 .await?;
@@ -8272,7 +8332,12 @@ pub async fn run_atomic(
                 }
                 let update_id =
                     venue_upkeep::create_venue(&mut client, &config, &market, &spki, flags).await?;
-                println!("AtomicDVP venue created for {}, update id: {}", market, update_id);
+                println!(
+                    "{}",
+                    submitted_line(dry_run, &update_id, |id| format!(
+                        "AtomicDVP venue created for {market}, update id: {id}"
+                    ))
+                );
             }
             AtomicVenueCommands::List => {
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
@@ -8337,8 +8402,14 @@ pub async fn run_atomic(
                     flags,
                 )
                 .await?;
-                println!("Venue key rotated for {}, update id: {}", market, update_id);
-                println!("(the venue has a NEW contract id — restart the LP agent to re-validate)");
+                if dry_run {
+                    println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                } else {
+                    println!("Venue key rotated for {}, update id: {}", market, update_id);
+                    println!(
+                        "(the venue has a NEW contract id — restart the LP agent to re-validate)"
+                    );
+                }
             }
             AtomicVenueCommands::Retire { market } => {
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
@@ -8365,11 +8436,18 @@ pub async fn run_atomic(
                 }
                 let update_id =
                     venue_upkeep::retire_venue(&mut client, &config, &venue.contract_id, flags).await?;
-                println!("AtomicDVP venue retired for {}, update id: {}", market, update_id);
-                println!(
-                    "(re-create under the new registrar with `atomic venue create --market {}`)",
-                    market
-                );
+                if dry_run {
+                    println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                } else {
+                    println!(
+                        "AtomicDVP venue retired for {}, update id: {}",
+                        market, update_id
+                    );
+                    println!(
+                        "(re-create under the new registrar with `atomic venue create --market {}`)",
+                        market
+                    );
+                }
             }
         },
 
@@ -8402,7 +8480,12 @@ pub async fn run_atomic(
                             force,
                         )
                         .await?;
-                    println!("Issued {} tickets, update id: {}", count, resp.update_id);
+                    println!(
+                        "{}",
+                        submitted_line(dry_run, &resp.update_id, |id| format!(
+                            "Issued {count} tickets, update id: {id}"
+                        ))
+                    );
                 }
                 AtomicTicketCommands::Cancel { cids, all_free } => {
                     let ticket_cids: Vec<String> = if all_free {
@@ -8426,7 +8509,12 @@ pub async fn run_atomic(
                     }
                     let update_id =
                         venue_upkeep::cancel_tickets(&mut client, &config, ticket_cids, flags).await?;
-                    println!("Tickets cancelled, update id: {}", update_id);
+                    println!(
+                        "{}",
+                        submitted_line(dry_run, &update_id, |id| format!(
+                            "Tickets cancelled, update id: {id}"
+                        ))
+                    );
                 }
             }
         }
@@ -8480,7 +8568,12 @@ pub async fn run_atomic(
             )
             .await?
             {
-                Some(update_id) => println!("Split submitted, update id: {}", update_id),
+                Some(update_id) => println!(
+                    "{}",
+                    submitted_line(dry_run, &update_id, |id| format!(
+                        "Split submitted, update id: {id}"
+                    ))
+                ),
                 None => println!("Nothing to split"),
             }
         }
@@ -8672,6 +8765,10 @@ pub async fn atomic_setup_with_spki(
                 continue;
             }
             match venue_upkeep::create_venue(&mut client, config, &m.market_id, quote_spki_hex, flags).await {
+                Ok(_) if dry_run => println!(
+                    "[3/6] Venue for {}: {DRY_RUN_NOTHING_SUBMITTED}",
+                    m.market_id
+                ),
                 Ok(update_id) => println!("[3/6] Venue created for {} (update {})", m.market_id, update_id),
                 Err(e) => {
                     warnings = warnings.saturating_add(1);
@@ -8704,6 +8801,10 @@ pub async fn atomic_setup_with_spki(
             )
             .await
             {
+                Ok(true) if dry_run => println!(
+                    "[4/6] Receiving preapproval for {} is missing: {DRY_RUN_NOTHING_SUBMITTED}",
+                    instr
+                ),
                 Ok(true) => println!("[4/6] Receiving preapproval created for {}", instr),
                 Ok(false) => println!(
                     "[4/6] Receiving preapproval for {} already present / not needed",
@@ -8760,6 +8861,10 @@ pub async fn atomic_setup_with_spki(
                         )
                         .await
                     {
+                        Ok(_) if dry_run => println!(
+                            "[5/6] {} tickets: {DRY_RUN_NOTHING_SUBMITTED}",
+                            v2.ticket_batch_size
+                        ),
                         Ok(resp) => println!(
                             "[5/6] Issued {} tickets (update {})",
                             v2.ticket_batch_size, resp.update_id
@@ -8845,6 +8950,9 @@ pub async fn atomic_setup_with_spki(
             )
             .await
             {
+                Ok(Some(_)) if dry_run => {
+                    println!("[6/6] Split for {}: {DRY_RUN_NOTHING_SUBMITTED}", symbol)
+                }
                 Ok(Some(update_id)) => println!(
                     "[6/6] Split committed for {} (update {})",
                     symbol, update_id
@@ -9230,6 +9338,17 @@ mod daemon_tests {
         assert_eq!(err.to_string(), AGENT_DRY_RUN_REFUSAL);
         assert_eq!(ledger.connections(), 0);
         ledger.stop().await;
+    }
+
+    // A dry run printed its success line with an empty update id, as if it had submitted
+    #[test]
+    fn a_dry_run_says_it_submitted_nothing() {
+        let done = |id: &str| format!("Issued 1 tickets, update id: {id}");
+        assert_eq!(submitted_line(true, "", done), DRY_RUN_NOTHING_SUBMITTED);
+        assert_eq!(
+            submitted_line(false, "1220ab", done),
+            "Issued 1 tickets, update id: 1220ab"
+        );
     }
 
     // Venue creation used to report an unpopulated registry when it only lacked the instrument
