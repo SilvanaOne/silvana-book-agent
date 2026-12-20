@@ -140,7 +140,8 @@ fn ms(d: Duration) -> i64 {
 }
 
 /// A lease kept alive in the background until it is released; `lost` turns true once another
-/// holder has it, after which no write fenced with it succeeds.
+/// holder has it, or once it would run out before the next renewal could reach the store. After
+/// that no write fenced with it is sure to succeed.
 pub struct HeldLease<S> {
     store: S,
     scope: Scope,
@@ -176,7 +177,8 @@ impl<S: LeaseStore + Clone + 'static> HeldLease<S> {
         self.lease.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// Turns true once another holder has the lease.
+    /// Turns true once another holder has the lease, or the store stayed out of reach until it
+    /// was about to run out.
     pub fn lost(&self) -> watch::Receiver<bool> {
         self.lost.clone()
     }
@@ -219,6 +221,11 @@ async fn renew_loop<S: LeaseStore>(store: S, scope: Scope, shared: Arc<Mutex<Lea
             Ok(renewed) => *shared.lock().unwrap_or_else(PoisonError::into_inner) = renewed,
             Err(e) if e.code() == StoreCode::LeaseLost => {
                 warn!(lease = %lease.name, %scope, "another holder took the lease");
+                let _ = lost.send(true);
+                return;
+            }
+            Err(e) if now.saturating_add(ms(every)) >= lease.expires_ms => {
+                warn!(lease = %lease.name, %scope, code = %e.code(), "lease renewal failed and the lease runs out before the next try");
                 let _ = lost.send(true);
                 return;
             }

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use agent_store::memory::MemoryStore;
 use agent_store::server::{AgentStoreServer, Authorize, StoreService};
-use agent_store::{AgentConfig, Expect, Holder, LeaseName, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version};
+use agent_store::{AgentConfig, Expect, Holder, Lease, LeaseName, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version};
 use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 
@@ -82,6 +82,36 @@ async fn a_held_lease_is_renewed_and_reports_a_takeover() {
     assert!(*lost.borrow(), "the next renewal saw another holder");
 }
 
+/// A store that grants short leases and then cannot be reached to renew them.
+#[derive(Clone)]
+struct Unreachable(MemoryStore);
+
+impl LeaseStore for Unreachable {
+    async fn acquire(&self, scope: &Scope, name: &LeaseName, holder: &Holder, now_ms: i64, _ttl_ms: i64) -> agent_store::Result<Lease> {
+        self.0.acquire(scope, name, holder, now_ms, 150).await
+    }
+
+    async fn renew(&self, _scope: &Scope, _lease: &Lease, _now_ms: i64, _ttl_ms: i64) -> agent_store::Result<Lease> {
+        Err(StoreError::new(StoreCode::Unavailable, "out of reach"))
+    }
+
+    async fn release(&self, scope: &Scope, lease: &Lease) -> agent_store::Result<()> {
+        self.0.release(scope, lease).await
+    }
+}
+
+#[tokio::test]
+async fn a_lease_the_store_cannot_renew_is_lost_before_it_runs_out() {
+    let held = HeldLease::take(Unreachable(MemoryStore::new()), scope(), lease::AGENT, holder().unwrap(), Duration::ZERO, Duration::from_millis(20))
+        .await
+        .unwrap();
+    let expires = held.current().expires_ms;
+    let mut lost = held.lost();
+    tokio::time::timeout(Duration::from_secs(2), lost.changed()).await.unwrap().unwrap();
+    assert!(*lost.borrow());
+    assert!(now_ms().unwrap() < expires, "reported while the lease still ran");
+}
+
 struct OneToken;
 
 const TOKEN: &str = "eyJ.lp-01.token";
@@ -132,13 +162,18 @@ async fn an_agent_with_only_its_token_reads_its_config() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[tokio::test]
-async fn the_store_s_config_may_not_redirect_the_signer_or_hold_keys() {
-    for (name, value) in [("SIGNER_JWT", "eyJ.x"), ("SIGNER_ENDPOINT", "unix:/tmp/x"), ("AGENT_STORE", "disk"), ("PARTY_AGENT_PRIVATE_KEY", "aa")] {
-        let (dir, link) = signer_with(&[("LOG_LEVEL", "info"), (name, value)]).await;
-        let err = start_config(&link).await.unwrap_err().to_string();
-        assert!(err.contains(name), "{name}: {err}");
-        let _ = std::fs::remove_dir_all(dir);
+#[test]
+fn the_store_s_config_may_not_redirect_the_signer_or_hold_keys() {
+    for name in HOST_KEYS.iter().chain(PRIVATE_KEY_ENV_VARS.iter()) {
+        assert!(agent_store::RESERVED_ENV.contains(name), "{name} is refused by the agent but not by the stores");
+        let config = AgentConfig {
+            env: vec![("LOG_LEVEL".into(), "info".into()), ((*name).to_string(), "x".into())],
+            agent_toml: None,
+            version: Version::new("1").unwrap(),
+        };
+        let err = MemoryStore::new().set_config(&scope(), config).unwrap_err();
+        assert_eq!(err.code(), StoreCode::Malformed, "{name}");
+        assert!(err.to_string().contains(name), "{name}: {err}");
     }
 }
 

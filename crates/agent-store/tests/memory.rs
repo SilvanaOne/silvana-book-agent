@@ -33,7 +33,7 @@ async fn config_is_what_the_admin_set_and_nothing_else() {
 #[test]
 fn config_checks() {
     check_config(&config(&[("A_1", "x")])).unwrap();
-    for bad in [config(&[("a", "x")]), config(&[("1A", "x")]), config(&[("A", "x"), ("A", "y")]), config(&[("A", "x\ny")])] {
+    for bad in [config(&[("a", "x")]), config(&[("1A", "x")]), config(&[("A", "x"), ("A", "y")]), config(&[("A", "x\ny")]), config(&[("SIGNER_JWT", "x")])] {
         assert_eq!(check_config(&bad).unwrap_err().code(), StoreCode::Malformed);
     }
     let big = "x".repeat(agent_store::MAX_CONFIG);

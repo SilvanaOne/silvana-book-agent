@@ -12,6 +12,21 @@ pub struct AgentConfig {
     pub version: Version,
 }
 
+/// Env names a config may not set: the host gives the signer's link, and the signer holds the keys.
+pub const RESERVED_ENV: [&str; 11] = [
+    "SIGNER_MODE",
+    "SIGNER_ENDPOINT",
+    "SIGNER_SOCKET",
+    "SIGNER_JWT",
+    "AGENT_STORE",
+    "PARTY_AGENT_PRIVATE_KEY",
+    "PARTY_AGENT_OP_P384_PRIVATE_KEY",
+    "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_P384_PRIVATE_KEY",
+    "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY",
+    "ATOMIC_QUOTE_PRIVATE_KEY",
+];
+
 /// An env name: an uppercase letter or `_`, then uppercase letters, digits and `_`, at most 128.
 fn env_name_ok(name: &str) -> bool {
     let mut bytes = name.bytes();
@@ -19,13 +34,17 @@ fn env_name_ok(name: &str) -> bool {
     first && name.len() <= 128 && bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Names well formed and unique, no NUL or newline in a value, everything within [`MAX_CONFIG`].
+/// Names well formed, unique and not reserved, no NUL or newline in a value, everything within
+/// [`MAX_CONFIG`].
 pub fn check_config(config: &AgentConfig) -> Result<()> {
     let mut total = config.agent_toml.as_ref().map_or(0, String::len);
     let mut names = std::collections::BTreeSet::new();
     for (name, value) in &config.env {
         if !env_name_ok(name) || !names.insert(name.as_str()) {
             return Err(StoreError::malformed("config env name"));
+        }
+        if RESERVED_ENV.contains(&name.as_str()) {
+            return Err(StoreError::malformed(format!("config env name {name} is reserved")));
         }
         if value.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
             return Err(StoreError::malformed("config env value"));
