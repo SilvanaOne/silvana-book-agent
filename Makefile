@@ -8,13 +8,14 @@
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-20s %s\n", $$1, $$2}'
 
-LINT_PACKAGES := -p agent-control -p agent-controller -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto
+LINT_PACKAGES := -p agent-control -p agent-controller -p agent-logic -p cloud-agent -p cli -p tx-verifier -p message-signing -p atomic-quote -p orderbook-proto -p local-operational-signer
 
-PRECISION_DIRS := crates/agent-logic/src crates/cloud-agent/src crates/cli/src crates/atomic-quote/src crates/tx-verifier/src crates/message-signing/src crates/orderbook-proto/src
+PRECISION_DIRS := crates/agent-logic/src crates/cloud-agent/src crates/cli/src crates/atomic-quote/src crates/tx-verifier/src crates/message-signing/src crates/orderbook-proto/src crates/agent-store/src crates/local-operational-signer/src
 PRECISION_ALLOW := lint/precision-allow.txt
 
 lint: ## Run clippy with the no-panic gates (deny attributes plus clippy.toml) and the precision grep gate
 	cargo clippy $(LINT_PACKAGES) --lib --bins
+	cargo clippy -p agent-store --all-features --lib
 	@test -r $(PRECISION_ALLOW) || { echo "$(PRECISION_ALLOW) is missing" >&2; exit 1; }
 	@hits=$$(grep -rE '\{[A-Za-z_0-9]*:[^{}]*\.([3-9]|[1-9][0-9]|\*|[A-Za-z_0-9]+\$$)[xX]?\??\}' $(PRECISION_DIRS)) || [ $$? -eq 1 ] || exit 2; \
 	tmp=$$(mktemp) || exit 2; trap 'rm -f "$$tmp"' EXIT; \

@@ -88,7 +88,7 @@ struct Unreachable(MemoryStore);
 
 impl LeaseStore for Unreachable {
     async fn acquire(&self, scope: &Scope, name: &LeaseName, holder: &Holder, now_ms: i64, _ttl_ms: i64) -> agent_store::Result<Lease> {
-        self.0.acquire(scope, name, holder, now_ms, 150).await
+        self.0.acquire(scope, name, holder, now_ms, 2_000).await
     }
 
     async fn renew(&self, _scope: &Scope, _lease: &Lease, _now_ms: i64, _ttl_ms: i64) -> agent_store::Result<Lease> {
@@ -110,6 +110,21 @@ async fn a_lease_the_store_cannot_renew_is_lost_before_it_runs_out() {
     tokio::time::timeout(Duration::from_secs(2), lost.changed()).await.unwrap().unwrap();
     assert!(*lost.borrow());
     assert!(now_ms().unwrap() < expires, "reported while the lease still ran");
+}
+
+#[tokio::test]
+async fn a_dropped_lease_is_let_go_and_a_busy_one_is_its_own_error() {
+    let store = MemoryStore::new();
+    let held = HeldLease::take(store.clone(), scope(), lease::CONTROL, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await.unwrap();
+    let busy = HeldLease::take(store.clone(), scope(), lease::CONTROL, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await.unwrap_err();
+    assert!(busy.downcast_ref::<LeaseBusy>().is_some(), "{busy:#}");
+    drop(held);
+    let started = tokio::time::Instant::now();
+    let next = HeldLease::take(store.clone(), scope(), lease::CONTROL, holder().unwrap(), Duration::from_secs(5), RENEW_EVERY).await;
+    assert!(next.is_ok() && started.elapsed() < Duration::from_secs(2), "the dropped lease was let go at once");
+    for bad in [Duration::ZERO, Duration::from_secs(21)] {
+        assert!(HeldLease::take(store.clone(), scope(), lease::AGENT, holder().unwrap(), Duration::ZERO, bad).await.is_err(), "{bad:?}");
+    }
 }
 
 struct OneToken;
@@ -153,7 +168,7 @@ async fn an_agent_with_only_its_token_reads_its_config() {
     let config = start_config(&link).await.unwrap();
     let names: Vec<&str> = config.env.iter().map(|(n, _)| n.as_str()).collect();
     assert_eq!(names, vec!["LOG_LEVEL", "CHAIN"]);
-    assert_eq!(config.agent_toml.as_deref().map(String::as_str), Some("[agent]\n"));
+    assert_eq!(config.agent_toml.as_ref().map(EnvValue::as_str), Some("[agent]\n"));
     assert!(!format!("{config:?}").contains("devnet"), "values are not printed");
     let anonymous = SignerLink { token: None, ..link.clone() };
     assert!(start_config(&anonymous).await.is_err());
@@ -198,7 +213,7 @@ mod legacy {
             agent: root.join("agent"),
             control: root.join("agent/control"),
             op_cert: root.join("agent/control/op-cert.json"),
-            usdcx: root.join("agent/usdcx"),
+            usdcx: root.join("agent/usdcx/testnet/lp-01__1220ab"),
         }
     }
 
@@ -206,7 +221,7 @@ mod legacy {
     async fn today_s_folders_pass_the_conformance_suite() {
         let root = folder("suite");
         let disk = LegacyDisk::new(layout(&root));
-        let failures = conformance(|| disk.clone(), Caps { lease_expiry: false }, &Ground::new("t1").unwrap()).await;
+        let failures = conformance(|| disk.clone(), Caps { lease_expiry: false, bulk: false }, &Ground::new("t1").unwrap()).await;
         let _ = std::fs::remove_dir_all(&root);
         assert!(failures.is_empty(), "{failures:#?}");
     }
@@ -227,7 +242,7 @@ mod legacy {
             (StateKey::new("op-cert.json").unwrap(), root.join("agent/control/op-cert.json")),
             (StateKey::new("traffic-topup-payment.json").unwrap(), root.join("agent/traffic-topup-payment.json")),
             (StateKey::new("ceremonies/ab12.json").unwrap(), root.join("agent/ceremonies/ab12.json")),
-            (StateKey::new("usdcx/burns.json").unwrap(), root.join("agent/usdcx/devnet/lp-01__1220ab/burns.json")),
+            (StateKey::new("usdcx/burns.json").unwrap(), root.join("agent/usdcx/testnet/lp-01__1220ab/burns.json")),
         ];
         for (key, path) in &cases {
             disk.put(&s, &held.current(), key, key.as_str().as_bytes(), &Expect::Absent).await.unwrap();
@@ -236,7 +251,8 @@ mod legacy {
         }
         assert_eq!(disk.list(&s, "sessions/").await.unwrap(), vec![session.clone()]);
         assert_eq!(disk.list(&s, "control/policies/").await.unwrap(), vec![StateKey::new("control/policies/ab12.json").unwrap()]);
-        assert!(session_key("not/a session").is_ok() && disk.get(&s, &StateKey::new("sessions/zz.json").unwrap()).await.is_err());
+        assert!(session_key("not/a session").is_err(), "a session id is base64url");
+        assert!(disk.get(&s, &StateKey::new("sessions/zz.json").unwrap()).await.is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -249,8 +265,8 @@ mod legacy {
             (lease::AGENT, root.join("agent/agent.lock")),
             (lease::CONTROL, root.join("agent/control/control.lock")),
             (lease::COUNTERS, root.join("agent/control/counters.lock")),
-            (lease::USDCX_BURNS, root.join("agent/usdcx/devnet/lp-01__1220ab/burns.json.lock")),
-            (lease::USDCX_DEPOSITS, root.join("agent/usdcx/devnet/lp-01__1220ab/deposits.json.lock")),
+            (lease::USDCX_BURNS, root.join("agent/usdcx/testnet/lp-01__1220ab/burns.json.lock")),
+            (lease::USDCX_DEPOSITS, root.join("agent/usdcx/testnet/lp-01__1220ab/deposits.json.lock")),
         ] {
             let held = HeldLease::take(disk.clone(), s.clone(), name, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await.unwrap();
             let old_style = File::options().write(true).open(&file).unwrap();
@@ -263,6 +279,49 @@ mod legacy {
         old_style.try_lock().unwrap();
         let refused = HeldLease::take(disk.clone(), s.clone(), lease::AGENT, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await;
         assert!(refused.unwrap_err().to_string().contains("another process holds"), "an old-style holder keeps it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn writes_under_one_lease_take_turns() {
+        let root = folder("turns");
+        let disk = LegacyDisk::new(layout(&root));
+        let s = scope();
+        let held = HeldLease::take(disk.clone(), s.clone(), lease::CONTROL, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await.unwrap();
+        let key = StateKey::new("control/head.json").unwrap();
+        let v0 = disk.put(&s, &held.current(), &key, b"v0", &Expect::Absent).await.unwrap();
+        let mut tasks = Vec::new();
+        for i in 0..8 {
+            let (disk, s, key, lease, v0) = (disk.clone(), s.clone(), key.clone(), held.current(), v0.clone());
+            tasks.push(tokio::spawn(async move { disk.put(&s, &lease, &key, format!("w{i}").as_bytes(), &Expect::Version(v0)).await }));
+        }
+        let mut written = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                Ok(_) => written += 1,
+                Err(e) => assert_eq!(e.code(), StoreCode::Conflict),
+            }
+        }
+        assert_eq!(written, 1, "one write at v0 lands, the others see it");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn list_sees_every_mapped_place_and_lock_files_are_not_keys() {
+        let root = folder("list");
+        let disk = LegacyDisk::new(layout(&root));
+        let s = scope();
+        let held = HeldLease::take(disk.clone(), s.clone(), lease::AGENT, holder().unwrap(), Duration::ZERO, RENEW_EVERY).await.unwrap();
+        for k in ["agent-state.json", "control/head.json", "usdcx/burns.json", "notes/a.json"] {
+            disk.put(&s, &held.current(), &StateKey::new(k).unwrap(), b"x", &Expect::Any).await.unwrap();
+        }
+        let names = |keys: Vec<StateKey>| keys.iter().map(|k| k.as_str().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(disk.list(&s, "").await.unwrap()), vec!["agent-state.json", "control/head.json", "notes/a.json", "usdcx/burns.json"]);
+        assert_eq!(names(disk.list(&s, "c").await.unwrap()), vec!["control/head.json"]);
+        for bad in ["control/control.lock", "usdcx/burns.json.lock", "locks/agent.lock", "control/op-cert.json"] {
+            let err = disk.put(&s, &held.current(), &StateKey::new(bad).unwrap(), b"x", &Expect::Any).await.unwrap_err();
+            assert_eq!(err.code(), StoreCode::Malformed, "{bad}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

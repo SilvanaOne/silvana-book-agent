@@ -41,7 +41,7 @@ pub const SIGNER_ENDPOINT_ENV: &str = "SIGNER_ENDPOINT";
 /// The agent's token for its signer, sent as `authorization: Bearer` on every call.
 pub const SIGNER_JWT_ENV: &str = "SIGNER_JWT";
 /// The longest signer token the agent sends.
-const MAX_SIGNER_TOKEN: usize = 16 * 1024;
+const MAX_SIGNER_TOKEN: usize = 12 * 1024;
 
 /// Private keys that stop the start when the keys are remote.
 pub const PRIVATE_KEY_ENV_VARS: [&str; 6] = [
@@ -72,7 +72,7 @@ pub enum SignerEndpoint {
 }
 
 impl SignerEndpoint {
-    /// `unix:/absolute/path`, `https://host[:port]`, or `http://` to localhost, 127.0.0.1 or [::1].
+    /// `unix:/absolute/path`, `https://host[:port]`, or `http://` to 127.0.0.1 or [::1].
     pub fn parse(text: &str) -> Result<Self> {
         if let Some(path) = text.strip_prefix("unix:") {
             let path = PathBuf::from(path);
@@ -83,7 +83,7 @@ impl SignerEndpoint {
         let host = uri.host().unwrap_or_default();
         match uri.scheme_str() {
             Some("https") if !host.is_empty() => {}
-            Some("http") if matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1") => {}
+            Some("http") if matches!(host, "127.0.0.1" | "[::1]" | "::1") => {}
             Some("http") => bail!("{SIGNER_ENDPOINT_ENV}: plain http only to this host, as the token would cross the network; use https"),
             _ => bail!("{SIGNER_ENDPOINT_ENV} must be unix:<path>, https://… or http:// to this host, not {text:?}"),
         }

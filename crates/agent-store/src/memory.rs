@@ -1,13 +1,13 @@
 //! A store in memory: for tests, and the yardstick the conformance suite holds every backend to.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::error::{Result, StoreCode, StoreError};
 use crate::names::{Holder, LeaseName, Scope, StateKey, Version, check_prefix};
 use crate::store::{
-    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, LogEvent, LogSink, StateStore, check_batch, check_config,
-    check_ttl, check_value, expected,
+    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, LogEvent, LogSink, RELEASED, StateStore, check_batch,
+    check_config, check_ttl, check_value, expected, fences,
 };
 use crate::MAX_LIST;
 
@@ -31,7 +31,7 @@ impl MemoryStore {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Inner>> {
-        self.inner.lock().map_err(|_| StoreError::new(StoreCode::Internal, "memory store poisoned"))
+        Ok(self.inner.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// What an admin would write for the scope.
@@ -49,7 +49,7 @@ impl MemoryStore {
 
 fn fence(inner: &Inner, scope: &Scope, lease: &Lease) -> Result<()> {
     match inner.leases.get(&(scope.clone(), lease.name.clone())) {
-        Some(held) if held.generation == lease.generation && held.holder == lease.holder => Ok(()),
+        Some(held) if fences(held, lease) => Ok(()),
         _ => Err(StoreError::new(StoreCode::LeaseLost, "write without the current lease")),
     }
 }
@@ -130,7 +130,7 @@ impl LeaseStore for MemoryStore {
     async fn release(&self, scope: &Scope, lease: &Lease) -> Result<()> {
         let mut inner = self.lock()?;
         fence(&inner, scope, lease)?;
-        inner.leases.insert((scope.clone(), lease.name.clone()), Lease { expires_ms: 0, ..lease.clone() });
+        inner.leases.insert((scope.clone(), lease.name.clone()), Lease { expires_ms: RELEASED, ..lease.clone() });
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ use agent_store::{
 #[tokio::test]
 async fn the_memory_store_passes_the_conformance_suite() {
     let shared = MemoryStore::new();
-    let failures = conformance(|| shared.clone(), Caps { lease_expiry: true }, &Ground::new("t1").unwrap()).await;
+    let failures = conformance(|| shared.clone(), Caps { lease_expiry: true, bulk: true }, &Ground::new("t1").unwrap()).await;
     assert!(failures.is_empty(), "{failures:#?}");
 }
 

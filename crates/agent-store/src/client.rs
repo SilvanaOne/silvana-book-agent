@@ -16,13 +16,13 @@ use crate::wire::{
     config_from, event_to, expect_to, item_from, keys_from, lease_from, lease_to, refusal, scope_to,
 };
 
-/// How long one call may take before it counts as `Unavailable`.
-pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long one call may take before it counts as `Unavailable`; longer than the signer's own bounds.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(8);
 /// The largest message either way: a value at its limit, with room for the rest.
 pub const MAX_MESSAGE: usize = 4 * 1024 * 1024;
 
 /// The longest token sent.
-pub const MAX_BEARER: usize = 16 * 1024;
+pub const MAX_BEARER: usize = 12 * 1024;
 
 /// The store a signer keeps for its agents, reached over the signer's channel, each call with
 /// the agent's token as `authorization: Bearer`.

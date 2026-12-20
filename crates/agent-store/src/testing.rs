@@ -4,13 +4,15 @@
 use crate::error::{Result, StoreCode};
 use crate::names::{Holder, LeaseName, Scope, StateKey, Version, check_prefix};
 use crate::store::{Expect, Lease, LeaseStore, StateStore};
-use crate::{MAX_KEY, MAX_VALUE};
+use crate::{MAX_KEY, MAX_LIST, MAX_VALUE};
 
 /// What a backend can show.
 #[derive(Clone, Copy, Debug)]
 pub struct Caps {
     /// Leases end by time (a table), not only by release (a file lock).
     pub lease_expiry: bool,
+    /// Takes the list limit's 10,001 writes quickly enough to check it.
+    pub bulk: bool,
 }
 
 /// Where the checks run: a scope the store serves, maybe a second one, and a run name that
@@ -98,8 +100,14 @@ where
     note("sizes", sizes(&case("sizes"), &make()).await);
     note("leases", leases(&case("leases"), &make(), &make()).await);
     note("fencing", fencing(&case("fencing"), &make()).await);
+    note("nesting", nesting(&case("nesting"), &make()).await);
+    note("same bytes", same_bytes(&case("samebytes"), &make()).await);
+    note("released", released(&case("released"), &make(), &make()).await);
     if caps.lease_expiry {
         note("expiry", expiry(&case("expiry"), &make(), &make()).await);
+    }
+    if caps.bulk {
+        note("bulk", bulk(&case("bulk"), &make()).await);
     }
     failures
 }
@@ -209,6 +217,11 @@ async fn listing<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
         names(ok("list", store.list(s, &format!("{p}control/")).await)?),
         vec![format!("{p}control/head.json"), format!("{p}control/pending.json")],
     )?;
+    same(
+        "list con, a prefix without /",
+        names(ok("list", store.list(s, &format!("{p}con")).await)?),
+        vec![format!("{p}control-x/y.json"), format!("{p}control/head.json"), format!("{p}control/pending.json")],
+    )?;
     let all = names(ok("list", store.list(s, &p).await)?);
     same("list all", all.len(), 4)?;
     let mut sorted = all.clone();
@@ -226,14 +239,16 @@ async fn scopes<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
         return Ok(());
     };
     let a = c.scope();
-    let (la, lb) = (lease_for(c, store, a).await?, lease_for(c, store, b).await?);
+    let la = lease_for(c, store, a).await?;
+    let lb = ok("another holder takes the name in b", store.acquire(b, &c.lease(c.name)?, &c.holder("b")?, T0, TTL_MS).await)?;
     let k = c.key("agent-state.json")?;
     ok("put a", store.put(a, &la, &k, b"a", &Expect::Absent).await)?;
     ok("put b", store.put(b, &lb, &k, b"b", &Expect::Absent).await)?;
     let got = ok("get a", store.get(a, &k).await)?.ok_or("get a: nothing")?;
     same("a's value", got.value.as_slice(), b"a".as_slice())?;
+    refused("a's lease in b", store.put(b, &la, &k, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
     let foreign = Lease { generation: la.generation.saturating_add(lb.generation), ..lb.clone() };
-    refused("a forged generation in b", store.put(b, &foreign, &k, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
+    refused("a foreign generation in b", store.put(b, &foreign, &k, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
     ok("release a", store.release(a, &la).await)?;
     ok("release b", store.release(b, &lb).await)
 }
@@ -267,8 +282,8 @@ async fn leases<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Check
     same("the same holder's generation", again.generation, la.generation)?;
     refused("b while a holds it", b.acquire(s, &n, &hb, T0, TTL_MS).await, StoreCode::LeaseHeld)?;
     let la = ok("a renews", a.renew(s, &la, T0, TTL_MS).await)?;
-    let forged = Lease { holder: hb.clone(), ..la.clone() };
-    refused("b writes with a's generation", b.put(s, &forged, &x, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
+    let foreign = Lease { holder: hb.clone(), ..la.clone() };
+    refused("b writes with a's generation", b.put(s, &foreign, &x, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
     ok("a writes", a.put(s, &la, &x, b"a", &Expect::Any).await)?;
     ok("a releases", a.release(s, &la).await)?;
     let lb = ok("b acquires after the release", b.acquire(s, &n, &hb, T0, TTL_MS).await)?;
@@ -284,7 +299,7 @@ async fn leases<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Check
     let other = ok("a takes another name meanwhile", a.acquire(s, &c.lease("ctl")?, &ha, T0, TTL_MS).await)?;
     ok("a writes with that lease", a.put(s, &other, &c.key("control/head.json")?, b"h", &Expect::Any).await)?;
     let as_n = Lease { name: n.clone(), ..other.clone() };
-    refused("its generation under the other name", a.put(s, &as_n, &x, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
+    refused("a's lease under a name b holds", a.put(s, &as_n, &x, b"x", &Expect::Any).await, StoreCode::LeaseLost)?;
     ok("a releases it", a.release(s, &other).await)?;
     ok("b releases", b.release(s, &lb).await)
 }
@@ -304,7 +319,7 @@ async fn expiry<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Check
     let (ha, hb) = (c.holder("a")?, c.holder("b")?);
     let la = ok("a acquires", a.acquire(s, &n, &ha, T0, 1_000).await)?;
     refused("b before the end", b.acquire(s, &n, &hb, T0.saturating_add(999), TTL_MS).await, StoreCode::LeaseHeld)?;
-    let lb = ok("b after the end", b.acquire(s, &n, &hb, T0.saturating_add(1_001), TTL_MS).await)?;
+    let lb = ok("b at the end", b.acquire(s, &n, &hb, T0.saturating_add(1_000), TTL_MS).await)?;
     if lb.generation <= la.generation {
         return Err("a taken-over lease kept its generation".into());
     }
@@ -313,4 +328,63 @@ async fn expiry<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Check
     let lb2 = ok("b renews late but unopposed", b.renew(s, &lb, T0.saturating_add(120_000), TTL_MS).await)?;
     same("renewal keeps the generation", lb2.generation, lb.generation)?;
     ok("b releases", b.release(s, &lb2).await)
+}
+
+async fn nesting<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
+    let s = c.scope();
+    let l = lease_for(c, store, s).await?;
+    let (outer, inner) = (c.key("a")?, c.key("a/b")?);
+    ok("put a", store.put(s, &l, &outer, b"outer", &Expect::Absent).await)?;
+    ok("put a/b", store.put(s, &l, &inner, b"inner", &Expect::Absent).await)?;
+    let got = ok("get a", store.get(s, &outer).await)?.ok_or("get a: nothing")?;
+    same("a's value", got.value.as_slice(), b"outer".as_slice())?;
+    let got = ok("get a/b", store.get(s, &inner).await)?.ok_or("get a/b: nothing")?;
+    same("a/b's value", got.value.as_slice(), b"inner".as_slice())?;
+    let names = |keys: Vec<StateKey>| keys.iter().map(|k| k.as_str().to_string()).collect::<Vec<_>>();
+    let (o, i) = (outer.as_str().to_string(), inner.as_str().to_string());
+    same("list a", names(ok("list", store.list(s, &o).await)?), vec![o.clone(), i.clone()])?;
+    same("list a/", names(ok("list", store.list(s, &format!("{o}/")).await)?), vec![i])?;
+    ok("delete a", store.delete(s, &l, &outer, &Expect::Any).await)?;
+    same("a/b once a is gone", ok("get", store.get(s, &inner).await)?.map(|i| i.value), Some(b"inner".to_vec()))?;
+    ok("release", store.release(s, &l).await)
+}
+
+async fn same_bytes<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
+    let s = c.scope();
+    let l = lease_for(c, store, s).await?;
+    let k = c.key("x")?;
+    let v1 = ok("put", store.put(s, &l, &k, b"same", &Expect::Absent).await)?;
+    let v2 = ok("put the same bytes at v1", store.put(s, &l, &k, b"same", &Expect::Version(v1)).await)?;
+    ok("put new bytes at the version it gave", store.put(s, &l, &k, b"new", &Expect::Version(v2)).await)?;
+    ok("release", store.release(s, &l).await)
+}
+
+async fn released<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Check {
+    let s = c.scope();
+    let n = c.lease("released")?;
+    let (ha, hb) = (c.holder("a")?, c.holder("b")?);
+    let k = c.key("x")?;
+    let la = ok("a acquires", a.acquire(s, &n, &ha, T0, TTL_MS).await)?;
+    ok("a writes", a.put(s, &la, &k, b"a", &Expect::Any).await)?;
+    ok("a releases", a.release(s, &la).await)?;
+    refused("a renews after its release", a.renew(s, &la, T0, TTL_MS).await, StoreCode::LeaseLost)?;
+    refused("a writes after its release", a.put(s, &la, &k, b"a2", &Expect::Any).await, StoreCode::LeaseLost)?;
+    refused("a deletes after its release", a.delete(s, &la, &k, &Expect::Any).await, StoreCode::LeaseLost)?;
+    let lb = ok("b acquires at once", b.acquire(s, &n, &hb, T0, TTL_MS).await)?;
+    if lb.generation <= la.generation {
+        return Err(format!("generation went from {} to {}", la.generation, lb.generation));
+    }
+    ok("b releases", b.release(s, &lb).await)
+}
+
+async fn bulk<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
+    let s = c.scope();
+    let l = lease_for(c, store, s).await?;
+    for i in 0..MAX_LIST {
+        ok("put", store.put(s, &l, &c.key(&format!("k{i}"))?, b"", &Expect::Any).await)?;
+    }
+    same("list at the limit", ok("list", store.list(s, &c.prefix()).await)?.len(), MAX_LIST)?;
+    ok("put one more", store.put(s, &l, &c.key("over")?, b"", &Expect::Any).await)?;
+    refused("list past the limit", store.list(s, &c.prefix()).await, StoreCode::TooLarge)?;
+    ok("release", store.release(s, &l).await)
 }

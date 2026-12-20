@@ -6,15 +6,16 @@ use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Result, StoreCode, StoreError};
 use crate::names::{Holder, LeaseName, Scope, StateKey, Version, check_prefix};
 use crate::store::{
-    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, LogEvent, LogSink, StateStore, check_batch, check_config,
-    check_ttl, check_value, expected,
+    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, LogEvent, LogSink, RELEASED, StateStore, check_batch,
+    check_config, check_ttl, check_value, expected, fences,
 };
 use crate::{MAX_CONFIG, MAX_LIST, MAX_VALUE};
 
@@ -23,8 +24,16 @@ const LEASES: &str = "leases";
 const CONFIG: &str = "config";
 const LOGS: &str = "logs";
 const TMP: &str = "tmp";
+/// The file whose lock makes one handle the folder's only owner.
+const OWNER_LOCK: &str = ".lock";
+/// Ends every value file, so a key's file never clashes with the folder of keys under it.
+const VALUE_SUFFIX: &str = "~";
 /// How many folder entries a list may visit before it gives up.
 const MAX_WALK: usize = 4 * MAX_LIST;
+/// How long one call's disk work may take.
+const TASK_LIMIT: Duration = Duration::from_secs(5);
+/// The longest party id a folder can name: its hex must fit one file name.
+const MAX_FOLDER_PARTY: usize = 127;
 
 /// `<root>/{state,leases,config,logs}/<network>/<party>/…`, with `<root>/tmp` for writes in flight.
 #[derive(Clone)]
@@ -36,6 +45,15 @@ struct Inner {
     root: PathBuf,
     lock: Mutex<()>,
     next: AtomicU64,
+    _owner: fs::File,
+}
+
+/// A party's folder name: the hex of its id, which a case-insensitive disk keeps apart.
+pub fn party_folder(party: &str) -> Result<String> {
+    if party.len() > MAX_FOLDER_PARTY {
+        return Err(StoreError::malformed("party id too long for a folder"));
+    }
+    Ok(hex::encode(party.as_bytes()))
 }
 
 fn io(what: &'static str) -> impl Fn(std::io::Error) -> StoreError {
@@ -60,30 +78,53 @@ fn conflict() -> StoreError {
 }
 
 impl DirStore {
-    /// The store in `root`, which must be a folder; what it needs inside is made 0700.
+    /// The store in `root`, which must be a folder; what it needs inside is made 0700. A second
+    /// handle on the same folder, from this process or another, is refused while this one lives.
     pub fn open(root: PathBuf) -> Result<Self> {
         let meta = fs::metadata(&root).map_err(io("store folder"))?;
         if !meta.is_dir() {
             return Err(StoreError::malformed("the store folder is not a folder"));
         }
-        Ok(Self { inner: Arc::new(Inner { root, lock: Mutex::new(()), next: AtomicU64::new(0) }) })
+        let owner = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(root.join(OWNER_LOCK))
+            .map_err(io("store lock"))?;
+        match owner.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(StoreError::new(StoreCode::Unavailable, "the store folder is in use")),
+            Err(fs::TryLockError::Error(e)) => return Err(io("store lock")(e)),
+        }
+        if let Ok(entries) = fs::read_dir(root.join(TMP)) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        Ok(Self { inner: Arc::new(Inner { root, lock: Mutex::new(()), next: AtomicU64::new(0), _owner: owner }) })
     }
 
     async fn run<T: Send + 'static>(&self, f: impl FnOnce(&Inner) -> Result<T> + Send + 'static) -> Result<T> {
         let inner = self.inner.clone();
         let handle =
             tokio::runtime::Handle::try_current().map_err(|_| StoreError::new(StoreCode::Internal, "no runtime for the store"))?;
-        handle.spawn_blocking(move || f(&inner)).await.map_err(|_| StoreError::new(StoreCode::Internal, "store task"))?
+        match tokio::time::timeout(TASK_LIMIT, handle.spawn_blocking(move || f(&inner))).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(StoreError::new(StoreCode::Internal, "store task")),
+            Err(_) => Err(StoreError::new(StoreCode::Unavailable, "the disk did not answer in time")),
+        }
     }
 }
 
 impl Inner {
-    fn dir(&self, kind: &str, scope: &Scope) -> PathBuf {
-        self.root.join(kind).join(scope.network()).join(scope.party())
+    fn dir(&self, kind: &str, scope: &Scope) -> Result<PathBuf> {
+        Ok(self.root.join(kind).join(scope.network()).join(party_folder(scope.party())?))
     }
 
-    fn guard(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.lock.lock().map_err(|_| StoreError::new(StoreCode::Internal, "store lock poisoned"))
+    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn make_dir(path: &Path) -> Result<()> {
@@ -120,20 +161,27 @@ impl Inner {
         if let Some(parent) = path.parent() {
             Self::make_dir(parent)?;
         }
-        let n = self.next.fetch_add(1, Ordering::Relaxed);
-        let tmp = tmp_dir.join(format!("{}.{n}", std::process::id()));
-        let written = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
-            .and_then(|()| fs::rename(&tmp, path));
+        let (tmp, mut file) = self.temp_file(&tmp_dir)?;
+        let written = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| fs::rename(&tmp, path));
         if let Err(e) = written {
             let _ = fs::remove_file(&tmp);
             return Err(io("write")(e));
         }
         Self::sync_dir(path)
+    }
+
+    /// A new temp file; only this handle writes in the folder, so a name in use is a leftover.
+    fn temp_file(&self, dir: &Path) -> Result<(PathBuf, fs::File)> {
+        for _ in 0..8 {
+            let n = self.next.fetch_add(1, Ordering::Relaxed);
+            let tmp = dir.join(format!("{}.{n}", std::process::id()));
+            match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
+                Ok(file) => return Ok((tmp, file)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io("write")(e)),
+            }
+        }
+        Err(StoreError::new(StoreCode::Unavailable, "no free temp name"))
     }
 
     fn remove(path: &Path) -> Result<()> {
@@ -144,13 +192,13 @@ impl Inner {
         }
     }
 
-    fn lease_path(&self, scope: &Scope, name: &LeaseName) -> PathBuf {
-        self.dir(LEASES, scope).join(name.as_str())
+    fn lease_path(&self, scope: &Scope, name: &LeaseName) -> Result<PathBuf> {
+        Ok(self.dir(LEASES, scope)?.join(name.as_str()))
     }
 
     /// `<generation> <expires_ms> <instance> <boot>`.
     fn read_lease(&self, scope: &Scope, name: &LeaseName) -> Result<Option<Lease>> {
-        let Some(bytes) = Self::read(&self.lease_path(scope, name), 1024)? else {
+        let Some(bytes) = Self::read(&self.lease_path(scope, name)?, 1024)? else {
             return Ok(None);
         };
         let text = String::from_utf8(bytes).map_err(|_| StoreError::new(StoreCode::Internal, "lease file"))?;
@@ -169,22 +217,22 @@ impl Inner {
 
     fn write_lease(&self, scope: &Scope, lease: &Lease) -> Result<()> {
         let line = format!("{} {} {} {}\n", lease.generation, lease.expires_ms, lease.holder.instance(), lease.holder.boot());
-        self.write(&self.lease_path(scope, &lease.name), line.as_bytes())
+        self.write(&self.lease_path(scope, &lease.name)?, line.as_bytes())
     }
 
     fn fence(&self, scope: &Scope, lease: &Lease) -> Result<()> {
         match self.read_lease(scope, &lease.name)? {
-            Some(held) if held.generation == lease.generation && held.holder == lease.holder => Ok(()),
+            Some(held) if fences(&held, lease) => Ok(()),
             _ => Err(lost()),
         }
     }
 
-    fn item_path(&self, scope: &Scope, key: &StateKey) -> PathBuf {
-        self.dir(STATE, scope).join(key.as_str())
+    fn item_path(&self, scope: &Scope, key: &StateKey) -> Result<PathBuf> {
+        Ok(self.dir(STATE, scope)?.join(format!("{key}{VALUE_SUFFIX}")))
     }
 
     fn get(&self, scope: &Scope, key: &StateKey) -> Result<Option<Item>> {
-        Self::read(&self.item_path(scope, key), MAX_VALUE)?
+        Self::read(&self.item_path(scope, key)?, MAX_VALUE)?
             .map(|value| version_of(&[&value]).map(|version| Item { value, version }))
             .transpose()
     }
@@ -194,9 +242,11 @@ impl Inner {
     }
 
     fn list(&self, scope: &Scope, prefix: &str) -> Result<Vec<StateKey>> {
-        let base = self.dir(STATE, scope);
+        let base = self.dir(STATE, scope)?;
+        let folder = prefix.rfind('/').and_then(|i| prefix.get(..i)).unwrap_or("");
+        let start = if folder.is_empty() { base } else { base.join(folder) };
         let mut keys = Vec::new();
-        let mut stack = vec![(base, String::new())];
+        let mut stack = vec![(start, folder.to_string())];
         let mut visited = 0usize;
         while let Some((dir, rel)) = stack.pop() {
             let entries = match fs::read_dir(&dir) {
@@ -216,7 +266,8 @@ impl Inner {
                 if kind.is_dir() {
                     stack.push((entry.path(), path));
                 } else if kind.is_file()
-                    && let Ok(key) = StateKey::new(&path)
+                    && let Some(name) = path.strip_suffix(VALUE_SUFFIX)
+                    && let Ok(key) = StateKey::new(name)
                     && key.has_prefix(prefix)
                 {
                     keys.push(key);
@@ -231,7 +282,7 @@ impl Inner {
     }
 
     fn config(&self, scope: &Scope) -> Result<AgentConfig> {
-        let dir = self.dir(CONFIG, scope);
+        let dir = self.dir(CONFIG, scope)?;
         let env = Self::read(&dir.join("env"), MAX_CONFIG)?.ok_or_else(|| StoreError::new(StoreCode::NotFound, "no config"))?;
         let toml = Self::read(&dir.join("agent.toml"), MAX_CONFIG)?;
         let version = version_of(&[&env, toml.as_deref().unwrap_or_default()])?;
@@ -247,7 +298,7 @@ impl Inner {
     }
 
     fn append(&self, scope: &Scope, events: &[LogEvent]) -> Result<()> {
-        let dir = self.dir(LOGS, scope);
+        let dir = self.dir(LOGS, scope)?;
         Self::make_dir(&dir)?;
         let mut open: Option<(String, fs::File)> = None;
         for e in events {
@@ -312,12 +363,12 @@ impl StateStore for DirStore {
         check_value(value)?;
         let (scope, lease, key, value, expect) = (scope.clone(), lease.clone(), key.clone(), value.to_vec(), expect.clone());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             s.fence(&scope, &lease)?;
             if !expected(s.current(&scope, &key)?.as_ref(), &expect) {
                 return Err(conflict());
             }
-            s.write(&s.item_path(&scope, &key), &value)?;
+            s.write(&s.item_path(&scope, &key)?, &value)?;
             version_of(&[&value])
         })
         .await
@@ -326,12 +377,12 @@ impl StateStore for DirStore {
     async fn delete(&self, scope: &Scope, lease: &Lease, key: &StateKey, expect: &Expect) -> Result<()> {
         let (scope, lease, key, expect) = (scope.clone(), lease.clone(), key.clone(), expect.clone());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             s.fence(&scope, &lease)?;
             if !expected(s.current(&scope, &key)?.as_ref(), &expect) {
                 return Err(conflict());
             }
-            Inner::remove(&s.item_path(&scope, &key))
+            Inner::remove(&s.item_path(&scope, &key)?)
         })
         .await
     }
@@ -348,7 +399,7 @@ impl LeaseStore for DirStore {
         let expires_ms = check_ttl(now_ms, ttl_ms)?;
         let (scope, name, holder) = (scope.clone(), name.clone(), holder.clone());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             let generation = match s.read_lease(&scope, &name)? {
                 None => 1,
                 Some(held) if held.holder == holder => held.generation,
@@ -370,7 +421,7 @@ impl LeaseStore for DirStore {
         let expires_ms = check_ttl(now_ms, ttl_ms)?;
         let (scope, lease) = (scope.clone(), lease.clone());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             s.fence(&scope, &lease)?;
             let renewed = Lease { expires_ms, ..lease };
             s.write_lease(&scope, &renewed)?;
@@ -382,9 +433,9 @@ impl LeaseStore for DirStore {
     async fn release(&self, scope: &Scope, lease: &Lease) -> Result<()> {
         let (scope, lease) = (scope.clone(), lease.clone());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             s.fence(&scope, &lease)?;
-            s.write_lease(&scope, &Lease { expires_ms: 0, ..lease })
+            s.write_lease(&scope, &Lease { expires_ms: RELEASED, ..lease })
         })
         .await
     }
@@ -402,7 +453,7 @@ impl LogSink for DirStore {
         check_batch(events)?;
         let (scope, events) = (scope.clone(), events.to_vec());
         self.run(move |s| {
-            let _held = s.guard()?;
+            let _held = s.guard();
             s.append(&scope, &events)
         })
         .await

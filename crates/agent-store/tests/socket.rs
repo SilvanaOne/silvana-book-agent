@@ -64,7 +64,7 @@ async fn serve(backend: MemoryStore) -> (PathBuf, Channel) {
 async fn the_signer_store_passes_the_conformance_suite_through_the_socket() {
     let (dir, channel) = serve(MemoryStore::new()).await;
     let store = SignerStore::new(channel).with_bearer(TOKEN).unwrap();
-    let failures = conformance(|| store.clone(), Caps { lease_expiry: false }, &Ground::new("t1").unwrap()).await;
+    let failures = conformance(|| store.clone(), Caps { lease_expiry: false, bulk: false }, &Ground::new("t1").unwrap()).await;
     let _ = std::fs::remove_dir_all(dir);
     assert!(failures.is_empty(), "{failures:#?}");
 }
@@ -147,7 +147,7 @@ async fn serve_relay<R: Relay>(relay: R) -> (PathBuf, Channel) {
 async fn a_relayed_store_passes_the_suite_with_the_caller_s_token() {
     let (dir, channel) = serve_relay(Local(StoreService::new(MemoryStore::new(), DevnetToken))).await;
     let store = SignerStore::new(channel.clone()).with_bearer(TOKEN).unwrap();
-    let failures = conformance(|| store.clone(), Caps { lease_expiry: false }, &Ground::new("t1").unwrap()).await;
+    let failures = conformance(|| store.clone(), Caps { lease_expiry: false, bulk: false }, &Ground::new("t1").unwrap()).await;
     assert!(failures.is_empty(), "{failures:#?}");
     let anonymous = SignerStore::new(channel);
     let scope = Scope::new("devnet", "lp-01::1220ab").unwrap();

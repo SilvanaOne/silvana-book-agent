@@ -5,11 +5,21 @@ use crate::names::{Holder, LeaseName, Scope, StateKey, Version};
 use crate::{MAX_CONFIG, MAX_LOG_BYTES, MAX_LOG_EVENTS, MAX_LOG_LINE, MAX_TTL_MS, MAX_VALUE};
 
 /// What an admin wrote for a party: its env and its agent.toml. The agent only reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AgentConfig {
     pub env: Vec<(String, String)>,
     pub agent_toml: Option<String>,
     pub version: Version,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("names", &self.env.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>())
+            .field("agent_toml", &self.agent_toml.is_some())
+            .field("version", &self.version)
+            .finish()
+    }
 }
 
 /// Env names a config may not set: the host gives the signer's link, and the signer holds the keys.
@@ -121,15 +131,24 @@ pub struct Lease {
     pub name: LeaseName,
     pub holder: Holder,
     pub generation: u64,
-    /// Unix milliseconds after which another holder may take it.
+    /// Unix milliseconds from which another holder may take it; [`RELEASED`] once let go.
     pub expires_ms: i64,
 }
 
-/// The agent's own state. Every write carries a lease of the scope, the one that guards the key,
-/// and fails once another holder took that lease.
+/// A released lease's end. It keeps its generation, so its holder neither writes nor renews.
+pub const RELEASED: i64 = 0;
+
+/// Whether `held`, the lease a backend keeps, lets `lease` write and renew.
+pub fn fences(held: &Lease, lease: &Lease) -> bool {
+    held.generation == lease.generation && held.holder == lease.holder && held.expires_ms != RELEASED
+}
+
+/// The agent's own state. A write must carry a current lease of the scope; which lease guards which
+/// key is the caller's rule. `Unavailable` on a write may mean it was written.
 pub trait StateStore: Send + Sync {
     fn get(&self, scope: &Scope, key: &StateKey) -> impl Future<Output = Result<Option<Item>>> + Send;
-    /// The new version; `Conflict` when the item is not as `expect` says.
+    /// The new version; `Conflict` when the item is not as `expect` says. A version names the
+    /// content, so writing the same bytes may keep it.
     fn put(
         &self,
         scope: &Scope,
@@ -157,7 +176,7 @@ pub trait LeaseStore: Send + Sync {
         now_ms: i64,
         ttl_ms: i64,
     ) -> impl Future<Output = Result<Lease>> + Send;
-    /// The same generation, extended; `LeaseLost` once another holder took it.
+    /// The same generation, extended; `LeaseLost` once another holder took it, or it was released.
     fn renew(&self, scope: &Scope, lease: &Lease, now_ms: i64, ttl_ms: i64) -> impl Future<Output = Result<Lease>> + Send;
     /// Lets another holder take it at once; the generation is kept.
     fn release(&self, scope: &Scope, lease: &Lease) -> impl Future<Output = Result<()>> + Send;
@@ -198,6 +217,9 @@ pub struct LogEvent {
     pub line: String,
 }
 
+/// The last log time a dated file can name: the end of the year 9999.
+pub const MAX_LOG_TIME_MS: i64 = 253_402_300_799_999;
+
 /// Within the batch limits, each line single and within [`MAX_LOG_LINE`], times in order.
 pub fn check_batch(events: &[LogEvent]) -> Result<()> {
     if events.len() > MAX_LOG_EVENTS {
@@ -212,7 +234,7 @@ pub fn check_batch(events: &[LogEvent]) -> Result<()> {
         if e.line.contains(['\n', '\r']) || e.target.contains(['\n', '\r']) {
             return Err(StoreError::malformed("log line breaks"));
         }
-        if e.unix_ms < last || e.unix_ms < 0 {
+        if e.unix_ms < last || !(0..=MAX_LOG_TIME_MS).contains(&e.unix_ms) {
             return Err(StoreError::malformed("log times out of order"));
         }
         last = e.unix_ms;

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agent_store::client::SignerStore;
+use agent_store::dir::party_folder;
 use agent_store::testing::{Caps, Ground, conformance};
 use agent_store::{ConfigSource, Holder, LeaseName, LeaseStore, Scope, StateStore, StoreCode};
 use hyper_util::rt::TokioIo;
@@ -68,7 +69,7 @@ impl Fixture {
     fn allow_token(&self, token: &str, mode: u32) -> PathBuf {
         let dir = self.records().join("store-tokens/devnet");
         fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(&self.record.party_id);
+        let file = dir.join(party_folder(&self.record.party_id).unwrap());
         fs::write(&file, format!("# agent lp-01\n{}\n", hex::encode(Sha256::digest(token.as_bytes())))).unwrap();
         set_mode(&file, mode);
         file
@@ -119,14 +120,14 @@ async fn a_party_with_a_record_gets_a_store_that_passes_the_suite() {
     f.allow_token(TOKEN, 0o600);
     let (stop, store) = f.start().await;
     let ground = Ground::with(f.scope(), None, "t1").unwrap();
-    let failures = conformance(|| store.clone(), Caps { lease_expiry: false }, &ground).await;
+    let failures = conformance(|| store.clone(), Caps { lease_expiry: false, bulk: false }, &ground).await;
     assert!(failures.is_empty(), "{failures:#?}");
-    let state = f.records().join("state/devnet").join(&f.record.party_id);
-    assert!(state.join("t1/versions/control/head.json").is_file(), "values sit under the party's folder");
+    let state = f.records().join("state/devnet").join(party_folder(&f.record.party_id).unwrap());
+    assert!(state.join("t1/versions/control/head.json~").is_file(), "values sit under the party's folder");
     for path in [f.records().join("state"), state.clone(), f.records().join("leases")] {
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o700, "{}", path.display());
     }
-    assert_eq!(fs::metadata(state.join("t1/versions/control/head.json")).unwrap().mode() & 0o777, 0o600);
+    assert_eq!(fs::metadata(state.join("t1/versions/control/head.json~")).unwrap().mode() & 0o777, 0o600);
     let _ = stop.send(());
 }
 
@@ -156,12 +157,33 @@ async fn other_parties_are_refused_and_the_config_is_the_admins_file() {
     assert_eq!(store.get(&not_a_party, &key).await.unwrap_err().code(), StoreCode::Denied);
 
     assert_eq!(store.config(&f.scope()).await.unwrap_err().code(), StoreCode::NotFound);
-    let config_dir = f.records().join("config/devnet").join(&f.record.party_id);
+    let config_dir = f.records().join("config/devnet").join(party_folder(&f.record.party_id).unwrap());
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(config_dir.join("env"), "LOG_LEVEL=info\n").unwrap();
     let config = store.config(&f.scope()).await.unwrap();
     assert_eq!(config.env, vec![("LOG_LEVEL".to_string(), "info".to_string())]);
     assert_eq!(store.own_config().await.unwrap(), config, "the token finds its own party's config");
+    assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn a_token_file_behind_a_link_or_in_an_open_folder_is_not_read() {
+    let f = Fixture::new("links");
+    let real = f.allow_token(TOKEN, 0o600);
+    let (stop, store) = f.start().await;
+    let key = agent_store::StateKey::new("agent-state.json").unwrap();
+    assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
+    let elsewhere = f.dir.join("tokens-elsewhere");
+    fs::rename(&real, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &real).unwrap();
+    assert_eq!(store.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "a link");
+    fs::remove_file(&real).unwrap();
+    fs::rename(&elsewhere, &real).unwrap();
+    let folder = real.parent().unwrap().to_path_buf();
+    set_mode(&folder, 0o777);
+    assert_eq!(store.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "a folder others may write");
+    set_mode(&folder, 0o700);
     assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
     let _ = stop.send(());
 }

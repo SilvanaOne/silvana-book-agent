@@ -1,7 +1,7 @@
 //! The store's service on a signer's socket: the signer's side, over any backend, or relayed raw
 //! to a service elsewhere. The serving side's clock times leases; only codes leave.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use orderbook_proto::signer as proto;
 use orderbook_proto::signer::agent_store_server::AgentStore;
@@ -9,11 +9,22 @@ use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::error::{Result, StoreCode, StoreError};
-use crate::names::{Holder, LeaseName, Scope, StateKey};
-use crate::store::{ConfigSource, Lease, LeaseStore, LogSink, StateStore};
+use crate::names::{Holder, LeaseName, Scope, StateKey, check_prefix};
+use crate::store::{ConfigSource, Lease, LeaseStore, LogSink, StateStore, check_batch, check_value};
 use crate::wire::{config_to, event_from, expect_from, lease_from, lease_to, refused, scope_from};
 
 pub use orderbook_proto::signer::agent_store_server::AgentStoreServer;
+
+/// How long the token check and the backend may take for one call.
+const SERVE_LIMIT: Duration = Duration::from_secs(6);
+/// How long a relay may take: past its own bound, under the agent's.
+const RELAY_LIMIT: Duration = Duration::from_secs(7);
+
+async fn bounded<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(SERVE_LIMIT, work)
+        .await
+        .unwrap_or_else(|_| Err(StoreError::new(StoreCode::Unavailable, "the store did not answer in time")))
+}
 
 /// Who may use which scope. `bearer` is the token from `authorization: Bearer`, if one came.
 pub trait Authorize: Send + Sync + 'static {
@@ -120,14 +131,14 @@ where
 
     pub async fn handle_get_config(&self, bearer: Option<&str>, r: proto::GetConfigRequest) -> proto::GetConfigResponse {
         use proto::get_config_response::Result as R;
-        let scope = match r.scope.as_ref() {
-            Some(_) => self.scope(bearer, r.scope.as_ref()).await,
-            None => self.auth.own_scope(bearer).await,
-        };
-        let result = match scope {
-            Ok(scope) => self.backend.config(&scope).await,
-            Err(e) => Err(e),
-        };
+        let result = bounded(async {
+            let scope = match r.scope.as_ref() {
+                Some(_) => self.scope(bearer, r.scope.as_ref()).await?,
+                None => self.auth.own_scope(bearer).await?,
+            };
+            self.backend.config(&scope).await
+        })
+        .await;
         let result = match result {
             Ok(config) => R::Config(config_to(&config)),
             Err(e) => R::Refused(refuse(StoreMethod::GetConfig, &e)),
@@ -137,11 +148,11 @@ where
 
     pub async fn handle_get_state(&self, bearer: Option<&str>, r: proto::GetStateRequest) -> proto::GetStateResponse {
         use proto::get_state_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let key = StateKey::new(&r.key)?;
             self.backend.get(&scope, &key).await
-        }
+        })
         .await;
         let result = match result {
             Ok(Some(item)) => R::Item(proto::StoreItem { value: item.value, version: item.version.as_str().to_string() }),
@@ -153,13 +164,14 @@ where
 
     pub async fn handle_put_state(&self, bearer: Option<&str>, r: proto::PutStateRequest) -> proto::PutStateResponse {
         use proto::put_state_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             let key = StateKey::new(&r.key)?;
             let expect = expect_from(r.expect, &r.expect_version)?;
+            check_value(&r.value)?;
             self.backend.put(&scope, &lease, &key, &r.value, &expect).await
-        }
+        })
         .await;
         let result = match result {
             Ok(version) => R::Version(version.as_str().to_string()),
@@ -170,13 +182,13 @@ where
 
     pub async fn handle_delete_state(&self, bearer: Option<&str>, r: proto::DeleteStateRequest) -> proto::DeleteStateResponse {
         use proto::delete_state_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             let key = StateKey::new(&r.key)?;
             let expect = expect_from(r.expect, &r.expect_version)?;
             self.backend.delete(&scope, &lease, &key, &expect).await
-        }
+        })
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
@@ -187,10 +199,11 @@ where
 
     pub async fn handle_list_state(&self, bearer: Option<&str>, r: proto::ListStateRequest) -> proto::ListStateResponse {
         use proto::list_state_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
+            check_prefix(&r.prefix)?;
             self.backend.list(&scope, &r.prefix).await
-        }
+        })
         .await;
         let result = match result {
             Ok(keys) => R::Keys(proto::StoreKeys { keys: keys.iter().map(|k| k.as_str().to_string()).collect() }),
@@ -200,33 +213,33 @@ where
     }
 
     pub async fn handle_acquire_lease(&self, bearer: Option<&str>, r: proto::AcquireLeaseRequest) -> proto::LeaseResponse {
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let name = LeaseName::new(&r.name)?;
             let holder = Holder::new(&r.instance, &r.boot)?;
             self.backend.acquire(&scope, &name, &holder, now_ms()?, r.ttl_ms).await
-        }
+        })
         .await;
         lease_response(StoreMethod::AcquireLease, result)
     }
 
     pub async fn handle_renew_lease(&self, bearer: Option<&str>, r: proto::RenewLeaseRequest) -> proto::LeaseResponse {
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             self.backend.renew(&scope, &lease, now_ms()?, r.ttl_ms).await
-        }
+        })
         .await;
         lease_response(StoreMethod::RenewLease, result)
     }
 
     pub async fn handle_release_lease(&self, bearer: Option<&str>, r: proto::ReleaseLeaseRequest) -> proto::ReleaseLeaseResponse {
         use proto::release_lease_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             self.backend.release(&scope, &lease).await
-        }
+        })
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
@@ -237,14 +250,15 @@ where
 
     pub async fn handle_append_logs(&self, bearer: Option<&str>, r: proto::AppendLogsRequest) -> proto::AppendLogsResponse {
         use proto::append_logs_response::Result as R;
-        let result = async {
+        let result = bounded(async {
             let scope = self.scope(bearer, r.scope.as_ref()).await?;
             if r.events.len() > crate::MAX_LOG_EVENTS {
                 return Err(StoreError::too_large("log batch events"));
             }
             let events = r.events.into_iter().map(event_from).collect::<Result<Vec<_>>>()?;
+            check_batch(&events)?;
             self.backend.append(&scope, &events).await
-        }
+        })
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
@@ -360,9 +374,15 @@ async fn relayed<R: Relay, Q: prost::Message, P: prost::Message + Default>(
     let bearer = bearer(&request);
     let body = request.into_inner().encode_to_vec();
     let code = |code: StoreCode| proto::StoreRefused { code: code.as_u32() };
-    let reply = match relay.call(method, bearer.as_deref(), body).await {
+    let called = tokio::time::timeout(RELAY_LIMIT, relay.call(method, bearer.as_deref(), body))
+        .await
+        .unwrap_or_else(|_| Err(StoreError::new(StoreCode::Unavailable, "the relay did not answer in time")));
+    let reply = match called {
         Ok(bytes) => P::decode(bytes.as_slice()).unwrap_or_else(|_| refused(code(StoreCode::Internal))),
-        Err(e) => refused(code(e.code())),
+        Err(e) => {
+            tracing::warn!(target: "agent_store", call = method.as_str(), code = %e.code(), reason = e.reason(), "store relay failed");
+            refused(code(e.code()))
+        }
     };
     Ok(Response::new(reply))
 }

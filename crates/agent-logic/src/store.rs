@@ -4,13 +4,14 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use agent_store::client::SignerStore;
+use agent_store::client::{CALL_TIMEOUT, SignerStore};
 use agent_store::{
     Expect, Holder, Item, Lease, LeaseName, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version,
 };
 use anyhow::{Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::warn;
 use zeroize::Zeroizing;
 
@@ -40,10 +41,14 @@ pub mod lease {
 pub const LEASE_TTL: Duration = Duration::from_secs(60);
 /// How often a held lease is renewed.
 pub const RENEW_EVERY: Duration = Duration::from_secs(20);
-/// How long a start waits for a lease another holder has.
+/// The longest renewal interval: a third of [`LEASE_TTL`], so two renewals may fail.
+const MAX_RENEW: Duration = Duration::from_secs(20);
+/// How long the agent's start waits for a lease another holder has.
 pub const START_WAIT: Duration = Duration::from_secs(90);
 /// The pause between tries while another holder has a lease.
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
+const RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// How long a dropped lease's release may take.
+const RELEASE_LIMIT: Duration = Duration::from_secs(5);
 
 /// Where the agent keeps what must outlive its host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,10 +79,25 @@ impl StoreMode {
 /// the store.
 const HOST_KEYS: [&str; 5] = ["SIGNER_MODE", SIGNER_ENDPOINT_ENV, "SIGNER_SOCKET", SIGNER_JWT_ENV, AGENT_STORE_ENV];
 
+/// A config value from the store, zeroized on drop and never printed.
+pub struct EnvValue(Zeroizing<String>);
+
+impl EnvValue {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for EnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EnvValue(..)")
+    }
+}
+
 /// The config an agent starts with: env pairs, applied as an env file is, and its agent.toml.
 pub struct StartConfig {
-    pub env: Vec<(String, Zeroizing<String>)>,
-    pub agent_toml: Option<Zeroizing<String>>,
+    pub env: Vec<(String, EnvValue)>,
+    pub agent_toml: Option<EnvValue>,
     pub version: String,
 }
 
@@ -110,14 +130,14 @@ pub async fn start_config(link: &SignerLink) -> Result<StartConfig> {
         ensure!(!PRIVATE_KEY_ENV_VARS.contains(&name.as_str()), "the store's config may not hold {name}: the signer holds the keys");
     }
     Ok(StartConfig {
-        env: config.env.into_iter().map(|(name, value)| (name, Zeroizing::new(value))).collect(),
-        agent_toml: config.agent_toml.map(Zeroizing::new),
+        env: config.env.into_iter().map(|(name, value)| (name, EnvValue(Zeroizing::new(value)))).collect(),
+        agent_toml: config.agent_toml.map(|t| EnvValue(Zeroizing::new(t))),
         version: config.version.as_str().to_string(),
     })
 }
 
-/// This process as a lease holder: the host's name and an id of its own, so a restart, or a
-/// second process on the same host, is a new holder.
+/// A new lease holder: the host's name and a fresh id. Take one per lease, so two tasks of one
+/// process exclude each other as two processes do.
 pub fn holder() -> Result<Holder> {
     let host = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()
@@ -139,37 +159,78 @@ fn ms(d: Duration) -> i64 {
     i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
-/// A lease kept alive in the background until it is released; `lost` turns true once another
-/// holder has it, or once it would run out before the next renewal could reach the store. After
-/// that no write fenced with it is sure to succeed.
-pub struct HeldLease<S> {
+/// Another holder has the lease; a caller that may skip a round tells this apart from failures.
+#[derive(Debug)]
+pub struct LeaseBusy {
+    pub name: String,
+    pub scope: String,
+}
+
+impl std::fmt::Display for LeaseBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "another process holds the {} lease of {}", self.name, self.scope)
+    }
+}
+
+impl std::error::Error for LeaseBusy {}
+
+fn timed_out() -> StoreError {
+    StoreError::new(StoreCode::Unavailable, "the store did not answer in time")
+}
+
+/// When a lease sent at `sent` (this host's `now` then) stops counting: after [`LEASE_TTL`], or
+/// sooner if the store granted less.
+fn lease_end(sent: Instant, now: i64, lease: &Lease) -> Instant {
+    let granted = Duration::from_millis(u64::try_from(lease.expires_ms.saturating_sub(now)).unwrap_or(0));
+    sent.checked_add(granted.min(LEASE_TTL)).unwrap_or(sent)
+}
+
+/// A lease renewed in the background, and released when dropped; `lost` turns true once another
+/// holder has it, or once it would run out before the next renewal could land.
+pub struct HeldLease<S: LeaseStore + Clone + 'static> {
     store: S,
     scope: Scope,
     lease: Arc<Mutex<Lease>>,
     lost: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
+    released: bool,
 }
 
 impl<S: LeaseStore + Clone + 'static> HeldLease<S> {
     /// Takes the lease, waiting up to `wait` while another holder has it, then renews it every
-    /// `renew` until it is released.
+    /// `renew` (at most a third of [`LEASE_TTL`]) until it is released.
     pub async fn take(store: S, scope: Scope, name: &str, holder: Holder, wait: Duration, renew: Duration) -> Result<Self> {
+        ensure!(!renew.is_zero() && renew <= MAX_RENEW, "a lease is renewed every 1 ms to {MAX_RENEW:?}");
         let name = LeaseName::new(name).map_err(|e| code(&e))?;
-        let deadline = tokio::time::Instant::now().checked_add(wait).ok_or_else(|| anyhow!("lease wait out of range"))?;
-        let lease = loop {
-            match store.acquire(&scope, &name, &holder, now_ms()?, ms(LEASE_TTL)).await {
-                Ok(lease) => break lease,
-                Err(e) if e.code() == StoreCode::LeaseHeld && tokio::time::Instant::now() < deadline => {
+        let until = Instant::now().checked_add(wait).ok_or_else(|| anyhow!("lease wait out of range"))?;
+        let (lease, deadline) = loop {
+            let (sent, now) = (Instant::now(), now_ms()?);
+            let tried = tokio::time::timeout(CALL_TIMEOUT, store.acquire(&scope, &name, &holder, now, ms(LEASE_TTL)))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()));
+            match tried {
+                Ok(lease) => {
+                    let end = lease_end(sent, now, &lease);
+                    break (lease, end);
+                }
+                Err(e) if e.code() == StoreCode::LeaseHeld && Instant::now() < until => {
                     tokio::time::sleep(RETRY_PAUSE.min(wait)).await;
                 }
-                Err(e) if e.code() == StoreCode::LeaseHeld => bail!("another process holds the {name} lease of {scope}"),
+                Err(e) if e.code() == StoreCode::LeaseHeld => {
+                    return Err(LeaseBusy { name: name.to_string(), scope: scope.to_string() }.into());
+                }
                 Err(e) => bail!("the {name} lease of {scope}: {}", e.code()),
             }
         };
         let shared = Arc::new(Mutex::new(lease));
         let (lost_tx, lost) = watch::channel(false);
-        let task = crate::supervise::try_spawn("lease renewal", renew_loop(store.clone(), scope.clone(), Arc::clone(&shared), lost_tx, renew));
-        Ok(Self { store, scope, lease: shared, lost, task })
+        let renewal = renew_loop(store.clone(), scope.clone(), Arc::clone(&shared), lost_tx, renew, deadline);
+        let Some(task) = crate::supervise::try_spawn("lease renewal", renewal) else {
+            let current = shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let _ = tokio::time::timeout(RELEASE_LIMIT, store.release(&scope, &current)).await;
+            bail!("nothing could renew the {name} lease of {scope}");
+        };
+        Ok(Self { store, scope, lease: shared, lost, task: Some(task), released: false })
     }
 
     /// The lease as last renewed, to fence writes with.
@@ -188,12 +249,16 @@ impl<S: LeaseStore + Clone + 'static> HeldLease<S> {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.released = true;
         let lease = self.current();
-        self.store.release(&self.scope, &lease).await.map_err(|e| code(&e))
+        tokio::time::timeout(RELEASE_LIMIT, self.store.release(&self.scope, &lease))
+            .await
+            .unwrap_or_else(|_| Err(timed_out()))
+            .map_err(|e| code(&e))
     }
 }
 
-impl<S> std::fmt::Debug for HeldLease<S> {
+impl<S: LeaseStore + Clone + 'static> std::fmt::Debug for HeldLease<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         f.debug_struct("HeldLease")
@@ -204,27 +269,54 @@ impl<S> std::fmt::Debug for HeldLease<S> {
     }
 }
 
-impl<S> Drop for HeldLease<S> {
+impl<S: LeaseStore + Clone + 'static> Drop for HeldLease<S> {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        if self.released {
+            return;
+        }
+        let (store, scope, lease) = (self.store.clone(), self.scope.clone(), self.current());
+        let _ = crate::supervise::try_spawn("lease release", async move {
+            let _ = tokio::time::timeout(RELEASE_LIMIT, store.release(&scope, &lease)).await;
+        });
     }
 }
 
-async fn renew_loop<S: LeaseStore>(store: S, scope: Scope, shared: Arc<Mutex<Lease>>, lost: watch::Sender<bool>, every: Duration) {
+/// Renews on this host's monotonic clock: the lease counts until `deadline` ([`lease_end`] of the
+/// last renewal), whatever the store's clock says.
+async fn renew_loop<S: LeaseStore>(
+    store: S,
+    scope: Scope,
+    shared: Arc<Mutex<Lease>>,
+    lost: watch::Sender<bool>,
+    every: Duration,
+    mut deadline: Instant,
+) {
     loop {
         tokio::time::sleep(every).await;
         let lease = shared.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let Ok(now) = now_ms() else { continue };
-        match store.renew(&scope, &lease, now, ms(LEASE_TTL)).await {
-            Ok(renewed) => *shared.lock().unwrap_or_else(PoisonError::into_inner) = renewed,
+        let Ok(now) = now_ms() else {
+            warn!(lease = %lease.name, %scope, "the clock cannot be read, so the lease counts as lost");
+            let _ = lost.send(true);
+            return;
+        };
+        let sent = Instant::now();
+        let renewed = tokio::time::timeout(CALL_TIMEOUT, store.renew(&scope, &lease, now, ms(LEASE_TTL)))
+            .await
+            .unwrap_or_else(|_| Err(timed_out()));
+        match renewed {
+            Ok(renewed) => {
+                deadline = lease_end(sent, now, &renewed);
+                *shared.lock().unwrap_or_else(PoisonError::into_inner) = renewed;
+            }
             Err(e) if e.code() == StoreCode::LeaseLost => {
                 warn!(lease = %lease.name, %scope, "another holder took the lease");
                 let _ = lost.send(true);
                 return;
             }
-            Err(e) if now.saturating_add(ms(every)) >= lease.expires_ms => {
+            Err(e) if Instant::now().checked_add(every).and_then(|t| t.checked_add(CALL_TIMEOUT)).is_none_or(|t| t >= deadline) => {
                 warn!(lease = %lease.name, %scope, code = %e.code(), "lease renewal failed and the lease runs out before the next try");
                 let _ = lost.send(true);
                 return;
