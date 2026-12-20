@@ -1,15 +1,20 @@
 //! DvP inspection: propose, accept, allocate and proposal cleanup.
 
+use super::cc::{chosen_record, exercise_name, field, is_template, list_at, only_acting, same_set, variant_of};
+use super::tree::{
+    check_below, single_root, Template, ALLOCATION, ALLOCATION_FACTORY_API, DVP, DVP_PROPOSAL, MULTICALL,
+    USER_SERVICE,
+};
 use super::*;
 use crate::decimal::parse_exact;
 use crate::facts::{extract_facts, AllocationFact, DvpTerms, FlowKind, Quantity};
-use crate::types::{ExpectedDvpTerms, ExpectedQuantity};
+use crate::types::{ExpectedDvpTerms, ExpectedQuantity, MulticallCall};
 
 /// The warning of a DvP step that carries no terms recorded by the agent.
 const NO_TERMS: &str = "no recorded DvP terms: the transaction's terms are not compared";
 
 /// The module of the allocation factory interface.
-const ALLOCATION_FACTORY_MODULE: &str = "Splice.Api.Token.AllocationInstructionV1";
+pub(super) const ALLOCATION_FACTORY_MODULE: &str = "Splice.Api.Token.AllocationInstructionV1";
 
 /// ProposeDvp: the agent's own proposal.
 pub(super) fn inspect_propose_dvp(
@@ -114,35 +119,271 @@ pub(super) fn inspect_allocate(
     Ok(result)
 }
 
-/// ExecuteMulticall: its operations are not checked yet, but the DvP terms it carries
-/// and the agent's allocations for them are compared with the terms the agent recorded.
+/// ExecuteMulticall: the agent's accept and allocate calls. Its structure refuses in every
+/// mode: one `Execute_MultiCall` of the agent alone running exactly the calls it asked for, on
+/// its proposals, and below it only those calls' accepts and allocations. The terms and
+/// allocations it carries are compared with the agent's records as findings that observe first.
 pub(super) fn inspect_execute_multicall(
     prepared_transaction_bytes: &[u8],
     expectation: &OperationExpectation,
     observed: &mut Vec<String>,
 ) -> Result<InspectionResult> {
-    let OperationExpectation::ExecuteMulticall { party, terms, .. } = expectation else {
+    let OperationExpectation::ExecuteMulticall { party, op_count, terms, calls, holding_cids } = expectation else {
         return Err(wrong_expectation("ExecuteMulticall"));
     };
-    let result = not_yet_verified(prepared_transaction_bytes, expectation);
-    let Some(terms) = terms else {
-        return Ok(result);
-    };
     let op = "ExecuteMulticall";
-    observed.extend(terms_findings(op, prepared_transaction_bytes, party, &terms.proposal_id, terms));
     let prepared = decode_prepared(prepared_transaction_bytes)?;
-    if let Ok(facts) = extract_facts(prepared_transaction_bytes, party) {
-        for allocation in facts.allocations.iter().filter(|a| a.sender == *party) {
-            if allocation.settlement_ref_id != terms.proposal_id {
-                observed.push(format!(
-                    "{op}: the allocation's settlementRef id {} is not the proposal {}",
-                    allocation.settlement_ref_id, terms.proposal_id
-                ));
+    let checked = match multicall_structure(&prepared, party, *op_count, calls) {
+        Ok(checked) => checked,
+        Err(reason) => return Ok(refused(format!("{op} REJECTED: {reason}"), reason)),
+    };
+    let mut warnings = Vec::new();
+    if !same_set(&checked.input_holdings, &holding_cids.iter().map(String::as_str).collect::<Vec<_>>()) {
+        observed.push(format!("{op}: the multicall's input holdings are not the holdings the agent put in its pool"));
+    }
+    let proposal_ids: Vec<&str> = calls
+        .iter()
+        .map(|c| match c {
+            MulticallCall::AcceptDvpAndAllocate { proposal_id, .. } => proposal_id.as_str(),
+        })
+        .collect();
+    match terms {
+        None => warnings.push(NO_TERMS.to_string()),
+        Some(terms) => {
+            if !proposal_ids.contains(&terms.proposal_id.as_str()) {
+                observed.push(format!("{op}: the recorded terms are of proposal {}, which no call accepts", terms.proposal_id));
             }
-            observed.extend(deadline_findings(op, &prepared, allocation));
+            observed.extend(terms_findings(op, prepared_transaction_bytes, party, &terms.proposal_id, terms));
         }
     }
-    Ok(result)
+    let facts = match extract_facts(prepared_transaction_bytes, party) {
+        Ok(facts) => facts,
+        Err(e) => {
+            observed.push(format!("{op}: the transaction facts are unreadable: {e}"));
+            return Ok(multicall_verified(party, calls, &prepared, warnings));
+        }
+    };
+    let own: Vec<&AllocationFact> = facts.allocations.iter().filter(|a| a.sender == *party).collect();
+    if own.len() != checked.allocations {
+        observed.push(format!(
+            "{op}: the agent allocates {} leg(s); its calls allocate {}",
+            own.len(),
+            checked.allocations
+        ));
+    }
+    for allocation in &own {
+        if !proposal_ids.contains(&allocation.settlement_ref_id.as_str()) {
+            observed.push(format!(
+                "{op}: the allocation's settlementRef id {} is not a proposal the agent accepts",
+                allocation.settlement_ref_id
+            ));
+        }
+        observed.extend(deadline_findings(op, &prepared, allocation));
+        if let Some(terms) = terms.as_ref().filter(|t| t.proposal_id == allocation.settlement_ref_id) {
+            observed.extend(leg_findings(op, party, terms, allocation));
+        }
+    }
+    for flow in facts.outflows.iter().filter(|f| f.to != *party) {
+        let leg = flow.kind == FlowKind::Allocation
+            && own.iter().any(|a| {
+                a.receiver == flow.to
+                    && a.instrument_admin == flow.instrument_admin
+                    && a.instrument_id == flow.instrument_id
+                    && a.amount == flow.amount
+            });
+        if !leg {
+            observed.push(format!(
+                "{op}: an outflow of {} {} ({:?}) to {} is not an allocated leg",
+                flow.amount,
+                flow.instrument_id,
+                flow.kind,
+                short(&flow.to, 16)
+            ));
+        }
+    }
+    if let Some(cid) = facts.unlisted_inputs.first() {
+        observed.push(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
+    }
+    Ok(multicall_verified(party, calls, &prepared, warnings))
+}
+
+fn multicall_verified(
+    party: &str,
+    calls: &[MulticallCall],
+    prepared: &PreparedTransaction,
+    warnings: Vec<String>,
+) -> InspectionResult {
+    let nodes = prepared.transaction.as_ref().map(node_summary).unwrap_or_default();
+    let summary = format!("ExecuteMulticall VERIFIED: {} runs {} call(s) | {nodes}", short(party, 8), calls.len());
+    debug!("TX INSPECT: {}", summary);
+    InspectionResult { accepted: true, summary, warnings, rejection_reason: None }
+}
+
+/// The allocated leg of `allocation` against the agent's own leg of its recorded `terms`.
+fn leg_findings(op: &str, party: &str, terms: &ExpectedDvpTerms, allocation: &AllocationFact) -> Vec<String> {
+    match recorded_leg(party, terms) {
+        None => vec![format!("{op}: the agent is neither buyer nor seller of the recorded terms")],
+        Some((receiver, q)) => {
+            let same = allocation.receiver == receiver
+                && allocation.instrument_admin == q.instrument_admin
+                && allocation.instrument_id == q.instrument_id
+                && parse_exact(&q.amount) == Some(allocation.amount);
+            if same {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "{op}: the allocated leg {} {} to {} is not the recorded leg {} {} to {} of proposal {}",
+                    allocation.amount,
+                    allocation.instrument_id,
+                    short(&allocation.receiver, 16),
+                    q.amount,
+                    q.instrument_id,
+                    short(receiver, 16),
+                    terms.proposal_id
+                )]
+            }
+        }
+    }
+}
+
+/// What the structure of a multicall states.
+struct MulticallStructure<'a> {
+    input_holdings: Vec<&'a str>,
+    /// The allocations its calls ask for.
+    allocations: usize,
+}
+
+/// The structure of the agent's multicall, refused in every mode ([`inspect_execute_multicall`]).
+fn multicall_structure<'a>(
+    prepared: &'a PreparedTransaction,
+    party: &str,
+    op_count: usize,
+    calls: &[MulticallCall],
+) -> Result<MulticallStructure<'a>, String> {
+    if calls.is_empty() || calls.len() != op_count {
+        return Err(format!(
+            "the agent asked for {op_count} operation(s) and names {} call(s): nothing to check them against",
+            calls.len()
+        ));
+    }
+    let (root, nodes) = single_root(prepared, party, MULTICALL, "Execute_MultiCall")?;
+    if root.consuming {
+        return Err("Execute_MultiCall is consuming".to_string());
+    }
+    let chosen = chosen_record(root)?;
+    let sender = super::cc::party_at(chosen, "sender")?;
+    if sender != party {
+        return Err(format!("the multicall sender {sender} is not {party}"));
+    }
+    let input_holdings = super::cc::cids_at(chosen, "inputHoldings")?;
+    let operations = list_at(chosen, "operations")?;
+    if operations.len() != calls.len() {
+        return Err(format!("the multicall runs {} operation(s); the agent asked for {}", operations.len(), calls.len()));
+    }
+    // Each operation is the call the agent asked for, on the proposal it named
+    let mut accepts: Vec<&str> = Vec::new();
+    let mut allocations = 0usize;
+    for (operation, call) in operations.iter().zip(calls) {
+        let (constructor, inner) = variant_of(operation).ok_or("a multicall operation is not a variant")?;
+        let MulticallCall::AcceptDvpAndAllocate { dvp_proposal_cid, .. } = call;
+        if constructor != "Op_AcceptDvpAndAllocate" {
+            return Err(format!("the multicall runs {constructor}; the agent asked for Op_AcceptDvpAndAllocate"));
+        }
+        let args = inner.and_then(as_record).ok_or("an Op_AcceptDvpAndAllocate has no record")?;
+        let cid = get_contract_id(field(args, "dvpProposalCid")?).ok_or("dvpProposalCid is not a contract id")?;
+        if cid != dvp_proposal_cid {
+            return Err(format!(
+                "the multicall accepts proposal {}, not the agent's {}",
+                short(cid, 16),
+                short(dvp_proposal_cid, 16)
+            ));
+        }
+        let legs = list_at(args, "allocations")?.len();
+        if legs == 0 {
+            return Err("an Op_AcceptDvpAndAllocate allocates nothing".to_string());
+        }
+        allocations = allocations.saturating_add(legs);
+        accepts.push(cid);
+    }
+    // Below the root: the calls' accepts, in order, their allocations and the reads of the pool
+    let mut accepted = 0usize;
+    let mut allocated = 0usize;
+    for id in &root.children {
+        match nodes.get(id).copied().and_then(get_node_type) {
+            Some(NodeType::Fetch(_)) => {}
+            Some(NodeType::Exercise(e)) if e.choice_id == "UserService_AcceptDvpProposal" => {
+                let cid = accepts.get(accepted).ok_or("the multicall accepts more proposals than the agent asked for")?;
+                accept_structure(e, &nodes, party, cid)?;
+                accepted = accepted.saturating_add(1);
+            }
+            Some(NodeType::Exercise(e)) if e.choice_id == "AllocationFactory_Allocate" => {
+                if !is_template(e.interface_id.as_ref(), ALLOCATION_FACTORY_API.0, ALLOCATION_FACTORY_API.1) {
+                    return Err("an allocation is not exercised on the AllocationFactory interface".to_string());
+                }
+                only_acting(e, party)?;
+                check_below(&e.children, &nodes, &ALLOCATION, "an allocation")?;
+                allocated = allocated.saturating_add(1);
+            }
+            Some(NodeType::Exercise(e)) => return Err(format!("node {id}: unexpected {} in the multicall", exercise_name(e))),
+            Some(other) => return Err(format!("node {id}: unexpected {} in the multicall", node_kind_name(other))),
+            None => return Err(format!("node {id} is missing")),
+        }
+    }
+    if accepted != accepts.len() || allocated != allocations {
+        return Err(format!(
+            "the multicall makes {accepted} accept(s) and {allocated} allocation(s); its calls ask for {} and {allocations}",
+            accepts.len()
+        ));
+    }
+    Ok(MulticallStructure { input_holdings, allocations })
+}
+
+/// A UserService accept of proposal `cid` by the agent alone, as the Daml model runs it: a
+/// read of the proposal and its one `DvpProposal_Accept`, which creates the one Dvp.
+fn accept_structure(e: &Exercise, nodes: &NodesDict<'_>, party: &str, cid: &str) -> Result<(), String> {
+    let is = |id: Option<&Identifier>, t: Template| is_template(id, t.0, t.1);
+    if !is(e.template_id.as_ref(), USER_SERVICE) {
+        return Err(format!("the accept is {}", exercise_name(e)));
+    }
+    only_acting(e, party)?;
+    if accepted_cid(e)? != cid {
+        return Err(format!("the accept is of another proposal than {}", short(cid, 16)));
+    }
+    let mut accept = None;
+    for id in &e.children {
+        match nodes.get(id).copied().and_then(get_node_type) {
+            Some(NodeType::Fetch(_)) => {}
+            Some(NodeType::Exercise(x))
+                if accept.is_none()
+                    && x.choice_id == "DvpProposal_Accept"
+                    && x.contract_id == cid
+                    && is(x.template_id.as_ref(), DVP_PROPOSAL) =>
+            {
+                accept = Some(x);
+            }
+            Some(NodeType::Exercise(x)) => return Err(format!("node {id}: unexpected {} in the accept", exercise_name(x))),
+            Some(other) => return Err(format!("node {id}: unexpected {} in the accept", node_kind_name(other))),
+            None => return Err(format!("node {id} is missing")),
+        }
+    }
+    let accept = accept.ok_or_else(|| format!("no DvpProposal_Accept of {} in the accept", short(cid, 16)))?;
+    match accept.children.as_slice() {
+        [only] => match nodes.get(only).copied().and_then(get_node_type) {
+            Some(NodeType::Create(c)) if is(c.template_id.as_ref(), DVP) => Ok(()),
+            _ => Err("DvpProposal_Accept creates something other than one Dvp".to_string()),
+        },
+        other => Err(format!("DvpProposal_Accept has {} children, not the one Dvp it creates", other.len())),
+    }
+}
+
+fn node_kind_name(node: &NodeType) -> &'static str {
+    match node {
+        NodeType::Create(_) => "Create",
+        NodeType::Exercise(_) => "Exercise",
+        NodeType::Fetch(_) => "Fetch",
+        NodeType::Rollback(_) => "rollback",
+        NodeType::QueryByKey(_) => "lookup by key",
+    }
 }
 
 // ============================================================================
@@ -517,13 +758,13 @@ fn check_propose_dvp(
     };
 
     // --- Metadata: act_as ---
-    if !parts.submitter.act_as.contains(&buyer_party.to_string()) {
+    if parts.submitter.act_as != [buyer_party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: "ProposeDvp: buyer not in act_as".to_string(),
+            summary: "ProposeDvp: buyer not alone in act_as".to_string(),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain buyer_party {}",
+                "act_as {:?} is not exactly buyer_party {}",
                 parts.submitter.act_as, buyer_party
             )),
         });
@@ -534,10 +775,15 @@ fn check_propose_dvp(
         && logical_synchronizer_id(&parts.metadata.synchronizer_id)
             != logical_synchronizer_id(synchronizer_id)
     {
-        warnings.push(format!(
-            "synchronizer_id mismatch: expected={}, got={}",
-            synchronizer_id, parts.metadata.synchronizer_id
-        ));
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: "ProposeDvp: another synchronizer".to_string(),
+            warnings,
+            rejection_reason: Some(format!(
+                "synchronizer_id mismatch: expected={}, got={}",
+                synchronizer_id, parts.metadata.synchronizer_id
+            )),
+        });
     }
 
     // --- Metadata: command_id ---
@@ -705,13 +951,13 @@ fn check_dvp_proposal_gc(
     }
 
     // --- Metadata: act_as ---
-    if !parts.submitter.act_as.contains(&party.to_string()) {
+    if parts.submitter.act_as != [party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: format!("{}: party not in act_as", op_name),
+            summary: format!("{}: party not alone in act_as", op_name),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain party {}",
+                "act_as {:?} is not exactly party {}",
                 parts.submitter.act_as, party
             )),
         });
@@ -828,7 +1074,7 @@ fn check_dvp_proposal_gc(
 // AcceptDvp inspection (Phase B)
 // ============================================================================
 
-const DVP_MODULE: &str = "Utility.Settlement.App.V1.Model.Dvp";
+pub(super) const DVP_MODULE: &str = "Utility.Settlement.App.V1.Model.Dvp";
 
 /// The terms one leg of the accepted DvpProposal must carry.
 struct ExpectedLeg<'a> {
@@ -1155,12 +1401,13 @@ fn single_instrument_quantity<'a>(
 /// the one Dvp that exercise creates; each node is listed once and reachable from the root.
 fn check_accept_dvp_nodes(parts: &TxParts<'_>, cid: &str) -> Result<(), InspectionResult> {
     let tx = parts.tx;
-    let Some(root_id) = tx.roots.first().map(String::as_str) else {
+    let [root_id] = tx.roots.as_slice() else {
         return Err(refused(
-            "AcceptDvp: no root nodes".to_string(),
-            "Transaction has no root nodes".to_string(),
+            format!("AcceptDvp: expected 1 root, got {}", tx.roots.len()),
+            format!("Expected 1 root node, got {}", tx.roots.len()),
         ));
     };
+    let root_id = root_id.as_str();
     if parts.nodes_dict.len() != tx.nodes.len() {
         return Err(refused(
             "AcceptDvp: duplicate node ids".to_string(),
@@ -1293,13 +1540,13 @@ fn check_allocate(
     };
 
     // --- Metadata: act_as ---
-    if !parts.submitter.act_as.contains(&party.to_string()) {
+    if parts.submitter.act_as != [party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: "Allocate: party not in act_as".to_string(),
+            summary: "Allocate: party not alone in act_as".to_string(),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain party {}",
+                "act_as {:?} is not exactly party {}",
                 parts.submitter.act_as, party
             )),
         });
@@ -1373,6 +1620,194 @@ mod tests {
     use crate::inspector::tests::{root_exercise, run, single_exercise, CID, P, P_LONG, Q, Q_LONG};
     use crate::test_support::*;
 
+    // ---- ExecuteMulticall ----
+
+    fn multicall_observed(p: &PreparedTransaction, e: &OperationExpectation) -> (InspectionResult, Vec<String>) {
+        crate::inspector::inspect_observing(&encode(p), e, false).expect("inspection")
+    }
+
+    #[track_caller]
+    fn assert_multicall_refused(p: &PreparedTransaction, e: &OperationExpectation, needle: &str) {
+        let (r, _) = multicall_observed(p, e);
+        assert!(!r.accepted, "accepted, expected a refusal containing {needle:?}");
+        let reason = r.rejection_reason.unwrap_or_default();
+        assert!(reason.contains(needle), "{reason:?} does not contain {needle:?}");
+        assert!(r.summary.starts_with("ExecuteMulticall REJECTED: "), "{}", r.summary);
+    }
+
+    fn mc_node<'a>(p: &'a mut PreparedTransaction, id: &str) -> &'a mut NodeType {
+        let node = nodes_mut(p).iter_mut().find(|n| n.node_id == id).unwrap();
+        let daml_transaction::node::VersionedNode::V1(n) = node.versioned_node.as_mut().unwrap();
+        n.node_type.as_mut().unwrap()
+    }
+
+    fn mc_exercise<'a>(p: &'a mut PreparedTransaction, id: &str) -> &'a mut Exercise {
+        match mc_node(p, id) {
+            NodeType::Exercise(e) => e,
+            _ => panic!("node {id} is not an exercise"),
+        }
+    }
+
+    /// The fields of the root's one operation.
+    fn operation_mut(p: &mut PreparedTransaction) -> &mut Record {
+        let Some(Sum::Record(chosen)) = mc_exercise(p, "0").chosen_value.as_mut().and_then(|v| v.sum.as_mut()) else {
+            panic!("no argument")
+        };
+        let ops = chosen.fields.iter_mut().find(|f| f.label == "operations").unwrap();
+        let Some(Sum::List(l)) = ops.value.as_mut().and_then(|v| v.sum.as_mut()) else { panic!("no operations") };
+        let Some(Sum::Variant(v)) = l.elements[0].sum.as_mut() else { panic!("no variant") };
+        let Some(Sum::Record(r)) = v.value.as_mut().and_then(|v| v.sum.as_mut()) else { panic!("no record") };
+        r
+    }
+
+    fn mc_mutated(f: impl FnOnce(&mut PreparedTransaction)) -> PreparedTransaction {
+        let mut p = multicall_tx();
+        f(&mut p);
+        p
+    }
+
+    /// The built multicall with `node` added under exercise `parent`.
+    fn mc_with(parent: &str, node: Node) -> PreparedTransaction {
+        mc_mutated(|p| {
+            mc_exercise(p, parent).children.push(node.node_id.clone());
+            nodes_mut(p).push(node);
+        })
+    }
+
+    #[test]
+    fn the_agents_multicall_is_signed_only_with_its_own_hash() {
+        use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+        let p = multicall_tx();
+        let e = multicall_expectation();
+        let (r, _) = multicall_observed(&p, &e);
+        assert!(r.accepted && r.summary.starts_with("ExecuteMulticall VERIFIED: "), "{r:?}");
+        assert_eq!(r.warnings, vec![NO_TERMS.to_string()]);
+        let bytes = encode(&p);
+        let h = crate::hasher::try_compute_hash(&bytes, "V2").unwrap();
+        let v = crate::verify_and_hash_with(&bytes, &BASE64.encode(h), "V2", &e, mode(false, crate::VerifySetting::Default), false)
+            .unwrap();
+        assert!(v.accepted && v.computed_hash == h, "{v:?}");
+        let v = crate::verify_and_hash_with(&bytes, &BASE64.encode([7u8; 32]), "V2", &e, mode(false, crate::VerifySetting::Default), false)
+            .unwrap();
+        assert_eq!(v.refusal, Some(crate::RefusalKind::Hash));
+    }
+
+    #[test]
+    fn a_multicall_refuses_calls_the_agent_did_not_ask_for() {
+        let p = multicall_tx();
+        let with = |f: &dyn Fn(&mut usize, &mut Vec<MulticallCall>)| {
+            let mut e = multicall_expectation();
+            if let OperationExpectation::ExecuteMulticall { op_count, calls, .. } = &mut e {
+                f(op_count, calls);
+            }
+            e
+        };
+        // An expectation that names no calls, written before calls were recorded, checks nothing
+        assert_multicall_refused(&p, &with(&|_, calls| calls.clear()), "names 0 call(s)");
+        assert_multicall_refused(&p, &with(&|n, _| *n = 2), "asked for 2 operation(s) and names 1 call(s)");
+        let two = with(&|n, calls| {
+            *n = 2;
+            calls.push(calls[0].clone());
+        });
+        assert_multicall_refused(&p, &two, "runs 1 operation(s); the agent asked for 2");
+        let e = multicall_expectation();
+        let second = mc_mutated(|p| {
+            let Some(Sum::Record(chosen)) = mc_exercise(p, "0").chosen_value.as_mut().and_then(|v| v.sum.as_mut()) else {
+                panic!("no argument")
+            };
+            let ops = chosen.fields.iter_mut().find(|f| f.label == "operations").unwrap();
+            let Some(Sum::List(l)) = ops.value.as_mut().and_then(|v| v.sum.as_mut()) else { panic!("no operations") };
+            l.elements.push(variant("Op_BatchTransfer", record(vec![])));
+        });
+        assert_multicall_refused(&second, &e, "runs 2 operation(s); the agent asked for 1");
+        let transfer = mc_mutated(|p| {
+            let Some(Sum::Record(chosen)) = mc_exercise(p, "0").chosen_value.as_mut().and_then(|v| v.sum.as_mut()) else {
+                panic!("no argument")
+            };
+            let ops = chosen.fields.iter_mut().find(|f| f.label == "operations").unwrap();
+            let Some(Sum::List(l)) = ops.value.as_mut().and_then(|v| v.sum.as_mut()) else { panic!("no operations") };
+            l.elements[0] = variant("Op_Transfer", record(vec![]));
+        });
+        assert_multicall_refused(&transfer, &e, "the multicall runs Op_Transfer");
+        let other = mc_mutated(|p| {
+            operation_mut(p).fields.iter_mut().find(|f| f.label == "dvpProposalCid").unwrap().value = Some(contract_id("00de"));
+        });
+        assert_multicall_refused(&other, &e, "accepts proposal 00de, not the agent's 00dd");
+        let none = mc_mutated(|p| {
+            operation_mut(p).fields.iter_mut().find(|f| f.label == "allocations").unwrap().value = Some(list(vec![]));
+        });
+        assert_multicall_refused(&none, &e, "allocates nothing");
+    }
+
+    #[test]
+    fn a_multicall_refuses_nodes_its_calls_do_not_make() {
+        let e = multicall_expectation();
+        let alien = |id: &str, choice: &str| exercise_node(id, exercise_on(("M", "T"), choice, "0099", &[AGENT], &[]));
+        assert_multicall_refused(&mc_with("0", alien("20", "TransferFactory_Transfer")), &e, "node 20: unexpected TransferFactory_Transfer");
+        let created = create_node("21", create_of(("M", "T"), "0021", record(vec![]), &[AGENT]));
+        assert_multicall_refused(&mc_with("0", created), &e, "node 21: unexpected Create in the multicall");
+        let mut twice = exercise_on((USER_SERVICE, "UserService"), "UserService_AcceptDvpProposal", "00ee", &[AGENT], &[]);
+        twice.chosen_value = Some(record(vec![("cid", contract_id("00dd"))]));
+        assert_multicall_refused(&mc_with("0", exercise_node("22", twice)), &e, "accepts more proposals than the agent asked for");
+        // The accept: of the agent's proposal, by the agent, creating the one Dvp
+        let other_cid = mc_mutated(|p| mc_exercise(p, "1").chosen_value = Some(record(vec![("cid", contract_id("00de"))])));
+        assert_multicall_refused(&other_cid, &e, "the accept is of another proposal");
+        let by_other = mc_mutated(|p| mc_exercise(p, "1").acting_parties = vec![OTHER.into()]);
+        assert_multicall_refused(&by_other, &e, "is exercised by");
+        assert_multicall_refused(&mc_with("1", alien("23", "Other")), &e, "node 23: unexpected Other");
+        let extra = create_node("24", create_of(("Utility.Settlement.App.V1.Model.Dvp", "Dvp"), "0024", record(vec![]), &[AGENT]));
+        assert_multicall_refused(&mc_with("3", extra), &e, "has 2 children");
+        let not_dvp = mc_mutated(|p| {
+            if let NodeType::Create(c) = mc_node(p, "4") {
+                c.template_id = Some(ident("M", "T"));
+            }
+        });
+        assert_multicall_refused(&not_dvp, &e, "creates something other than one Dvp");
+        // The allocations: as many as the call asks for, through the interface, by the agent,
+        // with nothing below them but what an allocation does
+        let none = mc_mutated(|p| mc_exercise(p, "0").children.retain(|c| c != "6"));
+        let none = {
+            let mut p = none;
+            nodes_mut(&mut p).retain(|n| !["6", "7", "8", "9"].contains(&n.node_id.as_str()));
+            p
+        };
+        assert_multicall_refused(&none, &e, "makes 1 accept(s) and 0 allocation(s)");
+        let direct = mc_mutated(|p| mc_exercise(p, "6").interface_id = None);
+        assert_multicall_refused(&direct, &e, "not exercised on the AllocationFactory interface");
+        let by_other = mc_mutated(|p| mc_exercise(p, "6").acting_parties = vec![AGENT.into(), OTHER.into()]);
+        assert_multicall_refused(&by_other, &e, "is exercised by");
+        let moved = exercise_node(
+            "25",
+            exercise_on(("Utility.Registry.Holding.V0.Holding", "Holding"), "Holding_Transfer", "00a1", &[AGENT], &[]),
+        );
+        assert_multicall_refused(&mc_with("7", moved), &e, "node 25: unexpected Holding_Transfer on Utility.Registry.Holding.V0.Holding.Holding in an allocation");
+        let lookalike = create_node("26", create_of(("Foo", "Bar"), "0026", record(vec![]), &[AGENT]));
+        assert_multicall_refused(&mc_with("6", lookalike), &e, "node 26: unexpected Create of Foo.Bar in an allocation");
+        // The multicall itself
+        let root = |f: fn(&mut Exercise)| mc_mutated(|p| f(mc_exercise(p, "0")));
+        assert_multicall_refused(&root(|r| r.template_id = Some(ident("MultiCall", "Lookalike"))), &e, "the root is");
+        assert_multicall_refused(&root(|r| r.choice_id = "Execute_BatchTransfer".into()), &e, "the root is");
+        assert_multicall_refused(&root(|r| r.consuming = true), &e, "Execute_MultiCall is consuming");
+        let sender = mc_mutated(|p| {
+            let Some(Sum::Record(chosen)) = mc_exercise(p, "0").chosen_value.as_mut().and_then(|v| v.sum.as_mut()) else {
+                panic!("no argument")
+            };
+            chosen.fields[0].value = Some(party(OTHER));
+        });
+        assert_multicall_refused(&sender, &e, "the multicall sender");
+    }
+
+    #[test]
+    fn a_multicall_observes_another_pool_first() {
+        let mut e = multicall_expectation();
+        if let OperationExpectation::ExecuteMulticall { holding_cids, .. } = &mut e {
+            *holding_cids = vec!["00a2".into()];
+        }
+        let (r, observed) = multicall_observed(&multicall_tx(), &e);
+        assert!(r.accepted, "{r:?}");
+        assert!(observed.iter().any(|o| o.contains("input holdings are not the holdings the agent put in its pool")), "{observed:?}");
+    }
+
     #[test]
     fn propose_dvp_summary_with_multibyte_party() {
         let mut ex = root_exercise("UserService_ProposeDvp", &[P]);
@@ -1391,8 +1826,8 @@ mod tests {
         assert!(r.summary.contains("buyer €€€€€€€€ proposes prop"), "{}", r.summary);
     }
 
-    /// The synchronizer warnings of an accepted ProposeDvp on `got` when `expected` is configured.
-    fn propose_dvp_synchronizer_warnings(got: &str, expected: &str) -> Vec<String> {
+    /// The synchronizer refusal of a ProposeDvp on `got` when `expected` is configured, if any.
+    fn propose_dvp_synchronizer_refusal(got: &str, expected: &str) -> Option<String> {
         let mut ex = root_exercise("UserService_ProposeDvp", &[P]);
         ex.template_id = Some(ident(
             "Utility.Settlement.App.V1.Service.User",
@@ -1410,11 +1845,8 @@ mod tests {
                 terms: None,
             },
         );
-        assert!(r.accepted, "{got} vs {expected}: {r:?}");
-        r.warnings
-            .into_iter()
-            .filter(|w| w.contains("synchronizer_id"))
-            .collect()
+        assert!(r.warnings.iter().all(|w| !w.contains("synchronizer_id")), "{r:?}");
+        r.rejection_reason.filter(|w| w.contains("synchronizer_id"))
     }
 
     #[test]
@@ -1429,13 +1861,13 @@ mod tests {
             (s_36_7.as_str(), s_37_8.as_str()),
             (s_37_8.as_str(), ""),
         ] {
-            let w = propose_dvp_synchronizer_warnings(got, expected);
-            assert!(w.is_empty(), "{got} vs {expected}: {w:?}");
+            let w = propose_dvp_synchronizer_refusal(got, expected);
+            assert!(w.is_none(), "{got} vs {expected}: {w:?}");
         }
     }
 
     #[test]
-    fn propose_dvp_still_warns_on_another_synchronizer() {
+    fn propose_dvp_refuses_another_synchronizer() {
         const S: &str = "global-domain::1220cc";
         let twice = format!("{S}::36-7::37-8");
         for got in [
@@ -1444,10 +1876,8 @@ mod tests {
             twice.as_str(),
             "",
         ] {
-            let w = propose_dvp_synchronizer_warnings(got, S);
-            assert_eq!(w.len(), 1, "{got}: {w:?}");
-            let needle = format!("expected={S}, got={got}");
-            assert!(w.iter().all(|x| x.contains(&needle)), "{got}: {w:?}");
+            let w = propose_dvp_synchronizer_refusal(got, S).unwrap_or_else(|| panic!("{got}: accepted"));
+            assert!(w.contains(&format!("expected={S}, got={got}")), "{got}: {w}");
         }
     }
 
@@ -1465,6 +1895,40 @@ mod tests {
         );
         assert!(r.accepted, "{r:?}");
         assert!(r.summary.contains("party €€€€€€€€ archives €€€€€€€€€€€€€€€€ |"), "{}", r.summary);
+    }
+
+    /// A proposal archive the inspector accepts is signed only with its own hash.
+    #[test]
+    fn a_dvp_proposal_archive_is_signed_only_with_its_own_hash() {
+        use crate::{RefusalKind, VerifySetting};
+        use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+        let archive = |choice: &str| {
+            let mut ex = root_exercise(choice, &[P]);
+            ex.template_id = Some(ident("Utility.Settlement.App.V1.Model.Dvp", "DvpProposal"));
+            ex.contract_id = "00cd".into();
+            prepared(&["0"], vec![exercise_node("0", ex)], vec![seed(0, 1)], &[P])
+        };
+        let cases = [
+            (archive("DvpProposal_Cancel"), OperationExpectation::CancelDvpProposal { party: P.into(), dvp_proposal_cid: "00cd".into() }),
+            (archive("DvpProposal_Reject"), OperationExpectation::RejectDvpProposal { party: P.into(), dvp_proposal_cid: "00cd".into() }),
+        ];
+        for setting in [VerifySetting::Default, VerifySetting::Observe, VerifySetting::Enforce] {
+            for strict_all in [false, true] {
+                let mode = mode(strict_all, setting);
+                for (p, exp) in &cases {
+                    let bytes = encode(p);
+                    let h = crate::hasher::try_compute_hash(&bytes, "V2").unwrap();
+                    let verify = |server: [u8; 32]| {
+                        crate::verify_and_hash_with(&bytes, &BASE64.encode(server), "V2", exp, mode.clone(), false).unwrap()
+                    };
+                    let r = verify(h);
+                    assert!(r.accepted && r.computed_hash == h, "{mode:?} {exp:?}: {r:?}");
+                    let r = verify([7u8; 32]);
+                    assert!(!r.accepted && r.computed_hash == [0u8; 32], "{mode:?} {exp:?}: {r:?}");
+                    assert_eq!(r.refusal, Some(RefusalKind::Hash), "{mode:?} {exp:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1860,7 +2324,11 @@ mod tests {
             let twin = inputs[0].clone();
             inputs.push(twin);
         });
-        assert_refused(&p, exp(), "2 input contracts have contract_id");
+        // Refused before the inspection: the hash covers only one of the copies
+        let r = run(&p, exp());
+        assert!(!r.accepted, "{r:?}");
+        let listed_twice = format!("input contract {CID} is listed more than once");
+        assert_eq!(r.rejection_reason.as_deref(), Some(listed_twice.as_str()));
         let p = accept_mutated(|p| input_mut(p).template_id = Some(ident(DVP_MODULE, "Dvp")));
         assert_refused(
             &p,
@@ -2097,6 +2565,20 @@ mod tests {
     }
 
     #[test]
+    fn accept_dvp_refuses_a_lookup_by_key() {
+        let p = AcceptTx {
+            extra_children: vec![query_by_key_node("4", ident("M", "T"))],
+            ..AcceptTx::new(CID)
+        }
+        .build();
+        assert_refused(
+            &p,
+            accept_dvp_expectation(Q, Q),
+            "Node 4 (Lookup by key of M.T) is not allowed",
+        );
+    }
+
+    #[test]
     fn accept_dvp_refuses_a_second_or_misplaced_create() {
         let exp = || accept_dvp_expectation(Q, Q);
         let dvp = |id| create_node(id, create(ident(DVP_MODULE, "Dvp"), record(vec![]), &[P]));
@@ -2191,8 +2673,8 @@ mod tests {
     }
 
     #[test]
-    fn only_accept_dvp_among_the_dvp_operations_requires_a_hash_match() {
-        assert!(accept_dvp_expectation(Q, Q).requires_hash_match());
+    fn only_accept_dvp_among_the_dvp_operations_is_strict() {
+        assert!(accept_dvp_expectation(Q, Q).is_strict());
         for exp in [
             OperationExpectation::ProposeDvp {
                 proposer: P.into(),
@@ -2217,7 +2699,7 @@ mod tests {
                 dvp_proposal_cid: CID.into(),
             },
         ] {
-            assert!(!exp.requires_hash_match(), "{exp:?}");
+            assert!(!exp.is_strict(), "{exp:?}");
         }
     }
 
@@ -2232,12 +2714,12 @@ mod tests {
         assert_ne!(computed, [0u8; 32]);
 
         let ok =
-            crate::verify_and_hash(&bytes, &BASE64.encode(computed), "V2", &exp, false).unwrap();
+            crate::verify_and_hash_with(&bytes, &BASE64.encode(computed), "V2", &exp, mode(false, crate::VerifySetting::Default), false).unwrap();
         assert!(ok.accepted, "{:?}", ok.rejection_reason);
         assert_eq!(ok.computed_hash, computed);
 
         let mismatch =
-            crate::verify_and_hash(&bytes, &BASE64.encode([7u8; 32]), "V2", &exp, false).unwrap();
+            crate::verify_and_hash_with(&bytes, &BASE64.encode([7u8; 32]), "V2", &exp, mode(false, crate::VerifySetting::Default), false).unwrap();
         assert!(!mismatch.accepted);
         assert!(mismatch.rejection_reason.unwrap().contains("Hash mismatch"));
 
@@ -2250,7 +2732,7 @@ mod tests {
             [0u8; 32]
         );
         let failed =
-            crate::verify_and_hash(&unseeded, &BASE64.encode(computed), "V2", &exp, false).unwrap();
+            crate::verify_and_hash_with(&unseeded, &BASE64.encode(computed), "V2", &exp, mode(false, crate::VerifySetting::Default), false).unwrap();
         assert!(!failed.accepted);
         assert!(
             failed
@@ -2263,12 +2745,12 @@ mod tests {
     #[test]
     fn no_verify_setting_lets_an_accept_dvp_sign_an_unmatched_hash() {
         use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-        use crate::{VerifyMode, VerifySetting};
+        use crate::VerifySetting;
         let cid = "00a1";
         let exp = accept_expectation([cid, "1", "2.5", "D", Q, "Q", Q]);
         let bytes = encode(&AcceptTx::new(cid).build());
         for setting in [VerifySetting::Default, VerifySetting::Observe, VerifySetting::Enforce] {
-            let mode = VerifyMode { strict_all: false, setting };
+            let mode = mode(false, setting);
             let r = crate::verify_and_hash_with(&bytes, &BASE64.encode([7u8; 32]), "V2", &exp, mode, false).unwrap();
             assert!(!r.accepted, "{setting:?}");
             assert!(r.rejection_reason.unwrap().contains("Hash mismatch"), "{setting:?}");
@@ -2310,7 +2792,7 @@ mod tests {
         p.metadata.as_mut().unwrap().preparation_time = u64::try_from(CREATED + HOUR / 60).unwrap();
         let bytes = encode(&p);
         let computed = crate::hasher::compute_hash(&bytes, "V2").unwrap();
-        crate::verify_and_hash(&bytes, &BASE64.encode(computed), "V2", &exp, false).unwrap()
+        crate::verify_and_hash_with(&bytes, &BASE64.encode(computed), "V2", &exp, mode(false, crate::VerifySetting::Default), false).unwrap()
     }
 
     #[test]

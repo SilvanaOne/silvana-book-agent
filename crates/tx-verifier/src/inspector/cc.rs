@@ -1,6 +1,7 @@
 //! CC inspection: transfers, traffic top-ups and splits, and the CC transfer check
 //! batch payments share.
 
+use super::tree::{check_below, exercises_below, CC_SPLIT, CC_TRANSFER, EXTERNAL_AMULET_RULES, TRANSFER_FACTORY};
 use super::*;
 use proto_v2::interactive::metadata::SubmitterInfo;
 use proto_v2::interactive::DamlTransaction;
@@ -8,9 +9,9 @@ use proto_v2::interactive::DamlTransaction;
 /// The longest `executeBefore` window of a direct CC transfer, in microseconds.
 const CC_TRANSFER_WINDOW_MICROS: i64 = 600 * 1_000_000;
 
-const AMULET_MODULE: &str = "Splice.Amulet";
-const AMULET_RULES_MODULE: &str = "Splice.AmuletRules";
-const TRANSFER_INSTRUCTION_MODULE: &str = "Splice.Api.Token.TransferInstructionV1";
+pub(super) const AMULET_MODULE: &str = "Splice.Amulet";
+pub(super) const AMULET_RULES_MODULE: &str = "Splice.AmuletRules";
+pub(super) const TRANSFER_INSTRUCTION_MODULE: &str = "Splice.Api.Token.TransferInstructionV1";
 
 /// The context entries a CC transfer may name.
 const CC_CONTEXT_KEYS: [&str; 5] = [
@@ -32,7 +33,12 @@ pub(super) fn inspect_transfer_cc(
         return Err(wrong_expectation("TransferCc"));
     };
     let prepared = decode_prepared(prepared_transaction_bytes)?;
-    let result = check_transfer_cc(&prepared, sender_party, receiver_party, amount)?;
+    let mut result = check_transfer_cc(&prepared, sender_party, receiver_party, amount)?;
+    if result.accepted
+        && let Err(reason) = transfer_structure(&prepared, sender_party)
+    {
+        result = refused(format!("TransferCc REJECTED: {reason}"), reason);
+    }
     if result.accepted {
         let leg = CcLeg {
             sender: sender_party,
@@ -58,6 +64,9 @@ pub(super) fn inspect_prepay_traffic(
         return Err(wrong_expectation("PrepayTraffic"));
     };
     let prepared = decode_prepared(prepared_transaction_bytes)?;
+    if let Err(reason) = transfer_structure(&prepared, sender_party) {
+        return Ok(refused(format!("PrepayTraffic REJECTED: {reason}"), reason));
+    }
     let mut warnings = Vec::new();
     if receiver_party.is_none() {
         warnings.push("PARTY_PREPAID_TRAFFIC is not pinned: the top-up receiver is not checked".to_string());
@@ -95,6 +104,9 @@ pub(super) fn inspect_split_cc(
         return Err(wrong_expectation("SplitCc"));
     };
     let prepared = decode_prepared(prepared_transaction_bytes)?;
+    if let Err(reason) = split_structure(&prepared, party) {
+        return Ok(refused(format!("SplitCc REJECTED: {reason}"), reason));
+    }
     let mut warnings = Vec::new();
     if amulet_cids.is_empty() {
         warnings.push("The split names no input coins: any coins of the party are accepted".to_string());
@@ -121,6 +133,62 @@ pub(super) fn inspect_split_cc(
     };
     debug!("TX INSPECT: {}", summary);
     Ok(InspectionResult { accepted: true, summary, warnings, rejection_reason: None })
+}
+
+// ============================================================================
+// The structure of CC transfers and splits (refuses in every mode)
+// ============================================================================
+
+/// A transaction that is one CC transfer by `sender` ([`cc_transfer_structure`]), with
+/// `sender` alone in `act_as`.
+pub(super) fn transfer_structure(prepared: &PreparedTransaction, sender: &str) -> Result<(), String> {
+    let (tx, _, submitter) = tx_parts(prepared)?;
+    only_submitter(submitter, sender)?;
+    let nodes = build_nodes_dict(tx);
+    let root = single_root_exercise(tx, &nodes)?;
+    cc_transfer_structure(root, &nodes, sender)
+}
+
+/// A CC transfer's structure: `TransferFactory_Transfer` on the external-party amulet rules
+/// through the TransferFactory interface, by `sender` alone, completed by one preapproval
+/// send directly below it and no other anywhere below, with nothing below it but what a CC
+/// transfer does ([`CC_TRANSFER`]).
+pub(super) fn cc_transfer_structure(ex: &Exercise, nodes: &NodesDict<'_>, sender: &str) -> Result<(), String> {
+    let (module, entity) = EXTERNAL_AMULET_RULES;
+    if ex.choice_id != "TransferFactory_Transfer" || !is_template(ex.template_id.as_ref(), module, entity) {
+        return Err(format!("the transfer is {}, not TransferFactory_Transfer on {module}.{entity}", exercise_name(ex)));
+    }
+    if !is_template(ex.interface_id.as_ref(), TRANSFER_FACTORY.0, TRANSFER_FACTORY.1) {
+        return Err("the transfer is not exercised on the TransferFactory interface".to_string());
+    }
+    only_acting(ex, sender)?;
+    let sends = child_exercises(ex, nodes)
+        .filter(|e| matches!(e.choice_id.as_str(), "TransferPreapproval_SendV2" | "TransferPreapproval_Send"))
+        .count();
+    if sends != 1 {
+        return Err(format!("expected 1 TransferPreapproval_SendV2 under the transfer, got {sends}"));
+    }
+    let all = exercises_below(&ex.children, nodes, "TransferPreapproval_SendV2")?
+        .len()
+        .saturating_add(exercises_below(&ex.children, nodes, "TransferPreapproval_Send")?.len());
+    if all != 1 {
+        return Err(format!("the transfer makes {all} preapproval sends, not 1"));
+    }
+    check_below(&ex.children, nodes, &CC_TRANSFER, "the transfer")
+}
+
+/// A transaction that is one `AmuletRules_Transfer` of `party` alone, with nothing below it
+/// but what a split or merge of its own coins does ([`CC_SPLIT`]).
+fn split_structure(prepared: &PreparedTransaction, party: &str) -> Result<(), String> {
+    let (tx, _, submitter) = tx_parts(prepared)?;
+    only_submitter(submitter, party)?;
+    let nodes = build_nodes_dict(tx);
+    let root = single_root_exercise(tx, &nodes)?;
+    if root.choice_id != "AmuletRules_Transfer" || !is_template(root.template_id.as_ref(), AMULET_RULES_MODULE, "AmuletRules") {
+        return Err(format!("the split is {}", exercise_name(root)));
+    }
+    only_acting(root, party)?;
+    check_below(&root.children, &nodes, &CC_SPLIT, "the split")
 }
 
 // ============================================================================
@@ -288,6 +356,7 @@ pub(super) fn check_cc_transfer_node(
             NodeType::Create(c) => {
                 return Err(format!("unexpected Create of {} in the transfer", template_name(c.template_id.as_ref())));
             }
+            NodeType::QueryByKey(_) => return Err("unexpected lookup by key in the transfer".to_string()),
             NodeType::Fetch(_) | NodeType::Rollback(_) => {}
         }
     }
@@ -335,7 +404,7 @@ fn check_preapproval_send(
     if !same_set(&spent, inputs) {
         return Err("the preapproval send spends other coins than the transfer".to_string());
     }
-    let preapproval = input_contract(metadata, &send.contract_id)
+    let preapproval = input_contract(metadata, &send.contract_id)?
         .ok_or("the receiver's preapproval is not among the input contracts")?;
     if !is_template(preapproval.template_id.as_ref(), AMULET_RULES_MODULE, "TransferPreapproval") {
         return Err("the preapproval send is not on a TransferPreapproval".to_string());
@@ -359,7 +428,7 @@ fn check_preapproval_send(
 }
 
 /// An Amulet create's owner and initial amount, refused when another DSO's.
-fn amulet_terms<'a>(c: &'a Create, dso: &str) -> Result<(&'a str, &'a str), String> {
+pub(super) fn amulet_terms<'a>(c: &'a Create, dso: &str) -> Result<(&'a str, &'a str), String> {
     let terms = create_record(c)?;
     let amulet_dso = party_at(terms, "dso")?;
     if amulet_dso != dso {
@@ -380,7 +449,7 @@ pub(super) fn resolve_dso(
 ) -> Result<String, String> {
     let mut named: Vec<(String, String)> = admins.iter().map(|(what, p)| (what.to_string(), p.to_string())).collect();
     for coin in coins {
-        let c = input_contract(metadata, coin)
+        let c = input_contract(metadata, coin)?
             .ok_or_else(|| format!("input coin {} is not among the input contracts", short(coin, 16)))?;
         if !is_template(c.template_id.as_ref(), AMULET_MODULE, "Amulet") {
             return Err(format!("input coin {} is not an Amulet", short(coin, 16)));
@@ -432,7 +501,7 @@ pub(super) fn completed(ex: &Exercise) -> Result<(), String> {
 }
 
 /// The keys of `extraArgs.context.values`.
-fn context_keys(chosen: &Record) -> Result<Vec<&str>, String> {
+pub(super) fn context_keys(chosen: &Record) -> Result<Vec<&str>, String> {
     let context = record_at(record_at(chosen, "extraArgs")?, "context")?;
     match field(context, "values")?.sum.as_ref() {
         Some(Sum::TextMap(m)) => Ok(m.entries.iter().map(|e| e.key.as_str()).collect()),
@@ -544,6 +613,7 @@ fn check_split_cc(
             NodeType::Create(c) => {
                 return Err(format!("unexpected Create of {} in the split", template_name(c.template_id.as_ref())));
             }
+            NodeType::QueryByKey(_) => return Err("unexpected lookup by key in the split".to_string()),
             NodeType::Fetch(_) | NodeType::Rollback(_) => {}
         }
     }
@@ -637,12 +707,18 @@ pub(super) fn descendants<'a>(children: &[String], nodes: &NodesDict<'a>) -> Res
     Ok(out)
 }
 
-/// The input contract `cid` of the metadata.
-pub(super) fn input_contract<'a>(metadata: &'a Metadata, cid: &str) -> Option<&'a Create> {
-    metadata.input_contracts.iter().find_map(|ic| match ic.contract.as_ref() {
+/// The input contract `cid` of the metadata, `None` when it is not listed. A contract listed
+/// more than once is refused: the hash covers only one copy of it, so no copy may be read.
+pub(super) fn input_contract<'a>(metadata: &'a Metadata, cid: &str) -> Result<Option<&'a Create>, String> {
+    let mut found = metadata.input_contracts.iter().filter_map(|ic| match ic.contract.as_ref() {
         Some(InputContractOneof::V1(c)) if c.contract_id == cid => Some(c),
         _ => None,
-    })
+    });
+    let first = found.next();
+    if found.next().is_some() {
+        return Err(format!("input contract {} is listed more than once", short(cid, 16)));
+    }
+    Ok(first)
 }
 
 /// Whether `id` names `module:entity`, whatever the package.
@@ -796,14 +872,14 @@ fn check_transfer_cc(
 
     // --- Metadata checks ---
 
-    // act_as should contain sender_party
-    if !submitter.act_as.contains(&sender_party.to_string()) {
+    // act_as must be exactly sender_party
+    if submitter.act_as != [sender_party] {
         return Ok(InspectionResult {
             accepted: false,
             summary: "TransferCc metadata check failed".to_string(),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain sender_party {}",
+                "act_as {:?} is not exactly sender_party {}",
                 submitter.act_as, sender_party
             )),
         });
@@ -812,14 +888,25 @@ fn check_transfer_cc(
     // --- Build nodes dict ---
     let nodes_dict = build_nodes_dict(tx);
 
-    // --- Find root exercise node ---
-    let Some(root_id) = tx.roots.first() else {
-        return Ok(InspectionResult {
-            accepted: false,
-            summary: "TransferCc: no root nodes".to_string(),
-            warnings,
-            rejection_reason: Some("Transaction has no root nodes".to_string()),
-        });
+    // --- The one root exercise node ---
+    let root_id = match tx.roots.as_slice() {
+        [root_id] => root_id,
+        [] => {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: "TransferCc: no root nodes".to_string(),
+                warnings,
+                rejection_reason: Some("Transaction has no root nodes".to_string()),
+            });
+        }
+        roots => {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: format!("TransferCc: expected 1 root, got {}", roots.len()),
+                warnings,
+                rejection_reason: Some(format!("Expected 1 root node, got {}", roots.len())),
+            });
+        }
     };
 
     let root_node = nodes_dict
@@ -1020,19 +1107,36 @@ fn check_transfer_cc(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inspector::tests::{root_exercise, run, single_exercise, P, Q};
+    use crate::inspector::tests::{root_exercise, run, P, Q};
     use crate::test_support::*;
 
     #[test]
+    fn an_input_contract_listed_twice_is_read_in_no_copy() {
+        let coin = |owner: &str| create_of(("Splice.Amulet", "Amulet"), "00c1", record(vec![("owner", party(owner))]), &[owner]);
+        let p = with_input_contract(prepared(&["0"], vec![], vec![], &[P]), coin(P));
+        let metadata = p.metadata.as_ref().unwrap();
+        assert_eq!(input_contract(metadata, "00c1").unwrap().map(|c| c.signatories.clone()), Some(vec![P.to_string()]));
+        assert_eq!(input_contract(metadata, "00c2"), Ok(None));
+        // Whichever copy comes first, neither is read
+        for twice in [with_input_contract(p.clone(), coin(Q)), with_input_contract(p.clone(), coin(P))] {
+            let err = input_contract(twice.metadata.as_ref().unwrap(), "00c1").unwrap_err();
+            assert_eq!(err, "input contract 00c1 is listed more than once");
+        }
+    }
+
+    #[test]
     fn transfer_cc_summary_with_multibyte_parties() {
-        let mut ex = root_exercise("TransferFactory_Transfer", &[P]);
+        let mut ex = exercise("TransferFactory_Transfer", &[P], ids(&["1"]));
         ex.template_id = Some(ident("Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules"));
+        ex.interface_id = Some(ident("Splice.Api.Token.TransferInstructionV1", "TransferFactory"));
         ex.chosen_value = Some(record(vec![(
             "transfer",
             record(vec![("sender", party(P)), ("receiver", party(Q)), ("amount", numeric("1.0"))]),
         )]));
+        let mut send = root_exercise("TransferPreapproval_SendV2", &[P]);
+        send.template_id = Some(ident(AMULET_RULES_MODULE, "TransferPreapproval"));
         let r = run(
-            &single_exercise(ex, &[P]),
+            &prepared(&["0"], vec![exercise_node("0", ex), exercise_node("1", send)], vec![], &[P]),
             OperationExpectation::TransferCc {
                 sender_party: P.into(),
                 receiver_party: Q.into(),

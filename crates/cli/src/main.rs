@@ -12,12 +12,12 @@ use agent_logic::config::{BaseConfig, ConfigOverrides};
 use agent_logic::secret::Zeroizing;
 use cloud_agent::{
     AgentKeyMode, AtomicCommands, AtomicVenueCommands, CompositeOnboardOptions, FaucetCommands,
-    HostingCommands, InfoCommands, KeyCommands, LockCommands, OnboardPolling, OnboardTarget,
+    HostingCommands, InfoCommands, KeyCommands, OnboardPolling, OnboardTarget,
     PartyKeySpec, PreapprovalCommands, SignCommands, SubscriptionCommands, TransferCommands,
     UsdcxOnboarding, UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments,
     read_env_secret, read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet,
     run_fill, run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
-    run_info_network_anonymous, run_key_command, run_lock, run_onboard_composite,
+    run_info_network_anonymous, run_key_command, run_onboard_composite,
     run_onboard_with_link, run_preapproval, run_sign, run_sign_standalone, run_subscription,
     run_transfer, run_user_service,
     usdcx::{UsdcxCommands, UsdcxOptions},
@@ -70,7 +70,7 @@ struct Cli {
     #[arg(long, global = true)]
     dry_run: bool,
 
-    /// Force: sign and execute even if verification fails
+    /// Force: sign and execute past a field check's refusal; never past a hash or structural refusal
     #[arg(long, global = true)]
     force: bool,
 
@@ -137,11 +137,6 @@ enum Commands {
     Faucet {
         #[command(subcommand)]
         command: FaucetCommands,
-    },
-    /// Lock operations (LockService / LockController)
-    Lock {
-        #[command(subcommand)]
-        command: LockCommands,
     },
     /// Atomic DVP (RFQ V2) operations: quote key, ticket service, venues, tickets, splits
     Atomic {
@@ -774,6 +769,13 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     if flags.dry_run && matches!(cli.command, Commands::Agent { .. }) {
         anyhow::bail!(cloud_agent::AGENT_DRY_RUN_REFUSAL);
     }
+    if flags.dry_run
+        && let Some(name) = dry_run_refused(&cli.command)
+    {
+        bail!(
+            "--dry-run does not apply to `{name}` commands: they would run for real; run them without --dry-run"
+        );
+    }
     held_by_signer(&cli.command, &|name| std::env::var(name).ok())?;
 
     // Handle commands that don't need config first
@@ -1027,43 +1029,44 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
 
     scrub_private_key_env();
 
-    // A `usdcx` command that reads Ethereum needs an endpoint: ETHEREUM_RPC_URL, else the
-    // network's public one, used at once and written to the env file (with a comment
-    // recommending a private endpoint) so it can be seen and replaced there.
+    // A `usdcx` command that reads Ethereum uses the node ETHEREUM_RPC_URL names, else the rpc.
     if let Commands::Usdcx { network, command, .. } = &cli.command
         && command.needs_ethereum()
-        && let Some(eth) = cloud_agent::usdcx::eth_network(network.as_deref(), &base_config)
+        && cloud_agent::usdcx::eth_network(network.as_deref(), &base_config).is_some()
     {
         use cloud_agent::usdcx::rpc;
-        let current = std::env::var("ETHEREUM_RPC_URL").ok();
+        let mut current = std::env::var("ETHEREUM_RPC_URL").ok();
+        let mut noted = false;
         if rpc::is_unset(current.as_deref()) {
-            // An empty variable in the environment hides an endpoint in the env file: that one is used.
+            // An empty variable in the environment hides a node in the env file: that one is used.
             let in_file = env_file.as_deref().and_then(|file| {
                 cloud_agent::read_env_value(file, "ETHEREUM_RPC_URL")
-                    .filter(|v| !v.trim().is_empty())
+                    .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
                     .map(|value| (file, value))
             });
-            match in_file {
-                Some((file, value)) => {
-                    use_ethereum_rpc(&value);
-                    agent_logic::errln!("{}", rpc::hidden_note(&value, file));
-                }
-                None => {
-                    let written = rpc::write_default(env_file.as_deref(), eth, flags.dry_run);
-                    use_ethereum_rpc(eth.public_rpc);
-                    agent_logic::errln!("{}", rpc::command_note(eth, &written, env_file.as_deref()));
-                }
+            if let Some((file, value)) = in_file {
+                use_ethereum_rpc(&value);
+                agent_logic::errln!("{}", rpc::hidden_note(&value, file));
+                current = Some(value);
             }
         } else if cli.env_file.is_some()
-            && current.as_deref().map(|v| v.trim().trim_end_matches('/')) == Some(eth.public_rpc)
+            && let rpc::InEffect::Public(old) = rpc::in_effect(current.as_deref())
             && let Some(exported) = SHELL_ETHEREUM_RPC
                 .get()
                 .cloned()
                 .flatten()
-                .filter(|v| !v.trim().is_empty() && v.trim().trim_end_matches('/') != eth.public_rpc)
+                .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
         {
-            // An explicit env file wins over the shell: say so when its default hides an export.
-            agent_logic::errln!("{}", rpc::override_note(eth, &exported, env_file.as_deref()));
+            // An explicit env file wins over the shell: say so when its old default hides an export.
+            agent_logic::errln!("{}", rpc::override_note(old, &exported, env_file.as_deref()));
+            noted = true;
+        }
+        if !noted && !flags.dry_run && rpc::direct_endpoint(current.as_deref()).is_none() {
+            let old = match rpc::in_effect(current.as_deref()) {
+                rpc::InEffect::Public(old) => Some(old),
+                rpc::InEffect::Unset | rpc::InEffect::Custom(_) => None,
+            };
+            agent_logic::errln!("{}", rpc::command_note(old));
         }
     }
 
@@ -1071,12 +1074,6 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     // anything runs; it lives only in memory and is zeroized on drop.
     let eth_key = match &cli.command {
         Commands::Usdcx { command, .. } if command.needs_ethereum_key() && !flags.dry_run => {
-            if std::env::var("ETHEREUM_RPC_URL").map(|v| v.trim().is_empty()).unwrap_or(true) {
-                bail!(
-                    "ETHEREUM_RPC_URL is required to send the deposit from here — or use \
-                     --print-only to send it from a wallet"
-                );
-            }
             Some(prompt_ethereum_key()?)
         }
         _ => None,
@@ -1120,10 +1117,11 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Activate 1-hour ML-DSA-65 session before control::attach and load_registry so
     // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
     // Skip `control` commands so `control show --offline` makes zero network calls.
+    // A dry run archives no session certificate beside the state file.
     if !matches!(command, Commands::Control { .. }) {
         agent_logic::signer::SessionManager::ensure_for_config(
             &base_config,
-            Some(std::path::Path::new("agent-state.json")),
+            (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
             None,
         )
         .await?;
@@ -1221,7 +1219,6 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::Sign { .. }
         | Commands::UserService { .. }
         | Commands::Faucet { .. }
-        | Commands::Lock { .. }
         | Commands::Usdcx { .. }
         | Commands::Controller { .. }
         | Commands::Key { .. }
@@ -1369,8 +1366,7 @@ async fn dispatch(
         Commands::Transfer { command } => Box::pin(run_transfer(base_config, command, verbose, dry_run, force, confirm)).await,
         Commands::Sign { command } => run_sign(base_config, command),
         Commands::UserService { command } => Box::pin(run_user_service(base_config, command, verbose, dry_run, force, confirm)).await,
-        Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose)).await,
-        Commands::Lock { command } => Box::pin(run_lock(base_config, command, verbose, dry_run, force, confirm)).await,
+        Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose, dry_run)).await,
         Commands::Atomic { command } => Box::pin(run_atomic(base_config, command, verbose, dry_run, force, confirm, quote_for_atomic)).await,
         Commands::Usdcx { network, state_dir, yes, command } => {
             let options = UsdcxOptions { network, state_dir, yes };
@@ -1398,6 +1394,17 @@ async fn dispatch(
         | Commands::Airgap { .. } => {
             bail!("internal: command dispatched before config load")
         }
+    }
+}
+
+/// The commands that ignore `--dry-run`, so a dry run of them would change keys, hosting or
+/// the agent's registration for real; refused before anything is read or written.
+fn dry_run_refused(command: &Commands) -> Option<&'static str> {
+    match command {
+        Commands::Onboard { .. } => Some("onboard"),
+        Commands::Key { .. } => Some("key"),
+        Commands::Hosting { .. } => Some("hosting"),
+        _ => None,
     }
 }
 
@@ -2173,6 +2180,33 @@ mod tests {
         for args in [["--dry-run", "agent"], ["agent", "--dry-run"]] {
             let err = prepare(parse(&args).unwrap()).err().unwrap();
             assert_eq!(err.to_string(), cloud_agent::AGENT_DRY_RUN_REFUSAL, "{args:?}");
+        }
+    }
+
+    // Onboarding, key and hosting commands ignored --dry-run and ran for real under it
+    #[test]
+    fn a_dry_run_of_onboard_key_or_hosting_is_refused_before_any_setup() {
+        let onboard = [
+            "onboard",
+            "--network",
+            "devnet",
+            "--agent-name",
+            "a",
+            "--invite-code",
+            "c",
+            "--dry-run",
+        ];
+        for (args, name) in [
+            (&["--dry-run", "key", "status"][..], "key"),
+            (&["key", "rotate-operational", "--dry-run"][..], "key"),
+            (&["--dry-run", "hosting", "status"][..], "hosting"),
+            (&onboard[..], "onboard"),
+        ] {
+            let err = prepare(parse(args).unwrap()).err().unwrap().to_string();
+            assert!(
+                err.starts_with(&format!("--dry-run does not apply to `{name}` commands")),
+                "{args:?}: {err}"
+            );
         }
     }
 

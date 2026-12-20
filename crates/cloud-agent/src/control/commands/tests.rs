@@ -14,7 +14,6 @@ use agent_logic::control_store::testing::TestChain;
 use ed25519_dalek::{Signer, SigningKey};
 use orderbook_proto::orderbook::ListPendingControlResponse;
 use rust_decimal::Decimal;
-use tx_verifier::VerifyMode;
 
 use super::*;
 use crate::control::poller::{self, Memo};
@@ -348,6 +347,7 @@ pub(crate) mod fixture {
                     act_as: vec![act_as.to_string()],
                     command_id: command_id.to_string(),
                 }),
+                synchronizer_id: crate::test_util::SYNCHRONIZER.into(),
                 input_contracts: inputs
                     .into_iter()
                     .map(|c| InputContract {
@@ -921,7 +921,7 @@ impl DirectedLedger for FakeLedger {
             &BASE64.encode(hash),
             "V2",
             expectation,
-            VerifyMode { strict_all: true, ..VerifyMode::default() },
+            crate::test_util::verify_mode(true, tx_verifier::VerifySetting::Default),
             false,
         )?;
         if !verification.accepted {
@@ -1405,7 +1405,7 @@ async fn substituted_content_a_second_root_an_extra_outflow_and_another_command_
         (
             "second root",
             honest(|s| s.second_root = true, None),
-            "expected 1 root node, got 2".into(),
+            "the transaction has 2 root node(s); TransferCc transactions have 1".into(),
         ),
         (
             "extra outflow",

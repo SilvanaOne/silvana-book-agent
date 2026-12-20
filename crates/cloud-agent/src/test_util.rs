@@ -10,6 +10,115 @@ use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder};
 use tonic::codegen::http;
 use tonic::{Response, Status};
 
+/// The synchronizer the transactions built in tests run on, as a physical id of it.
+pub(crate) const SYNCHRONIZER: &str = "global-domain::1220c0ffee::37-8";
+
+/// The logical synchronizer of the captured records.
+pub(crate) const CAPTURED_SYNCHRONIZER: &str =
+    "global-domain::1220be58c29e65de40bf273be1dc2b266d43a9a002ea5b18955aeef7aac881bb471a";
+
+/// An agent on [`SYNCHRONIZER`]: linked (`strict_all`) or not, under `setting`.
+pub(crate) fn verify_mode(strict_all: bool, setting: tx_verifier::VerifySetting) -> tx_verifier::VerifyMode {
+    tx_verifier::VerifyMode {
+        strict_all,
+        setting,
+        synchronizer: tx_verifier::Synchronizer::expected(SYNCHRONIZER),
+        packages: Default::default(),
+    }
+}
+
+/// Signing settings on [`SYNCHRONIZER`], else the defaults.
+pub(crate) fn signing_settings() -> crate::control::SigningSettings {
+    crate::control::SigningSettings {
+        synchronizer: tx_verifier::Synchronizer::expected(SYNCHRONIZER),
+        ..Default::default()
+    }
+}
+
+/// A transaction of `party` alone on [`SYNCHRONIZER`] that is one exercise of `choice` on
+/// `AtomicDVP:<entity>` contract `cid`, of `package_id`, with argument `chosen`.
+fn atomic_root(party: &str, entity: &str, choice: &str, cid: &str, package_id: &str, chosen: tx_verifier::decode::canton_proto::com::daml::ledger::api::v2::Value) -> Vec<u8> {
+    use prost::Message;
+    use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2 as v2;
+    use v2::interactive::daml_transaction::{Node, NodeSeed, node::VersionedNode};
+    use v2::interactive::metadata::SubmitterInfo;
+    use v2::interactive::transaction::v1::{Exercise, Node as V1Node, node::NodeType};
+    use v2::interactive::{DamlTransaction, Metadata, PreparedTransaction};
+    let root = Exercise {
+        lf_version: "2.1".into(),
+        contract_id: cid.into(),
+        package_name: "atomic-dvp".into(),
+        template_id: Some(v2::Identifier {
+            package_id: package_id.into(),
+            module_name: "AtomicDVP".into(),
+            entity_name: entity.into(),
+        }),
+        acting_parties: vec![party.to_string()],
+        choice_id: choice.into(),
+        chosen_value: Some(chosen),
+        consuming: false,
+        ..Default::default()
+    };
+    let node = Node {
+        node_id: "0".into(),
+        versioned_node: Some(VersionedNode::V1(V1Node { node_type: Some(NodeType::Exercise(root)) })),
+    };
+    PreparedTransaction {
+        transaction: Some(DamlTransaction {
+            version: "2.1".into(),
+            roots: vec!["0".into()],
+            nodes: vec![node],
+            node_seeds: vec![NodeSeed { node_id: 0, seed: vec![1; 32] }],
+        }),
+        metadata: Some(Metadata {
+            submitter_info: Some(SubmitterInfo { act_as: vec![party.to_string()], command_id: "cmd-1".into() }),
+            synchronizer_id: SYNCHRONIZER.into(),
+            ..Default::default()
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// A transaction of `lp` alone on [`SYNCHRONIZER`] that is one `AtomicDVPService_IssueTickets`
+/// creating no ticket: its structure passes, and the ticket-count check, a field check, finds
+/// that it issues none, which only enforce refuses. Its package id `pkg` cannot be read.
+pub(crate) fn tickets_transaction(lp: &str) -> Vec<u8> {
+    tickets_transaction_in(lp, "pkg")
+}
+
+/// [`tickets_transaction`] of package `package_id`.
+pub(crate) fn tickets_transaction_in(lp: &str, package_id: &str) -> Vec<u8> {
+    let unit = tx_verifier::decode::canton_proto::com::daml::ledger::api::v2::Value {
+        sum: Some(tx_verifier::decode::canton_proto::com::daml::ledger::api::v2::value::Sum::Unit(())),
+    };
+    atomic_root(lp, "AtomicDVPService", "AtomicDVPService_IssueTickets", "00", package_id, unit)
+}
+
+/// A transaction of `user` alone on [`SYNCHRONIZER`] that is one `AtomicDVP_Settle` of venue
+/// `venue_cid`, a buy of quote `q-1` with no inputs, fees or venue: its structure passes, and
+/// its field checks find what it lacks, which only enforce refuses.
+pub(crate) fn settle_transaction(user: &str, venue_cid: &str) -> Vec<u8> {
+    use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2 as v2;
+    use v2::value::Sum;
+    let val = |sum: Sum| v2::Value { sum: Some(sum) };
+    let record = |fields: Vec<(&str, v2::Value)>| {
+        let fields = fields.into_iter().map(|(label, value)| v2::RecordField { label: label.into(), value: Some(value) });
+        val(Sum::Record(v2::Record { record_id: None, fields: fields.collect() }))
+    };
+    let quote = record(vec![
+        ("side", val(Sum::Enum(v2::Enum { enum_id: None, constructor: "Buy".into() }))),
+        ("quoteId", val(Sum::Text("q-1".into()))),
+        ("ticketId", val(Sum::Text(String::new()))),
+        ("user", val(Sum::Party(user.into()))),
+        ("baseAmount", val(Sum::Numeric("5.0".into()))),
+        ("quoteAmount", val(Sum::Numeric("25.0".into()))),
+        ("validUntilMicros", val(Sum::Int64(0))),
+    ]);
+    let empty = || val(Sum::List(v2::List { elements: vec![] }));
+    let chosen = record(vec![("quote", quote), ("lpInputHoldingCids", empty()), ("userInputHoldingCids", empty())]);
+    atomic_root(user, "AtomicDVP", "AtomicDVP_Settle", venue_cid, "pkg", chosen)
+}
+
 /// Held by tests that set the process-wide forecast in `agent_logic::forecast` or whose result it changes.
 pub(crate) static OVERLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

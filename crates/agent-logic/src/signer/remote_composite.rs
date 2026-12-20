@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -24,6 +24,8 @@ use signing_gate::record::{CeremonyKind, PartyState};
 use signing_gate::refusal::RefusalCode;
 use signing_gate::request::MAX_SIGN_REQUEST_BYTES;
 use tokio::net::UnixStream;
+use tonic::metadata::{Ascii, MetadataValue};
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
@@ -34,6 +36,12 @@ pub const SIGNER_MODE_ENV: &str = "SIGNER_MODE";
 pub const SIGNER_MODE_REMOTE: &str = "remote";
 pub const SIGNER_SOCKET_ENV: &str = "SIGNER_SOCKET";
 pub const DEFAULT_SIGNER_SOCKET: &str = "/run/silvana-signer/signer.sock";
+/// The signer's endpoint: `unix:<path>`, `https://…`, or `http://` to this host.
+pub const SIGNER_ENDPOINT_ENV: &str = "SIGNER_ENDPOINT";
+/// The agent's token for its signer, sent as `authorization: Bearer` on every call.
+pub const SIGNER_JWT_ENV: &str = "SIGNER_JWT";
+/// The longest signer token the agent sends.
+const MAX_SIGNER_TOKEN: usize = 12 * 1024;
 
 /// Private keys that stop the start when the keys are remote.
 pub const PRIVATE_KEY_ENV_VARS: [&str; 6] = [
@@ -56,11 +64,88 @@ const REPLY_SLACK: Duration = Duration::from_millis(50);
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const QUOTE_SPKI_LEN: usize = 88;
 
+/// Where the operational signer listens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SignerEndpoint {
+    Unix(PathBuf),
+    Url(String),
+}
+
+impl SignerEndpoint {
+    /// `unix:/absolute/path`, `https://host[:port]`, or `http://` to 127.0.0.1 or [::1].
+    pub fn parse(text: &str) -> Result<Self> {
+        if let Some(path) = text.strip_prefix("unix:") {
+            let path = PathBuf::from(path);
+            ensure!(path.is_absolute(), "{SIGNER_ENDPOINT_ENV}: a unix: endpoint names an absolute path");
+            return Ok(Self::Unix(path));
+        }
+        let uri: Uri = text.parse().map_err(|_| anyhow!("{SIGNER_ENDPOINT_ENV} is not a URL: {text:?}"))?;
+        let host = uri.host().unwrap_or_default();
+        match uri.scheme_str() {
+            Some("https") if !host.is_empty() => {}
+            Some("http") if matches!(host, "127.0.0.1" | "[::1]" | "::1") => {}
+            Some("http") => bail!("{SIGNER_ENDPOINT_ENV}: plain http only to this host, as the token would cross the network; use https"),
+            _ => bail!("{SIGNER_ENDPOINT_ENV} must be unix:<path>, https://… or http:// to this host, not {text:?}"),
+        }
+        ensure!(
+            uri.path_and_query().is_none_or(|p| p.as_str() == "/"),
+            "{SIGNER_ENDPOINT_ENV} names a host and port only, not a path"
+        );
+        Ok(Self::Url(text.to_owned()))
+    }
+}
+
+impl fmt::Display for SignerEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unix(path) => write!(f, "{}", path.display()),
+            Self::Url(url) => f.write_str(url),
+        }
+    }
+}
+
+/// The agent's token for its signer; it is never printed.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SignerToken(String);
+
+impl SignerToken {
+    pub fn new(token: &str) -> Result<Self> {
+        ensure!(
+            !token.is_empty() && token.len() <= MAX_SIGNER_TOKEN && token.bytes().all(|b| b.is_ascii_graphic()),
+            "{SIGNER_JWT_ENV} is not a token a header can carry"
+        );
+        Ok(Self(token.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SignerToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SignerToken(..)")
+    }
+}
+
+/// How the agent reaches its signer: where, and with which token.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignerLink {
+    pub endpoint: SignerEndpoint,
+    pub token: Option<SignerToken>,
+}
+
+impl fmt::Display for SignerLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.endpoint.fmt(f)
+    }
+}
+
 /// Where the party's keys are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SignerMode {
     Local,
-    Remote { socket: PathBuf },
+    Remote { link: SignerLink },
 }
 
 impl SignerMode {
@@ -68,18 +153,23 @@ impl SignerMode {
         let value = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         match value(SIGNER_MODE_ENV).map(|v| v.to_ascii_lowercase()).as_deref() {
             None | Some("local") => {
-                ensure!(
-                    value(SIGNER_SOCKET_ENV).is_none(),
-                    "{SIGNER_SOCKET_ENV} is set but {SIGNER_MODE_ENV} is not {SIGNER_MODE_REMOTE}"
-                );
+                for name in [SIGNER_SOCKET_ENV, SIGNER_ENDPOINT_ENV, SIGNER_JWT_ENV] {
+                    ensure!(value(name).is_none(), "{name} is set but {SIGNER_MODE_ENV} is not {SIGNER_MODE_REMOTE}");
+                }
                 Ok(Self::Local)
             }
             Some(SIGNER_MODE_REMOTE) => {
-                let socket = PathBuf::from(
-                    value(SIGNER_SOCKET_ENV).unwrap_or_else(|| DEFAULT_SIGNER_SOCKET.to_owned()),
-                );
-                ensure!(socket.is_absolute(), "{SIGNER_SOCKET_ENV} must be an absolute path");
-                Ok(Self::Remote { socket })
+                let endpoint = match (value(SIGNER_ENDPOINT_ENV), value(SIGNER_SOCKET_ENV)) {
+                    (Some(_), Some(_)) => bail!("set {SIGNER_ENDPOINT_ENV} or {SIGNER_SOCKET_ENV}, not both"),
+                    (Some(endpoint), None) => SignerEndpoint::parse(&endpoint)?,
+                    (None, socket) => {
+                        let socket = PathBuf::from(socket.unwrap_or_else(|| DEFAULT_SIGNER_SOCKET.to_owned()));
+                        ensure!(socket.is_absolute(), "{SIGNER_SOCKET_ENV} must be an absolute path");
+                        SignerEndpoint::Unix(socket)
+                    }
+                };
+                let token = value(SIGNER_JWT_ENV).map(|t| SignerToken::new(&t)).transpose()?;
+                Ok(Self::Remote { link: SignerLink { endpoint, token } })
             }
             Some(other) => bail!("{SIGNER_MODE_ENV} must be local or {SIGNER_MODE_REMOTE}, not {other:?}"),
         }
@@ -369,27 +459,78 @@ fn status_step<T>(status: &tonic::Status) -> Step<T> {
     }
 }
 
-fn client(channel: &Channel) -> OperationalSignerClient<Channel> {
-    OperationalSignerClient::new(channel.clone())
+/// Adds `authorization: Bearer <token>` to each call when the link has a token.
+#[derive(Clone)]
+pub struct Bearer(Option<MetadataValue<Ascii>>);
+
+impl tonic::service::Interceptor for Bearer {
+    fn call(&mut self, mut request: tonic::Request<()>) -> std::result::Result<tonic::Request<()>, tonic::Status> {
+        if let Some(value) = &self.0 {
+            request.metadata_mut().insert("authorization", value.clone());
+        }
+        Ok(request)
+    }
+}
+
+/// The signer's channel and the token every call on it carries.
+#[derive(Clone)]
+pub struct Wire {
+    channel: Channel,
+    bearer: Bearer,
+}
+
+impl Wire {
+    /// Needs a runtime: the channel connects on first use and reconnects after a failure.
+    pub fn open(link: &SignerLink) -> Result<Self> {
+        let bearer = link
+            .token
+            .as_ref()
+            .map(|t| format!("Bearer {}", t.as_str()).parse::<MetadataValue<Ascii>>())
+            .transpose()
+            .map_err(|_| anyhow!("{SIGNER_JWT_ENV} is not a token a header can carry"))?;
+        Ok(Self { channel: lazy_channel(&link.endpoint)?, bearer: Bearer(bearer) })
+    }
+
+    /// The channel, for the agent's store on the same signer.
+    pub fn channel(&self) -> &Channel {
+        &self.channel
+    }
+}
+
+fn client(wire: &Wire) -> OperationalSignerClient<InterceptedService<Channel, Bearer>> {
+    OperationalSignerClient::with_interceptor(wire.channel.clone(), wire.bearer.clone())
         .max_decoding_message_size(MAX_RESPONSE_BYTES)
         .max_encoding_message_size(MAX_SIGN_REQUEST_BYTES)
 }
 
-/// A channel over the Unix socket; it connects on first use and reconnects after a failure.
-fn lazy_channel(socket: PathBuf) -> Result<Channel> {
-    let endpoint = Endpoint::try_from("http://[::]:50051")
-        .map_err(|e| anyhow!("operational signer endpoint: {e}"))?
-        .connect_timeout(Duration::from_secs(3));
-    Ok(endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
-        let socket = socket.clone();
-        async move { UnixStream::connect(socket).await.map(TokioIo::new) }
-    })))
+/// A channel to the signer; it connects on first use and reconnects after a failure.
+fn lazy_channel(endpoint: &SignerEndpoint) -> Result<Channel> {
+    match endpoint {
+        SignerEndpoint::Unix(socket) => {
+            let socket = socket.clone();
+            let endpoint = Endpoint::try_from("http://[::]:50051")
+                .map_err(|e| anyhow!("operational signer endpoint: {e}"))?
+                .connect_timeout(Duration::from_secs(3));
+            Ok(endpoint.connect_with_connector_lazy(service_fn(move |_: Uri| {
+                let socket = socket.clone();
+                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+            })))
+        }
+        SignerEndpoint::Url(url) => {
+            let opts = crate::transport::ChannelOpts {
+                connect: Duration::from_secs(3),
+                request: None,
+                ..crate::transport::ChannelOpts::default()
+            };
+            Ok(crate::transport::endpoint(url, opts)?.connect_lazy())
+        }
+    }
 }
 
-async fn call_sign(channel: Channel, request: proto::SignRequest) -> Result<proto::SignResponse> {
+async fn call_sign(wire: Wire, request: proto::SignRequest) -> Result<proto::SignResponse> {
     let busy = RefusalCode::Unavailable.as_u32();
     retrying(|| {
-        let mut client = client(&channel);
+        let mut client = client(&wire);
         let request = request.clone();
         async move {
             match client.sign(request).await {
@@ -410,12 +551,12 @@ async fn call_sign(channel: Channel, request: proto::SignRequest) -> Result<prot
 }
 
 async fn call_submit_ceremony(
-    channel: Channel,
+    wire: Wire,
     request: proto::CeremonyRequest,
 ) -> Result<proto::SubmitCeremonyResponse> {
     let busy = RefusalCode::Unavailable.as_u32();
     retrying(|| {
-        let mut client = client(&channel);
+        let mut client = client(&wire);
         let request = request.clone();
         async move {
             match client.submit_ceremony(request).await {
@@ -436,11 +577,11 @@ async fn call_submit_ceremony(
 }
 
 async fn call_get_ceremony(
-    channel: Channel,
+    wire: Wire,
     request: proto::GetCeremonyRequest,
 ) -> Result<proto::GetCeremonyResponse> {
     retrying(|| {
-        let mut client = client(&channel);
+        let mut client = client(&wire);
         let request = request.clone();
         async move {
             match client.get_ceremony(request).await {
@@ -453,11 +594,11 @@ async fn call_get_ceremony(
 }
 
 async fn call_get_keys(
-    channel: Channel,
+    wire: Wire,
     request: proto::GetKeysRequest,
 ) -> Result<proto::GetKeysResponse> {
     retrying(|| {
-        let mut client = client(&channel);
+        let mut client = client(&wire);
         let request = request.clone();
         async move {
             match client.get_keys(request).await {
@@ -673,10 +814,10 @@ impl Scope {
 
 /// A composite party's keys held by the operational signer; this side holds no secret.
 pub struct RemoteComposite {
-    socket: PathBuf,
+    link: SignerLink,
     scope: Scope,
     keys: RwLock<Arc<RemoteKeys>>,
-    channel: Channel,
+    wire: Wire,
     runtime: Runtime,
     /// The op-cert of a recovery's pending pair, which this view signs as.
     recovery: Option<OpCertBundle>,
@@ -687,7 +828,7 @@ pub struct RemoteComposite {
 impl fmt::Debug for RemoteComposite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteComposite")
-            .field("socket", &self.socket)
+            .field("signer", &self.link.endpoint)
             .field("network", &self.scope.network)
             .field("party_id", &self.scope.party_id)
             .finish_non_exhaustive()
@@ -697,30 +838,30 @@ impl fmt::Debug for RemoteComposite {
 impl RemoteComposite {
     /// Connects and reads the party's keys; the roots must be the pinned ones.
     pub fn connect(
-        socket: &Path,
+        link: &SignerLink,
         network: Network,
         party_id: &str,
         root_p384: [u8; P384_SPKI_LEN],
         root_mldsa65: [u8; ML_DSA_65_SPKI_LEN],
     ) -> Result<Arc<Self>> {
-        Self::open(socket, network, party_id, root_p384, root_mldsa65, None)
+        Self::open(link, network, party_id, root_p384, root_mldsa65, None)
     }
 
     /// The view of a recovery: the record must order one, and `bundle` must certify its pending
     /// pair at the next hosting serial under the pinned roots. Its key is the pending pair's.
     pub fn connect_recovery(
-        socket: &Path,
+        link: &SignerLink,
         network: Network,
         party_id: &str,
         root_p384: [u8; P384_SPKI_LEN],
         root_mldsa65: [u8; ML_DSA_65_SPKI_LEN],
         bundle: OpCertBundle,
     ) -> Result<Arc<Self>> {
-        Self::open(socket, network, party_id, root_p384, root_mldsa65, Some(bundle))
+        Self::open(link, network, party_id, root_p384, root_mldsa65, Some(bundle))
     }
 
     fn open(
-        socket: &Path,
+        link: &SignerLink,
         network: Network,
         party_id: &str,
         root_p384: [u8; P384_SPKI_LEN],
@@ -728,8 +869,8 @@ impl RemoteComposite {
         recovery: Option<OpCertBundle>,
     ) -> Result<Arc<Self>> {
         let runtime = Runtime::start()?;
-        let path = socket.to_path_buf();
-        let channel = runtime.run(SETUP_LIMIT, async move { lazy_channel(path) })?;
+        let opened = link.clone();
+        let wire = runtime.run(SETUP_LIMIT, async move { Wire::open(&opened) })?;
         let scope = Scope {
             network,
             party_id: party_id.to_owned(),
@@ -737,18 +878,18 @@ impl RemoteComposite {
             root_mldsa65,
         };
         let response = runtime
-            .run(CALL_LIMIT, call_get_keys(channel.clone(), scope.keys_request()))
-            .map_err(|e| anyhow!("the operational signer at {} did not serve the keys: {e:#}", socket.display()))?;
+            .run(CALL_LIMIT, call_get_keys(wire.clone(), scope.keys_request()))
+            .map_err(|e| anyhow!("the operational signer at {link} did not serve the keys: {e:#}"))?;
         let keys = scope.check(response)?;
         let keys = match &recovery {
             Some(bundle) => scope.recovery_view(keys, bundle)?,
             None => keys,
         };
         Ok(Arc::new(Self {
-            socket: socket.to_path_buf(),
+            link: link.clone(),
             scope,
             keys: RwLock::new(Arc::new(keys)),
-            channel,
+            wire,
             runtime,
             recovery,
             keys_changed: AtomicBool::new(false),
@@ -760,8 +901,13 @@ impl RemoteComposite {
         self.recovery.is_some()
     }
 
-    pub fn socket(&self) -> &Path {
-        &self.socket
+    pub fn link(&self) -> &SignerLink {
+        &self.link
+    }
+
+    /// The signer's channel and token, for the agent's store on the same signer.
+    pub fn wire(&self) -> &Wire {
+        &self.wire
     }
 
     pub fn network(&self) -> Network {
@@ -785,7 +931,7 @@ impl RemoteComposite {
     pub fn refresh(&self) -> Result<Arc<RemoteKeys>> {
         let response = self.runtime.run(
             CALL_LIMIT,
-            call_get_keys(self.channel.clone(), self.scope.keys_request()),
+            call_get_keys(self.wire.clone(), self.scope.keys_request()),
         )?;
         let keys = self.scope.check(response)?;
         let keys = Arc::new(match &self.recovery {
@@ -840,12 +986,12 @@ impl RemoteComposite {
         root_signatures: Vec<proto::RootSignature>,
     ) -> Result<proto::Signed> {
         let request = self.sign_request(intent, root_signatures)?;
-        signed_outcome(self.runtime.run(CALL_LIMIT, call_sign(self.channel.clone(), request))?)
+        signed_outcome(self.runtime.run(CALL_LIMIT, call_sign(self.wire.clone(), request))?)
     }
 
     async fn sign_async(&self, intent: sign_request::Intent) -> Result<proto::Signed> {
         let request = self.sign_request(intent, Vec::new())?;
-        signed_outcome(self.runtime.run_async(CALL_LIMIT, call_sign(self.channel.clone(), request)).await?)
+        signed_outcome(self.runtime.run_async(CALL_LIMIT, call_sign(self.wire.clone(), request)).await?)
     }
 
     /// Signs `intent` with the operational pair; returns the composite signature of the
@@ -901,7 +1047,7 @@ impl RemoteComposite {
         };
         let response = self
             .runtime
-            .run(CALL_LIMIT, call_submit_ceremony(self.channel.clone(), request))?;
+            .run(CALL_LIMIT, call_submit_ceremony(self.wire.clone(), request))?;
         match response.outcome {
             Some(submit_ceremony_response::Outcome::RequestSha256(kept)) => {
                 let expected: [u8; 32] = sha2::Sha256::digest(request_json).into();
@@ -922,7 +1068,7 @@ impl RemoteComposite {
         };
         let response = self
             .runtime
-            .run(CALL_LIMIT, call_get_ceremony(self.channel.clone(), request))?;
+            .run(CALL_LIMIT, call_get_ceremony(self.wire.clone(), request))?;
         Ok(Some(response.response_json).filter(|json| !json.is_empty()))
     }
 
@@ -1028,14 +1174,14 @@ impl RemoteComposite {
 
     /// The party's keys as the signer serves them now, leaving the ones last read in place.
     fn read_keys(&self) -> Result<RemoteKeys> {
-        let response = self.runtime.run(CALL_LIMIT, call_get_keys(self.channel.clone(), self.scope.keys_request()))?;
+        let response = self.runtime.run(CALL_LIMIT, call_get_keys(self.wire.clone(), self.scope.keys_request()))?;
         self.scope.check(response)
     }
 
     async fn read_keys_async(&self) -> Result<RemoteKeys> {
         let response = self
             .runtime
-            .run_async(CALL_LIMIT, call_get_keys(self.channel.clone(), self.scope.keys_request()))
+            .run_async(CALL_LIMIT, call_get_keys(self.wire.clone(), self.scope.keys_request()))
             .await?;
         self.scope.check(response)
     }
@@ -1153,15 +1299,12 @@ pub(super) fn is_control_genesis(bytes: &[u8]) -> bool {
 fn proto_intent(intent: &SigningIntent<'_>) -> Result<(sign_request::Intent, Option<Vec<u8>>)> {
     let intent = match intent {
         SigningIntent::Transaction {
-            hash,
             context,
             fee,
             ..
         } => {
-            ensure!(
-                !hash.is_server_fallback(),
-                "signing refused: the transaction hash was not computed locally"
-            );
+            // Only the transaction travels: the signer computes its hash itself, and signs it
+            // only when it equals the server's
             let context = context.ok_or_else(|| {
                 anyhow!("signing refused: the operational signer needs the transaction, not only its hash")
             })?;
@@ -1320,17 +1463,56 @@ mod tests {
         let mode = |pairs: &[(&str, &str)]| SignerMode::from_lookup(&lookup(pairs));
         assert_eq!(mode(&[]).unwrap(), SignerMode::Local);
         assert_eq!(mode(&[(SIGNER_MODE_ENV, " Local ")]).unwrap(), SignerMode::Local);
-        assert_eq!(
-            mode(&[(SIGNER_MODE_ENV, "remote")]).unwrap(),
-            SignerMode::Remote { socket: PathBuf::from(DEFAULT_SIGNER_SOCKET) }
-        );
-        assert_eq!(
-            mode(&[(SIGNER_MODE_ENV, "REMOTE"), (SIGNER_SOCKET_ENV, "/tmp/s.sock")]).unwrap(),
-            SignerMode::Remote { socket: PathBuf::from("/tmp/s.sock") }
-        );
+        let unix = |path: &str| SignerMode::Remote {
+            link: SignerLink { endpoint: SignerEndpoint::Unix(PathBuf::from(path)), token: None },
+        };
+        assert_eq!(mode(&[(SIGNER_MODE_ENV, "remote")]).unwrap(), unix(DEFAULT_SIGNER_SOCKET));
+        assert_eq!(mode(&[(SIGNER_MODE_ENV, "REMOTE"), (SIGNER_SOCKET_ENV, "/tmp/s.sock")]).unwrap(), unix("/tmp/s.sock"));
         assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_SOCKET_ENV, "s.sock")]).is_err());
         assert!(mode(&[(SIGNER_SOCKET_ENV, "/tmp/s.sock")]).is_err());
         assert!(mode(&[(SIGNER_MODE_ENV, "kms")]).is_err());
+    }
+
+    #[test]
+    fn the_signer_endpoint_and_token_are_read_strictly() {
+        let mode = |pairs: &[(&str, &str)]| SignerMode::from_lookup(&lookup(pairs));
+        let remote = |pairs: &[(&str, &str)]| match mode(pairs).unwrap() {
+            SignerMode::Remote { link } => link,
+            SignerMode::Local => panic!("local"),
+        };
+        let link = remote(&[
+            (SIGNER_MODE_ENV, "remote"),
+            (SIGNER_ENDPOINT_ENV, "unix:/run/lp-signer/signer.sock"),
+            (SIGNER_JWT_ENV, "eyJ.a.b"),
+        ]);
+        assert_eq!(link.endpoint, SignerEndpoint::Unix(PathBuf::from("/run/lp-signer/signer.sock")));
+        assert_eq!(link.token.as_ref().map(SignerToken::as_str), Some("eyJ.a.b"));
+        assert!(!format!("{link:?}").contains("eyJ.a.b"), "the token is never printed");
+        assert_eq!(
+            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "https://signer.example:7443")]).endpoint,
+            SignerEndpoint::Url("https://signer.example:7443".into())
+        );
+        assert!(matches!(
+            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "http://[::1]:7443")]).endpoint,
+            SignerEndpoint::Url(_)
+        ));
+        for bad in ["http://signer.example:7443", "unix:relative.sock", "ftp://x", "https://x/path", "signer.sock"] {
+            assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, bad)]).is_err(), "{bad}");
+        }
+        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "unix:/a"), (SIGNER_SOCKET_ENV, "/b")]).is_err());
+        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_JWT_ENV, "two words")]).is_err());
+        assert!(mode(&[(SIGNER_ENDPOINT_ENV, "unix:/a")]).is_err(), "local mode takes no endpoint");
+        assert!(mode(&[(SIGNER_JWT_ENV, "t")]).is_err(), "local mode takes no token");
+    }
+
+    #[test]
+    fn every_call_carries_the_token_when_the_link_has_one() {
+        use tonic::service::Interceptor as _;
+        let mut with = Bearer(Some("Bearer eyJ.a.b".parse().unwrap()));
+        let request = with.call(tonic::Request::new(())).unwrap();
+        assert_eq!(request.metadata().get("authorization").unwrap(), "Bearer eyJ.a.b");
+        let mut without = Bearer(None);
+        assert!(without.call(tonic::Request::new(())).unwrap().metadata().get("authorization").is_none());
     }
 
     #[test]
@@ -1413,8 +1595,7 @@ mod tests {
     #[test]
     fn transactions_go_with_their_context_and_only_their_own_fee() {
         let auth = Authorization::unrestricted(1);
-        let local = TxHash::self_computed([7; 32]).unwrap();
-        let fallback = TxHash::server_fallback(&[7; 32]).unwrap();
+        let local = TxHash::for_tests([7; 32]).unwrap();
         let ctx = context("tx-1");
         let own = FeeConsent::Transaction { party_id: "p::1220", transaction_id: "tx-1", fees_json: "[]" };
         let other = FeeConsent::Transaction { party_id: "p::1220", transaction_id: "tx-2", fees_json: "[]" };
@@ -1434,7 +1615,6 @@ mod tests {
             ..context("tx-1")
         };
         for (what, intent) in [
-            ("server hash", tx(&fallback, Some(&ctx), None)),
             ("no context", tx(&local, None, None)),
             ("another transaction's fee", tx(&local, Some(&ctx), Some(&other))),
             ("a pay-fee consent", tx(&local, Some(&ctx), Some(&pay))),

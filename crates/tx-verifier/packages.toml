@@ -1,0 +1,783 @@
+# The release table of tx-verifier's package pinning: every package id this release knows.
+#
+# A package id is the SHA-256 of the package's payload, so an id enters this table only with the
+# DAR file it comes from, once the hash of that package's payload in the DAR equals the id. A
+# package declares its own name and version, so neither proves anything without the id.
+#
+# Fields of each [[package]]:
+#   name, version  as the package declares them in the DAR;
+#   id             64 lowercase hex characters;
+#   source         the DAR file name, prefixed by its bundle folder for a utility DAR bundle;
+#   revoked        optional; true reports every use of the id (rule R4).
+#
+# After a change, regenerate src/packages/release.rs and run the tests:
+#   UPDATE_PACKAGE_TABLE=1 cargo test -p tx-verifier --test package_table
+#   cargo test -p tx-verifier
+
+[[package]]
+name = "atomic-dvp-v2"
+version = "0.1.0"
+id = "1c1820d17ccb2453b2b06195c1361f181cc927660baadcf020b8ba7fba97474b"
+source = "atomic-dvp-v2-0.1.0.dar"
+
+[[package]]
+name = "atomic-dvp-v2"
+version = "0.1.1"
+id = "279cc03857df5b0a864f85f19572a7e0e38382964ea13059485e2f04d039219b"
+source = "atomic-dvp-v2-0.1.1.dar"
+
+[[package]]
+name = "atomic-dvp-v2"
+version = "0.1.2"
+id = "32f2a1dbb7e37278fcb3a3fcd8043ac91ed1beaaa743f77f83ffb7139b3295fc"
+source = "atomic-dvp-v2-0.1.2.dar"
+
+[[package]]
+name = "multicall-v1"
+version = "0.1.0"
+id = "9aa44d3262c3722a33038753814b6d2f88c2808f09b70236cbe194a9e365d2a9"
+source = "multicall-v1-0.1.0.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.0"
+id = "b13fd0f0af4ebe2712e0949af30b905eec7b1a761c57502cd635244f1ce039ee"
+source = "recurring-payment-v2-0.1.0.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.1"
+id = "e2585143ced9214624ee134f09b41fd5de610385fe7e4e2b58a1839ffdf1ca7a"
+source = "recurring-payment-v2-0.1.1.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.2"
+id = "072262066f23ac7856e831ff28c9e385a0c2034a1a068e4e3ec2e233ae96700f"
+source = "recurring-payment-v2-0.1.2.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.3"
+id = "416debee87615f992a1f4aed326c1b1eee71ea74f8fc4ea2ce6a3a2a262d1046"
+source = "recurring-payment-v2-0.1.3.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.6"
+id = "3efab1e4733f195f4bf693c5102904a7b8ef27a609f58b0aea95e926aebf7b69"
+source = "recurring-payment-v2-0.1.6.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.7"
+id = "facb337d3c1e284779396c7706a48c0a86eb0f0f415a7de8e70865935de93021"
+source = "recurring-payment-v2-0.1.7.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.8"
+id = "c9bf9eda0ad3c250b71d65b3b5284b7eb421075bbdca119905e206caf3bda32d"
+source = "recurring-payment-v2-0.1.8.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.9"
+id = "d82d67338f3d8d9a465c8cc27ae024096f6c68f21cd06503f7960b5028329ef9"
+source = "recurring-payment-v2-0.1.9.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.11"
+id = "0606daa4019ff2c840c8ca62dc0de0a4a7a7a66869b259ea28444727dde2cbfe"
+source = "recurring-payment-v2-0.1.11.dar"
+
+[[package]]
+name = "recurring-payment-v2"
+version = "0.1.12"
+id = "bc6c9cbe5e2b07642eb6a8775c56cdc2102c6f6880c56e7522507f905199e6d0"
+source = "recurring-payment-v2-0.1.12.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.0"
+id = "48cac5ba4b6bf78df6c3a952ce05409a1d2ef39c05351074679adc0cf9cd1351"
+source = "splice-amulet-0.1.0.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.1"
+id = "67bc95402ad7b08fcdff0ed478308d39c70baca2238c35c5d425a435a8a9e7f7"
+source = "splice-amulet-0.1.1.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.2"
+id = "1446ffdf23326cef2de97923df96618eb615792bea36cf1431f03639448f1645"
+source = "splice-amulet-0.1.2.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.3"
+id = "0d89016d5a90eb8bced48bbac99e81c57781b3a36094b8d48b8e4389851e19af"
+source = "splice-amulet-0.1.3.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.4"
+id = "a36ef8888fb44caae13d96341ce1fabd84fc9e2e7b209bbc3caabb48b6be1668"
+source = "splice-amulet-0.1.4.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.5"
+id = "b4867a47abbfa2d15482f22c9c50516f0af14036287f299342f5d336391e4997"
+source = "splice-amulet-0.1.5.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.6"
+id = "979ec710c3ae3a05cb44edf8461a9b4d7dd2053add95664f94fc89e5f18df80f"
+source = "splice-amulet-0.1.6.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.7"
+id = "4646d50cbdec6f088c98ae543da5c973d2d1be3363b9f32eb097d8fdc063ade7"
+source = "splice-amulet-0.1.7.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.8"
+id = "511bd3bf23fab4e5171edb22dceabe3061f7faf78a44f8af44f3b87f977c61f6"
+source = "splice-amulet-0.1.8.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.9"
+id = "a5b055492fb8f08b2e7bc0fc94da6da50c39c2e1d7f24cd5ea8db12fc87c1332"
+source = "splice-amulet-0.1.9.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.10"
+id = "17e51d96dbe9e41e7e5f621861419905206c12aeef77956c0a0da14714c1fa62"
+source = "splice-amulet-0.1.10.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.11"
+id = "9824927cdb455f833867b74c01cffcd8cb8cc5edd4d2273cea1329b708ef3ce5"
+source = "splice-amulet-0.1.11.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.12"
+id = "95a88ff9ffd509e097802ecf3bbd58c83a5dff408e439cca4e2105ebd2cd0760"
+source = "splice-amulet-0.1.12.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.13"
+id = "6e9fc50fb94e56751b49f09ba2dc84da53a9d7cff08115ebb4f6b7a12d0c990c"
+source = "splice-amulet-0.1.13.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.14"
+id = "3ca1343ab26b453d38c8adb70dca5f1ead8440c42b59b68f070786955cbf9ec1"
+source = "splice-amulet-0.1.14.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.15"
+id = "67fac2f853bce8dbf0b9817bb5ba7c59f10e8120b7c808696f7010e5f0c8a791"
+source = "splice-amulet-0.1.15.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.16"
+id = "c208d7ead1e4e9b610fc2054d0bf00716144ad444011bce0b02dcd6cd0cb8a23"
+source = "splice-amulet-0.1.16.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.17"
+id = "6c5802f86709a0ad4784af81f0bab40f3070b2f58128d8843da1e1784c147802"
+source = "splice-amulet-0.1.17.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.18"
+id = "a31be0483f3175647053f28965a4e6d97e3dbc433ea2338be303fae69bbcff6a"
+source = "splice-amulet-0.1.18.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.19"
+id = "90987abecbcb1d004b063ddfe3b4b5d46cf3814ce89114a86c8cd75ff3cb8a4b"
+source = "splice-amulet-0.1.19.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.20"
+id = "23f47481dab6b1ec01339d6e14494d85bb2844c25f45b26fc5c9ef4cd4942d1f"
+source = "splice-amulet-0.1.20.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.21"
+id = "73e9ffdb6b0bc19a5f67372b118103926da11547ab9109eccae47e4e4cc35d6f"
+source = "splice-amulet-0.1.21.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.22"
+id = "fb10433a48c24f30076a7aee03a3e314b7ab02fe9a22e2069e3af92d2b6ac88a"
+source = "splice-amulet-0.1.22.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.23"
+id = "8fe7573f5535dc5b910a1f24d7d980da0e10ab38f8d29cb397146119bbfb7b3a"
+source = "splice-amulet-0.1.23.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.24"
+id = "17b6f7c18efec9022dde39a19039783c68490a722e8a5088b22ee034678171a2"
+source = "splice-amulet-0.1.24.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.25"
+id = "c5203dee918350373a993328e345872113bd5f8c8f0f51967014d813e583ae66"
+source = "splice-amulet-0.1.25.dar"
+
+[[package]]
+name = "splice-amulet"
+version = "0.1.26"
+id = "e4a773e8ad7462c3e2eed9671715e8910fb10f02f038adc0d6ff70b5178bd475"
+source = "splice-amulet-0.1.26.dar"
+
+[[package]]
+name = "splice-api-featured-app-v1"
+version = "1.0.0"
+id = "7804375fe5e4c6d5afe067bd314c42fe0b7d005a1300019c73154dd939da4dda"
+source = "splice-api-featured-app-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-allocation-instruction-v1"
+version = "1.0.0"
+id = "275064aacfe99cea72ee0c80563936129563776f67415ef9f13e4297eecbc520"
+source = "splice-api-token-allocation-instruction-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-allocation-instruction-v2"
+version = "1.0.0"
+id = "9818a0b5b827109de03a04c8f6151cde9d1e7fe5123dbb2dfeb0e52d7271287c"
+source = "splice-api-token-allocation-instruction-v2-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-allocation-v1"
+version = "1.0.0"
+id = "93c942ae2b4c2ba674fb152fe38473c507bda4e82b4e4c5da55a552a9d8cce1d"
+source = "splice-api-token-allocation-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-allocation-v2"
+version = "1.0.0"
+id = "051a3b0563a6fa4df4cb34448081e48b061e555aa1a265abf6ae8f3f4cafe439"
+source = "splice-api-token-allocation-v2-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-holding-v1"
+version = "1.0.0"
+id = "718a0f77e505a8de22f188bd4c87fe74101274e9d4cb1bfac7d09aec7158d35b"
+source = "splice-api-token-holding-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-holding-v2"
+version = "1.0.0"
+id = "4b7ecfc366d79ccc5ed07c80f26fe489cf2dfd43ce2856c06a78e6a048db7032"
+source = "splice-api-token-holding-v2-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-metadata-v1"
+version = "1.0.0"
+id = "4ded6b668cb3b64f7a88a30874cd41c75829f5e064b3fbbadf41ec7e8363354f"
+source = "splice-api-token-metadata-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-transfer-events-v2"
+version = "1.0.0"
+id = "5c1097a9bad0af4bcfe6d3fb0fe55112d3d11f18eae57ddfb14c20836fee226c"
+source = "splice-api-token-transfer-events-v2-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-transfer-instruction-v1"
+version = "1.0.0"
+id = "55ba4deb0ad4662c4168b39859738a0e91388d252286480c7331b3f71a517281"
+source = "splice-api-token-transfer-instruction-v1-1.0.0.dar"
+
+[[package]]
+name = "splice-api-token-transfer-instruction-v2"
+version = "1.0.0"
+id = "29317e3b7b165d2bbf16721bcca0ec4869e53eddb2738bddf790d61af28e0099"
+source = "splice-api-token-transfer-instruction-v2-1.0.0.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.0"
+id = "5f384fba007e8b93c8ff1ac151cdc2d035ae1e0506f5e5770de469048713024c"
+source = "splice-wallet-0.1.0.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.1"
+id = "e276113de450c2bb4bf8cf2d2991dd0b397fe7fe8103fe1b5377b8ab6622edec"
+source = "splice-wallet-0.1.1.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.2"
+id = "c162e08a4ec0428bfa870b6d9040989e575c74199c3a80558c62e03196dd5146"
+source = "splice-wallet-0.1.2.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.3"
+id = "2c35bb4f5084ea66db59717d21750bfd64c43147ef5fd5166615092d592a6917"
+source = "splice-wallet-0.1.3.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.4"
+id = "141dad2d33b6410b8e1c35a0c4f8f76cb691e4d9a4410ce89f33f373855317e1"
+source = "splice-wallet-0.1.4.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.5"
+id = "614b525a50c624062d851ce7df5bdb90ddfa0d6871c486cb6e2c7b694bfbce59"
+source = "splice-wallet-0.1.5.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.6"
+id = "ba51e944e430facce00c297c58f4769240402721de4a1d121705050f8e9be901"
+source = "splice-wallet-0.1.6.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.7"
+id = "d9a91419b27aa27002a883334015a892c35075967b07008a446bc4b5073051ec"
+source = "splice-wallet-0.1.7.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.8"
+id = "882f6438ef69a4fbbe36e32e020d98f3eb1982ac484686e3ca1e2577d677626a"
+source = "splice-wallet-0.1.8.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.9"
+id = "940b9fd181c0cf358dd8c38934a8c908d2a3ee5a4728f72481b4de6720f3f8d5"
+source = "splice-wallet-0.1.9.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.10"
+id = "9824ffa414d5803d17efafd75c69c1dd53591ac5197d07048b24dbac1720a462"
+source = "splice-wallet-0.1.10.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.11"
+id = "991842eee48ec3caa3a649e8f47e3544dd7b688ce4b363aa934a83db7dada427"
+source = "splice-wallet-0.1.11.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.12"
+id = "b30bb727552cf6b624dbc9a5ff95f6c158e0a654e2e9c5c27bcfe3f5d0f9ada2"
+source = "splice-wallet-0.1.12.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.13"
+id = "eb6e01efacc3397e23c6be8b9be7db4bf37672211974d69e24b48980e2f98b7e"
+source = "splice-wallet-0.1.13.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.14"
+id = "690c1d47bac06db419db344d59a7a30c53fa3f5d961943fe1782cfc6c78794d8"
+source = "splice-wallet-0.1.14.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.15"
+id = "fd57252dda29e3ce90028114c91b521cb661df5a9d6e87c41a9e91518215fa5b"
+source = "splice-wallet-0.1.15.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.16"
+id = "17dca10fd8eb6a833be530fe9c6f9c2b7397a38c06e9c86d0679adc200b90e14"
+source = "splice-wallet-0.1.16.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.17"
+id = "176c2924cd7aa12bc81ffd1a8d6cfaf46e70378f653eb5f19f2d6b9599cfd45c"
+source = "splice-wallet-0.1.17.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.18"
+id = "94d88246f69d8a4b69333d1f993e3280deaca19b70511ea7687f01e4328a34a4"
+source = "splice-wallet-0.1.18.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.19"
+id = "1d8317b1e476c03ea2a85bed8435e5c182abe501db58350009187fa839ab2cca"
+source = "splice-wallet-0.1.19.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.20"
+id = "e485c2eb59cca556e0e2ecfaaef45346dd0ba64f9976a3957938d814f846c78c"
+source = "splice-wallet-0.1.20.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.21"
+id = "f799a58fa53dfe48bae52bd5dbcc2b578a7d4dfee3ae3f4eb7635fe9a8cc67d3"
+source = "splice-wallet-0.1.21.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.22"
+id = "a78daeeb1a4a2405828b29f8c04814725dbd97ee5a60bd02e839f32518640afa"
+source = "splice-wallet-0.1.22.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.23"
+id = "727c0fb9711d59b506fbb3cff2342e55eb583bb88682a946220525c304feca4a"
+source = "splice-wallet-0.1.23.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.24"
+id = "d42261314d98cc04bf50bcc58930af98b9f33aeed11339465925de697d3ba66e"
+source = "splice-wallet-0.1.24.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.25"
+id = "916f16ea9413ba72d9ae660c9d0741f1078fc27b82b61e4b9db6a991dc47a848"
+source = "splice-wallet-0.1.25.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.26"
+id = "5838793a7f11fbc16159065094823fb662120184ede48922dff092958dae6857"
+source = "splice-wallet-0.1.26.dar"
+
+[[package]]
+name = "splice-wallet"
+version = "0.1.27"
+id = "06b912513783591c3b50875ab2be4108308d6e4c518daf3aea6dfe2c9278bb0d"
+source = "splice-wallet-0.1.27.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.0.1"
+id = "b5d1109eed821be936f295fdd348b0ad609c562311eb0c9d8e4607b747e41636"
+source = "canton-network-utility-dars-0.12.9/utility-credential-v0-0.0.1.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.0.2"
+id = "aa472491115b521b2855f869999b432c57f39fcb41ef68c659d12431f9d8ddd6"
+source = "canton-network-utility-dars-0.12.9/utility-credential-v0-0.0.2.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.0.3"
+id = "77df4e7b980c12de438d7b052141a762215fae790d81f71179c8fb534beb68f7"
+source = "canton-network-utility-dars-0.12.9/utility-credential-v0-0.0.3.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.0.4"
+id = "0207e2ca0b52468fc03dd81c69f13cfb54f57eb59bee5f75582ebe45dce63f3a"
+source = "canton-network-utility-dars-0.12.9/utility-credential-v0-0.0.4.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.1.0"
+id = "5a29ead611a0abd5f5b3fc3caf7d0f67c0ff802032ab6d392824aa9060e56d70"
+source = "canton-network-utility-dars-0.15.5/utility-credential-v0-0.1.0.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.1.1"
+id = "418370044b5c6cd76ec78b73b8553c592328dec0afb6defbd2fdc5909e024033"
+source = "canton-network-utility-dars-0.15.5/utility-credential-v0-0.1.1.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.1.2"
+id = "044be226f82e81609111569fb7253421cdb86b2bf0ecab781f46a58003e69574"
+source = "canton-network-utility-dars-0.15.5/utility-credential-v0-0.1.2.dar"
+
+[[package]]
+name = "utility-credential-v0"
+version = "0.1.3"
+id = "67e49d1e1d519ca289ec4e782ab3bb36b92bd92039650d2313d4754d2b32a703"
+source = "canton-network-utility-dars-0.15.5/utility-credential-v0-0.1.3.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.0.1"
+id = "5a6f6551759c95a8a1b491c34c4f2b74d74737e2cb070c662639a7ed90280059"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.0.1.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.1.0"
+id = "98cdf68988bc8987227e90905458779957b3687d6a067b2314e7a4c9fe9f33fa"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.1.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.2.0"
+id = "82798df018301852704f210b97adaabf76d3ecd37d889e1bf96b5f31a20eea34"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.2.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.3.0"
+id = "1f2ad7f61d511e44c4d9c42322b3ec304f60bcb0da0b72f26ff24a339d7e0e5b"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.3.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.3.1"
+id = "8c335bb7d522489d71faf3eef046ad1a56f091b55b4f2d3086c7266afca1d647"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.3.1.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.4.0"
+id = "170929b11d5f0ed1385f890f42887c31ff7e289c0f4bc482aff193a7173d576c"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.4.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.5.0"
+id = "2717412f011584c6001ef2229949661da69bbe49790c9fc2c2b7d35a479311ff"
+source = "canton-network-utility-dars-0.12.9/utility-registry-app-v0-0.5.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.6.0"
+id = "661151768d69141dfd6b757bdc348012b2a64b2c956ad586782f97d07408f264"
+source = "canton-network-utility-dars-0.13.0/utility-registry-app-v0-0.6.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.7.0"
+id = "7a75ef6e69f69395a4e60919e228528bb8f3881150ccfde3f31bcc73864b18ab"
+source = "canton-network-utility-dars-0.15.5/utility-registry-app-v0-0.7.0.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.8.2"
+id = "2293eb12e82ceaeb3ff7f8fe3346dece8578e1e9fd7d46624aeb7bb07fa31eda"
+source = "canton-network-utility-dars-0.15.5/utility-registry-app-v0-0.8.2.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.9.2"
+id = "1eddd268bdd50d6e262722bea799c9455da032b3f94489e589975151b274b8c0"
+source = "canton-network-utility-dars-0.14.4/utility-registry-app-v0-0.9.2.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.9.3"
+id = "11c6368c711b96533e0f24a6eeed9625c98aad73c92ef3435ddc6e156da0e7c2"
+source = "canton-network-utility-dars-0.15.5/utility-registry-app-v0-0.9.3.dar"
+
+[[package]]
+name = "utility-registry-app-v0"
+version = "0.10.0"
+id = "15cf1eaaf35b3736d95bc5c260d3da5507cbd1edc5680f2d55d98de04e34d545"
+source = "canton-network-utility-dars-0.15.5/utility-registry-app-v0-0.10.0.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.0.1"
+id = "a83fb2d68f6f220f10da4e92146ff919ca9228fd467441e4c870b904ae9d516f"
+source = "canton-network-utility-dars-0.12.9/utility-registry-holding-v0-0.0.1.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.0.2"
+id = "3d443920585d7e53514839bc2ef4feff5df87adbd047a64b8e266e4b72c85418"
+source = "canton-network-utility-dars-0.12.9/utility-registry-holding-v0-0.0.2.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.1.0"
+id = "c8b555c1b5109c9b1d437af242d215f9a9714281c9cca2b3d7653cb8f9e7bfdc"
+source = "canton-network-utility-dars-0.12.9/utility-registry-holding-v0-0.1.0.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.1.1"
+id = "3dbbfe38deeda1e4d46a439eea4e89a9cabf5eb75b6fc7279663c5423eb125d3"
+source = "canton-network-utility-dars-0.12.9/utility-registry-holding-v0-0.1.1.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.1.2"
+id = "dd3a9f2d51cc4c52d9ec2e1d7ff235298dcfb3afd1d50ab44328b1aaa9a18587"
+source = "canton-network-utility-dars-0.12.9/utility-registry-holding-v0-0.1.2.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.2.0"
+id = "112742269c282ab77490b7933f65582bc223e3bf6c120d81e0799cf0d99ecd9e"
+source = "canton-network-utility-dars-0.13.0/utility-registry-holding-v0-0.2.0.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.2.1"
+id = "8107899ac4723ce986bf7d27416534e576e54b92161e46150a595fb78ff3d3a1"
+source = "canton-network-utility-dars-0.15.5/utility-registry-holding-v0-0.2.1.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.2.2"
+id = "71fbaea211f07a65666892748498bd4a0d7462a9d75bbb215ba9fbdbba78efa7"
+source = "canton-network-utility-dars-0.15.5/utility-registry-holding-v0-0.2.2.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.3.2"
+id = "415a1ec96a9e2839453e9aa1c5c71b6511c008c79511cb6f873e0b7393fe3b92"
+source = "canton-network-utility-dars-0.14.4/utility-registry-holding-v0-0.3.2.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.3.3"
+id = "74534a45e238948d031aad9fd788c947883cd9d63b2010d9b920ea1ff3aad907"
+source = "canton-network-utility-dars-0.15.5/utility-registry-holding-v0-0.3.3.dar"
+
+[[package]]
+name = "utility-registry-holding-v0"
+version = "0.4.0"
+id = "60392791d561705b24aba7313faff690e8f4e0f906c3e478d37f9e6f23abb04e"
+source = "canton-network-utility-dars-0.15.5/utility-registry-holding-v0-0.4.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.0.1"
+id = "d0c8b1c2d96c50c26c47e515d07302a55577013582ee65ec5931df4be610bf3b"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.0.1.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.1.0"
+id = "3b25e7327b493bbe063e89d34fdacbfcc491007e5eabefea3a2919044a28f452"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.1.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.2.0"
+id = "28c80fcf2b947b7eb04c8d2de99ef7d320e68ec5fb07bb49feff8807735de73e"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.2.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.3.0"
+id = "48f2042a95420b739a83529ac7cc669bc4f964e72a18e61593433224d6de07d4"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.3.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.3.1"
+id = "b4ae77b8c0c7faa8bc8bb048f035dfe3d85d3e36d4bafaa4cf59631ec635ddb2"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.3.1.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.4.0"
+id = "ed73d5b9ab717333f3dbd122de7be3156f8bf2614a67360c3dd61fc0135133fa"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.4.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.4.1"
+id = "fc7214ab1078eb1e0d6ce670f203423c54882bd043234364f3cb181c831d7dbd"
+source = "canton-network-utility-dars-0.12.9/utility-registry-v0-0.4.1.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.5.0"
+id = "672e7c8762314b1ac44dabb6f7b15f53f7078a062257395618e71d07b35336eb"
+source = "canton-network-utility-dars-0.13.0/utility-registry-v0-0.5.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.6.0"
+id = "a236e8e22a3b5f199e37d5554e82bafd2df688f901de02b00be3964bdfa8c1ab"
+source = "canton-network-utility-dars-0.15.5/utility-registry-v0-0.6.0.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.7.1"
+id = "1f80e086e9ce218cf93fdeed80943793e902ac35c521733d7373a5ba58813150"
+source = "canton-network-utility-dars-0.15.5/utility-registry-v0-0.7.1.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.8.2"
+id = "8c654487d9f5fb195fbcdd7b44cd8e365b1ea39c15ae62ce6c7a48343f1210dd"
+source = "canton-network-utility-dars-0.14.4/utility-registry-v0-0.8.2.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.8.3"
+id = "1ba1dbfd46f069c62b497c79b465fa2432b3aca5f5270f06ad2b03cab421e367"
+source = "canton-network-utility-dars-0.15.5/utility-registry-v0-0.8.3.dar"
+
+[[package]]
+name = "utility-registry-v0"
+version = "0.9.0"
+id = "106145fd9ef9cb0545dcf0c04e983ed41f5fe5056dcc4c84b6cdf0d14a634408"
+source = "canton-network-utility-dars-0.15.5/utility-registry-v0-0.9.0.dar"
+
+[[package]]
+name = "utility-settlement-app-v1"
+version = "1.0.0"
+id = "d8a00b0c170f1b21c06634d6814a750fcf9a96fa7a8feebb2e444e053f0deb1f"
+source = "canton-network-utility-dars-0.12.9/utility-settlement-app-v1-1.0.0.dar"
+
+[[package]]
+name = "utility-settlement-app-v1"
+version = "1.1.0"
+id = "34ab886ee88b045637ff416f558734309f5650fec81a603cb5db76bbd863b950"
+source = "canton-network-utility-dars-0.12.9/utility-settlement-app-v1-1.1.0.dar"
+
+[[package]]
+name = "utility-settlement-app-v1"
+version = "1.2.0"
+id = "f169e1d84c476cb1321eff8ac2aebc9ce1c6b20790db5e788ee4ca87256a0639"
+source = "canton-network-utility-dars-0.12.9/utility-settlement-app-v1-1.2.0.dar"

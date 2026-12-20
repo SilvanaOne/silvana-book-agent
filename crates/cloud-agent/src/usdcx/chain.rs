@@ -27,15 +27,13 @@ pub const DEPOSIT_UI_URL: &str = "https://digital-asset.github.io/xreserve-depos
 pub struct EthNetwork {
     /// `mainnet` or `testnet`.
     pub name: &'static str,
-    /// Circle xReserve API base URL (no trailing slash).
-    pub xreserve_api: &'static str,
     /// The chain id the Ethereum RPC endpoint must report.
     pub eth_chain_id: u64,
     pub eth_chain_name: &'static str,
     /// Block explorer prefix of a transaction link (the hash is appended).
     pub explorer_tx: &'static str,
-    /// Public Ethereum JSON-RPC endpoint used while `ETHEREUM_RPC_URL` is
-    /// unset (and written to the agent's env file as its default).
+    /// The public endpoint onboarding once wrote as the default; as
+    /// `ETHEREUM_RPC_URL` it counts as unset.
     pub public_rpc: &'static str,
     /// The form of a private endpoint recommended instead of the public one.
     pub rpc_hint: &'static str,
@@ -55,7 +53,6 @@ pub struct EthNetwork {
 
 pub static MAINNET: EthNetwork = EthNetwork {
     name: "mainnet",
-    xreserve_api: "https://xreserve-api.circle.com",
     eth_chain_id: 1,
     eth_chain_name: "Ethereum mainnet",
     explorer_tx: "https://etherscan.io/tx/",
@@ -70,7 +67,6 @@ pub static MAINNET: EthNetwork = EthNetwork {
 
 pub static TESTNET: EthNetwork = EthNetwork {
     name: "testnet",
-    xreserve_api: "https://xreserve-api-testnet.circle.com",
     eth_chain_id: 11155111,
     eth_chain_name: "Ethereum Sepolia",
     explorer_tx: "https://sepolia.etherscan.io/tx/",
@@ -155,9 +151,8 @@ mod tests {
                 net.canton_remote_token,
                 net.canton_remote_token.to_ascii_lowercase()
             );
-            assert!(!net.xreserve_api.ends_with('/'));
             assert!(net.explorer_tx.ends_with("/tx/"));
-            // The default endpoint is a plain https URL without a key; the
+            // The old public default is a plain https URL without a key; the
             // hint names where a key goes.
             assert!(net.public_rpc.starts_with("https://"));
             assert!(!net.public_rpc.ends_with('/'));

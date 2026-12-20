@@ -8,6 +8,7 @@
 //! This is the shared `BaseConfig` used by both the local agent and the cloud agent.
 //! The local agent wraps this with a `Config` that adds ledger API URLs.
 
+use agent_control::tx_verifier::packages::{TrustedPackage, TrustedPackages};
 use anyhow::{Context, Result, anyhow, bail};
 use orderbook_proto::orderbook::Instrument;
 use serde::{Deserialize, Serialize};
@@ -266,6 +267,9 @@ pub struct BaseConfig {
 
     /// `CANTON_CHAIN`: the network; control supports `devnet` and `mainnet`.
     pub canton_chain: Option<String>,
+    /// `AGENT_NETWORK`: the network the agent signs on, as its operator set it; the server's
+    /// configuration never sets it. Unset, it is the network of a known rpc endpoint.
+    pub agent_network: Option<String>,
     /// `PARTY_FEE`: the platform fee party, pinned locally.
     pub party_fee: Option<String>,
     /// `PARTY_PREPAID_TRAFFIC`: the prepaid traffic party, pinned locally.
@@ -278,6 +282,9 @@ pub struct BaseConfig {
     pub vetted_packages: VettedPackages,
     /// agent.toml `[verify]`: how the verifier's newer checks act while not linked.
     pub verify: VerifySettings,
+    /// agent.toml `[trusted_packages]`: package ids the verifier's package pinning knows besides
+    /// its release table, checked against that table at startup.
+    pub trusted_packages: TrustedPackages,
 }
 
 /// RFQ V2 quote-signing key: public SPKI hex plus the sealed private scalar,
@@ -380,7 +387,8 @@ impl BaseConfig {
         );
         Ok(Self {
             orderbook_grpc_url: String::new(),
-            synchronizer_id: String::new(),
+            // A synchronizer of no network, which the agent's checks expect its transactions on
+            synchronizer_id: "global-domain::1220c0ffee".to_string(),
             party_id: "test-party".to_string(),
             private_key: SealedPartyKey::seal_ed25519(&mut seed)?,
             public_key_hex: String::new(),
@@ -426,12 +434,14 @@ impl BaseConfig {
             rfq_v2_fee_tokens: Vec::new(),
             atomic_quote_key: None,
             canton_chain: None,
+            agent_network: Some("local".to_string()),
             party_fee: None,
             party_prepaid_traffic: None,
             party_traffic_fee: None,
             control: ControlSettings::default(),
             vetted_packages: VettedPackages::default(),
             verify: VerifySettings::default(),
+            trusted_packages: TrustedPackages::default(),
         })
     }
 }
@@ -834,12 +844,14 @@ impl BaseConfig {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            agent_network: optional_env(crate::control_store::NETWORK_ENV),
             party_fee: None,
             party_prepaid_traffic: None,
             party_traffic_fee: None,
             control: ControlSettings::default(),
             vetted_packages: VettedPackages::default(),
             verify: VerifySettings::default(),
+            trusted_packages: TrustedPackages::default(),
         })
     }
 
@@ -1031,12 +1043,12 @@ impl BaseConfig {
                 overrides.private_key.as_deref().map(String::as_str),
                 &env_lookup,
             )?,
-            crate::signer::SignerMode::Remote { socket } => {
+            crate::signer::SignerMode::Remote { link } => {
                 let set = |v: &Option<Zeroizing<String>>| v.as_deref().is_some_and(|k| !k.trim().is_empty());
                 if set(&overrides.private_key) || set(&overrides.quote_private_key) {
                     bail!("--private-key and --quote-private-key cannot be used when the operational signer holds the keys");
                 }
-                remote_party_key(&socket, party_id.trim(), &env_lookup)?
+                remote_party_key(&link, party_id.trim(), &env_lookup)?
             }
         };
         let agent_key = derive_agent_key(&private_key)?;
@@ -1561,12 +1573,14 @@ impl BaseConfig {
             rfq_v2_fee_tokens: rfq_v2_fee_tokens(std::env::var("RFQ_V2_FEE_TOKENS").ok().as_deref())?,
             atomic_quote_key,
             canton_chain: optional_env(crate::control_store::CHAIN_ENV),
+            agent_network: optional_env(crate::control_store::NETWORK_ENV),
             party_fee: pinned_party_env("PARTY_FEE")?,
             party_prepaid_traffic: pinned_party_env("PARTY_PREPAID_TRAFFIC")?,
             party_traffic_fee: pinned_party_env("PARTY_TRAFFIC_FEE")?,
             control: sections.control,
             vetted_packages: sections.vetted_packages,
             verify: sections.verify,
+            trusted_packages: sections.trusted_packages,
         };
         config.validate_ranges()?;
         Ok(config)
@@ -2396,9 +2410,9 @@ fn resolve_party_private_key_from_lookup(
 /// The env var both the agent and the operational signer read the ticket thresholds from.
 pub const TICKET_THRESHOLD_AMOUNTS_ENV: &str = "TICKET_THRESHOLD_AMOUNTS";
 
-/// The party key held by the operational signer at `socket`, under the pinned root keys.
+/// The party key held by the operational signer at `link`, under the pinned root keys.
 fn remote_party_key(
-    socket: &Path,
+    link: &crate::signer::SignerLink,
     party_id: &str,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SealedPartyKey> {
@@ -2435,7 +2449,7 @@ fn remote_party_key(
     else {
         bail!("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY must be an ML-DSA-65 SPKI public key");
     };
-    let remote = crate::signer::RemoteComposite::connect(socket, network, party_id, root_p384, root_mldsa65)?;
+    let remote = crate::signer::RemoteComposite::connect(link, network, party_id, root_p384, root_mldsa65)?;
     Ok(SealedPartyKey::RemoteCompositeP384MlDsa65(remote))
 }
 
@@ -3240,7 +3254,8 @@ where
 }
 
 // ============================================================================
-// [control] and [vetted_packages] (a strict second TOML pass)
+// [control], [vetted_packages], [controller], [verify] and [trusted_packages]
+// (a strict second TOML pass)
 // ============================================================================
 
 /// Largest `[control] swap_max_deviation_bps`: 100 %.
@@ -3252,7 +3267,7 @@ pub const MAX_SWAP_REFERENCE_MAX_AGE_SECS: u32 = 3_600;
 
 /// The keys of the control sections, with their section; one at the top level, or in a
 /// table that keeps unknown keys, is refused.
-const SECTION_KEYS: [(&str, &str); 10] = [
+const SECTION_KEYS: [(&str, &str); 11] = [
     ("auto_execute_commands", "control"),
     ("auto_accept_policies", "control"),
     ("swap_max_deviation_bps", "control"),
@@ -3263,10 +3278,17 @@ const SECTION_KEYS: [(&str, &str); 10] = [
     ("agent_party", "controller"),
     ("network", "controller"),
     ("mode", "verify"),
+    ("packages", "trusted_packages"),
 ];
 
 /// The sections read in this strict pass.
-const STRICT_SECTIONS: [&str; 4] = ["control", "vetted_packages", "controller", "verify"];
+const STRICT_SECTIONS: [&str; 5] = [
+    "control",
+    "vetted_packages",
+    "controller",
+    "verify",
+    "trusted_packages",
+];
 
 /// `[verify] mode`: how the verifier's newer checks act while the agent is not linked.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -3499,6 +3521,45 @@ pub(crate) struct ControlSections {
     pub(crate) vetted_packages: VettedPackages,
     pub(crate) controller: Option<ControllerSettings>,
     pub(crate) verify: VerifySettings,
+    pub(crate) trusted_packages: TrustedPackages,
+}
+
+/// `[trusted_packages]`: package ids the operator trusts besides the verifier's release table.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedPackagesToml {
+    #[serde(default)]
+    packages: Vec<TrustedPackageToml>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustedPackageToml {
+    id: String,
+    name: String,
+    version: String,
+}
+
+/// `[trusted_packages]` of a parsed agent.toml, checked against the verifier's release table:
+/// at most 256 entries, none renaming an id the table has, each of a name the table knows.
+fn trusted_packages_section(table: &toml::Table) -> Result<TrustedPackages> {
+    let Some(value) = table.get("trusted_packages") else {
+        return Ok(TrustedPackages::default());
+    };
+    let raw = value
+        .clone()
+        .try_into::<TrustedPackagesToml>()
+        .map_err(|e| anyhow!("invalid [trusted_packages] section: {e}"))?;
+    let entries = raw
+        .packages
+        .into_iter()
+        .map(|p| TrustedPackage {
+            id: p.id,
+            name: p.name,
+            version: p.version,
+        })
+        .collect();
+    TrustedPackages::new(entries).map_err(|e| anyhow!("invalid [trusted_packages] section: {e}"))
 }
 
 #[derive(Deserialize)]
@@ -3509,8 +3570,8 @@ struct VettedPackagesToml {
     packages: Option<Vec<String>>,
 }
 
-/// Reads `[control]`, `[vetted_packages]`, `[controller]` and `[verify]`: an unknown key or a
-/// bad value refuses. The other agent.toml keys are not read here.
+/// Reads `[control]`, `[vetted_packages]`, `[controller]`, `[verify]` and `[trusted_packages]`:
+/// an unknown key or a bad value refuses. The other agent.toml keys are not read here.
 pub(crate) fn parse_control_sections(toml_str: &str) -> Result<ControlSections> {
     let table: toml::Table = toml::from_str(toml_str).context("agent.toml is not valid TOML")?;
     // The other passes ignore an unknown top-level key, so a section key there would be lost.
@@ -3563,7 +3624,14 @@ pub(crate) fn parse_control_sections(toml_str: &str) -> Result<ControlSections> 
             value.clone().try_into::<VerifySettings>().map_err(|e| anyhow!("invalid [verify] section: {e}"))?
         }
     };
-    Ok(ControlSections { control, vetted_packages, controller, verify })
+    let trusted_packages = trusted_packages_section(&table)?;
+    Ok(ControlSections {
+        control,
+        vetted_packages,
+        controller,
+        verify,
+        trusted_packages,
+    })
 }
 
 fn vetted_packages_of(raw: VettedPackagesToml) -> Result<VettedPackages> {
@@ -5438,6 +5506,129 @@ mod control_section_tests {
         let most: Vec<String> = (0..256u32).map(|i| format!("\"{i:064x}\"")).collect();
         let parsed = sections(&format!("[vetted_packages]\nmode = \"selected\"\npackages = [{}]\n", most.join(", ")));
         assert_eq!(parsed.vetted_packages.describe(), "selected (256 packages)");
+    }
+
+    #[test]
+    fn trusted_packages_are_read_strictly_and_checked_against_the_release_table() {
+        const NEW: &str = "abababababababababababababababababababababababababababababababab";
+        // The release table's splice-amulet 0.1.25
+        const RELEASED: &str = "c5203dee918350373a993328e345872113bd5f8c8f0f51967014d813e583ae66";
+        assert!(sections("auto_settle = true\n").trusted_packages.is_empty());
+        assert!(sections("[trusted_packages]\n").trusted_packages.is_empty());
+        assert!(
+            sections("[trusted_packages]\npackages = []\n")
+                .trusted_packages
+                .is_empty()
+        );
+        let entry = |id: &str, name: &str, version: &str| TrustedPackage {
+            id: id.to_string(),
+            name: name.to_string(),
+            version: version.to_string(),
+        };
+        let inline = sections(&format!(
+            "[trusted_packages]\npackages = [\n  {{ id = \"{NEW}\", name = \"splice-amulet\", version = \"0.1.27\" }},\n]\n"
+        ));
+        assert_eq!(
+            inline.trusted_packages.entries(),
+            &[entry(NEW, "splice-amulet", "0.1.27")]
+        );
+        assert_eq!(
+            inline.trusted_packages.describe(),
+            format!("1: splice-amulet 0.1.27 {NEW}")
+        );
+        let tables = sections(&format!(
+            "[[trusted_packages.packages]]\nid = \"{NEW}\"\nname = \"utility-registry-app-v0\"\nversion = \"0.11.0\"\n\
+             [[trusted_packages.packages]]\nid = \"{RELEASED}\"\nname = \"splice-amulet\"\nversion = \"0.1.25\"\n"
+        ));
+        assert_eq!(tables.trusted_packages.entries().len(), 2);
+        let config = BaseConfig::test_minimal().unwrap();
+        assert!(config.trusted_packages.is_empty());
+
+        let cases = [
+            ("bogus = 1".to_string(), "bogus"),
+            (
+                format!("packages = [{{ id = \"{NEW}\", name = \"splice-amulet\" }}]"),
+                "version",
+            ),
+            (
+                format!(
+                    "packages = [{{ id = \"{NEW}\", name = \"splice-amulet\", version = \"1\", note = \"x\" }}]"
+                ),
+                "note",
+            ),
+            (format!("packages = [\"{NEW}\"]"), "invalid"),
+            // An entry may not rename an id the release table has
+            (
+                format!(
+                    "packages = [{{ id = \"{RELEASED}\", name = \"splice-wallet\", version = \"0.1.25\" }}]"
+                ),
+                "may not rename",
+            ),
+            (
+                format!(
+                    "packages = [{{ id = \"{NEW}\", name = \"unlisted-package\", version = \"0.1.0\" }}]"
+                ),
+                "not a package name the release table knows",
+            ),
+            (
+                format!(
+                    "packages = [{{ id = \"{}\", name = \"splice-amulet\", version = \"0.1.27\" }}]",
+                    NEW.to_ascii_uppercase()
+                ),
+                "not a package id",
+            ),
+            (
+                format!(
+                    "packages = [{{ id = \"{NEW}\", name = \"splice-amulet\", version = \"0.1.27\" }}, \
+                     {{ id = \"{NEW}\", name = \"splice-amulet\", version = \"0.1.27\" }}]"
+                ),
+                "listed twice",
+            ),
+        ];
+        for (body, expected) in cases {
+            let err = refusal(&format!("[trusted_packages]\n{body}\n"));
+            assert!(
+                err.contains("[trusted_packages]") && err.contains(expected),
+                "{body}: {err}"
+            );
+        }
+        let many: Vec<String> = (0..257u32)
+            .map(|i| {
+                format!("{{ id = \"{i:064x}\", name = \"splice-amulet\", version = \"9.9.9\" }}")
+            })
+            .collect();
+        let err = refusal(&format!(
+            "[trusted_packages]\npackages = [{}]\n",
+            many.join(", ")
+        ));
+        assert!(err.contains("at most 256"), "{err}");
+        let most: Vec<String> = (0..256u32)
+            .map(|i| {
+                format!("{{ id = \"{i:064x}\", name = \"splice-amulet\", version = \"9.9.9\" }}")
+            })
+            .collect();
+        let parsed = sections(&format!(
+            "[trusted_packages]\npackages = [{}]\n",
+            most.join(", ")
+        ));
+        assert_eq!(parsed.trusted_packages.entries().len(), 256);
+        // The section names the one key it takes, which is checked at the top level too
+        let err = refusal("[trusted_packages]\nbogus = 1\n");
+        let taken: Vec<&str> = err
+            .split('`')
+            .skip(1)
+            .step_by(2)
+            .filter(|key| *key != "bogus")
+            .collect();
+        assert_eq!(taken, vec!["packages"], "{err}");
+        assert!(SECTION_KEYS.contains(&("packages", "trusted_packages")));
+        assert!(STRICT_SECTIONS.contains(&"trusted_packages"));
+        // A packages list at the top level names both sections it may belong under
+        let err = refusal("auto_settle = true\npackages = []\n");
+        assert!(
+            err.contains("packages belongs under [vetted_packages] or [trusted_packages]"),
+            "{err}"
+        );
     }
 
     #[test]

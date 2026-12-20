@@ -10,7 +10,7 @@ use rand::TryRng;
 use zeroize::Zeroize;
 
 use crate::secret::{IntoSealedPartyKey, Zeroizing};
-use crate::signer::{AgentSigner, ONBOARDING_MULTIHASH_LEN};
+use crate::signer::{AgentSigner, check_multihash};
 
 /// Most random scalars drawn for one P-384 key before key generation gives up.
 const P384_KEYGEN_MAX_DRAWS: usize = 64;
@@ -27,20 +27,16 @@ pub fn resolve_signer<K: IntoSealedPartyKey>(
     }
 }
 
-/// Decode a base64 Canton multihash, which must be 34 bytes.
+/// Decode a base64 Canton multihash: 34 bytes, starting with 0x12 0x20 (SHA-256).
 pub fn decode_multihash(base64_input: &str) -> Result<Vec<u8>> {
     let bytes = BASE64
         .decode(base64_input.trim())
         .context("Invalid base64 encoding")?;
-    anyhow::ensure!(
-        bytes.len() == ONBOARDING_MULTIHASH_LEN,
-        "Multihash must be 34 bytes. Got {} bytes.",
-        bytes.len()
-    );
+    check_multihash(&bytes)?;
     Ok(bytes)
 }
 
-/// Sign a 34-byte Canton multihash (base64-encoded input). Returns base64 signature.
+/// Sign a 34-byte Canton SHA-256 multihash (base64-encoded input). Returns base64 signature.
 pub fn sign_multihash(signer: &AgentSigner, base64_input: &str) -> Result<String> {
     signer.sign_raw_cli(&decode_multihash(base64_input)?)
 }
@@ -239,10 +235,20 @@ mod tests {
         let signer = resolve_signer(Some(&configured), None).unwrap();
         assert_eq!(sign_message(&signer, "hi").unwrap(), expected(b"hi"));
         assert_eq!(sign_binary(&signer, "0x0102").unwrap(), expected(&[1, 2]));
-        let multihash = BASE64.encode([0x12u8; 34]);
-        assert_eq!(sign_multihash(&signer, &multihash).unwrap(), expected(&[0x12u8; 34]));
-        let err = sign_multihash(&signer, &BASE64.encode([0x12u8; 33])).unwrap_err().to_string();
-        assert!(err.contains("Multihash must be 34 bytes. Got 33 bytes."), "{err}");
+        let mut multihash = [0x12u8; 34];
+        multihash[1] = 0x20;
+        assert_eq!(sign_multihash(&signer, &BASE64.encode(multihash)).unwrap(), expected(&multihash));
+        let err = sign_multihash(&signer, &BASE64.encode(&multihash[..33])).unwrap_err().to_string();
+        assert!(err.contains("a multihash must be 34 bytes, got 33"), "{err}");
+        // 34 bytes that are no SHA-256 multihash are refused before the key is used
+        for prefix in [[0x12u8, 0x12], [0x00, 0x00], [0x20, 0x12]] {
+            let mut other = multihash;
+            other[..2].copy_from_slice(&prefix);
+            let err = sign_multihash(&signer, &BASE64.encode(other)).unwrap_err().to_string();
+            assert!(err.contains("must start with 0x12 0x20"), "{prefix:?}: {err}");
+        }
+        let err = sign_multihash(&signer, &BASE64.encode([0x12u8; 32])).unwrap_err().to_string();
+        assert!(err.contains("a multihash must be 34 bytes, got 32"), "{err}");
 
         let other = bs58::encode([12u8; 32]).into_string();
         let overridden = resolve_signer(Some(&configured), Some(&other)).unwrap();

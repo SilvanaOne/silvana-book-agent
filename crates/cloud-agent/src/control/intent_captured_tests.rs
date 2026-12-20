@@ -88,10 +88,16 @@ fn platform() -> PlatformParties {
     }
 }
 
+/// A linked agent on the captured records' synchronizer.
+fn captured_linked() -> VerifyMode {
+    let synchronizer = tx_verifier::Synchronizer::expected(crate::test_util::CAPTURED_SYNCHRONIZER);
+    VerifyMode { strict_all: true, setting: VerifySetting::Default, synchronizer, packages: Default::default() }
+}
+
 /// The verification and content check a linked agent runs before signing the record; a
 /// directed record is checked against the command rebuilt from its canonical bytes.
 fn content_check(r: &Record, platform: &PlatformParties) -> Result<(), ContentRefusal> {
-    let linked = VerifyMode { strict_all: true, setting: VerifySetting::Default };
+    let linked = captured_linked();
     let verification = tx_verifier::verify_and_hash_with(
         &r.prepared,
         &r.server_hash_base64,
@@ -162,7 +168,7 @@ fn an_allocation_settling_a_year_from_now_is_refused() {
     let platform = platform();
     let year = agent_logic::clock::now_micros_i64() + 365 * 86_400_000_000;
     for r in load("allocate") {
-        let linked = VerifyMode { strict_all: true, setting: VerifySetting::Default };
+        let linked = captured_linked();
         let verification = tx_verifier::verify_and_hash_with(
             &r.prepared,
             &r.server_hash_base64,

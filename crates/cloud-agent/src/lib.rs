@@ -22,16 +22,15 @@ use agent_logic::supervise;
 pub use message_signing::{AgentKeyMode, PartyKeySpec};
 use orderbook_proto::ledger::{
     AcceptCip56Params, ExecuteMultiCallParams, FaucetInstrument, FaucetRequest, PreapprovalInfo,
-    GetAgentConfigRequest, GetAgentConfigResponse, GetOnboardingStatusRequest, LockHoldingsParams,
+    GetAgentConfigRequest, GetAgentConfigResponse, GetOnboardingStatusRequest,
     McBatchPay, McPaymentTarget, MessageSignature, MultiCallOp,
     GetOnboardingStatusResponse, OnboardingStatus as ProtoOnboardingStatus, PartyKeySpec as ProtoPartyKeySpec,
     PrepareTransactionRequest, PrepayTrafficParams,
-    ProcessLockUnlockRequestsParams, RegisterAgentRequest, RegisterAgentResponse,
+    RegisterAgentRequest, RegisterAgentResponse,
     RequestPreapprovalParams, RequestRecurringPayasyougoParams, RequestRecurringPrepaidParams,
-    RequestUserServiceParams, ResizeLockParams, SplitCcParams, SubmitOnboardingSignatureRequest,
-    SubmitOnboardingSignatureResponse, TerminateLockParams,
+    RequestUserServiceParams, SplitCcParams, SubmitOnboardingSignatureRequest,
+    SubmitOnboardingSignatureResponse,
     TokenBalance, TransactionOperation, TransferCcParams, TransferCip56Params,
-    VotingAllocation as ProtoVotingAllocation, VotingRequest as ProtoVotingRequest,
     d_app_provider_service_client::DAppProviderServiceClient, prepare_transaction_request::Params,
 };
 use tx_verifier::OperationExpectation;
@@ -58,6 +57,7 @@ pub mod payment_queue;
 pub mod prepaid_poller;
 pub mod rfq_handler;
 pub mod rfq_v2;
+mod server_template;
 pub mod split_worker;
 #[cfg(test)]
 mod test_util;
@@ -261,9 +261,12 @@ pub enum TransferCommands {
     },
 }
 
+/// Raw signing, for manual use only: the agent signs the given bytes as they are, without
+/// verifying what they are, and a linked agent refuses it.
 #[derive(Subcommand)]
 pub enum SignCommands {
-    /// Sign a 34-byte multihash (Canton format) using the agent party key (P-384 or Ed25519)
+    /// Sign a 34-byte SHA-256 multihash (Canton format) using the agent party key, unverified:
+    /// sign only a multihash you computed yourself. Refused for a linked agent
     Multihash {
         /// Base64-encoded 34-byte multihash
         #[arg(long)]
@@ -272,7 +275,8 @@ pub enum SignCommands {
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign a text message using the agent party key (P-384 or Ed25519)
+    /// Sign a text message using the agent party key (P-384 or Ed25519), unverified. Refused
+    /// for a linked agent
     Message {
         /// Text message to sign (signed as UTF-8 bytes)
         #[arg(long)]
@@ -281,7 +285,9 @@ pub enum SignCommands {
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign binary data using the agent party key (P-384 or Ed25519)
+    /// Sign binary data using the agent party key (P-384 or Ed25519), unverified: the bytes
+    /// could be a transaction hash, so sign only bytes you produced yourself. Refused for a
+    /// linked agent
     Binary {
         /// Hex-encoded binary data (with or without 0x prefix)
         #[arg(long)]
@@ -342,109 +348,6 @@ pub enum SubscriptionCommands {
         /// External reference
         #[arg(long)]
         reference: Option<String>,
-    },
-}
-
-#[derive(Subcommand)]
-pub enum LockCommands {
-    /// Lock holdings via LockService.LockHoldings
-    Holdings {
-        /// LockService contract ID
-        #[arg(long)]
-        lock_service_cid: String,
-        /// LockService template ID
-        #[arg(long)]
-        lock_service_template_id: String,
-        /// LockService created_event_blob (for disclosure)
-        #[arg(long)]
-        lock_service_blob: String,
-        /// Amount to lock
-        #[arg(long)]
-        amount: String,
-        /// Instrument token ID (e.g., "HECTO")
-        #[arg(long)]
-        instrument_id: String,
-        /// Lock context (UUIDv7; generated if omitted)
-        #[arg(long)]
-        context: Option<String>,
-        /// JSON file with initial voting allocations (array of {context, amount})
-        #[arg(long)]
-        allocations_file: Option<String>,
-        /// Fee recipient party IDs
-        #[arg(long, num_args = 1..)]
-        fee_parties: Vec<String>,
-        /// Fee amounts (one per fee party)
-        #[arg(long, num_args = 1..)]
-        fee_amounts: Vec<String>,
-        /// Amulet contract IDs for fee payment
-        #[arg(long, num_args = 1..)]
-        amulet_cids: Vec<String>,
-    },
-    /// Process voting lock/unlock requests on LockController
-    Vote {
-        /// LockController contract ID
-        #[arg(long)]
-        lock_controller_cid: String,
-        /// LockController template ID
-        #[arg(long)]
-        lock_controller_template_id: String,
-        /// JSON file with voting requests (array of {context, amount, direction})
-        #[arg(long)]
-        requests_file: String,
-        /// Fee recipient party IDs
-        #[arg(long, num_args = 1..)]
-        fee_parties: Vec<String>,
-        /// Fee amounts (one per fee party)
-        #[arg(long, num_args = 1..)]
-        fee_amounts: Vec<String>,
-        /// Amulet contract IDs for fee payment
-        #[arg(long, num_args = 1..)]
-        amulet_cids: Vec<String>,
-    },
-    /// Resize lock amount on LockController
-    Resize {
-        /// LockController contract ID
-        #[arg(long)]
-        lock_controller_cid: String,
-        /// LockController template ID
-        #[arg(long)]
-        lock_controller_template_id: String,
-        /// New lock amount
-        #[arg(long)]
-        new_amount: String,
-        /// Instrument token ID (for querying additional holdings)
-        #[arg(long)]
-        instrument_id: String,
-        /// JSON file with voting requests to apply atomically (optional)
-        #[arg(long)]
-        requests_file: Option<String>,
-        /// Fee recipient party IDs
-        #[arg(long, num_args = 1..)]
-        fee_parties: Vec<String>,
-        /// Fee amounts (one per fee party)
-        #[arg(long, num_args = 1..)]
-        fee_amounts: Vec<String>,
-        /// Amulet contract IDs for fee payment
-        #[arg(long, num_args = 1..)]
-        amulet_cids: Vec<String>,
-    },
-    /// Terminate lock on LockController (requires all allocations unlocked)
-    Terminate {
-        /// LockController contract ID
-        #[arg(long)]
-        lock_controller_cid: String,
-        /// LockController template ID
-        #[arg(long)]
-        lock_controller_template_id: String,
-        /// Fee recipient party IDs
-        #[arg(long, num_args = 1..)]
-        fee_parties: Vec<String>,
-        /// Fee amounts (one per fee party)
-        #[arg(long, num_args = 1..)]
-        fee_amounts: Vec<String>,
-        /// Amulet contract IDs for fee payment
-        #[arg(long, num_args = 1..)]
-        amulet_cids: Vec<String>,
     },
 }
 
@@ -1790,9 +1693,10 @@ pub async fn run_fill(
     // handling — both observe the same signal; `tokio::signal::ctrl_c()` is
     // idempotent across multiple awaiters.)
     let fill_backend_shutdown = Shutdown::new();
+    // A dry run archives no session certificate beside the state file
     agent_logic::signer::SessionManager::ensure_for_config(
         &config,
-        Some(&state_file),
+        (!dry_run).then_some(state_file.as_path()),
         Some(fill_backend_shutdown.clone()),
     )
     .await?;
@@ -1819,8 +1723,8 @@ pub async fn run_fill(
     // CC-only dust merge for the fill path (no ladders here → this cache has no
     // dust thresholds, so the merge worker falls back to legacy total-count
     // consolidation on CC). Preserves the merge that previously ran via the
-    // backend constructor.
-    if config.merge_threshold.is_some() {
+    // backend constructor. Its merges are real transactions, so a dry run has none.
+    if config.merge_threshold.is_some() && !dry_run {
         crate::merge_worker::spawn_merge_worker(
             config.clone(),
             backend.holdings_cache().clone(),
@@ -1871,6 +1775,7 @@ pub async fn run_fill(
         atomic,
         fee_tokens,
         prune_fee_tokens,
+        dry_run,
     };
 
     // Keep `backend` alive so its ACS worker keeps refreshing amulets until return.
@@ -2337,6 +2242,23 @@ pub async fn run_info(config: BaseConfig, command: InfoCommands) -> Result<()> {
     Ok(())
 }
 
+/// The line a command's dry run ends with: it submitted nothing.
+pub const DRY_RUN_NOTHING_SUBMITTED: &str = "Dry run: nothing was submitted.";
+
+/// What a command prints once its transaction went through: `done` with its update id; under
+/// `--dry-run`, which submits nothing and so has no update id, that nothing was submitted.
+pub(crate) fn submitted_line(
+    dry_run: bool,
+    update_id: &str,
+    done: impl FnOnce(&str) -> String,
+) -> String {
+    if dry_run {
+        DRY_RUN_NOTHING_SUBMITTED.to_string()
+    } else {
+        done(update_id)
+    }
+}
+
 // ============================================================================
 // Preapproval commands
 // ============================================================================
@@ -2426,8 +2348,10 @@ pub async fn run_preapproval(
                 )
                 .await?;
             println!(
-                "CIP-56 preapproval created, update id: {}",
-                result.update_id
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "CIP-56 preapproval created, update id: {id}"
+                ))
             );
         }
         PreapprovalCommands::Fetch => {
@@ -2659,7 +2583,12 @@ pub async fn run_subscription(
                     force,
                 )
                 .await?;
-            println!("Recurring prepaid requested: {}", result.update_id);
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "Recurring prepaid requested: {id}"
+                ))
+            );
         }
         SubscriptionCommands::RequestPayasyougo {
             app,
@@ -2703,7 +2632,12 @@ pub async fn run_subscription(
                     force,
                 )
                 .await?;
-            println!("Recurring pay-as-you-go requested: {}", result.update_id);
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "Recurring pay-as-you-go requested: {id}"
+                ))
+            );
         }
     }
 
@@ -2869,7 +2803,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!("CC transfer sent: {}", result.update_id);
                 report_transfer_outcome(&result.created_contracts);
             }
@@ -2991,7 +2927,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!(
                     "CIP-56 transfer sent ({}): {}",
                     instrument_id, result.update_id
@@ -3029,6 +2967,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -3083,6 +3025,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -3263,7 +3209,9 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
-            if !result.update_id.is_empty() {
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+            } else if !result.update_id.is_empty() {
                 println!("Batch pay completed: {}", result.update_id);
             }
         }
@@ -3319,6 +3267,10 @@ pub async fn run_transfer(
                     force,
                 )
                 .await?;
+            if dry_run {
+                println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                return Ok(());
+            }
             if result.update_id.is_empty() {
                 return Ok(());
             }
@@ -3771,7 +3723,7 @@ fn struct_field_string(
 }
 
 /// The raw value a .env line sets for `key`, if it sets it: the one key matcher of
-/// [`read_env_value`], [`upsert_env_value`] and [`add_env_default`] (trimmed, optionally
+/// [`read_env_value`] and [`upsert_env_value`] (trimmed, optionally
 /// exported; comments and longer keys set nothing).
 pub(crate) fn env_line_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let line = line.trim();
@@ -3860,29 +3812,58 @@ fn upserted_env(
         }
         Err(e) => return Err(e).context("Failed to read .env file"),
     };
-    Ok(upserted_env_text(&content, key, value))
+    let updated = upserted_env_text(&content, key, value)?;
+    reads_back(&content, &updated, key, value)
+        .with_context(|| format!("{} was not changed", env_file.display()))?;
+    Ok(updated)
+}
+
+/// Refuses `updated`, the env file `content` with `key` set to `value`, unless the loader reads
+/// `value` on every line that sets `key` and the other variables as before, in the same order:
+/// a line written into another variable's quoted value would take it in, or be taken in. A file
+/// the loader cannot read at all is left to the check of the line itself.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn reads_back(content: &str, updated: &str, key: &str, value: &str) -> Result<()> {
+    let Ok(before) = env::FileVars::from_body(content.as_bytes()) else {
+        return Ok(());
+    };
+    let after = env::FileVars::from_body(updated.as_bytes())
+        .with_context(|| format!("setting {key} would leave a file the loader does not read"))?;
+    let others = |vars: &env::FileVars| -> Vec<String> {
+        vars.names().filter(|name| *name != key).map(str::to_string).collect()
+    };
+    anyhow::ensure!(
+        others(&before) == others(&after),
+        "setting {key} would change which other variables the loader reads; a quoted value in the file spans the line"
+    );
+    let mut set = after.all(key).peekable();
+    anyhow::ensure!(
+        set.peek().is_some() && set.all(|v| v == value),
+        "the loader would not read {key} back as written; a quoted value in the file spans its line"
+    );
+    Ok(())
 }
 
 /// `content` with `key` set to `value`: the first line setting it is replaced, later ones dropped.
+/// The line written is one the loader reads back as `key` set to `value` alone
+/// ([`env::assignment`]); a key or value it cannot be is refused and nothing changes.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 pub(crate) fn upserted_env_text(
     content: &str,
     key: &str,
     value: &str,
-) -> agent_logic::secret::Zeroizing<String> {
+) -> Result<agent_logic::secret::Zeroizing<String>> {
+    let assignment = env::assignment(key, value)?;
     let cap = content
         .len()
-        .saturating_add(key.len())
-        .saturating_add(value.len())
-        .saturating_add(4);
+        .saturating_add(assignment.len())
+        .saturating_add(3);
     let mut out = agent_logic::secret::Zeroizing::new(String::with_capacity(cap));
     let mut found = false;
     for line in content.lines() {
         if env_line_value(line, key).is_some() {
             if !found {
-                out.push_str(key);
-                out.push('=');
-                out.push_str(value);
+                out.push_str(&assignment);
                 out.push('\n');
                 found = true;
             }
@@ -3892,12 +3873,10 @@ pub(crate) fn upserted_env_text(
         out.push('\n');
     }
     if !found {
-        out.push_str(key);
-        out.push('=');
-        out.push_str(value);
+        out.push_str(&assignment);
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// Comments out the lines that set any of `keys`, keeping them in the file, which ends up 0600.
@@ -3922,61 +3901,6 @@ fn comment_out_env_keys(env_file: &std::path::Path, keys: &[&str]) -> Result<()>
         .context("Failed to write .env file")
 }
 
-/// What [`add_env_default`] found in the env file, or did to it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvDefault {
-    /// A line already sets the key; nothing was written.
-    Present,
-    /// A line sets the key to an empty value; nothing was written.
-    Blank,
-    /// The file is read-only; nothing was written.
-    ReadOnly,
-    /// The comment and the `key=value` line were appended.
-    Added,
-}
-
-/// Appends `comment` (each line as `# …`) and `key=value` to the env file, unless a line
-/// already sets `key` (also blank, indented or exported) or the file is read-only. The file
-/// is appended to in place, never replaced, so a value another process rewrites meanwhile
-/// (a linked agent's control marker) is kept. A missing file is created 0600.
-pub fn add_env_default(env_file: &std::path::Path, key: &str, value: &str, comment: &[&str]) -> Result<EnvDefault> {
-    use std::io::Write as _;
-    let content = match std::fs::read_to_string(env_file) {
-        Ok(content) => agent_logic::secret::Zeroizing::new(content),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            agent_logic::secret::Zeroizing::new(String::new())
-        }
-        Err(e) => return Err(e).context("Failed to read .env file"),
-    };
-    if let Some(found) = content.lines().find_map(|line| env_line_value(line, key)) {
-        let blank = found.trim().trim_matches(['"', '\'']).trim().is_empty();
-        return Ok(if blank { EnvDefault::Blank } else { EnvDefault::Present });
-    }
-    if std::fs::metadata(env_file).is_ok_and(|meta| meta.permissions().readonly()) {
-        return Ok(EnvDefault::ReadOnly);
-    }
-    let mut block = String::new();
-    if !content.is_empty() && !content.ends_with('\n') {
-        block.push('\n');
-    }
-    for line in comment {
-        block.push_str("# ");
-        block.push_str(line);
-        block.push('\n');
-    }
-    block.push_str(key);
-    block.push('=');
-    block.push_str(value);
-    block.push('\n');
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(env_file).context("Failed to open .env file")?;
-    file.write_all(block.as_bytes()).context("Failed to write .env file")?;
-    file.sync_all().context("Failed to sync .env file")?;
-    Ok(EnvDefault::Added)
-}
 
 /// Write all server config values from GetAgentConfigResponse to .env; the platform parties are
 /// pinned only where the env sets none and used by this process at once. Returns how they stand.
@@ -4011,43 +3935,16 @@ fn write_server_config_with(
 ) -> Result<Vec<(&'static str, control::pins::PinState)>> {
     // Checked before anything is written.
     let pins = control::pins::template_pins(&config_resp.env)?;
-    // Write all KEY=VALUE pairs from the server's .env.agent
-    for line in config_resp.env.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim().trim_matches('"');
-            // Don't overwrite agent-specific keys; control settings are never server data, and the pins are written below.
-            // The Ethereum RPC is the operator's own endpoint (it may carry a key): never server data either.
-            if matches!(
-                key,
-                "PARTY_AGENT"
-                    | "PARTY_AGENT_PRIVATE_KEY"
-                    | "PARTY_AGENT_PUBLIC_KEY"
-                    | "PARTY_AGENT_KEY_SPEC"
-                    | "PARTY_AGENT_ROOT_P384_PRIVATE_KEY"
-                    | "PARTY_AGENT_ROOT_P384_PUBLIC_KEY"
-                    | "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"
-                    | "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY"
-                    | "PARTY_AGENT_OP_P384_PRIVATE_KEY"
-                    | "PARTY_AGENT_OP_P384_PUBLIC_KEY"
-                    | "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY"
-                    | "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY"
-                    | "ORDERBOOK_GRPC_URL"
-                    | "ETHEREUM_RPC_URL"
-                    | agent_logic::control_store::MARKER_ENV
-                    | agent_logic::control_store::CONTROL_DIR_ENV
-                    | "PARTY_FEE"
-                    | "PARTY_PREPAID_TRAFFIC"
-                    | control::pins::TRAFFIC_FEE_KEY
-            ) {
-                continue;
-            }
-            upsert_env_value(env_file, key, value)?;
-        }
+    env::assignment("ORDERBOOK_GRPC_URL", rpc).context("the rpc cannot be written to the env file")?;
+    // Only the variables an agent takes from the rpc (server_template::SERVER_KEYS), each line
+    // read as the env-file loader reads it; whatever else the template sets is named and left
+    // out. The pins are written below, where the env sets none, and the rpc is the operator's.
+    let (writes, skipped) = server_template::plan(&config_resp.env);
+    for skipped in &skipped {
+        println!("Warning: {skipped}");
+    }
+    for (key, value) in &writes {
+        upsert_env_value(env_file, key, value)?;
     }
     // Always set the RPC URL from the --rpc flag
     upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
@@ -4194,14 +4091,12 @@ impl OnboardTarget {
     }
 }
 
-/// The `CANTON_CHAIN` an agent config template names, if it names one.
+/// The `CANTON_CHAIN` an agent config template names, if it names one, read as the env-file
+/// loader reads the line that onboarding writes.
 fn template_chain(config_resp: &GetAgentConfigResponse) -> Option<String> {
-    config_resp.env.lines().find_map(|line| {
-        let (key, value) = line.trim().split_once('=')?;
-        (key.trim() == agent_logic::control_store::CHAIN_ENV)
-            .then(|| value.trim().trim_matches('"').trim().to_string())
-            .filter(|chain| !chain.is_empty())
-    })
+    server_template::value(&config_resp.env, agent_logic::control_store::CHAIN_ENV)
+        .map(|chain| chain.trim().to_string())
+        .filter(|chain| !chain.is_empty())
 }
 
 /// Refuses an agent config template for another network than the chosen one, before
@@ -4634,12 +4529,24 @@ const ONBOARDING_MAX_DECODING_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retry budget for transient post-onboarding RPCs.
 const LEDGER_ONBOARDING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Non-Ed25519 keys (P-384, ML-DSA-65) always require verified topology transactions;
-/// Ed25519 tolerates older servers omitting `key_spec`.
+/// The onboarding multihash to sign, once the topology transactions the server sent are
+/// checked against it: they must hash to it and bind the agent's key alone. A server that sends
+/// none gets no signature, whatever the key kind.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
-fn should_refuse_empty_topology(signer_spec: PartyKeySpec, reported_key_spec: i32) -> bool {
-    matches!(signer_spec, PartyKeySpec::EcP384 | PartyKeySpec::MlDsa65)
-        || reported_key_spec != ProtoPartyKeySpec::Unspecified as i32
+fn verified_onboarding_multihash(
+    multihash: &str,
+    topology_transactions: &[Vec<u8>],
+    party_id: Option<&str>,
+    agent_key: &message_signing::PartyPublicKey,
+) -> Result<Vec<u8>> {
+    let multihash_bytes = agent_logic::sign::decode_multihash(multihash)?;
+    agent_logic::topology_verify::verify_onboarding_topology(
+        topology_transactions,
+        &multihash_bytes,
+        agent_key,
+        party_id.filter(|s| !s.is_empty()),
+    )?;
+    Ok(multihash_bytes)
 }
 
 /// One typed-status RPC call eligible for bounded transient retries.
@@ -5312,37 +5219,23 @@ pub async fn run_onboard_with_link(
             })?;
 
         println!("\nSigning multihash...");
-        let multihash_bytes = agent_logic::sign::decode_multihash(&multihash)?;
-        if !status_resp.topology_transactions.is_empty() {
-            agent_logic::topology_verify::verify_onboarding_topology(
-                &status_resp.topology_transactions,
-                &multihash_bytes,
-                &signer.party_public_key(),
-                status_resp.party_id.as_deref().filter(|s| !s.is_empty()),
-            )
-            .map_err(|e| {
-                anyhow!(
-                    "waiting-list id {}: {e:#}\n{}",
-                    entry.waiting_list_id,
-                    start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
-                )
-            })?;
-            println!(
-                "Verified {} topology transaction(s) match multihash and agent key.",
-                status_resp.topology_transactions.len()
-            );
-        } else if should_refuse_empty_topology(signer.key_spec(), status_resp.key_spec) {
-            anyhow::bail!(
-                "waiting-list id {}: refusing to sign: server omitted topology_transactions required for {} onboarding\n{}",
+        let multihash_bytes = verified_onboarding_multihash(
+            &multihash,
+            &status_resp.topology_transactions,
+            status_resp.party_id.as_deref(),
+            &signer.party_public_key(),
+        )
+        .map_err(|e| {
+            anyhow!(
+                "waiting-list id {}: {e:#}\n{}",
                 entry.waiting_list_id,
-                signer.key_spec().as_str(),
                 start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
-            );
-        } else {
-            println!(
-                "Warning: server omitted topology_transactions (older server); proceeding without local topology verification."
-            );
-        }
+            )
+        })?;
+        println!(
+            "Verified {} topology transaction(s) match multihash and agent key.",
+            status_resp.topology_transactions.len()
+        );
         let multihash_signature = signer.sign_onboarding_multihash(&multihash_bytes)?;
 
         let canonical = message_signing::canonical_submit_onboarding_signature(
@@ -6054,6 +5947,14 @@ pub async fn complete_ledger_onboarding(
     // run, apply from the next start.
     let process = |name: &str| std::env::var_os(name);
     let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
+    // Onboarding does not attach: what it signs here and in the USDCx steps runs on the
+    // network the operator chose (AGENT_NETWORK, else that of a known rpc) and the
+    // synchronizer the env file names.
+    crate::control::install_signing_settings_unless_installed(crate::control::onboarding_signing_settings(
+        &file_vars.get_with("SYNCHRONIZER_ID", &process).unwrap_or_default(),
+        file_vars.get_with(agent_logic::control_store::NETWORK_ENV, &process).as_deref(),
+        rpc,
+    ));
     let signer = agent_logic::signer::resolve(&cfg.private_key)?;
     let agent_public_key = signer.public_key();
     if !signer.is_composite() {
@@ -6731,18 +6632,15 @@ fn usdcx_onboarding_network(
         .map_err(|_| "skipped: Digital Asset's bridge runs on MainNet and TestNet only")
 }
 
-/// The Ethereum RPC of the bridge commands, on a network with the bridge (also with
-/// `--no-usdcx`, which leaves out only the agreement): the public default is written to the
-/// env file when the env sets none, and the endpoint in effect is reported (a private one by
-/// its host only).
+/// Reports the Ethereum endpoint of the bridge commands on a network with the bridge (a node by
+/// its host only); the env file is not changed.
 #[cfg(feature = "usdcx")]
 fn onboarding_ethereum_rpc(env_file: &std::path::Path, synchronizer_id: Option<&str>, current: Option<&str>) {
     let Some(eth) = onboarding_eth_network(synchronizer_id) else {
         return;
     };
-    let in_effect = usdcx::rpc::in_effect(current, eth);
-    let written = (in_effect == usdcx::rpc::InEffect::Unset).then(|| usdcx::rpc::write_default(Some(env_file), eth, false));
-    println!("\n{}", usdcx::rpc::onboarding_line(eth, in_effect, written.as_ref(), env_file));
+    let in_effect = usdcx::rpc::in_effect(current);
+    println!("\n{}", usdcx::rpc::onboarding_line(eth, in_effect, env_file));
 }
 
 /// The Ethereum network of the bridge for the recorded synchronizer; none off MainNet and TestNet.
@@ -6903,8 +6801,13 @@ pub async fn run_user_service(
                     force,
                 )
                 .await?;
-            println!("UserService requested: {}", result.update_id);
-            if let Some(cid) = result.contract_id {
+            println!(
+                "{}",
+                submitted_line(dry_run, &result.update_id, |id| format!(
+                    "UserService requested: {id}"
+                ))
+            );
+            if let Some(cid) = result.contract_id.filter(|_| !dry_run) {
                 println!("UserServiceRequest contract: {}", cid);
             }
         }
@@ -7549,9 +7452,14 @@ pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) 
     Ok(())
 }
 
+/// What `sign` prints before it signs.
+pub const SIGN_UNVERIFIED_WARNING: &str = "Warning: these bytes are signed as given, unverified: they could be a transaction \
+     hash or an onboarding multihash. Sign only bytes you produced yourself. A linked agent refuses this command.";
+
 /// `sign` with an explicit key: signing needs no party and no agent config.
 pub fn run_sign_standalone(command: SignCommands, private_key: &str) -> Result<()> {
     let signer = agent_logic::sign::resolve_signer::<agent_logic::secret::SealedPartyKey>(None, Some(private_key))?;
+    eprintln!("{SIGN_UNVERIFIED_WARNING}");
     match command {
         SignCommands::Multihash { input, .. } => {
             println!("{}", agent_logic::sign::sign_multihash(&signer, &input)?)
@@ -7567,6 +7475,7 @@ pub fn run_sign_standalone(command: SignCommands, private_key: &str) -> Result<(
 }
 
 pub fn run_sign(config: BaseConfig, command: SignCommands) -> Result<()> {
+    eprintln!("{SIGN_UNVERIFIED_WARNING}");
     match command {
         SignCommands::Multihash { input, private_key } => {
             let signer = agent_logic::sign::resolve_signer(Some(&config.private_key), private_key.as_deref())?;
@@ -7588,7 +7497,13 @@ pub fn run_sign(config: BaseConfig, command: SignCommands) -> Result<()> {
 // Faucet commands
 // ============================================================================
 
-pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bool) -> Result<()> {
+/// Runs a faucet command; the global `--dry-run` makes it the faucet's own dry run.
+pub async fn run_faucet(
+    config: BaseConfig,
+    command: FaucetCommands,
+    verbose: bool,
+    global_dry_run: bool,
+) -> Result<()> {
     let mut client = ledger_client::DAppProviderClient::new(
         &config.orderbook_grpc_url,
         &config.party_id,
@@ -7639,7 +7554,7 @@ pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bo
                     token_admin: resolved_admin,
                     ticket,
                     amount: amount.unwrap_or_default(),
-                    dry_run,
+                    dry_run: dry_run || global_dry_run,
                     request_signature: None,
                 })
                 .await?;
@@ -7666,298 +7581,6 @@ pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bo
             if verbose {
                 println!("\nFull response: {:?}", response);
             }
-        }
-    }
-
-    Ok(())
-}
-
-// ============================================================================
-// Lock commands
-// ============================================================================
-
-pub async fn run_lock(
-    config: BaseConfig,
-    command: LockCommands,
-    verbose: bool,
-    dry_run: bool,
-    force: bool,
-    confirm: bool,
-) -> Result<()> {
-    let mut client = ledger_client::DAppProviderClient::new(
-        &config.orderbook_grpc_url,
-        &config.party_id,
-        &config.role,
-        &config.private_key,
-        config.token_ttl_secs,
-        Some(config.node_name.as_str()),
-        &config.ledger_service_public_key,
-        Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
-    )
-    .await?;
-
-    match command {
-        LockCommands::Holdings {
-            lock_service_cid,
-            lock_service_template_id,
-            lock_service_blob,
-            amount,
-            instrument_id,
-            context,
-            allocations_file,
-            fee_parties,
-            fee_amounts,
-            amulet_cids,
-        } => {
-            let context = match context {
-                Some(context) => context,
-                None => agent_logic::clock::uuid_v7()?.to_string(),
-            };
-
-            // Load allocations from file if provided
-            let allocations: Vec<ProtoVotingAllocation> = match allocations_file {
-                Some(path) => {
-                    let content = std::fs::read_to_string(&path)
-                        .with_context(|| format!("Failed to read allocations file '{}'", path))?;
-                    let allocs: Vec<serde_json::Value> = serde_json::from_str(&content)
-                        .with_context(|| format!("Invalid allocations JSON in '{}'", path))?;
-                    allocs
-                        .iter()
-                        .map(|a| ProtoVotingAllocation {
-                            context: a
-                                .get("context")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            amount: a
-                                .get("amount")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0")
-                                .to_string(),
-                        })
-                        .collect()
-                }
-                None => vec![],
-            };
-
-            if confirm && !dry_run {
-                let lock = agent_logic::confirm::new_confirm_lock();
-                agent_logic::confirm::confirm_transaction(
-                    &lock,
-                    "Lock Holdings",
-                    &format!(
-                        "amount: {}, instrument: {}, context: {}",
-                        amount, instrument_id, context
-                    ),
-                )
-                .await?;
-            }
-
-            let expectation = OperationExpectation::LockHoldings {
-                party: config.party_id.clone(),
-                amount: amount.clone(),
-                instrument_id: instrument_id.clone(),
-                context: context.clone(),
-            };
-
-            let result = client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::LockHoldings as i32,
-                        params: Some(Params::LockHoldings(LockHoldingsParams {
-                            lock_service_cid,
-                            lock_service_template_id,
-                            lock_service_blob,
-                            amount,
-                            instrument_id,
-                            context: context.clone(),
-                            allocations,
-                            fee_party_ids: fee_parties,
-                            fee_amounts,
-                            amulet_cids,
-                        })),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    verbose,
-                    dry_run,
-                    force,
-                )
-                .await?;
-
-            println!("Lock holdings submitted, update id: {}", result.update_id);
-            println!("  Context: {}", context);
-        }
-        LockCommands::Vote {
-            lock_controller_cid,
-            lock_controller_template_id,
-            requests_file,
-            fee_parties,
-            fee_amounts,
-            amulet_cids,
-        } => {
-            let content = std::fs::read_to_string(&requests_file)
-                .with_context(|| format!("Failed to read requests file '{}'", requests_file))?;
-            let reqs_json: Vec<serde_json::Value> = serde_json::from_str(&content)
-                .with_context(|| format!("Invalid requests JSON in '{}'", requests_file))?;
-            let requests: Vec<ProtoVotingRequest> = reqs_json
-                .iter()
-                .map(|r| ProtoVotingRequest {
-                    context: r
-                        .get("context")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    amount: r
-                        .get("amount")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("0")
-                        .to_string(),
-                    direction: r
-                        .get("direction")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("VoteLock")
-                        .to_string(),
-                })
-                .collect();
-
-            let expectation = OperationExpectation::ProcessLockUnlockRequests {
-                party: config.party_id.clone(),
-                request_count: requests.len(),
-            };
-
-            let result = client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::ProcessLockUnlockRequests as i32,
-                        params: Some(Params::ProcessLockUnlockRequests(
-                            ProcessLockUnlockRequestsParams {
-                                lock_controller_cid,
-                                lock_controller_template_id,
-                                requests,
-                                fee_party_ids: fee_parties,
-                                fee_amounts,
-                                amulet_cids,
-                            },
-                        )),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    verbose,
-                    dry_run,
-                    force,
-                )
-                .await?;
-
-            println!("Vote submitted, update id: {}", result.update_id);
-        }
-        LockCommands::Resize {
-            lock_controller_cid,
-            lock_controller_template_id,
-            new_amount,
-            instrument_id,
-            requests_file,
-            fee_parties,
-            fee_amounts,
-            amulet_cids,
-        } => {
-            let requests: Vec<ProtoVotingRequest> = match requests_file {
-                Some(path) => {
-                    let content = std::fs::read_to_string(&path)
-                        .with_context(|| format!("Failed to read requests file '{}'", path))?;
-                    let reqs_json: Vec<serde_json::Value> = serde_json::from_str(&content)
-                        .with_context(|| format!("Invalid requests JSON in '{}'", path))?;
-                    reqs_json
-                        .iter()
-                        .map(|r| ProtoVotingRequest {
-                            context: r
-                                .get("context")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("")
-                                .to_string(),
-                            amount: r
-                                .get("amount")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("0")
-                                .to_string(),
-                            direction: r
-                                .get("direction")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("VoteLock")
-                                .to_string(),
-                        })
-                        .collect()
-                }
-                None => vec![],
-            };
-
-            let expectation = OperationExpectation::ResizeLock {
-                party: config.party_id.clone(),
-                new_amount: new_amount.clone(),
-            };
-
-            let result = client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::ResizeLock as i32,
-                        params: Some(Params::ResizeLock(ResizeLockParams {
-                            lock_controller_cid,
-                            lock_controller_template_id,
-                            new_amount,
-                            requests,
-                            instrument_id,
-                            fee_party_ids: fee_parties,
-                            fee_amounts,
-                            amulet_cids,
-                        })),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    verbose,
-                    dry_run,
-                    force,
-                )
-                .await?;
-
-            println!("Resize lock submitted, update id: {}", result.update_id);
-        }
-        LockCommands::Terminate {
-            lock_controller_cid,
-            lock_controller_template_id,
-            fee_parties,
-            fee_amounts,
-            amulet_cids,
-        } => {
-            let expectation = OperationExpectation::TerminateLock {
-                party: config.party_id.clone(),
-            };
-
-            let result = client
-                .submit_transaction(
-                    PrepareTransactionRequest {
-                        operation: TransactionOperation::TerminateLock as i32,
-                        params: Some(Params::TerminateLock(TerminateLockParams {
-                            lock_controller_cid,
-                            lock_controller_template_id,
-                            fee_party_ids: fee_parties,
-                            fee_amounts,
-                            amulet_cids,
-                        })),
-                        request_signature: None,
-                        controller_command: None,
-                    },
-                    &expectation,
-                    verbose,
-                    dry_run,
-                    force,
-                )
-                .await?;
-
-            println!("Terminate lock submitted, update id: {}", result.update_id);
         }
     }
 
@@ -8709,7 +8332,12 @@ pub async fn run_atomic(
                 }
                 let update_id =
                     venue_upkeep::create_venue(&mut client, &config, &market, &spki, flags).await?;
-                println!("AtomicDVP venue created for {}, update id: {}", market, update_id);
+                println!(
+                    "{}",
+                    submitted_line(dry_run, &update_id, |id| format!(
+                        "AtomicDVP venue created for {market}, update id: {id}"
+                    ))
+                );
             }
             AtomicVenueCommands::List => {
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
@@ -8774,8 +8402,14 @@ pub async fn run_atomic(
                     flags,
                 )
                 .await?;
-                println!("Venue key rotated for {}, update id: {}", market, update_id);
-                println!("(the venue has a NEW contract id — restart the LP agent to re-validate)");
+                if dry_run {
+                    println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                } else {
+                    println!("Venue key rotated for {}, update id: {}", market, update_id);
+                    println!(
+                        "(the venue has a NEW contract id — restart the LP agent to re-validate)"
+                    );
+                }
             }
             AtomicVenueCommands::Retire { market } => {
                 let mut client = atomic_swap::create_atomic_client(&config).await?;
@@ -8802,11 +8436,18 @@ pub async fn run_atomic(
                 }
                 let update_id =
                     venue_upkeep::retire_venue(&mut client, &config, &venue.contract_id, flags).await?;
-                println!("AtomicDVP venue retired for {}, update id: {}", market, update_id);
-                println!(
-                    "(re-create under the new registrar with `atomic venue create --market {}`)",
-                    market
-                );
+                if dry_run {
+                    println!("{DRY_RUN_NOTHING_SUBMITTED}");
+                } else {
+                    println!(
+                        "AtomicDVP venue retired for {}, update id: {}",
+                        market, update_id
+                    );
+                    println!(
+                        "(re-create under the new registrar with `atomic venue create --market {}`)",
+                        market
+                    );
+                }
             }
         },
 
@@ -8839,7 +8480,12 @@ pub async fn run_atomic(
                             force,
                         )
                         .await?;
-                    println!("Issued {} tickets, update id: {}", count, resp.update_id);
+                    println!(
+                        "{}",
+                        submitted_line(dry_run, &resp.update_id, |id| format!(
+                            "Issued {count} tickets, update id: {id}"
+                        ))
+                    );
                 }
                 AtomicTicketCommands::Cancel { cids, all_free } => {
                     let ticket_cids: Vec<String> = if all_free {
@@ -8863,7 +8509,12 @@ pub async fn run_atomic(
                     }
                     let update_id =
                         venue_upkeep::cancel_tickets(&mut client, &config, ticket_cids, flags).await?;
-                    println!("Tickets cancelled, update id: {}", update_id);
+                    println!(
+                        "{}",
+                        submitted_line(dry_run, &update_id, |id| format!(
+                            "Tickets cancelled, update id: {id}"
+                        ))
+                    );
                 }
             }
         }
@@ -8917,7 +8568,12 @@ pub async fn run_atomic(
             )
             .await?
             {
-                Some(update_id) => println!("Split submitted, update id: {}", update_id),
+                Some(update_id) => println!(
+                    "{}",
+                    submitted_line(dry_run, &update_id, |id| format!(
+                        "Split submitted, update id: {id}"
+                    ))
+                ),
                 None => println!("Nothing to split"),
             }
         }
@@ -9109,6 +8765,10 @@ pub async fn atomic_setup_with_spki(
                 continue;
             }
             match venue_upkeep::create_venue(&mut client, config, &m.market_id, quote_spki_hex, flags).await {
+                Ok(_) if dry_run => println!(
+                    "[3/6] Venue for {}: {DRY_RUN_NOTHING_SUBMITTED}",
+                    m.market_id
+                ),
                 Ok(update_id) => println!("[3/6] Venue created for {} (update {})", m.market_id, update_id),
                 Err(e) => {
                     warnings = warnings.saturating_add(1);
@@ -9141,6 +8801,10 @@ pub async fn atomic_setup_with_spki(
             )
             .await
             {
+                Ok(true) if dry_run => println!(
+                    "[4/6] Receiving preapproval for {} is missing: {DRY_RUN_NOTHING_SUBMITTED}",
+                    instr
+                ),
                 Ok(true) => println!("[4/6] Receiving preapproval created for {}", instr),
                 Ok(false) => println!(
                     "[4/6] Receiving preapproval for {} already present / not needed",
@@ -9197,6 +8861,10 @@ pub async fn atomic_setup_with_spki(
                         )
                         .await
                     {
+                        Ok(_) if dry_run => println!(
+                            "[5/6] {} tickets: {DRY_RUN_NOTHING_SUBMITTED}",
+                            v2.ticket_batch_size
+                        ),
                         Ok(resp) => println!(
                             "[5/6] Issued {} tickets (update {})",
                             v2.ticket_batch_size, resp.update_id
@@ -9282,6 +8950,9 @@ pub async fn atomic_setup_with_spki(
             )
             .await
             {
+                Ok(Some(_)) if dry_run => {
+                    println!("[6/6] Split for {}: {DRY_RUN_NOTHING_SUBMITTED}", symbol)
+                }
                 Ok(Some(update_id)) => println!(
                     "[6/6] Split committed for {} (update {})",
                     symbol, update_id
@@ -9667,6 +9338,17 @@ mod daemon_tests {
         assert_eq!(err.to_string(), AGENT_DRY_RUN_REFUSAL);
         assert_eq!(ledger.connections(), 0);
         ledger.stop().await;
+    }
+
+    // A dry run printed its success line with an empty update id, as if it had submitted
+    #[test]
+    fn a_dry_run_says_it_submitted_nothing() {
+        let done = |id: &str| format!("Issued 1 tickets, update id: {id}");
+        assert_eq!(submitted_line(true, "", done), DRY_RUN_NOTHING_SUBMITTED);
+        assert_eq!(
+            submitted_line(false, "1220ab", done),
+            "Issued 1 tickets, update id: 1220ab"
+        );
     }
 
     // Venue creation used to report an unpopulated registry when it only lacked the instrument
@@ -10537,7 +10219,7 @@ mod onboard_key_tests {
 
     #[cfg(feature = "usdcx")]
     #[test]
-    fn onboarding_writes_the_ethereum_rpc_only_on_a_network_with_the_bridge() {
+    fn onboarding_leaves_the_ethereum_rpc_alone() {
         use tx_verifier::usdcx::{MAINNET, TESTNET};
         let public = |id: Option<&str>| onboarding_eth_network(id).map(|n| n.public_rpc);
         assert_eq!(public(Some(MAINNET.synchronizer_id)), Some("https://ethereum-rpc.publicnode.com"));
@@ -10546,22 +10228,14 @@ mod onboard_key_tests {
         assert_eq!(public(Some(&other)), None);
         assert_eq!(public(Some(" ")), None);
         assert_eq!(public(None), None);
-        // Unset: the public default is written, with its comment, once.
+        // Unset: Ethereum goes through the rpc and nothing is written.
         let env = scratch_env(Some("PARTY_AGENT=p::1220\n"));
         onboarding_ethereum_rpc(&env, Some(MAINNET.synchronizer_id), None);
-        assert_eq!(read_env_value(&env, "ETHEREUM_RPC_URL").as_deref(), Some("https://ethereum-rpc.publicnode.com"));
-        let written = std::fs::read_to_string(&env).unwrap();
-        assert!(written.contains("# for example Alchemy: https://eth-mainnet.g.alchemy.com/v2/<your-api-key>\n"));
-        onboarding_ethereum_rpc(&env, Some(MAINNET.synchronizer_id), Some("https://ethereum-rpc.publicnode.com"));
-        assert_eq!(std::fs::read_to_string(&env).unwrap(), written);
-        // An endpoint the env sets is kept, and off the bridge's networks nothing is written.
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), "PARTY_AGENT=p::1220\n");
         let mine = "ETHEREUM_RPC_URL=https://eth-mainnet.g.alchemy.com/v2/k\n";
         let custom = scratch_env(Some(mine));
         onboarding_ethereum_rpc(&custom, Some(MAINNET.synchronizer_id), Some("https://eth-mainnet.g.alchemy.com/v2/k"));
         assert_eq!(std::fs::read_to_string(&custom).unwrap(), mine);
-        let devnet = scratch_env(Some("A=1\n"));
-        onboarding_ethereum_rpc(&devnet, Some(&other), None);
-        assert_eq!(std::fs::read_to_string(&devnet).unwrap(), "A=1\n");
     }
 
     #[test]
@@ -11331,15 +11005,76 @@ mod onboarding_resilience_tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn empty_topology_always_refused_for_p384_and_for_explicit_ed25519() {
-        let unspec = ProtoPartyKeySpec::Unspecified as i32;
-        let ed = ProtoPartyKeySpec::Ed25519 as i32;
-        let p384 = ProtoPartyKeySpec::EcP384 as i32;
+    fn a_server_template_never_sets_the_network_the_agent_signs_on() {
+        use agent_logic::control_store::NETWORK_ENV;
+        let path = std::env::temp_dir().join(format!("cloud-agent-signing-network-{}.env", std::process::id()));
+        let served = GetAgentConfigResponse {
+            env: format!("SYNCHRONIZER_ID=s\nCANTON_CHAIN=devnet\n{NETWORK_ENV}=devnet\n"),
+            ..Default::default()
+        };
+        std::fs::write(&path, "PARTY_AGENT=p::1220\n").unwrap();
+        write_server_config_with(&path, "http://127.0.0.1:1", &served, &|_| None).unwrap();
+        assert_eq!(read_env_value(&path, NETWORK_ENV), None);
+        assert_eq!(read_env_value(&path, "SYNCHRONIZER_ID").as_deref(), Some("s"));
+        // The operator's own setting stays
+        std::fs::write(&path, format!("{NETWORK_ENV}=local\n")).unwrap();
+        write_server_config_with(&path, "http://127.0.0.1:1", &served, &|_| None).unwrap();
+        assert_eq!(read_env_value(&path, NETWORK_ENV).as_deref(), Some("local"));
+        let _ = std::fs::remove_file(&path);
+    }
 
-        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, unspec));
-        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, p384));
-        assert!(!should_refuse_empty_topology(PartyKeySpec::Ed25519, unspec));
-        assert!(should_refuse_empty_topology(PartyKeySpec::Ed25519, ed));
+    #[test]
+    fn the_onboarding_multihash_is_signed_only_with_its_topology_for_every_key_kind() {
+        use agent_logic::topology_verify::{compute_multi_transaction_hash, fixtures};
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let key_of = |spec| {
+            let (_, public) = agent_logic::sign::generate_keypair_for_spec(spec).unwrap();
+            message_signing::PartyPublicKey::from_base58(&public).unwrap()
+        };
+        let reported = [
+            ProtoPartyKeySpec::Unspecified,
+            ProtoPartyKeySpec::Ed25519,
+            ProtoPartyKeySpec::EcP384,
+            ProtoPartyKeySpec::MlDsa65,
+        ];
+        // What the server answers: its topology transactions, and the key kind it records
+        let status = |topology: Vec<Vec<u8>>, spec: ProtoPartyKeySpec| GetOnboardingStatusResponse {
+            status: ProtoOnboardingStatus::SignatureRequired as i32,
+            key_spec: spec as i32,
+            topology_transactions: topology,
+            ..Default::default()
+        };
+        let verified = |status: &GetOnboardingStatusResponse, asked: &[u8], key: &message_signing::PartyPublicKey| {
+            verified_onboarding_multihash(&b64(asked), &status.topology_transactions, status.party_id.as_deref(), key)
+        };
+        for spec in [PartyKeySpec::Ed25519, PartyKeySpec::EcP384, PartyKeySpec::MlDsa65] {
+            let key = key_of(spec);
+            let topology = vec![fixtures::root_delegation(&key)];
+            let multihash = compute_multi_transaction_hash(&topology).unwrap();
+            let signed = verified(&status(topology.clone(), reported[0]), &multihash, &key).unwrap();
+            assert_eq!(signed, multihash.to_vec(), "{spec:?}");
+            // No topology: nothing is signed, whatever key kind the server reports, for any multihash
+            for reported in reported {
+                for asked in [multihash, [0x12; 34], {
+                    let mut m = [0x5a; 34];
+                    m[..2].copy_from_slice(&agent_logic::signer::MULTIHASH_SHA256_PREFIX);
+                    m
+                }] {
+                    let err = verified(&status(vec![], reported), &asked, &key).unwrap_err();
+                    let text = format!("{err:#}");
+                    assert!(text.contains("refusing to sign") || text.contains("signing refused"), "{spec:?} {reported:?}: {text}");
+                }
+            }
+            // Another multihash than the transactions', or transactions binding another key
+            let other = key_of(spec);
+            let theirs = vec![fixtures::root_delegation(&other)];
+            let their_multihash = compute_multi_transaction_hash(&theirs).unwrap();
+            for (topology, asked) in [(topology.clone(), their_multihash), (theirs.clone(), their_multihash), (theirs, multihash)] {
+                let err = verified(&status(topology, reported[0]), &asked, &key).unwrap_err();
+                assert!(format!("{err:#}").contains("refusing to sign"), "{spec:?}: {err:#}");
+            }
+        }
     }
 
     #[test]

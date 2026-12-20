@@ -9,8 +9,13 @@ use orderbook_proto::ledger::multi_call_op::Op as McOp;
 use orderbook_proto::ledger::prepare_transaction_request::Params;
 use orderbook_proto::rfqv2::prepare_atomic_transaction_request::Params as AtomicParams;
 use rust_decimal::Decimal;
-use tx_verifier::facts::{DvpTerms, ExerciseFact, FlowKind, QuoteSide, SERVICE_TEMPLATE, TxFacts, ValueFlow};
+use tx_verifier::facts::{
+    DvpTerms, ExerciseFact, FlowKind, LOCK_FUNDS_CHOICE, QuoteSide, RECURRING_SERVICE_TEMPLATE,
+    SERVICE_TEMPLATE, TxFacts, ValueFlow,
+};
 use tx_verifier::{ExpectedDvpTerms, HashCheck, OperationExpectation, VerificationResult};
+
+mod recurring;
 
 /// What the check takes from its caller besides the transaction and the request.
 pub struct ContentEnv<'a> {
@@ -127,8 +132,6 @@ impl std::error::Error for ContentRefusal {}
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Recipient {
     Party(String),
-    /// The holders of a lock the agent asked for; not known locally.
-    LockHolders,
     /// A platform party whose pin is not set: any receiver, and the check then refuses.
     Unpinned,
 }
@@ -171,7 +174,6 @@ impl Leg {
     fn matches(&self, flow: &ValueFlow) -> bool {
         let to = match &self.to {
             Recipient::Party(party) => flow.to == *party,
-            Recipient::LockHolders => flow.kind == FlowKind::Lock,
             Recipient::Unpinned => true,
         };
         to && self.kinds.contains(&flow.kind)
@@ -655,27 +657,16 @@ fn expected_legs(
             missing = pin;
             legs
         }
-        E::RequestRecurringPrepaid { app_party, amount: a, .. } => {
-            let mut legs = vec![Leg::exact(app_party, None, None, amount(a, "the payment amount")?, TRANSFER_KINDS)];
-            if let Some(Params::RequestRecurringPrepaid(p)) = ledger_params {
-                legs.push(Leg {
-                    to: Recipient::LockHolders,
-                    ..Leg::exact(app_party, None, None, amount(&p.locked_amount, "the locked amount")?, LOCK_KINDS)
-                });
-            }
-            legs
-        }
-        E::RequestRecurringPayasyougo { app_party, amount: a, .. } => {
-            vec![Leg::exact(app_party, None, None, amount(a, "the payment amount")?, TRANSFER_KINDS)]
-        }
-        E::LockHoldings { amount: a, instrument_id, .. } => vec![Leg {
-            to: Recipient::LockHolders,
-            ..Leg::exact("", None, Some(instrument_id), amount(a, "the lock amount")?, LOCK_KINDS)
-        }],
-        E::ResizeLock { new_amount, .. } => vec![Leg {
-            to: Recipient::LockHolders,
-            ..Leg::exact("", None, None, amount(new_amount, "the lock amount")?, LOCK_KINDS)
-        }],
+        E::RequestRecurringPrepaid {
+            app_party,
+            amount: a,
+            ..
+        } => recurring::prepaid_legs(env, agent, app_party, a, ledger_params, facts)?,
+        E::RequestRecurringPayasyougo {
+            app_party,
+            amount: a,
+            ..
+        } => recurring::payasyougo_legs(agent, app_party, a, ledger_params, facts)?,
         E::UsdcxBurn { amount: a, destination_recipient, .. } => {
             vec![Leg::exact(destination_recipient, None, None, amount(a, "the burn amount")?, BURN_KINDS)]
         }
@@ -687,8 +678,6 @@ fn expected_legs(
         | E::RequestUserService { .. }
         | E::AcceptCip56 { .. }
         | E::SplitCc { .. }
-        | E::ProcessLockUnlockRequests { .. }
-        | E::TerminateLock { .. }
         | E::IssueTickets { .. }
         | E::SplitHoldings { .. }
         | E::CreateAtomicDvpVenue { .. }
@@ -704,10 +693,8 @@ fn expected_legs(
     Ok((legs, missing))
 }
 
-/// The multicall and lock templates, as `module:entity`.
+/// The multicall template, as `module:entity`.
 const MULTICALL_TEMPLATE: &str = "MultiCall:MultiCall";
-const LOCK_SERVICE_TEMPLATE: &str = "Lock:LockService";
-const LOCK_CONTROLLER_TEMPLATE: &str = "Lock:LockController";
 /// The most roots a root refusal names.
 const MAX_NAMED_ROOTS: usize = 3;
 
@@ -723,10 +710,7 @@ fn expected_root(expectation: &OperationExpectation) -> Option<(&'static str, &'
         E::UpdateVenueKey { venue_cid, .. } => (VENUE_TEMPLATE, "AtomicDVP_UpdateKey", Some(venue_cid.as_str())),
         E::RetireVenue { venue_cid, .. } => (VENUE_TEMPLATE, "AtomicDVP_Retire", Some(venue_cid.as_str())),
         E::ExecuteMulticall { .. } => (MULTICALL_TEMPLATE, "Execute_MultiCall", None),
-        E::LockHoldings { .. } => (LOCK_SERVICE_TEMPLATE, "LockHoldings", None),
-        E::ProcessLockUnlockRequests { .. } => (LOCK_CONTROLLER_TEMPLATE, "ProcessLockUnlockRequests", None),
-        E::ResizeLock { .. } => (LOCK_CONTROLLER_TEMPLATE, "ResizeLock", None),
-        E::TerminateLock { .. } => (LOCK_CONTROLLER_TEMPLATE, "Terminate", None),
+        E::RequestRecurringPrepaid { .. } => (RECURRING_SERVICE_TEMPLATE, LOCK_FUNDS_CHOICE, None),
         E::PayFee { .. }
         | E::ProposeDvp { .. }
         | E::AcceptDvp { .. }
@@ -736,7 +720,6 @@ fn expected_root(expectation: &OperationExpectation) -> Option<(&'static str, &'
         | E::TransferCc { .. }
         | E::PrepayTraffic { .. }
         | E::RequestPreapproval { .. }
-        | E::RequestRecurringPrepaid { .. }
         | E::RequestRecurringPayasyougo { .. }
         | E::RequestUserService { .. }
         | E::TransferCip56 { .. }
@@ -877,6 +860,7 @@ fn check_content(
         check_root(operation, root, facts)?;
     }
     check_venues(env, agent, operation, expectation, request, facts)?;
+    recurring::check_elsewhere(operation, expectation, facts)?;
     check_command_id(directed, &facts.command_id).map_err(|e| {
         ContentRefusal::BadRequest(format!("the transaction's command id {:?} is refused: {}", facts.command_id, e.code_name()))
     })?;

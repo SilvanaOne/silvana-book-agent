@@ -42,8 +42,6 @@ pub const REFUSAL_LOOKUP_BACKOFF: Duration = Duration::from_secs(60);
 /// The inspector's answer for an operation whose fields it does not check yet.
 const STUB_SUMMARY_PREFIX: &str = "[STUB]";
 const STUB_WARNING: &str = "Transaction fields not yet verified for this operation";
-/// The verifier's own hash comparison, which the hash counters already count.
-const HASH_WARNING_PREFIX: &str = "Hash mismatch:";
 
 /// The process-wide survey that the submit paths record into.
 pub static SURVEY: Survey = Survey::new();
@@ -78,14 +76,19 @@ pub struct Counters {
     pub coverage_unverified: u64,
     /// The inspector answered with its "not yet verified" stub.
     pub stub_hits: u64,
-    /// Inspector warnings, besides the stub's and the hash comparison's.
+    /// Inspector warnings, besides the stub's.
     pub inspector_warnings: u64,
     /// Signed although a field check would refuse it under enforce.
     pub inspector_would_refuse: u64,
-    /// Signed with the server hash although enforce would refuse that hash.
+    /// Always 0: a hash that does not match is refused in every mode, never only observed.
+    /// Kept so the summary line keeps its fields.
     pub hash_would_refuse: u64,
     /// Its package ids could not be read.
     pub packages_error: u64,
+    /// The package pass found a package other than an anchored one ([`tx_verifier::packages`]).
+    pub package_findings: u64,
+    /// The package pass found an anchored package: an unknown splice-amulet version the DSO signs.
+    pub packages_anchored: u64,
 }
 
 impl Counters {
@@ -108,6 +111,10 @@ impl Counters {
         self.inspector_would_refuse = self.inspector_would_refuse.saturating_add(other.inspector_would_refuse);
         self.hash_would_refuse = self.hash_would_refuse.saturating_add(other.hash_would_refuse);
         self.packages_error = self.packages_error.saturating_add(other.packages_error);
+        self.package_findings = self.package_findings.saturating_add(other.package_findings);
+        self.packages_anchored = self
+            .packages_anchored
+            .saturating_add(other.packages_anchored);
     }
 }
 
@@ -212,18 +219,19 @@ impl Survey {
                 debug!(target: "control_survey", "{kind}: content check would refuse: {}", refusal_text(refusal));
             }
         }
+        // A signature needs a matching hash: the other two are counted should one slip through
         match hash_check {
             HashCheck::Match => seen.hash_match = 1,
             HashCheck::Mismatch { server_hex, computed_hex } => {
                 seen.hash_mismatch = 1;
                 warn!(
                     target: "control_survey",
-                    "{kind}: signed the server hash after a mismatch (server={server_hex}, computed={computed_hex})"
+                    "{kind}: recorded without a matching hash (server={server_hex}, computed={computed_hex})"
                 );
             }
             HashCheck::Uncomputed { reason } => {
                 seen.hash_uncomputed = 1;
-                warn!(target: "control_survey", "{kind}: signed the server hash; none was computed: {reason}");
+                warn!(target: "control_survey", "{kind}: recorded without a computed hash: {reason}");
             }
         }
         match facts {
@@ -275,23 +283,29 @@ impl Survey {
     }
 
     /// Counts what the verifier said of one signed transaction of `kind`: its coverage, the
-    /// stub, its inspector warnings and what enforce would have refused.
+    /// stub, its inspector warnings, what enforce would have refused and what the package pass
+    /// found.
     pub fn record_verification(&self, kind: &'static str, verification: &VerificationResult) {
         let stub = verification.summary.starts_with(STUB_SUMMARY_PREFIX);
         let warnings = verification
             .warnings
             .iter()
-            .filter(|w| !(stub && w.as_str() == STUB_WARNING) && !w.starts_with(HASH_WARNING_PREFIX))
+            .filter(|w| !(stub && w.as_str() == STUB_WARNING))
             .count();
         let inspector = verification.would_refuse.iter().any(|w| matches!(w, WouldRefuse::Inspector(_)));
-        let hash = verification.would_refuse.iter().any(|w| matches!(w, WouldRefuse::Hash(_)));
         let seen = Counters {
             coverage_fields: u64::from(matches!(verification.coverage, Coverage::Fields)),
             coverage_unverified: u64::from(matches!(verification.coverage, Coverage::Unverified)),
             stub_hits: u64::from(stub),
             inspector_warnings: u64::try_from(warnings).unwrap_or(u64::MAX),
             inspector_would_refuse: u64::from(inspector),
-            hash_would_refuse: u64::from(hash),
+            package_findings: u64::from(verification.packages.needs_warning()),
+            packages_anchored: u64::from(
+                verification
+                    .packages
+                    .count(tx_verifier::packages::FindingKind::Anchored)
+                    > 0,
+            ),
             ..Counters::default()
         };
         self.add(kind, &seen);
@@ -454,7 +468,9 @@ impl Survey {
         true
     }
 
-    /// One line with every kind's counters and packages; `None` before anything was signed.
+    /// One line with every kind's counters and packages; `None` before anything was signed. A
+    /// kind shows `package_findings=` and `packages_anchored=` once one of its transactions had
+    /// a package finding.
     pub fn summary(&self) -> Option<String> {
         let kinds: Vec<(&'static str, KindStats)> =
             sync::lock(&self.kinds).iter().map(|(kind, s)| (*kind, s.clone())).collect();
@@ -466,12 +482,17 @@ impl Survey {
             .iter()
             .map(|(kind, s)| {
                 let c = &s.counters;
+                let pinning = if c.package_findings > 0 || c.packages_anchored > 0 {
+                    format!(" package_findings={} packages_anchored={}", c.package_findings, c.packages_anchored)
+                } else {
+                    String::new()
+                };
                 format!(
                     "{kind} signed={} hash_match={} hash_mismatch={} hash_uncomputed={} \
                      facts_error={} facts_unmodelled={} outflows_to_others={} \
                      content_would_refuse={} pins_missing={} unlisted_inputs={} locked_own_holdings={} \
                      coverage_fields={} coverage_unverified={} stub_hits={} inspector_warnings={} \
-                     inspector_would_refuse={} hash_would_refuse={} \
+                     inspector_would_refuse={} hash_would_refuse={}{pinning} \
                      packages_error={} packages=[{}]",
                     c.signed,
                     c.hash_match,
@@ -756,10 +777,12 @@ mod tests {
             summary: summary.into(),
             warnings: warnings.iter().map(|w| w.to_string()).collect(),
             rejection_reason: None,
+            refusal: None,
             burn_holding_cids: Vec::new(),
             hash_check,
             coverage,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 
@@ -949,15 +972,9 @@ mod tests {
         let survey = Survey::new();
         // A checked operation that matched: no warnings, nothing refused
         survey.record_verification("transfer_cc", &verification(Coverage::Fields, HashCheck::Match, "ok", &[]));
-        // An observed hash fallback and an observed field check, with one inspector warning
-        let mut observed = verification(
-            Coverage::Fields,
-            mismatch(),
-            "ok",
-            &["Hash mismatch: server=aa, computed=bb", "TransferPreapproval_Send not found"],
-        );
+        // Observed field checks, with one inspector warning
+        let mut observed = verification(Coverage::Fields, HashCheck::Match, "ok", &["TransferPreapproval_Send not found"]);
         observed.would_refuse = vec![
-            WouldRefuse::Hash("mismatch".into()),
             WouldRefuse::Inspector("receiver differs".into()),
             WouldRefuse::Inspector("amount differs".into()),
         ];
@@ -965,9 +982,9 @@ mod tests {
         // The stub: its own warning is a stub hit, not an inspector warning
         let stub = verification(
             Coverage::Unverified,
-            mismatch(),
-            "[STUB] SplitCc — 10 bytes, not yet verified\nHash MISMATCH (debug mode — using server hash).",
-            &["Transaction fields not yet verified for this operation", "Hash mismatch: server=aa, computed=bb"],
+            HashCheck::Match,
+            "[STUB] SplitCc — 10 bytes, not yet verified\nHash verified — MATCH.",
+            &["Transaction fields not yet verified for this operation"],
         );
         survey.record_verification("split_cc", &stub);
 
@@ -976,7 +993,7 @@ mod tests {
             (c.coverage_fields, c.coverage_unverified, c.stub_hits, c.inspector_warnings),
             (2, 0, 0, 1)
         );
-        assert_eq!((c.inspector_would_refuse, c.hash_would_refuse), (1, 1));
+        assert_eq!((c.inspector_would_refuse, c.hash_would_refuse), (1, 0));
         let s = counters(&survey, "split_cc");
         assert_eq!((s.coverage_fields, s.coverage_unverified, s.stub_hits, s.inspector_warnings), (0, 1, 1, 0));
         assert_eq!((s.inspector_would_refuse, s.hash_would_refuse), (0, 0), "nothing observed was listed");
@@ -1028,6 +1045,56 @@ mod tests {
 
     fn named(n: u8, label: &str) -> NamedPackage {
         NamedPackage { id: pkg(n), label: label.into() }
+    }
+
+    #[test]
+    fn the_package_pass_is_counted_and_shown_once_it_finds_something() {
+        use tx_verifier::packages::{FindingKind, Location, PackageFinding, PackageReport, Rule};
+        let survey = Survey::new();
+        let finding = |kind: FindingKind, rule: Rule| PackageFinding {
+            rule,
+            at: Location::Node("3".into()),
+            kind,
+            template: "Splice.Amulet:Amulet".into(),
+            package_id: pkg(4),
+            package_name: Some("splice-amulet".into()),
+            known_as: None,
+        };
+        let with = |findings: Vec<PackageFinding>| VerificationResult {
+            packages: PackageReport {
+                checked: true,
+                findings,
+            },
+            ..verification(Coverage::Fields, HashCheck::Match, "ok", &[])
+        };
+        survey.record("split_cc", ME, &HashCheck::Match, &Ok(TxFacts::default()));
+        survey.record_verification("split_cc", &with(Vec::new()));
+        let line = survey.summary().unwrap();
+        assert!(
+            !line.contains("package_findings") && !line.contains("packages_anchored"),
+            "{line}"
+        );
+        survey.record_verification(
+            "split_cc",
+            &with(vec![finding(FindingKind::Anchored, Rule::DsoAnchor)]),
+        );
+        survey.record_verification(
+            "split_cc",
+            &with(vec![
+                finding(FindingKind::Anchored, Rule::DsoAnchor),
+                finding(FindingKind::Unknown, Rule::Unknown),
+                finding(FindingKind::Unknown, Rule::Unknown),
+            ]),
+        );
+        let c = counters(&survey, "split_cc");
+        assert_eq!((c.package_findings, c.packages_anchored), (1, 2));
+        let line = survey.summary().unwrap();
+        assert!(
+            line.contains(
+                " hash_would_refuse=0 package_findings=1 packages_anchored=2 packages_error=0 "
+            ),
+            "{line}"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,28 @@
+# A fuzz target for the hash oracle: libFuzzer's inputs go to both hashers, which must
+# answer alike. Needs a nightly toolchain and cargo-fuzz (cargo install cargo-fuzz), then
+# from tools/hash-oracle: cargo +nightly fuzz run prepared_transaction_hash
+#
+# Not part of the oracle's workspace and not built by its tests: cargo-fuzz builds with a
+# nightly toolchain and sanitizer flags.
+[workspace]
+
+[package]
+name = "hash-oracle-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+hash-oracle = { path = ".." }
+
+[[bin]]
+name = "prepared_transaction_hash"
+path = "fuzz_targets/prepared_transaction_hash.rs"
+test = false
+doc = false
+bench = false

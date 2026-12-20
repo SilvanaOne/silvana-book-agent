@@ -1,0 +1,29 @@
+# The hash oracle: the agent's transaction hasher (tx-verifier) against canton-ledger from
+# crates.io, on the same bytes. `make oracle` at the repository root runs its tests.
+#
+# A workspace of its own, with its own Cargo.lock, so the agent's workspace and lockfile
+# carry no canton-rust-sdk crate. Build it with --locked.
+[workspace]
+
+[package]
+name = "hash-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Differential tests of the agent's transaction hasher against canton-ledger"
+
+[dependencies]
+tx-verifier = { path = "../../crates/tx-verifier" }
+# The canton-rust-sdk release the agent's hasher is vendored from, and every crate of it
+# that canton-ledger pulls, each pinned to that release.
+canton-ledger = { version = "=0.3.4", default-features = false }
+canton-auth = { version = "=0.3.4", default-features = false }
+canton-core = { version = "=0.3.4", default-features = false }
+canton-daml = { version = "=0.3.4", default-features = false }
+canton-proto = { version = "=0.3.4", default-features = false }
+canton-signer = { version = "=0.3.4", default-features = false }
+base64 = "0.23"
+hex = "0.4"
+prost = "0.14"
+serde_json = "1"

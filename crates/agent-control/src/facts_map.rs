@@ -151,7 +151,7 @@ pub fn swap_intent(
     agent: &PartyId,
     coverage: Coverage,
 ) -> Result<Intent, BindingError> {
-    if !facts.unmodelled.is_empty() {
+    if !facts.unmodelled.is_empty() || facts.has_recurring_payment() {
         return Err(BindingError::Unmodelled);
     }
     if !facts.dvp.is_empty() {
@@ -199,7 +199,7 @@ pub fn transfer_intent(
     ) {
         return Err(BindingError::WrongOperation);
     }
-    if !facts.unmodelled.is_empty() {
+    if !facts.unmodelled.is_empty() || facts.has_recurring_payment() {
         return Err(BindingError::Unmodelled);
     }
     if !facts.dvp.is_empty() {
@@ -244,7 +244,7 @@ fn burn_flow_of(flow: &ValueFlow) -> Result<Flow, BindingError> {
 /// The intent of a directed USDCx burn: every outflow, none left out; only a burn has a
 /// known recipient, its Ethereum address.
 pub fn burn_intent(facts: &TxFacts, coverage: Coverage) -> Result<Intent, BindingError> {
-    if !facts.unmodelled.is_empty() {
+    if !facts.unmodelled.is_empty() || facts.has_recurring_payment() {
         return Err(BindingError::Unmodelled);
     }
     if !facts.dvp.is_empty() {
@@ -482,7 +482,8 @@ mod tests {
     use crate::proof::ProofOutcome;
     use crate::testkit::{self, Chain, DEVNET_DELAY, at};
     use tx_verifier::facts::{
-        DvpTerms, ExerciseFact, FeeLeg, Instrument, Quantity, SettleFacts, VenueTerms,
+        DvpTerms, ExerciseFact, FeeLeg, Instrument, Quantity, RecurringRequestFact,
+        RecurringServiceFact, SettleFacts, VenueTerms,
     };
 
     const VENUE: &str = "venue-1";
@@ -518,6 +519,34 @@ mod tests {
 
     fn amt(s: &str) -> Amount {
         Amount::parse(s).unwrap()
+    }
+
+    /// `facts` with a recurring payment request of the agent.
+    fn subscribing(facts: &TxFacts) -> TxFacts {
+        let mut facts = facts.clone();
+        facts.recurring_requests.push(RecurringRequestFact {
+            contract_id: "r1".into(),
+            user: testkit::agent_party().to_string(),
+            app: alice(),
+            amount_per_day_usd: dec("1"),
+            limit_usd: dec("1"),
+            required_locked_amount_usd: None,
+            locked_amulet_cid: None,
+            locked_amount: None,
+            lock_expires_at_micros: None,
+        });
+        facts
+    }
+
+    /// `facts` with a recurring payment service's funds lock.
+    fn servicing(facts: &TxFacts) -> TxFacts {
+        let mut facts = facts.clone();
+        facts.recurring_services.push(RecurringServiceFact {
+            contract_id: "s1".into(),
+            choice: tx_verifier::facts::LOCK_FUNDS_CHOICE.into(),
+            app: Some(alice()),
+        });
+        facts
     }
 
     fn p(s: &str) -> PartyId {
@@ -1186,6 +1215,17 @@ mod tests {
             transfer_intent(&unmodelled, OperationKind::TransferCc, Coverage::Fields),
             Err(BindingError::Unmodelled)
         );
+        // nor does a directed transfer carry a recurring payment request or service
+        for recurring in [subscribing(&facts), servicing(&facts)] {
+            assert_eq!(
+                transfer_intent(&recurring, OperationKind::TransferCc, Coverage::Fields),
+                Err(BindingError::Unmodelled)
+            );
+            assert_eq!(
+                burn_intent(&recurring, Coverage::Fields),
+                Err(BindingError::Unmodelled)
+            );
+        }
         // a holding or a pending transfer pays the receiver; a lock does not
         let pay = command_at(&Chain::linked(), pay_alice());
         for (kind, paid) in [
@@ -1318,6 +1358,8 @@ mod tests {
             |f| f.unmodelled = vec!["Foo.Bar:Baz".into()],
             BindingError::Unmodelled,
         );
+        refused(|f| *f = subscribing(f), BindingError::Unmodelled);
+        refused(|f| *f = servicing(f), BindingError::Unmodelled);
         refused(
             |f| f.unlisted_inputs = vec!["x1".into()],
             BindingError::UnlistedInput,

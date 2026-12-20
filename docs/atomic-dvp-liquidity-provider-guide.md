@@ -410,10 +410,9 @@ one you chose. `--network testnet` is refused: testnet has no rpc yet.
 
 On mainnet, onboarding ends by requesting your party's USDCx bridge agreement with Digital Asset,
 with pre-approval: USDC you deposit from Ethereum then arrives as USDCx by itself. `--no-usdcx`
-leaves this step out, and `cloud-agent usdcx onboard` can request the agreement later. Onboarding
-also writes `ETHEREUM_RPC_URL` to `.env`: a public Ethereum endpoint, which the `usdcx` commands
-use to follow deposits and payouts. For reliability, replace it with your own endpoint, for
-example Alchemy.
+leaves this step out, and `cloud-agent usdcx onboard` can request the agreement later. The `usdcx`
+commands reach Ethereum and Circle through the orderbook rpc to follow deposits and payouts; set
+`ETHEREUM_RPC_URL` in `.env` to read Ethereum through your own node instead, for example Alchemy.
 
 As before, this creates your `.env` and starter `agent.toml`. Optional check:
 `cloud-agent info party`

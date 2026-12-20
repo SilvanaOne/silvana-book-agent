@@ -70,7 +70,7 @@ pub fn recovery_bundle(
 fn pending_signer(config: &BaseConfig, remote: &RemoteComposite, bundle: OpCertBundle) -> Result<(BaseConfig, AgentSigner)> {
     let (root_p384, root_mldsa65) = remote.root_spkis();
     let view = RemoteComposite::connect_recovery(
-        remote.socket(),
+        remote.link(),
         remote.network(),
         remote.party_id(),
         *root_p384,

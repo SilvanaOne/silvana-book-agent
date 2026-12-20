@@ -901,3 +901,64 @@ async fn usage_that_keeps_changing_is_unavailable_and_keeps_the_id_for_its_body(
     let other = body(&record, 1, quote(&record, "n-2", ""));
     assert_eq!(code(&gate.sign(&caller(), &other).await.0), Some(RefusalCode::Replay), "the id keeps its body");
 }
+
+#[test]
+fn the_trace_shows_what_the_package_pass_found() {
+    use tx_verifier::packages::{FindingKind, Location, PackageFinding, PackageReport, Rule};
+    let mut trace = Trace::default();
+    assert_eq!(
+        (
+            trace.packages_text().as_str(),
+            trace.packages_need_warning()
+        ),
+        ("-", false)
+    );
+    trace.packages = Some(PackageReport {
+        checked: true,
+        findings: Vec::new(),
+    });
+    assert_eq!(
+        (
+            trace.packages_text().as_str(),
+            trace.packages_need_warning()
+        ),
+        ("0", false)
+    );
+    let id = "ab".repeat(32);
+    let anchored = PackageFinding {
+        rule: Rule::DsoAnchor,
+        at: Location::Node("2".into()),
+        kind: FindingKind::Anchored,
+        template: "Splice.Amulet:Amulet".into(),
+        package_id: id.clone(),
+        package_name: Some("splice-amulet".into()),
+        known_as: None,
+    };
+    trace.packages = Some(PackageReport {
+        checked: true,
+        findings: vec![anchored.clone()],
+    });
+    assert!(
+        !trace.packages_need_warning(),
+        "an anchored package alone is information"
+    );
+    assert_eq!(
+        trace.packages_text(),
+        format!("1 [R2 node 2 anchored Splice.Amulet:Amulet {id} splice-amulet]")
+    );
+    let unknown = PackageFinding {
+        rule: Rule::Unknown,
+        kind: FindingKind::Unknown,
+        ..anchored.clone()
+    };
+    trace.packages = Some(PackageReport {
+        checked: true,
+        findings: vec![anchored, unknown],
+    });
+    assert!(trace.packages_need_warning());
+    assert!(
+        trace.packages_text().starts_with("2 [R2 node 2 anchored "),
+        "{}",
+        trace.packages_text()
+    );
+}

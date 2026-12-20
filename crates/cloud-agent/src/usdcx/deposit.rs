@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use agent_logic::clock;
 use agent_logic::secret::Zeroizing;
+use alloy_primitives::U256;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use orderbook_proto::ledger::{
     PrepareTransactionRequest, TransactionOperation, UsdcxMintParams,
@@ -29,16 +30,17 @@ use tx_verifier::OperationExpectation;
 use tx_verifier::usdcx::mint_command_id;
 
 use super::acs::{self, Agreement, DepositAttestation};
-use super::chain::{CANTON_DOMAIN, DEPOSIT_UI_URL, EthNetwork};
+use super::chain::{CANTON_DOMAIN, DEPOSIT_UI_URL};
 use super::eth::{
-    AlloyChain, EthChain, ObservedDeposit, RECEIPT_TIMEOUT, ReceiptInfo, approve_calldata,
-    deposit_calldata, is_not_sent,
+    AlloyChain, EthChain, ObservedDeposit, RECEIPT_TIMEOUT, ReceiptInfo, SignedTx,
+    approve_calldata, deposit_calldata, is_not_sent,
 };
 use super::ethaddr::{
     addr, hex0x, is_bytes32_hex, lower, parse_eth_address, party_hash, same_hex, units_to_decimal,
-    usdc_units,
+    usdc_units, wei_to_eth,
 };
 use super::progress::{self, Progress};
+use super::relay::{RelayApi, RelayChain};
 use super::state::{DEPOSITS_FILE, DepositEntry, DepositLog, DepositStatus, LogLock};
 use super::{Ctx, burn, circle, in_doubt, pending};
 use crate::ledger_client::SubmitOptions;
@@ -53,14 +55,14 @@ pub(crate) struct DepositArgs {
     pub timeout: Duration,
 }
 
-/// The Ethereum chain, when `ETHEREUM_RPC_URL` is set (the CLI sets the
-/// network's public endpoint while it is unset).
-pub(super) async fn chain(ctx: &Ctx) -> Result<Option<AlloyChain>> {
-    match std::env::var("ETHEREUM_RPC_URL") {
-        Ok(url) if !url.trim().is_empty() => {
-            Ok(Some(AlloyChain::connect(ctx.eth, url.trim()).await?))
-        }
-        _ => Ok(None),
+/// The Ethereum chain: the node `ETHEREUM_RPC_URL` names, else the rpc's relay.
+pub(super) async fn chain(ctx: &Ctx) -> Result<Box<dyn EthChain>> {
+    let configured = std::env::var(super::rpc::RPC_ENV).ok();
+    match super::rpc::direct_endpoint(configured.as_deref()) {
+        Some(url) => Ok(Box::new(AlloyChain::connect(ctx.eth, url).await?)),
+        None => Ok(Box::new(
+            RelayChain::connect(ctx.eth, &ctx.party, ctx.relay()).await?,
+        )),
     }
 }
 
@@ -106,15 +108,13 @@ pub(crate) async fn deposit(
         return Ok(());
     }
     let key = eth_key.ok_or_else(|| anyhow!("no Ethereum key was typed for this deposit"))?;
-    let chain = chain(ctx)
-        .await?
-        .ok_or_else(|| anyhow!("ETHEREUM_RPC_URL is required (or use --print-only)"))?;
+    let chain = chain(ctx).await?;
 
     let lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
     let mut log = DepositLog::load(&ctx.dir)?;
     // Never a second deposit while one this agent signed may still be mined.
     if let Some(open) = log.open_unmined().cloned() {
-        advance_ethereum(ctx, &chain, &mut log, &open.id).await?;
+        advance_ethereum(ctx, chain.as_ref(), &mut log, &open.id).await?;
         if let Some(still) = log.open_unmined() {
             bail!(
                 "deposit {} ({} USDC, tx {}) may still be mined: finish it with `usdcx track` \
@@ -214,6 +214,7 @@ pub(crate) async fn deposit(
         let signed = match signer
             .sign_call(addr(ctx.eth.usdc), approve_calldata(ctx.eth, value))
             .await
+            .and_then(|s| within_gas_budget(s, max_gas_wei))
         {
             Ok(s) => s,
             Err(e) => return fail_unsent(ctx, &mut log, &id, "approve not signed", e),
@@ -259,6 +260,7 @@ pub(crate) async fn deposit(
             deposit_calldata(ctx.eth, value, &party),
         )
         .await
+        .and_then(|s| within_gas_budget(s, max_gas_wei))
     {
         Ok(s) => s,
         Err(e) => return fail_unsent(ctx, &mut log, &id, "deposit not signed; nothing sent", e),
@@ -321,6 +323,22 @@ fn mining_line(what: &str) -> String {
 }
 
 /// Marks a deposit that certainly sent nothing to xReserve as failed.
+/// How many times the gas cost confirmed before signing a signed transaction may reach.
+const GAS_BUDGET_FACTOR: u64 = 3;
+
+/// `signed`, unless its gas could cost more than [`GAS_BUDGET_FACTOR`] times `confirmed`.
+fn within_gas_budget(signed: SignedTx, confirmed: U256) -> Result<SignedTx> {
+    let budget = confirmed.saturating_mul(U256::from(GAS_BUDGET_FACTOR));
+    ensure!(
+        signed.max_cost <= budget,
+        "its gas could cost up to {} ETH, above {GAS_BUDGET_FACTOR}x the {} ETH shown before \
+         signing (gas prices rose or the fee estimate is off): run the deposit again",
+        wei_to_eth(signed.max_cost),
+        wei_to_eth(confirmed)
+    );
+    Ok(signed)
+}
+
 fn fail_unsent(
     ctx: &Ctx,
     log: &mut DepositLog,
@@ -412,7 +430,7 @@ fn record_receipt(ctx: &Ctx, log: &mut DepositLog, id: &str, receipt: &ReceiptIn
 /// replaced, or unknown to the node (then rebroadcast from the signed bytes).
 async fn advance_ethereum(
     ctx: &Ctx,
-    chain: &AlloyChain,
+    chain: &dyn EthChain,
     log: &mut DepositLog,
     id: &str,
 ) -> Result<()> {
@@ -512,7 +530,7 @@ async fn advance_ethereum(
 /// depositor to the party since the deposit was recorded).
 async fn deposit_logged(
     ctx: &Ctx,
-    chain: &AlloyChain,
+    chain: &dyn EthChain,
     entry: &DepositEntry,
     hash: alloy_primitives::B256,
 ) -> Result<bool> {
@@ -585,7 +603,7 @@ async fn follow_to_canton(
     mint: bool,
     pre_approval: bool,
     timeout: Duration,
-    chain: Option<AlloyChain>,
+    chain: Option<Box<dyn EthChain>>,
 ) -> Result<()> {
     let deadline = clock::deadline_after(timeout);
     let mut progress = Progress::new(timeout);
@@ -614,7 +632,7 @@ async fn follow_to_canton(
             .find(|d| d.id == id)
         {
             link.connect(ctx).await;
-            watch.look(ctx, link.chain.as_ref(), &entry).await;
+            watch.look(ctx, link.chain.as_deref(), &entry).await;
             let mut text = deposit_state_text(&entry, &watch, Some(pre_approval), true);
             if let Some(note) = link.note() {
                 text.push_str(" · ");
@@ -647,9 +665,9 @@ async fn follow_to_canton(
 /// its epoch; Circle confirms a deposit once it is.
 const FINAL_AFTER_BLOCKS: (u64, u64) = (64, 95);
 /// Longest wait for one look at Circle's confirmation of a deposit.
-const CIRCLE_TIMEOUT: Duration = Duration::from_secs(20);
+const CIRCLE_TIMEOUT: Duration = Duration::from_secs(40);
 /// Longest log scan made while deciding whether a deposit was replaced.
-const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+const SCAN_TIMEOUT: Duration = Duration::from_secs(110);
 /// Blocks a deposit must keep looking replaced before it is called so.
 const REPLACED_AFTER_BLOCKS: u64 = 12;
 /// How far back `usdcx track` looks on Ethereum for deposits to the party
@@ -659,9 +677,9 @@ const OUTSIDE_LOOKBACK_BLOCKS: u64 = 7_200;
 /// still mentioned.
 const OUTSIDE_MENTION_BLOCKS: u64 = 300;
 /// Longest Ethereum read made while looking for those deposits.
-const OUTSIDE_SCAN_TIMEOUT: Duration = Duration::from_secs(30);
+const OUTSIDE_SCAN_TIMEOUT: Duration = Duration::from_secs(110);
 /// Longest time one run spends asking Circle about those deposits.
-const CIRCLE_BUDGET: Duration = Duration::from_secs(30);
+const CIRCLE_BUDGET: Duration = Duration::from_secs(60);
 
 /// What a mined deposit waits for, printed once.
 fn deposit_next_lines(mint: bool, pre_approval: bool, timeout: Duration) -> Vec<String> {
@@ -701,7 +719,7 @@ fn deposit_next_lines(mint: bool, pre_approval: bool, timeout: Duration) -> Vec<
 /// again at most once a minute after a failure.
 #[derive(Default)]
 struct EthLink {
-    chain: Option<AlloyChain>,
+    chain: Option<Box<dyn EthChain>>,
     next_try: Option<tokio::time::Instant>,
     /// Why the last attempt failed.
     error: Option<String>,
@@ -719,12 +737,9 @@ impl EthLink {
         }
         self.next_try = now.checked_add(progress::HEARTBEAT);
         match chain(ctx).await {
-            Ok(Some(connected)) => {
+            Ok(connected) => {
                 self.chain = Some(connected);
                 self.error = None;
-            }
-            Ok(None) => {
-                self.error = Some("no Ethereum RPC endpoint is set (ETHEREUM_RPC_URL)".to_string());
             }
             Err(e) => self.error = Some(progress::short_error(&e)),
         }
@@ -754,7 +769,7 @@ struct DepositWatch {
 }
 
 impl DepositWatch {
-    async fn look(&mut self, ctx: &Ctx, chain: Option<&AlloyChain>, entry: &DepositEntry) {
+    async fn look(&mut self, ctx: &Ctx, chain: Option<&dyn EthChain>, entry: &DepositEntry) {
         let now = tokio::time::Instant::now();
         if self.next_look.is_some_and(|at| now < at) {
             return;
@@ -788,13 +803,12 @@ impl DepositWatch {
 
 /// Whether Circle has confirmed (attested) the deposit `tx`.
 async fn circle_confirmed(ctx: &Ctx, tx: &str) -> Result<bool> {
-    let http = super::http::client_builder()
-        .timeout(CIRCLE_TIMEOUT)
-        .build()
-        .context("HTTP client")?;
-    Ok(!circle::attestations_by_tx(&http, ctx.eth, tx)
-        .await?
-        .is_empty())
+    let relay = ctx.relay();
+    let read = circle::attestations_by_tx(relay.as_ref(), ctx.eth.name, tx);
+    let attestations = tokio::time::timeout(CIRCLE_TIMEOUT, read)
+        .await
+        .map_err(|_| anyhow!("Circle did not answer within {}s", CIRCLE_TIMEOUT.as_secs()))??;
+    Ok(!attestations.is_empty())
 }
 
 /// Where an open deposit stands: Ethereum, Circle and Canton. `waiting` is
@@ -872,11 +886,13 @@ enum Unseen {
 }
 
 /// `logged`: whether xReserve's logs show the deposit (none when they could
-/// not be read). A node behind the others can show a used nonce and no
-/// transaction for a moment; a replaced deposit shows that for good.
+/// not be read, which decides nothing). A node behind the others can show a
+/// used nonce and no transaction for a moment; a replaced deposit shows that for good.
 fn unseen_verdict(logged: Option<bool>, suspect_since: Option<u64>, head: u64) -> Unseen {
-    if logged == Some(true) {
-        return Unseen::Logged;
+    match logged {
+        Some(true) => return Unseen::Logged,
+        None => return Unseen::Undecided,
+        Some(false) => {}
     }
     match suspect_since {
         None => Unseen::Suspect(head),
@@ -1227,7 +1243,7 @@ pub(crate) async fn track(
                 DepositStatus::Started | DepositStatus::Sent | DepositStatus::Confirmed
             ) {
                 link.connect(ctx).await;
-                match &link.chain {
+                match link.chain.as_deref() {
                     Some(c) => {
                         let _lock = LogLock::acquire(&ctx.dir, DEPOSITS_FILE).await?;
                         let mut log = DepositLog::load(&ctx.dir)?;
@@ -1256,7 +1272,7 @@ pub(crate) async fn track(
                 && let Some((_, progress, watch)) =
                     followed.iter_mut().find(|(id, _, _)| *id == entry.id)
             {
-                watch.look(ctx, link.chain.as_ref(), &current).await;
+                watch.look(ctx, link.chain.as_deref(), &current).await;
                 let mut text = deposit_state_text(&current, watch, pre_approval, wait);
                 for note in &notes {
                     text.push_str(" · ");
@@ -1292,9 +1308,7 @@ pub(crate) async fn track(
 /// nothing, also when the transaction makes several deposits to the party
 /// and one of them cannot be recorded. A dry run records nothing either.
 pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Result<()> {
-    let chain = chain(ctx)
-        .await?
-        .ok_or_else(|| anyhow!("--eth-tx needs ETHEREUM_RPC_URL to read the deposit"))?;
+    let chain = chain(ctx).await?;
     let hash: alloy_primitives::B256 = tx_hash
         .trim()
         .parse()
@@ -1325,7 +1339,7 @@ pub(crate) async fn register_wallet_deposit(ctx: &mut Ctx, tx_hash: &str) -> Res
     let tx_nonces: Vec<String> = ours.iter().map(|d| d.intent.nonce.to_string()).collect();
     let tx_link = progress::tx_link(ctx.eth, &hash.to_string());
     let mut waiting = Waiting::default();
-    let mut circle = CircleReads::new();
+    let mut circle = CircleReads::new(ctx);
     // Every deposit of the transaction is decided before any is recorded.
     let mut to_record = Vec::new();
     for observed in ours {
@@ -1502,18 +1516,17 @@ enum Waiting {
 /// Circle's answers in one run: one client, one answer per transaction, and
 /// [`CIRCLE_BUDGET`] for all of them.
 struct CircleReads {
-    http: Option<reqwest::Client>,
+    relay: std::sync::Arc<dyn RelayApi>,
+    network: &'static str,
     deadline: tokio::time::Instant,
     answers: Vec<(String, Option<bool>)>,
 }
 
 impl CircleReads {
-    fn new() -> Self {
+    fn new(ctx: &Ctx) -> Self {
         Self {
-            http: super::http::client_builder()
-                .timeout(CIRCLE_TIMEOUT)
-                .build()
-                .ok(),
+            relay: ctx.relay(),
+            network: ctx.eth.name,
             deadline: clock::deadline_after(CIRCLE_BUDGET),
             answers: Vec::new(),
         }
@@ -1521,21 +1534,21 @@ impl CircleReads {
 
     /// Whether Circle has confirmed deposit tx `tx`; none when it could not
     /// be read, or this run's time for Circle is spent.
-    async fn confirmed(&mut self, net: &EthNetwork, tx: &str) -> Option<bool> {
+    async fn confirmed(&mut self, tx: &str) -> Option<bool> {
         if let Some((_, answer)) = self.answers.iter().find(|(seen, _)| same_hex(seen, tx)) {
             return *answer;
         }
         let left = self
             .deadline
             .saturating_duration_since(tokio::time::Instant::now());
-        let answer = match &self.http {
-            Some(http) if !left.is_zero() => {
-                tokio::time::timeout(left, circle::tx_attested(http, net, tx))
-                    .await
-                    .ok()
-                    .and_then(Result::ok)
-            }
-            _ => None,
+        let answer = if left.is_zero() {
+            None
+        } else {
+            let read = circle::tx_attested(self.relay.as_ref(), self.network, tx);
+            tokio::time::timeout(left.min(CIRCLE_TIMEOUT), read)
+                .await
+                .ok()
+                .and_then(Result::ok)
         };
         self.answers.push((tx.to_string(), answer));
         answer
@@ -1663,7 +1676,7 @@ async fn outside_facts(
     };
     if facts.pending != Some(true) && ask_circle {
         facts.circle = circle
-            .confirmed(ctx.eth, &observed.tx_hash.to_string())
+            .confirmed(&observed.tx_hash.to_string())
             .await;
     }
     (facts, attestation)
@@ -1813,7 +1826,7 @@ pub(crate) async fn look_outside(ctx: &mut Ctx, skip_tx: Option<&str>) -> Result
     let link = &mut looked.link;
     let scan = tokio::time::timeout(OUTSIDE_SCAN_TIMEOUT, async {
         link.connect(ctx).await;
-        let Some(chain) = link.chain.as_ref() else {
+        let Some(chain) = link.chain.as_deref() else {
             return anyhow::Ok(None);
         };
         let head = chain.block_number().await?;
@@ -1857,7 +1870,7 @@ pub(crate) async fn look_outside(ctx: &mut Ctx, skip_tx: Option<&str>) -> Result
             .collect()
     };
     let mut waiting = Waiting::default();
-    let mut circle = CircleReads::new();
+    let mut circle = CircleReads::new(ctx);
     for observed in &found {
         let hash = observed.tx_hash.to_string();
         if skip_tx.is_some_and(|skip| same_hex(skip, &hash)) {
@@ -1946,7 +1959,7 @@ async fn print_instructions(
         "the xReserve checks are skipped"
     };
     match chain(ctx).await {
-        Ok(Some(chain)) => {
+        Ok(chain) => {
             for warning in chain.preflight(party).await? {
                 agent_logic::out!("⚠ {warning}");
             }
@@ -1960,9 +1973,6 @@ async fn print_instructions(
                 );
                 approve_needed = chain.usdc_allowance(owner).await? < value;
             }
-        }
-        Ok(None) => {
-            agent_logic::out!("⚠ No Ethereum RPC endpoint is set (ETHEREUM_RPC_URL): {skipped}")
         }
         Err(e) => agent_logic::out!(
             "⚠ Ethereum could not be read ({}): {skipped}",
@@ -2443,9 +2453,10 @@ mod tests {
     fn a_deposit_is_called_replaced_only_when_it_stays_so() {
         // xReserve logged it: mined, whatever the node says.
         assert_eq!(unseen_verdict(Some(true), Some(100), 500), Unseen::Logged);
-        // First look: only suspected, at this block (also when the logs could not be read).
+        // First look: only suspected, at this block.
         assert_eq!(unseen_verdict(Some(false), None, 100), Unseen::Suspect(100));
-        assert_eq!(unseen_verdict(None, None, 100), Unseen::Suspect(100));
+        // Logs that could not be read decide nothing.
+        assert_eq!(unseen_verdict(None, None, 100), Unseen::Undecided);
         // Too soon to tell, then replaced.
         assert_eq!(
             unseen_verdict(Some(false), Some(100), 111),
@@ -2455,7 +2466,7 @@ mod tests {
             unseen_verdict(Some(false), Some(100), 112),
             Unseen::Replaced
         );
-        assert_eq!(unseen_verdict(None, Some(100), 112), Unseen::Replaced);
+        assert_eq!(unseen_verdict(None, Some(100), 112), Unseen::Undecided);
     }
 
     #[test]
@@ -2465,5 +2476,26 @@ mod tests {
         assert_eq!(read.to_string(), "could not read the ledger (unavailable)");
         assert!(!is_ledger_read(&anyhow!("mint refused")));
         assert!(!is_ledger_read(&pending("x")));
+    }
+
+    #[test]
+    fn a_signed_deposit_stays_within_the_gas_shown() {
+        use super::super::eth::{parse_private_key, sign_checked};
+        let key = parse_private_key(&hex::encode(alloy_primitives::keccak256(b"gas budget"))).unwrap();
+        let signed = |max_fee: u128| {
+            let tx = alloy_consensus::TxEip1559 {
+                chain_id: 1,
+                gas_limit: 100_000,
+                max_fee_per_gas: max_fee,
+                to: alloy_primitives::Address::repeat_byte(0x33).into(),
+                ..Default::default()
+            };
+            sign_checked(&key, tx).unwrap()
+        };
+        let shown = U256::from(100_000u64 * 10);
+        assert!(within_gas_budget(signed(30), shown).is_ok());
+        let err = within_gas_budget(signed(31), shown).unwrap_err();
+        assert!(format!("{err:#}").contains("above 3x"), "{err:#}");
+        assert!(within_gas_budget(signed(1), U256::ZERO).is_err());
     }
 }

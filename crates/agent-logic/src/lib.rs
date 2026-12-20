@@ -41,6 +41,7 @@ pub mod sign;
 pub mod signer;
 pub mod state;
 pub mod stdio;
+pub mod store;
 pub mod strategy;
 pub mod supervise;
 pub mod sync;

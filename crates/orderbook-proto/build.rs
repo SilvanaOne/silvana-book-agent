@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let agent_session_proto = "../../proto/silvana/orderbook/v1/agent_session.proto";
     let usdcx_bridge_proto = "../../proto/silvana/orderbook/v1/usdcx_bridge.proto";
     let scan_proxy_proto = "../../proto/silvana/orderbook/v1/scan_proxy.proto";
+    let usdcx_relay_proto = "../../proto/silvana/orderbook/v1/usdcx_relay.proto";
     let settlement_proto = "../../proto/silvana/settlement/v1/settlement.proto";
     let pricing_proto = "../../proto/silvana/pricing/v1/pricing.proto";
     let proto_includes = vec!["../../proto"];
@@ -80,6 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_session_proto,
                 usdcx_bridge_proto,
                 scan_proxy_proto,
+                usdcx_relay_proto,
             ],
             &proto_includes
         )
@@ -99,6 +101,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 agent_session_proto,
                 usdcx_bridge_proto,
                 scan_proxy_proto,
+                usdcx_relay_proto,
             ],
             &proto_includes
         )?;

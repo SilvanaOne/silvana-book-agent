@@ -34,12 +34,12 @@
 #          - cargo metadata --locked --offline passes;
 #          - .github/workflows/release.yml at <commit> is the reviewed file (RELEASE_YML_BLOB):
 #            its CI test job sets only CARGO_INCREMENTAL=0 and AWS_LC_SYS_USE_SYSTEM=0, and runs
-#            only cargo metadata, one clippy line and cargo test --workspace --locked (deny job: below).
+#            only cargo metadata, its clippy lines and cargo test --workspace --locked (deny job: below).
 #            The pin cannot see CI's floating stable toolchain, the runner image, apt's protoc or later jobs;
 #          - protoc runs (the proto build scripts need it); PROTOC, when set, is a full path or a
 #            bare name, and PROTOC_INCLUDE, when set, is the full path of a folder;
 #          - the CI test job's gates pass on this machine's toolchain, with that env and no
-#            local Rust flags: clippy on the package list read from the workflow, then
+#            local Rust flags: each clippy line read from the workflow, in its order, then
 #            cargo test --workspace --locked;
 #          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then crates.py check, which refuses
 #            any crate version that is under 7 days old or vulnerable and missing from allowed-crates.toml;
@@ -68,7 +68,7 @@ REPO_RE="(^|[/@])github\.com[:/]$REPO(\.git)?/?\$"
 ACTIONS_URL="https://github.com/$REPO/actions/workflows/release.yml"
 # The Git (SHA-1) blob id of the reviewed .github/workflows/release.yml; check stops with exit 2
 # when <commit> has another file there, and lists what to review before changing this id.
-RELEASE_YML_BLOB=e335f8c0624a3aa8b3e09378d17cbe197fb5e92b
+RELEASE_YML_BLOB=4fd08cd6473a44f903bf7ac6b2975eeac7037558
 
 say() { printf '%s\n' "$@"; }
 # Both end make delete's "nothing deleted yet" stage, which is reported only on an interrupt.
@@ -661,8 +661,10 @@ if [ "$yml_blob" != "$RELEASE_YML_BLOB" ]; then
 		"    - it installs stable Rust with clippy through rustup;" \
 		"    - the test job keeps its if:, needs: and timeout-minutes:, has no continue-on-error:," \
 		"      and its 'Install build dependencies' step installs the same packages;" \
-		"    - its only cargo commands are cargo -vV, cargo metadata, one line" \
-		"      'run: cargo clippy --locked <-p crate pairs> --lib --bins' and 'run: cargo test --workspace --locked';" \
+		"    - its only cargo commands are cargo -vV, cargo metadata, the clippy lines and 'run: cargo test --workspace --locked';" \
+		"      each clippy line is 'cargo clippy --locked <-p crate pairs> --lib --bins' or" \
+		"      'cargo clippy --locked <-p crate pairs> --all-features --lib', as a one-line run: or as a line" \
+		"      of a literal run: | block whose other lines are clippy lines too;" \
 		"    - it runs no script from the repository;" \
 		"    - the deny job installs cargo-deny 0.22.3 from its sha256-checked archive and runs only the" \
 		"      cargo-deny line (deny.toml: advisories, sources) and python3 -I scripts/ci/crates.py check;" \
@@ -673,14 +675,40 @@ fi
 if ! workflow_text=$(git cat-file blob "$yml_blob" 2>/dev/null); then
 	cannot "Cannot check: git cannot read $workflow at $sc."
 fi
-# The clippy gate copies the package list of the test job's one clippy line.
-clippy_lines=$(printf '%s\n' "$workflow_text" | tr -d '\r' | grep -E '^[[:space:]-]*run:[[:space:]]*cargo clippy ') || clippy_lines=
+# The clippy gate copies the test job's clippy lines, in their order. Each is
+# 'cargo clippy --locked <-p crate pairs> --lib --bins' or 'cargo clippy --locked <-p crate pairs> --all-features --lib',
+# as a one-line run: or a line of a run: | block; any other line that names cargo clippy stops the check.
+clippy_lines=$(printf '%s\n' "$workflow_text" | tr -d '\r' | grep -E 'cargo[[:space:]]+clippy') || clippy_lines=
 clippy_count=0
 [ -z "$clippy_lines" ] || clippy_count=$(printf '%s\n' "$clippy_lines" | wc -l | tr -d ' ')
-lint_packages=$(printf '%s\n' "$clippy_lines" | sed -n 's/^[[:space:]-]*run:[[:space:]]*cargo clippy --locked \(.*\) --lib --bins[[:space:]]*$/\1/p')
-if [ "$clippy_count" != 1 ] || ! lint_packages_ok "$lint_packages"; then
-	cannot "Cannot check: $workflow at $sc does not have exactly one line 'run: cargo clippy --locked <-p crate pairs> --lib --bins'," \
-		"so the clippy gate cannot copy CI's package list. Update scripts/release.sh to match, then run make release-check again."
+clippy_args=
+clippy_bad=
+cl_i=0
+while [ "$cl_i" -lt "$clippy_count" ]; do
+	cl_i=$((cl_i + 1))
+	cl_line=$(printf '%s\n' "$clippy_lines" | sed -n "${cl_i}p" | sed -e 's/^[[:space:]]*//' -e 's/^-[[:space:]]*//' -e 's/^run:[[:space:]]*//' -e 's/[[:space:]]*$//')
+	case $cl_line in
+	'cargo clippy --locked '*' --lib --bins') cl_flags='--lib --bins' ;;
+	'cargo clippy --locked '*' --all-features --lib') cl_flags='--all-features --lib' ;;
+	*) cl_flags= ;;
+	esac
+	cl_pairs=${cl_line#"cargo clippy --locked "}
+	cl_pairs=${cl_pairs%" $cl_flags"}
+	if [ -z "$cl_flags" ] || ! lint_packages_ok "$cl_pairs"; then
+		clippy_bad=$cl_line
+		break
+	fi
+	clippy_args="$clippy_args$cl_pairs $cl_flags
+"
+done
+if [ -n "$clippy_bad" ]; then
+	cannot "Cannot check: $workflow at $sc has a clippy line that the gate cannot copy: $clippy_bad" \
+		"Each clippy line must be 'cargo clippy --locked <-p crate pairs> --lib --bins' or 'cargo clippy --locked <-p crate pairs> --all-features --lib'." \
+		"Update scripts/release.sh to match, then run make release-check again."
+fi
+if [ "$clippy_count" = 0 ]; then
+	cannot "Cannot check: $workflow at $sc has no clippy line, so the clippy gate has nothing to copy." \
+		"Update scripts/release.sh to match, then run make release-check again."
 fi
 cargo clippy --version >/dev/null 2>&1 ||
 	cannot "Cannot run: cargo clippy is not installed for this toolchain; install it with: rustup component add clippy"
@@ -729,19 +757,24 @@ ci_cargo() {
 # cargo exits 101 for build, lint and test failures and some machine problems; cargo test also
 # passes on a test binary's own exit code, so other codes are reported as cannot check.
 machine_hint="If the output above shows a problem on this machine instead (disk full, out of memory, a missing tool), fix that and run make release-check again."
-ci_cargo clippy --locked $lint_packages --lib --bins
-gate_rc=$?
-case $gate_rc in
-0) ;;
-101)
-	refuse "Refused: the clippy gate fails at $sc (see above), so the CI test job would fail and nothing would be published." \
-		"Fix it, commit, merge to main, then run make release-check again." "$machine_hint"
-	;;
-*)
-	cannot "Cannot check: the clippy gate stopped with exit code $gate_rc on this machine (see above), which points to a problem here rather than in the code; nothing was published." \
-		"Fix that, then run make release-check again."
-	;;
-esac
+cl_i=0
+while [ "$cl_i" -lt "$clippy_count" ]; do
+	cl_i=$((cl_i + 1))
+	cl_args=$(printf '%s' "$clippy_args" | sed -n "${cl_i}p")
+	ci_cargo clippy --locked $cl_args
+	gate_rc=$?
+	case $gate_rc in
+	0) ;;
+	101)
+		refuse "Refused: the clippy gate (cargo clippy --locked $cl_args) fails at $sc (see above), so the CI test job would fail and nothing would be published." \
+			"Fix it, commit, merge to main, then run make release-check again." "$machine_hint"
+		;;
+	*)
+		cannot "Cannot check: the clippy gate (cargo clippy --locked $cl_args) stopped with exit code $gate_rc on this machine (see above), which points to a problem here rather than in the code; nothing was published." \
+			"Fix that, then run make release-check again."
+		;;
+	esac
+done
 ci_cargo test --workspace --locked
 gate_rc=$?
 case $gate_rc in

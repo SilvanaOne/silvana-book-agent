@@ -32,8 +32,6 @@ enum SigningKeySpec {
   // as defined in https://www.secg.org/sec2-v2.pdf
   SIGNING_KEY_SPEC_EC_SECP256K1 = 4;
 
-  // Post-quantum Module-Lattice-Based Digital Signature Algorithm (ML-DSA-65)
-  // as defined in NIST FIPS 204
   SIGNING_KEY_SPEC_ML_DSA_65 = 5;
 }
 
@@ -57,24 +55,36 @@ enum CryptoKeyFormat {
 
 message SigningPublicKey {
   // The serialization format of the public key
+  //
+  // Required
   CryptoKeyFormat format = 1;
 
   // Serialized public key in the format specified above
+  //
+  // Required: must be non-empty
   bytes key_data = 2;
 
   // The key specification
+  //
+  // Required
   SigningKeySpec key_spec = 3;
 }
 
 message Signature {
+  // Required
   SignatureFormat format = 1;
 
+  // Required: must be non-empty
   bytes signature = 2;
 
   // The fingerprint/id of the keypair used to create this signature and needed to verify.
+  //
+  // Required
   string signed_by = 3;
 
   // The signing algorithm specification used to produce this signature
+  //
+  // Required
   SigningAlgorithmSpec signing_algorithm_spec = 4;
 }
 
@@ -91,7 +101,6 @@ enum SigningAlgorithmSpec {
   // Elliptic Curve Digital Signature Algorithm with SHA384
   SIGNING_ALGORITHM_SPEC_EC_DSA_SHA_384 = 3;
 
-  // ML-DSA-65 signature as defined in NIST FIPS 204
   SIGNING_ALGORITHM_SPEC_ML_DSA_65 = 4;
 }
 

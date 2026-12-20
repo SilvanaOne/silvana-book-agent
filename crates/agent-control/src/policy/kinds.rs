@@ -48,8 +48,8 @@ impl fmt::Display for OperationClass {
     }
 }
 
-/// Ledger operations 1-27, the atomic operations, the multicall sub-operations and
-/// the off-ledger signatures.
+/// Ledger operations 1-14 and 19-27 (15-18 are retired), the atomic operations, the multicall
+/// sub-operations and the off-ledger signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OperationKind {
     PayDvpFee,
@@ -66,10 +66,6 @@ pub enum OperationKind {
     AcceptCip56,
     SplitCc,
     ExecuteMultiCall,
-    LockHoldings,
-    ProcessLockUnlockRequests,
-    ResizeLock,
-    TerminateLock,
     PrepayTraffic,
     CancelDvpProposal,
     RejectDvpProposal,
@@ -109,7 +105,7 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    pub const ALL: [Self; 54] = [
+    pub const ALL: [Self; 50] = [
         Self::PayDvpFee,
         Self::ProposeDvp,
         Self::AcceptDvp,
@@ -124,10 +120,6 @@ impl OperationKind {
         Self::AcceptCip56,
         Self::SplitCc,
         Self::ExecuteMultiCall,
-        Self::LockHoldings,
-        Self::ProcessLockUnlockRequests,
-        Self::ResizeLock,
-        Self::TerminateLock,
         Self::PrepayTraffic,
         Self::CancelDvpProposal,
         Self::RejectDvpProposal,
@@ -217,13 +209,7 @@ impl OperationKind {
             | Self::McCreateTransferPreapproval
             | Self::McCreateUserServiceRequest
             | Self::Faucet => C::Maintenance,
-            Self::LockHoldings
-            | Self::ProcessLockUnlockRequests
-            | Self::ResizeLock
-            | Self::TerminateLock
-            | Self::CreateAtomicDvpVenue
-            | Self::UpdateVenueKey
-            | Self::RetireVenue => C::Locks,
+            Self::CreateAtomicDvpVenue | Self::UpdateVenueKey | Self::RetireVenue => C::Locks,
             Self::UsdcxRequestAgreement
             | Self::UsdcxMint
             | Self::UsdcxReclaimHolding
@@ -240,8 +226,7 @@ impl OperationKind {
     /// Winding down: passes a pause and a disabled class, never a cap.
     pub fn is_unwind(self) -> bool {
         match self {
-            Self::TerminateLock
-            | Self::CancelDvpProposal
+            Self::CancelDvpProposal
             | Self::RejectDvpProposal
             | Self::UsdcxReclaimHolding
             | Self::CancelTickets
@@ -262,9 +247,6 @@ impl OperationKind {
             | Self::AcceptCip56
             | Self::SplitCc
             | Self::ExecuteMultiCall
-            | Self::LockHoldings
-            | Self::ProcessLockUnlockRequests
-            | Self::ResizeLock
             | Self::PrepayTraffic
             | Self::UsdcxRequestAgreement
             | Self::UsdcxMint
@@ -315,10 +297,6 @@ impl OperationKind {
             | Self::AcceptCip56
             | Self::SplitCc
             | Self::ExecuteMultiCall
-            | Self::LockHoldings
-            | Self::ProcessLockUnlockRequests
-            | Self::ResizeLock
-            | Self::TerminateLock
             | Self::PrepayTraffic
             | Self::CancelDvpProposal
             | Self::RejectDvpProposal
@@ -372,10 +350,6 @@ impl OperationKind {
             | Self::AcceptCip56
             | Self::SplitCc
             | Self::ExecuteMultiCall
-            | Self::LockHoldings
-            | Self::ProcessLockUnlockRequests
-            | Self::ResizeLock
-            | Self::TerminateLock
             | Self::PrepayTraffic
             | Self::CancelDvpProposal
             | Self::RejectDvpProposal
@@ -442,10 +416,6 @@ impl OperationKind {
             | Self::AcceptCip56
             | Self::SplitCc
             | Self::ExecuteMultiCall
-            | Self::LockHoldings
-            | Self::ProcessLockUnlockRequests
-            | Self::ResizeLock
-            | Self::TerminateLock
             | Self::PrepayTraffic
             | Self::CancelDvpProposal
             | Self::RejectDvpProposal
@@ -474,7 +444,7 @@ impl OperationKind {
         }
     }
 
-    /// The ledger `TransactionOperation` value, for operations 1-27.
+    /// The ledger `TransactionOperation` value, for operations 1-14 and 19-27.
     pub fn transaction_operation(self) -> Option<i32> {
         match self {
             Self::PayDvpFee => Some(1),
@@ -491,10 +461,6 @@ impl OperationKind {
             Self::AcceptCip56 => Some(12),
             Self::SplitCc => Some(13),
             Self::ExecuteMultiCall => Some(14),
-            Self::LockHoldings => Some(15),
-            Self::ProcessLockUnlockRequests => Some(16),
-            Self::ResizeLock => Some(17),
-            Self::TerminateLock => Some(18),
             Self::PrepayTraffic => Some(19),
             Self::CancelDvpProposal => Some(20),
             Self::RejectDvpProposal => Some(21),
@@ -551,10 +517,6 @@ impl OperationKind {
             Self::AcceptCip56 => "accept_cip56",
             Self::SplitCc => "split_cc",
             Self::ExecuteMultiCall => "execute_multicall",
-            Self::LockHoldings => "lock_holdings",
-            Self::ProcessLockUnlockRequests => "process_lock_unlock_requests",
-            Self::ResizeLock => "resize_lock",
-            Self::TerminateLock => "terminate_lock",
             Self::PrepayTraffic => "prepay_traffic",
             Self::CancelDvpProposal => "cancel_dvp_proposal",
             Self::RejectDvpProposal => "reject_dvp_proposal",
@@ -609,7 +571,7 @@ mod tests {
     use std::collections::HashSet;
 
     /// kind, class, unwind, requires LP.
-    const TABLE: [(K, C, bool, bool); 54] = [
+    const TABLE: [(K, C, bool, bool); 50] = [
         (K::PayDvpFee, C::Trading, false, false),
         (K::ProposeDvp, C::Trading, false, false),
         (K::AcceptDvp, C::Trading, false, false),
@@ -624,10 +586,6 @@ mod tests {
         (K::AcceptCip56, C::Maintenance, false, false),
         (K::SplitCc, C::Maintenance, false, false),
         (K::ExecuteMultiCall, C::Container, false, false),
-        (K::LockHoldings, C::Locks, false, false),
-        (K::ProcessLockUnlockRequests, C::Locks, false, false),
-        (K::ResizeLock, C::Locks, false, false),
-        (K::TerminateLock, C::Locks, true, false),
         (K::PrepayTraffic, C::Maintenance, false, false),
         (K::CancelDvpProposal, C::Trading, true, false),
         (K::RejectDvpProposal, C::Trading, true, false),
@@ -694,20 +652,31 @@ mod tests {
     }
 
     #[test]
-    fn transaction_operations_cover_one_to_twenty_seven() {
-        for value in 1..=27 {
+    fn transaction_operations_cover_one_to_twenty_seven_but_the_retired_ones() {
+        for value in (1..=14).chain(19..=27) {
             let kind = K::from_transaction_operation(value).unwrap();
             assert_eq!(kind.transaction_operation(), Some(value));
         }
-        for value in [0, 28, -1, i32::MIN, i32::MAX] {
+        // 15-18 are retired: unknown, like 0 and values past the last one, and so are the
+        // names the retired lock operations had
+        for value in [15, 16, 17, 18, 0, 28, -1, i32::MIN, i32::MAX] {
             assert_eq!(K::from_transaction_operation(value), None, "{value}");
+        }
+        for name in [
+            "lock_holdings",
+            "process_lock_unlock_requests",
+            "resize_lock",
+            "terminate_lock",
+        ] {
+            assert_eq!(K::parse(name), None, "{name}");
         }
         let numbered = K::ALL
             .iter()
             .filter(|k| k.transaction_operation().is_some())
             .count();
-        assert_eq!(numbered, 27);
+        assert_eq!(numbered, 23);
         assert_eq!(K::from_transaction_operation(14), Some(K::ExecuteMultiCall));
+        assert_eq!(K::from_transaction_operation(19), Some(K::PrepayTraffic));
         assert_eq!(K::from_transaction_operation(24), Some(K::UsdcxBurn));
     }
 }

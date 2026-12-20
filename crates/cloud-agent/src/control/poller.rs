@@ -455,10 +455,11 @@ pub fn spawn(
     executor: Arc<dyn CommandExecutor>,
 ) {
     info!(
-        "agent control settings: {}; vetted_packages: {}; verify: {}",
+        "agent control settings: {}; vetted_packages: {}; verify: {}; trusted_packages: {}",
         config.control.describe(),
         super::show::vetted_packages_text(&config.vetted_packages),
-        config.verify.mode.as_str()
+        config.verify.mode.as_str(),
+        config.trusted_packages.describe()
     );
     if dry_run {
         info!("agent control: the poller does not run under --dry-run");

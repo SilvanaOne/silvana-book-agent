@@ -8,6 +8,7 @@
 use anyhow::{Result, bail};
 use sha2::{Digest, Sha256};
 
+use crate::synchronizer::{MAINNET_SYNCHRONIZER, TESTNET_SYNCHRONIZER};
 use crate::text::logical_synchronizer_id;
 
 /// Instrument id of USDCx.
@@ -66,7 +67,8 @@ pub const CHOICE_RECLAIM: &str = "BridgeUserAgreement_ReclaimHolding";
 pub const CHOICE_UPDATE_PRE_APPROVAL: &str = "BridgeUserAgreement_UpdatePreApproval";
 pub const CHOICE_TERMINATE: &str = "BridgeUserAgreement_Terminate";
 
-/// The parties and synchronizer of the bridge on one network.
+/// The parties and synchronizer of the bridge on one network; the synchronizer is the one the
+/// network pins ([`crate::synchronizer`]).
 #[derive(Debug)]
 pub struct UsdcxNetwork {
     pub name: &'static str,
@@ -81,7 +83,7 @@ pub struct UsdcxNetwork {
 
 pub static MAINNET: UsdcxNetwork = UsdcxNetwork {
     name: "mainnet",
-    synchronizer_id: "global-domain::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc",
+    synchronizer_id: MAINNET_SYNCHRONIZER,
     admin: "decentralized-usdc-interchain-rep::12208115f1e168dd7e792320be9c4ca720c751a02a3053c7606e1c1cd3dad9bf60ef",
     bridge_operator: "Bridge-Operator::1220c8448890a70e65f6906bd48d797ee6551f094e9e6a53e329fd5b2b549334f13f",
     utility_operator: "auth0_007c6643538f2eadd3e573dd05b9::12205bcc106efa0eaa7f18dc491e5c6f5fb9b0cc68dc110ae66f4ed6467475d7c78e",
@@ -89,7 +91,7 @@ pub static MAINNET: UsdcxNetwork = UsdcxNetwork {
 
 pub static TESTNET: UsdcxNetwork = UsdcxNetwork {
     name: "testnet",
-    synchronizer_id: "global-domain::1220f22a8b8f2d813c25b9a684dc4dd52b532a0174d8e73a13cdf2baabfff7518337",
+    synchronizer_id: TESTNET_SYNCHRONIZER,
     admin: "decentralized-usdc-interchain-rep::122049e2af8a725bd19759320fc83c638e7718973eac189d8f201309c512d1ffec61",
     bridge_operator: "Bridge-Operator::12209d011ce250de439fefc35d16d1ab9d56fb99ccb24c18d798efb22352d533bcdb",
     utility_operator: "DigitalAsset-UtilityOperator::12202679f2bbe57d8cba9ef3cee847ac8239df0877105ab1f01a77d47477fdce1204",

@@ -272,7 +272,7 @@ pub fn check_signature_packages(
     if local.is_none() && policy.is_none() {
         return Ok(());
     }
-    // Otherwise the server hash is signed, which need not be of the bytes read here
+    // Packages are read only off bytes whose hash matched; nothing else is ever signed
     match hash_check {
         HashCheck::Match => {}
         HashCheck::Mismatch { .. } => return Err(PackageRefusal::HashUnmatched(UnmatchedHash::Mismatch)),
@@ -452,7 +452,6 @@ mod tests {
     /// the root its SDK command builder submits.
     fn one_root_operations() -> Vec<(OperationExpectation, &'static str, &'static str, &'static str)> {
         const SERVICE: &str = "AtomicDVP:AtomicDVPService";
-        const CONTROLLER: &str = "Lock:LockController";
         let me = || ME.to_string();
         vec![
             (
@@ -476,16 +475,18 @@ mod tests {
                 "v1",
             ),
             (OperationExpectation::RetireVenue { lp_party: me(), venue_cid: "v1".into() }, VENUE_TEMPLATE, "AtomicDVP_Retire", "v1"),
-            (OperationExpectation::ExecuteMulticall { party: me(), op_count: 1, terms: None }, "MultiCall:MultiCall", "Execute_MultiCall", "mc1"),
             (
-                OperationExpectation::LockHoldings { party: me(), amount: "5".into(), instrument_id: "TOK".into(), context: "c".into() },
-                "Lock:LockService",
-                "LockHoldings",
-                "ls1",
+                OperationExpectation::ExecuteMulticall {
+                    party: me(),
+                    op_count: 1,
+                    terms: None,
+                    calls: vec![],
+                    holding_cids: vec![],
+                },
+                "MultiCall:MultiCall",
+                "Execute_MultiCall",
+                "mc1",
             ),
-            (OperationExpectation::ProcessLockUnlockRequests { party: me(), request_count: 1 }, CONTROLLER, "ProcessLockUnlockRequests", "lc1"),
-            (OperationExpectation::ResizeLock { party: me(), new_amount: "5".into() }, CONTROLLER, "ResizeLock", "lc1"),
-            (OperationExpectation::TerminateLock { party: me() }, CONTROLLER, "Terminate", "lc1"),
         ]
     }
 
@@ -592,10 +593,12 @@ mod tests {
             summary: String::new(),
             warnings: Vec::new(),
             rejection_reason: None,
+            refusal: None,
             burn_holding_cids: Vec::new(),
             hash_check: HashCheck::Match,
             coverage: Coverage::Fields,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 
@@ -1073,7 +1076,7 @@ mod tests {
             }],
             holding_cids: vec![],
         });
-        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None };
+        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
         let request = OwnRequest::Ledger(Some(&params));
         assert_eq!(check_with(&multicall, request, in_multicall(facts(vec![cc(BOB, "2")])), &pins()), Ok(()));
         refused_outflow(check_with(&multicall, request, in_multicall(facts(vec![pending])), &pins()));
@@ -1106,7 +1109,7 @@ mod tests {
             }],
             holding_cids: vec![],
         });
-        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None };
+        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
         let request = OwnRequest::Ledger(Some(&params));
         assert_eq!(check_with(&multicall, request, in_multicall(facts(vec![cc(BOB, "4"), cc(EVE, "2")])), &pins()), Ok(()));
         let split_up = in_multicall(facts(vec![cc(BOB, "1.5"), cc(BOB, "2.5"), cc(EVE, "2")]));
@@ -1149,7 +1152,13 @@ mod tests {
             holding_cids: vec![],
         });
         let request = OwnRequest::Ledger(Some(&params));
-        let multicall = |terms: Option<ExpectedDvpTerms>| OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms };
+        let multicall = |terms: Option<ExpectedDvpTerms>| OperationExpectation::ExecuteMulticall {
+            party: ME.into(),
+            op_count: 1,
+            terms,
+            calls: vec![],
+            holding_cids: vec![],
+        };
         assert_eq!(check_with(&multicall(Some(quote.clone())), request, paid("p1", "20"), &pins()), Ok(()));
         // A proposal of the same id that makes the agent pay 200 USD is not the accepted quote.
         refused_outflow(check_with(&multicall(Some(quote.clone())), request, paid("p1", "200"), &pins()));
@@ -1217,7 +1226,13 @@ mod tests {
             ],
             holding_cids: vec![],
         });
-        let e = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 2, terms: Some(recorded(BOB, ME)) };
+        let e = OperationExpectation::ExecuteMulticall {
+            party: ME.into(),
+            op_count: 2,
+            terms: Some(recorded(BOB, ME)),
+            calls: vec![],
+            holding_cids: vec![],
+        };
         let leg = flow(BOB, "reg::1220ab", "TOK", "4", FlowKind::Allocation);
         let mut f = in_multicall(facts(vec![cc(BOB, "2"), leg.clone()]));
         f.dvp = vec![terms("p1", BOB, ME)];
@@ -1495,7 +1510,7 @@ mod tests {
             item: &PendingCommand,
             alter: impl Fn(&mut fixture::Shape),
         ) -> Result<DirectedAuthorization, SignatureRefusal> {
-            bound_in(party, state, item, alter, VerifyMode { strict_all: true, ..VerifyMode::default() }).1
+            bound_in(party, state, item, alter, crate::test_util::verify_mode(true, tx_verifier::VerifySetting::Default)).1
         }
 
         /// [`bound`] on a verification in `mode`, which it also returns.
@@ -1550,7 +1565,7 @@ mod tests {
             let eve = fixture::eve();
             type Rewrite = fn(&mut fixture::Shape);
             let rewrites: [(Rewrite, String); 4] = [
-                (|s| s.second_root = true, "expected 1 root node, got 2".into()),
+                (|s| s.second_root = true, "the transaction has 2 root node(s); TransferCc transactions have 1".into()),
                 (
                     |s| s.command_id = "ctl-00000000-0000-7000-8000-000000000000".into(),
                     "command id ctl-00000000-0000-7000-8000-000000000000 is not the requested ctl-".into(),
@@ -1559,19 +1574,20 @@ mod tests {
                 (|s| s.paid = fixture::eve(), format!("unexpected Amulet of 10 for {eve}")),
             ];
             // Linked, the inspection refuses each rewrite first, so its hash is never matched
-            let linked = VerifyMode { strict_all: true, ..VerifyMode::default() };
+            let linked = crate::test_util::verify_mode(true, tx_verifier::VerifySetting::Default);
             for (alter, reason) in &rewrites {
-                let (verification, refused) = bound_in(&party, &state, &item, alter, linked);
+                let (verification, refused) = bound_in(&party, &state, &item, alter, linked.clone());
                 let rejected = verification.rejection_reason.unwrap_or_default();
                 assert!(rejected.contains(reason.as_str()), "{reason}: {rejected}");
                 assert_eq!(refused.err(), Some(SignatureRefusal::Content(ContentRefusal::HashNotMatched)), "{reason}");
             }
             // With the inspection only observed, each rewrite is still refused by its own rule
-            let observed = VerifyMode { strict_all: false, setting: tx_verifier::VerifySetting::Observe };
-            let bound = |alter: Rewrite| bound_in(&party, &state, &item, alter, observed).1;
+            let observed = crate::test_util::verify_mode(false, tx_verifier::VerifySetting::Observe);
+            let bound = |alter: Rewrite| bound_in(&party, &state, &item, alter, observed.clone()).1;
+            // A second root is a structural refusal, in every mode: its hash is never matched
             match bound(|s| s.second_root = true) {
-                Err(SignatureRefusal::Binding(BindingRefusal::Binding(BindingError::RootCount))) => {}
-                other => panic!("expected root_count, got {other:?}"),
+                Err(SignatureRefusal::Content(ContentRefusal::HashNotMatched)) => {}
+                other => panic!("expected hash_not_matched, got {other:?}"),
             }
             match bound(|s| s.command_id = "ctl-00000000-0000-7000-8000-000000000000".into()) {
                 Err(SignatureRefusal::Content(ContentRefusal::BadRequest(text))) => {
@@ -2005,6 +2021,7 @@ mod tests {
                 }),
                 metadata: Some(Metadata {
                     submitter_info: Some(SubmitterInfo { act_as: vec![ME.into()], command_id: "cmd".into() }),
+                    synchronizer_id: crate::test_util::SYNCHRONIZER.into(),
                     input_contracts: inputs
                         .into_iter()
                         .map(|c| InputContract { created_at: 1, event_blob: vec![1, 2, 3], contract: Some(InputContractOneof::V1(c)) })
@@ -2084,7 +2101,7 @@ mod tests {
                 }))],
                 holding_cids: vec![],
             });
-            let e = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None };
+            let e = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
             assert_eq!(checked(&e, OwnRequest::Ledger(Some(&params)), &bytes), Ok(()));
         }
 

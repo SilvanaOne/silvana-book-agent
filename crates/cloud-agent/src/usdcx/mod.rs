@@ -27,6 +27,7 @@ mod ethrpc;
 pub mod follow;
 mod http;
 mod progress;
+mod relay;
 pub mod rpc;
 pub mod state;
 
@@ -161,8 +162,8 @@ impl UsdcxCommands {
         )
     }
 
-    /// Whether the command reads Ethereum (deposits, payouts), so it needs an
-    /// RPC endpoint: `ETHEREUM_RPC_URL`, else the network's public default.
+    /// Whether the command reads Ethereum (deposits, payouts): through the node
+    /// `ETHEREUM_RPC_URL` names, else through the rpc.
     pub fn needs_ethereum(&self) -> bool {
         matches!(
             self,
@@ -283,6 +284,11 @@ impl Ctx {
             yes: true,
             confirm_all: false,
         })
+    }
+
+    /// The rpc's relay of Ethereum and Circle, on this context's channel and token.
+    pub(crate) fn relay(&self) -> std::sync::Arc<dyn relay::RelayApi> {
+        std::sync::Arc::new(self.client.usdcx_relay())
     }
 
     pub fn reader(&mut self) -> acs::Reader<'_> {
@@ -597,7 +603,7 @@ mod tests {
         ] {
             assert!(!parse(args).needs_ethereum(), "{args:?}");
         }
-        // The default endpoint follows the configured network.
+        // The network follows the configured synchronizer.
         let mut config = BaseConfig::test_minimal().unwrap();
         config.synchronizer_id = MAINNET.synchronizer_id.to_string();
         assert_eq!(

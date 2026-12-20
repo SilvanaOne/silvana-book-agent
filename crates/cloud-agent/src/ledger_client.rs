@@ -3,8 +3,8 @@
 //! Provides query methods (balances, contracts, preapprovals, rates) and
 //! two-phase transaction submission (prepare → sign → execute).
 //!
-//! Phase A: Signs the server-provided hash directly.
-//! Phase B (future): tx-verifier will inspect + recompute hash before signing.
+//! Before signing, tx-verifier inspects the prepared transaction and recomputes its hash;
+//! only that hash is signed, and only when it equals the server's.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
@@ -188,8 +188,6 @@ use message_signing::{
     canonical_params_request_user_service, canonical_params_transfer_cip56_with_direct_only,
     canonical_params_accept_cip56, canonical_params_split_cc,
     canonical_params_execute_multicall,
-    canonical_params_lock_holdings, canonical_params_process_lock_unlock_requests,
-    canonical_params_resize_lock, canonical_params_terminate_lock,
     canonical_params_faucet, canonical_params_prepay_traffic,
     canonical_params_usdcx_request_agreement, canonical_params_usdcx_mint,
     canonical_params_usdcx_burn, canonical_params_usdcx_reclaim_holding,
@@ -264,10 +262,6 @@ fn build_canonical_from_prepare_request(req: &PrepareTransactionRequest) -> Resu
         Params::AcceptCip56(p) => canonical_params_accept_cip56(&p.contract_id),
         Params::SplitCc(p) => canonical_params_split_cc(&p.output_amounts),
         Params::ExecuteMulticall(p) => canonical_params_execute_multicall(p.operations.len()),
-        Params::LockHoldings(p) => canonical_params_lock_holdings(&p.lock_service_cid, &p.amount, &p.context),
-        Params::ProcessLockUnlockRequests(p) => canonical_params_process_lock_unlock_requests(&p.lock_controller_cid, p.requests.len()),
-        Params::ResizeLock(p) => canonical_params_resize_lock(&p.lock_controller_cid, &p.new_amount),
-        Params::TerminateLock(p) => canonical_params_terminate_lock(&p.lock_controller_cid),
         Params::PrepayTraffic(p) => canonical_params_prepay_traffic(
             &p.amount, p.description.as_deref(), &p.command_id,
         ),
@@ -308,7 +302,7 @@ struct AuthIdentity {
 
 /// Authentication interceptor for gRPC requests with automatic JWT refresh
 #[derive(Clone)]
-struct AuthInterceptor {
+pub(crate) struct AuthInterceptor {
     identity: Option<AuthIdentity>,
 }
 
@@ -595,6 +589,22 @@ pub struct SubmitOptions<'a> {
     pub pre_sign: Option<PreSign<'a>>,
 }
 
+/// The USDCx relay client: the channel and token of a [`DAppProviderClient`].
+#[cfg(feature = "usdcx")]
+pub(crate) type UsdcxRelayClient =
+    orderbook_proto::orderbook::usdcx_relay_service_client::UsdcxRelayServiceClient<
+        tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
+    >;
+
+#[cfg(feature = "usdcx")]
+fn relay_client(channel: Channel, interceptor: AuthInterceptor) -> UsdcxRelayClient {
+    orderbook_proto::orderbook::usdcx_relay_service_client::UsdcxRelayServiceClient::with_interceptor(
+        channel,
+        interceptor,
+    )
+    .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE)
+}
+
 /// Client for the DAppProviderService gRPC API (CIP-0103). Clones share the
 /// channel and the token.
 #[derive(Clone)]
@@ -602,6 +612,8 @@ pub struct DAppProviderClient {
     client: DAppProviderServiceClient<
         tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
     >,
+    #[cfg(feature = "usdcx")]
+    usdcx_relay: UsdcxRelayClient,
     bounds: CallBounds,
     /// The party id whose JWT this client carries. Used to bind fees
     /// authorization signatures to a specific party.
@@ -629,11 +641,15 @@ impl DAppProviderClient {
     ) -> Result<Self> {
         let channel =
             Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), AuthInterceptor { identity: None });
         let client =
             DAppProviderServiceClient::with_interceptor(channel, AuthInterceptor { identity: None })
                 .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(request_timeout_secs),
             party_id: String::new(),
             signer: AgentSigner::anonymous()?,
@@ -693,10 +709,14 @@ impl DAppProviderClient {
         .await?;
         let channel = Self::create_channel(grpc_url, connection_timeout_secs, request_timeout_secs).await?;
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), interceptor.clone());
         let client = DAppProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(request_timeout_secs),
             party_id: party_id.to_string(),
             signer,
@@ -729,6 +749,12 @@ impl DAppProviderClient {
         self.bounds.call
     }
 
+    /// The USDCx relay of the rpc, on this client's channel and token.
+    #[cfg(feature = "usdcx")]
+    pub(crate) fn usdcx_relay(&self) -> UsdcxRelayClient {
+        self.usdcx_relay.clone()
+    }
+
     /// Attach an auto-topup trigger. After every successful submit, the
     /// trigger nudges the background topup runner (non-blocking). Call
     /// this only on the client used by the agent's main loop — never on
@@ -754,10 +780,14 @@ impl DAppProviderClient {
     ) -> Result<Self> {
         let signer = agent_logic::signer::resolve(private_key)?;
         let interceptor = AuthInterceptor::with_signer(party_id, role, signer.clone(), ttl_secs, node_name)?;
+        #[cfg(feature = "usdcx")]
+        let usdcx_relay = relay_client(channel.clone(), interceptor.clone());
         let client = DAppProviderServiceClient::with_interceptor(channel, interceptor)
             .max_decoding_message_size(MAX_DECODING_MESSAGE_SIZE);
         Ok(Self {
             client,
+            #[cfg(feature = "usdcx")]
+            usdcx_relay,
             bounds: CallBounds::for_request_secs(None),
             party_id: party_id.to_string(),
             signer,
@@ -1312,9 +1342,8 @@ impl DAppProviderClient {
 
     /// High-level: prepare, verify, sign, and execute a transaction
     ///
-    /// Uses tx-verifier to inspect the PreparedTransaction and compute the hash.
-    /// Phase A: Inspector and hasher are stubs — accepts all, signs server hash.
-    /// Phase B (future): Full inspection + independent hash recomputation.
+    /// Uses tx-verifier to inspect the PreparedTransaction and recompute its hash; only that
+    /// hash, and only when it equals the server's, is signed.
     pub async fn submit_transaction(
         &mut self,
         req: PrepareTransactionRequest,
@@ -1486,13 +1515,6 @@ impl DAppProviderClient {
                 }
             };
 
-            info!(
-                "Transaction prepared: id={}, command_id={}, traffic={}",
-                prepared.transaction_id,
-                prepared.command_id,
-                prepared.traffic_estimate.as_ref().map(|t| t.total_bytes).unwrap_or(0),
-            );
-
             // 2. Verify transaction and compute hash, reading its facts alongside
             //    (the bytes stay for the pre-sign hook)
             let prepared_bytes: Arc<[u8]> = std::mem::take(&mut prepared.prepared_transaction).into();
@@ -1501,12 +1523,25 @@ impl DAppProviderClient {
                 prepared.prepared_transaction_hash.clone(),
                 prepared.hashing_scheme_version.clone(),
                 expectation.clone(),
-                VerifyMode { strict_all: strict, setting: self.signing.verify },
+                self.signing.verify_mode(strict),
                 verbose,
                 self.party_id.clone(),
             )
             .await;
-            let verification = verification?;
+            log_prepared(
+                &format!(
+                    "Transaction prepared: id={}, command_id={}, traffic={}",
+                    prepared.transaction_id,
+                    prepared.command_id,
+                    prepared
+                        .traffic_estimate
+                        .as_ref()
+                        .map(|t| t.total_bytes)
+                        .unwrap_or(0),
+                ),
+                verification.as_ref().ok().map(|v| &v.packages),
+            );
+            let mut verification = verification?;
 
             for w in &verification.warnings {
                 warn!("TX verification: {}", w);
@@ -1522,19 +1557,12 @@ impl DAppProviderClient {
                 for w in &verification.warnings {
                     agent_logic::out!("Warning: {}", w);
                 }
-                let hash_status = if verification.computed_hash == [0u8; 32] {
-                    "STUB (using server hash)".to_string()
-                } else {
-                    let server_hash_bytes = BASE64.decode(&prepared.prepared_transaction_hash).unwrap_or_default();
-                    if verification.computed_hash.as_slice() == server_hash_bytes.as_slice() {
-                        format!("MATCH ({})", hex::encode(verification.computed_hash))
-                    } else {
-                        format!(
-                            "MISMATCH (server={}, computed={})",
-                            hex::encode(&server_hash_bytes),
-                            hex::encode(verification.computed_hash)
-                        )
+                let hash_status = match &verification.hash_check {
+                    HashCheck::Match => format!("MATCH ({})", hex::encode(verification.computed_hash)),
+                    HashCheck::Mismatch { server_hex, computed_hex } => {
+                        format!("MISMATCH (server={server_hex}, computed={computed_hex}); nothing would be signed")
                     }
+                    HashCheck::Uncomputed { reason } => format!("NOT COMPUTED ({reason}); nothing would be signed"),
                 };
                 agent_logic::out!("Hash: {}", hash_status);
                 let checks = dry_run_signing_checks(
@@ -1568,41 +1596,65 @@ impl DAppProviderClient {
                 });
             }
 
-            if !verification.accepted {
-                // A strict operation is never signed past a rejection.
-                if force && !strict && !expectation.requires_hash_match() {
-                    warn!(
-                        "Transaction verification REJECTED but --force is set, proceeding: {}",
-                        verification.rejection_reason.as_deref().unwrap_or("unknown")
-                    );
-                } else {
-                    let reason = verification.rejection_reason.unwrap_or_default();
-                    // A local verifier rejection on the DVP (fund-moving) path
-                    // may indicate tampering — critical, mirroring the atomic
-                    // path.
-                    report_submit_error(
-                        "VALIDATION_ERROR",
-                        "critical",
-                        "ledger_client.verify",
-                        &self.party_id,
-                        Some(&prepared.command_id),
-                        expectation,
-                        req.operation,
-                        attempt_no,
-                        &format!("{VERIFICATION_REJECTED}: {reason}"),
-                    );
-                    anyhow::bail!("{VERIFICATION_REJECTED}: {}", reason);
-                }
-            }
-
-            if expectation.requires_hash_match() && verification.computed_hash == [0u8; 32] {
-                anyhow::bail!("{NO_HASH_TO_SIGN}");
+            // Only a field check's refusal of an operation that is not strict may be forced, and
+            // never by a linked agent: the transaction is verified again with that check only
+            // observed, so its hash must still match. A hash or structural refusal always stands.
+            let forceable = verification.refusal.is_some_and(|kind| kind.forceable(expectation));
+            if !verification.accepted && force && !strict && forceable {
+                warn!(
+                    "Transaction verification REJECTED but --force is set, proceeding: {}",
+                    verification.rejection_reason.as_deref().unwrap_or("unknown")
+                );
+                verification = verify_bounded(
+                    Arc::clone(&prepared_bytes),
+                    prepared.prepared_transaction_hash.clone(),
+                    prepared.hashing_scheme_version.clone(),
+                    expectation.clone(),
+                    self.signing.forced_mode(),
+                    verbose,
+                )
+                .await?;
             }
             // Read again: a link may have landed since the prepare, and the guard moves only forward.
+            // A transaction verified as the agent was is verified again as it now is, before any
+            // signature: a linked agent enforces every check.
+            let verified_strict = strict;
             strict = self.signer.strict();
             if strict && force {
                 bail!(FORCE_REFUSED_WHEN_LINKED);
             }
+            if strict != verified_strict && verification.accepted {
+                verification = verify_bounded(
+                    Arc::clone(&prepared_bytes),
+                    prepared.prepared_transaction_hash.clone(),
+                    prepared.hashing_scheme_version.clone(),
+                    expectation.clone(),
+                    self.signing.verify_mode(strict),
+                    verbose,
+                )
+                .await?;
+            }
+            if !verification.accepted {
+                let reason = verification.rejection_reason.unwrap_or_default();
+                // A local verifier rejection on the DVP (fund-moving) path
+                // may indicate tampering — critical, mirroring the atomic
+                // path.
+                report_submit_error(
+                    "VALIDATION_ERROR",
+                    "critical",
+                    "ledger_client.verify",
+                    &self.party_id,
+                    Some(&prepared.command_id),
+                    expectation,
+                    req.operation,
+                    attempt_no,
+                    &format!("{VERIFICATION_REJECTED}: {reason}"),
+                );
+                anyhow::bail!("{VERIFICATION_REJECTED}: {}", reason);
+            }
+
+            // 3. The only hash ever signed: computed here, and equal to the server's
+            let hash_to_sign = select_hash_to_sign(&verification)?;
             if strict {
                 check_linked_content(
                     &self.party_id,
@@ -1644,9 +1696,6 @@ impl DAppProviderClient {
                 fees_json: &prepared.fees_json,
                 verification: &verification,
             });
-
-            // 3. Determine which hash to sign (32 non-zero bytes either way)
-            let hash_to_sign = select_hash_to_sign(&verification, &prepared.prepared_transaction_hash)?;
 
             let authorization = self
                 .signer
@@ -2688,6 +2737,27 @@ async fn verify_with_facts(
     )
 }
 
+/// Logs the line of a transaction just prepared and verified, `line` followed by what the
+/// package pass found (`package_findings=`): a warning when it found more than anchored
+/// packages, else information. `packages` is `None` when the verification failed.
+fn log_prepared(line: &str, packages: Option<&tx_verifier::PackageReport>) {
+    let text = prepared_line(line, packages);
+    if packages.is_some_and(tx_verifier::PackageReport::needs_warning) {
+        warn!("{text}");
+    } else {
+        info!("{text}");
+    }
+}
+
+/// The text of [`log_prepared`]: `line, package_findings=<count and findings>`, or
+/// `package_findings=unchecked` when the pass did not run.
+fn prepared_line(line: &str, packages: Option<&tx_verifier::PackageReport>) -> String {
+    match packages {
+        Some(report) => format!("{line}, package_findings={report}"),
+        None => format!("{line}, package_findings=unchecked"),
+    }
+}
+
 /// The refusal of `--force` for a linked agent.
 pub const FORCE_REFUSED_WHEN_LINKED: &str = "--force is refused for a linked agent";
 
@@ -2727,8 +2797,8 @@ fn fee_fields<T>(
     }
 }
 
-/// A strict operation whose hash was not computed locally; nothing was signed.
-pub const NO_HASH_TO_SIGN: &str = "Transaction verification gave no hash to sign for a strict operation";
+/// No hash computed locally matched the server's; nothing was signed.
+pub const NO_HASH_TO_SIGN: &str = "Transaction verification gave no matching hash to sign";
 
 /// The content check of a linked agent before a signature; a refusal is reported and returned.
 #[allow(clippy::too_many_arguments)]
@@ -2891,19 +2961,11 @@ fn dry_run_check_lines(content: &DryRunContent, packages: &std::result::Result<O
     [content, packages]
 }
 
-/// The computed hash when it matched the server's, otherwise the server hash
-/// (which must be exactly 32 non-zero bytes).
-fn select_hash_to_sign(verification: &tx_verifier::VerificationResult, server_hash_base64: &str) -> Result<TxHash> {
-    match verification.hash_check {
-        HashCheck::Match => TxHash::self_computed(verification.computed_hash),
-        HashCheck::Mismatch { .. } | HashCheck::Uncomputed { .. } => {
-            warn!("Phase A: signing server-provided hash (verification stub active)");
-            let server_hash = BASE64
-                .decode(server_hash_base64)
-                .context("Failed to decode prepared_transaction_hash")?;
-            TxHash::server_fallback(&server_hash)
-        }
-    }
+/// The hash to sign: the one computed locally, only when the verification accepted the
+/// transaction and the hash matched the server's (32 non-zero bytes). The server's own hash is
+/// never signed.
+fn select_hash_to_sign(verification: &tx_verifier::VerificationResult) -> Result<TxHash> {
+    TxHash::from_verification(verification).context(NO_HASH_TO_SIGN)
 }
 
 /// Run CPU-bound `work` off the async workers; a panic or overrun becomes an error.
@@ -3749,11 +3811,6 @@ impl AtomicProviderClient {
                 }
             };
 
-            info!(
-                "Atomic transaction prepared: id={}, command_id={}",
-                prepared.transaction_id, prepared.command_id,
-            );
-
             // 2. Verify transaction and compute hash, reading its facts alongside
             //    (the bytes stay for the pre-sign hook)
             let prepared_bytes: Arc<[u8]> = std::mem::take(&mut prepared.prepared_transaction).into();
@@ -3762,12 +3819,19 @@ impl AtomicProviderClient {
                 prepared.prepared_transaction_hash.clone(),
                 prepared.hashing_scheme_version.clone(),
                 expectation.clone(),
-                VerifyMode { strict_all: strict, setting: self.signing.verify },
+                self.signing.verify_mode(strict),
                 verbose,
                 self.party_id.clone(),
             )
             .await;
-            let verification = verification?;
+            log_prepared(
+                &format!(
+                    "Atomic transaction prepared: id={}, command_id={}",
+                    prepared.transaction_id, prepared.command_id
+                ),
+                verification.as_ref().ok().map(|v| &v.packages),
+            );
+            let mut verification = verification?;
 
             for w in &verification.warnings {
                 warn!("TX verification: {}", w);
@@ -3805,35 +3869,62 @@ impl AtomicProviderClient {
                 });
             }
 
-            if !verification.accepted {
-                // A strict operation is never signed past a rejection.
-                if force && !strict && !expectation.requires_hash_match() {
-                    warn!(
-                        "Atomic transaction verification REJECTED but --force is set, proceeding: {}",
-                        verification.rejection_reason.as_deref().unwrap_or("unknown")
-                    );
-                } else {
-                    let reason = verification.rejection_reason.unwrap_or_default();
-                    report_submit_error(
-                        "VALIDATION_ERROR",
-                        "critical", // a local verifier rejection may indicate tampering
-                        "ledger_client.atomic_verify",
-                        &self.party_id,
-                        Some(&prepared.command_id),
-                        expectation,
-                        0,
-                        attempt_no,
-                        &format!("{ATOMIC_VERIFICATION_REJECTED}: {reason}"),
-                    );
-                    anyhow::bail!("{ATOMIC_VERIFICATION_REJECTED}: {}", reason);
-                }
+            // Only a field check's refusal of an operation that is not strict may be forced, and
+            // never by a linked agent: the transaction is verified again with that check only
+            // observed, so its hash must still match. A hash or structural refusal always stands.
+            let forceable = verification.refusal.is_some_and(|kind| kind.forceable(expectation));
+            if !verification.accepted && force && !strict && forceable {
+                warn!(
+                    "Atomic transaction verification REJECTED but --force is set, proceeding: {}",
+                    verification.rejection_reason.as_deref().unwrap_or("unknown")
+                );
+                verification = verify_bounded(
+                    Arc::clone(&prepared_bytes),
+                    prepared.prepared_transaction_hash.clone(),
+                    prepared.hashing_scheme_version.clone(),
+                    expectation.clone(),
+                    self.signing.forced_mode(),
+                    verbose,
+                )
+                .await?;
             }
-
             // Read again: a link may have landed since the prepare, and the guard moves only forward.
+            // A transaction verified as the agent was is verified again as it now is, before any
+            // signature: a linked agent enforces every check.
+            let verified_strict = strict;
             strict = self.signer.strict();
             if strict && force {
                 bail!(FORCE_REFUSED_WHEN_LINKED);
             }
+            if strict != verified_strict && verification.accepted {
+                verification = verify_bounded(
+                    Arc::clone(&prepared_bytes),
+                    prepared.prepared_transaction_hash.clone(),
+                    prepared.hashing_scheme_version.clone(),
+                    expectation.clone(),
+                    self.signing.verify_mode(strict),
+                    verbose,
+                )
+                .await?;
+            }
+            if !verification.accepted {
+                let reason = verification.rejection_reason.unwrap_or_default();
+                report_submit_error(
+                    "VALIDATION_ERROR",
+                    "critical", // a local verifier rejection may indicate tampering
+                    "ledger_client.atomic_verify",
+                    &self.party_id,
+                    Some(&prepared.command_id),
+                    expectation,
+                    0,
+                    attempt_no,
+                    &format!("{ATOMIC_VERIFICATION_REJECTED}: {reason}"),
+                );
+                anyhow::bail!("{ATOMIC_VERIFICATION_REJECTED}: {}", reason);
+            }
+
+            // 3. The only hash ever signed: computed here, and equal to the server's
+            let hash_to_sign = select_hash_to_sign(&verification)?;
             if strict {
                 check_linked_content(
                     &self.party_id,
@@ -3876,8 +3967,6 @@ impl AtomicProviderClient {
                 verification: &verification,
             });
 
-            // 3. Hash selection (server hash unless it matched; 32 non-zero bytes either way)
-            let hash_to_sign = select_hash_to_sign(&verification, &prepared.prepared_transaction_hash)?;
             let authorization = self
                 .signer
                 .authorize(&[
@@ -4155,7 +4244,7 @@ mod quote_window_tests {
     pub(super) fn atomic_settle(valid_until_micros: i64) -> OperationExpectation {
         OperationExpectation::AtomicDvpSettle {
             user_party: "user::1220aa".into(),
-            venue_cid: "00venue".into(),
+            venue_cid: "00be".into(),
             template_id: "#atomic-dvp-v2:AtomicDVP:AtomicDVP".into(),
             quote_id: "q-1".into(),
             ticket_id: String::new(),
@@ -4603,19 +4692,15 @@ mod bounded_io_tests {
         put_bytes(field, &m, out);
     }
 
-    /// A PrepareTransactionResponse for command "cmd-1", signed by `SERVER_KEY`.
+    /// An IssueTickets transaction of "lp" that issues no ticket ([`crate::test_util::tickets_transaction`]).
+    /// It hashes; the checks of an operation that observes them pass it, and those of a strict
+    /// operation refuse it.
+    static EMPTY_TX: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| crate::test_util::tickets_transaction("lp"));
+
+    /// A PrepareTransactionResponse for command "cmd-1" carrying [`EMPTY_TX`] and its own hash,
+    /// signed by `SERVER_KEY`.
     fn signed_prepare(party: &str) -> Vec<u8> {
-        let (txid, cmd, version, fees) = ("tx-1", "cmd-1", "V2", "[]");
-        let hash = BASE64.encode([1u8; 32]);
-        let mut m = Vec::new();
-        put_bytes(1, txid.as_bytes(), &mut m);
-        put_bytes(2, hash.as_bytes(), &mut m);
-        put_bytes(3, cmd.as_bytes(), &mut m);
-        put_bytes(6, version.as_bytes(), &mut m);
-        put_bytes(8, fees.as_bytes(), &mut m);
-        signature_field(30, &message_signing::canonical_prepare_response(txid, &hash, cmd, &[], version), &mut m);
-        signature_field(31, &message_signing::canonical_tx_fees_authorization(party, txid, fees), &mut m);
-        m
+        signed_prepare_carrying(party, &EMPTY_TX)
     }
 
     struct Fixed(Result<Vec<u8>, Status>);
@@ -4786,7 +4871,7 @@ mod bounded_io_tests {
             params: Some(AtomicParams::IssueTickets(IssueTicketsParams { ticket_ids: vec!["t1".into()] })),
             ..Default::default()
         };
-        // Forced, so an expectation the empty fake transaction fails still reaches the execute
+        // Forced: a field check's refusal of the empty fake transaction is passed, nothing else
         let submit = c.submit_atomic_with_retries(req, &expectation, false, false, true, 1);
         let err = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded").unwrap_err();
         server.abort();
@@ -4801,10 +4886,14 @@ mod bounded_io_tests {
         assert!(format!("{err:#}").contains(ATOMIC_EXECUTE_AMBIGUOUS), "{err:#}");
 
         let closed = super::quote_window_tests::atomic_settle(0);
-        let err = submit_atomic_once(SigningLedger::failing(COMPLETIONS_ERROR, 3), closed.clone()).await;
+        let settle = |error: &str| SigningLedger {
+            prepare: signed_prepare_carrying("party", &crate::test_util::settle_transaction("user::1220aa", "00be")),
+            ..SigningLedger::failing(error, 3)
+        };
+        let err = submit_atomic_once(settle(COMPLETIONS_ERROR), closed.clone()).await;
         assert!(format!("{err:#}").contains(ATOMIC_EXECUTE_AMBIGUOUS), "checked before the window: {err:#}");
 
-        let err = submit_atomic_once(SigningLedger::failing("Transaction failed: rejected", 3), closed).await;
+        let err = submit_atomic_once(settle("Transaction failed: rejected"), closed).await;
         assert!(format!("{err:#}").starts_with(QUOTE_WINDOW_CLOSED), "{err:#}");
         let err = submit_atomic_once(SigningLedger::failing("Transaction failed: rejected", 3), tickets).await;
         assert!(!is_ambiguous_execute_error(&err), "{err:#}");
@@ -4817,26 +4906,32 @@ mod bounded_io_tests {
                 .snapshot()
                 .into_iter()
                 .find(|(kind, _)| *kind == "issue_tickets")
-                .map(|(_, c)| (c.signed, c.hash_uncomputed, c.facts_error))
+                .map(|(_, c)| (c.signed, c.hash_match, c.facts_error))
                 .unwrap_or_default()
         };
-        // The empty fake transaction is signed with the server hash and has no facts
+        // The fake ticket batch is signed with its own matching hash
         let before = counts();
         let _ = submit_once(SigningLedger::failing("Transaction failed: rejected", 4)).await;
         let after = counts();
-        assert!(after.0 > before.0 && after.1 > before.1 && after.2 > before.2, "{before:?} -> {after:?}");
+        assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
 
         let tickets = OperationExpectation::IssueTickets { lp_party: "lp".into(), ticket_count: 1 };
         let before = counts();
         let _ = submit_atomic_once(SigningLedger::failing("Transaction failed: rejected", 3), tickets).await;
         let after = counts();
-        assert!(after.0 > before.0 && after.2 > before.2, "{before:?} -> {after:?}");
+        assert!(after.0 > before.0 && after.1 > before.1, "{before:?} -> {after:?}");
     }
 
-    /// [`signed_prepare`] carrying `prepared` as its transaction.
+    /// [`signed_prepare`] carrying `prepared` as its transaction, with its own hash.
     fn signed_prepare_carrying(party: &str, prepared: &[u8]) -> Vec<u8> {
+        let computed = tx_verifier::hasher::try_compute_hash(prepared, "V2").expect("the transaction hashes");
+        signed_prepare_hashed(party, prepared, computed)
+    }
+
+    /// A signed prepare carrying `prepared` and `server_hash`, whatever `prepared` hashes to.
+    fn signed_prepare_hashed(party: &str, prepared: &[u8], server_hash: [u8; 32]) -> Vec<u8> {
+        let hash = BASE64.encode(server_hash);
         let (txid, cmd, version, fees) = ("tx-1", "cmd-1", "V2", "[]");
-        let hash = BASE64.encode([1u8; 32]);
         let mut m = Vec::new();
         put_bytes(1, txid.as_bytes(), &mut m);
         put_bytes(2, hash.as_bytes(), &mut m);
@@ -4852,8 +4947,8 @@ mod bounded_io_tests {
     #[tokio::test]
     async fn both_submit_paths_capture_the_servers_bytes_right_before_signing() {
         use crate::tx_capture::test_sink;
-        // An empty transaction and empty metadata
-        let prepared = vec![0x0a, 0x00, 0x12, 0x00];
+        let prepared = EMPTY_TX.to_vec();
+        let computed = tx_verifier::hasher::try_compute_hash(&prepared, "V2").unwrap();
         let ledger = |error_field: u64| SigningLedger {
             prepare: signed_prepare_carrying("party", &prepared),
             execute: Ok(signed_failure("Transaction failed: rejected", error_field)),
@@ -4866,7 +4961,8 @@ mod bounded_io_tests {
             let line = &lines[0];
             assert_eq!((line["kind"].as_str(), line["path"].as_str()), (Some("issue_tickets"), Some(path)));
             assert_eq!((line["command_id"].as_str(), line["hashing_scheme_version"].as_str()), (Some("cmd-1"), Some("V2")));
-            assert_eq!(line["server_hash_hex"], hex::encode([1u8; 32]));
+            assert_eq!(line["server_hash_hex"], hex::encode(computed));
+            assert_eq!((line["computed_hash_hex"].as_str(), line["hash_check"].as_str()), (Some(hex::encode(computed).as_str()), Some("match")));
             let captured = BASE64.decode(line["prepared_transaction"].as_str().unwrap()).unwrap();
             assert_eq!(captured, prepared, "the bytes the server sent");
         }
@@ -4982,7 +5078,7 @@ mod bounded_io_tests {
             terms: None,
         };
         for expectation in [usdcx, accept_dvp] {
-            assert!(expectation.requires_hash_match());
+            assert!(expectation.is_strict());
             let mut hook_ran = false;
             let mut hook = |_: &PreSignContext<'_>| -> Result<()> {
                 hook_ran = true;
@@ -5018,13 +5114,12 @@ mod bounded_io_tests {
             expected_payment_instrument_admin: "admin".into(),
             terms: None,
         };
-        // An empty transaction with an empty submitter, so a local hash differing from the server's [1; 32]
-        let prepared = [0x0a, 0x00, 0x12, 0x02, 0x12, 0x00];
-        let local = tx_verifier::hasher::try_compute_hash(&prepared, "V2");
+        // The empty transaction, under a server hash its local hash differs from, and under its own
+        let local = tx_verifier::hasher::try_compute_hash(&EMPTY_TX, "V2");
         assert!(matches!(local, Ok(hash) if hash != [1u8; 32]), "{local:?}");
         for expectation in [usdcx, accept_dvp] {
-            assert!(expectation.requires_hash_match());
-            for prepare in [signed_prepare_carrying("party", &prepared), signed_prepare("party")] {
+            assert!(expectation.is_strict());
+            for prepare in [signed_prepare_hashed("party", &EMPTY_TX, [1u8; 32]), signed_prepare("party")] {
                 let ledger = SigningLedger { prepare, execute: Ok(signed_failure("Transaction failed: rejected", 3)) };
                 let (err, lines) = test_sink::collect(submit_atomic_once(ledger, expectation.clone())).await;
                 let text = format!("{err:#}");
@@ -5085,6 +5180,55 @@ mod bounded_io_tests {
         let clock = Err("package_not_allowed: the local clock is unreadable; nothing was signed".to_string());
         let [_, unchecked] = dry_run_check_lines(&DryRunContent::NotLinked, &clock);
         assert_eq!(unchecked, "Packages: UNCHECKED: package_not_allowed: the local clock is unreadable; nothing was signed");
+    }
+
+    #[test]
+    fn the_prepared_line_carries_the_package_findings() {
+        use tx_verifier::packages::{FindingKind, Location, PackageFinding, PackageReport, Rule};
+        let line = "Transaction prepared: id=t1, command_id=c1, traffic=0";
+        assert_eq!(
+            prepared_line(line, None),
+            format!("{line}, package_findings=unchecked")
+        );
+        let mut report = PackageReport {
+            checked: true,
+            findings: Vec::new(),
+        };
+        assert_eq!(
+            prepared_line(line, Some(&report)),
+            format!("{line}, package_findings=0")
+        );
+        let id = "ab".repeat(32);
+        let anchored = PackageFinding {
+            rule: Rule::DsoAnchor,
+            at: Location::Node("4".into()),
+            kind: FindingKind::Anchored,
+            template: "Splice.Amulet:Amulet".into(),
+            package_id: id.clone(),
+            package_name: Some("splice-amulet".into()),
+            known_as: None,
+        };
+        report.findings.push(anchored.clone());
+        assert!(
+            !report.needs_warning(),
+            "an anchored package alone is information"
+        );
+        assert_eq!(
+            prepared_line(line, Some(&report)),
+            format!(
+                "{line}, package_findings=1 [R2 node 4 anchored Splice.Amulet:Amulet {id} splice-amulet]"
+            )
+        );
+        report.findings.push(PackageFinding {
+            rule: Rule::Inputs,
+            at: Location::Input,
+            kind: FindingKind::InputUnknown,
+            ..anchored
+        });
+        assert!(report.needs_warning());
+        assert!(prepared_line(line, Some(&report)).ends_with(&format!(
+            "; R3 input input-unknown Splice.Amulet:Amulet {id} splice-amulet]"
+        )));
     }
 
     #[test]
@@ -5304,7 +5448,7 @@ mod bounded_io_tests {
     #[tokio::test]
     async fn bounded_verification_matches_a_direct_call() {
         let expectation = OperationExpectation::IssueTickets { lp_party: "lp".into(), ticket_count: 1 };
-        let direct = tx_verifier::verify_and_hash(&[], "", "", &expectation, false);
+        let direct = tx_verifier::verify_and_hash_with(&[], "", "", &expectation, VerifyMode::default(), false);
         let bounded = verify_bounded(Vec::new(), String::new(), String::new(), expectation, VerifyMode::default(), false).await;
         match (direct, bounded) {
             (Ok(d), Ok(b)) => {
@@ -5318,7 +5462,7 @@ mod bounded_io_tests {
     #[tokio::test]
     async fn reading_facts_leaves_the_verification_unchanged() {
         let expectation = OperationExpectation::IssueTickets { lp_party: "lp".into(), ticket_count: 1 };
-        let direct = tx_verifier::verify_and_hash(&[], "", "", &expectation, false);
+        let direct = tx_verifier::verify_and_hash_with(&[], "", "", &expectation, VerifyMode::default(), false);
         let (with_facts, facts) =
             verify_with_facts(Vec::new().into(), String::new(), String::new(), expectation, VerifyMode::default(), false, "party".into()).await;
         match (direct, with_facts) {
@@ -5333,53 +5477,43 @@ mod bounded_io_tests {
         assert!(facts.is_err(), "{facts:?}");
     }
 
-    /// The hash selection before the survey: the zero sentinel meant the server hash.
-    fn legacy_hash_to_sign(v: &tx_verifier::VerificationResult, server_hash_base64: &str) -> Result<TxHash> {
-        if v.computed_hash == [0u8; 32] {
-            let server_hash = BASE64.decode(server_hash_base64).context("Failed to decode prepared_transaction_hash")?;
-            TxHash::server_fallback(&server_hash)
-        } else {
-            TxHash::self_computed(v.computed_hash)
-        }
-    }
-
+    /// A verification with `hash_check`, refused for its hash unless it matched.
     fn verification(computed_hash: [u8; 32], hash_check: HashCheck) -> tx_verifier::VerificationResult {
+        let refusal = (hash_check != HashCheck::Match).then_some(tx_verifier::RefusalKind::Hash);
         tx_verifier::VerificationResult {
-            accepted: true,
+            accepted: refusal.is_none(),
             computed_hash,
             summary: String::new(),
             warnings: Vec::new(),
             rejection_reason: None,
+            refusal,
             burn_holding_cids: Vec::new(),
             hash_check,
             coverage: tx_verifier::Coverage::Fields,
             would_refuse: Vec::new(),
+            packages: Default::default(),
         }
     }
 
     #[test]
-    fn the_hash_to_sign_is_the_same_as_before_the_survey() {
+    fn only_a_matching_self_computed_hash_is_signed() {
         let computed = [7u8; 32];
-        let server = [9u8; 32];
-        let server_b64 = BASE64.encode(server);
-        let mismatch = HashCheck::Mismatch { server_hex: hex::encode(server), computed_hex: hex::encode(computed) };
+        let matched = select_hash_to_sign(&verification(computed, HashCheck::Match)).unwrap();
+        assert_eq!(matched.bytes(), &computed);
+        let mismatch = HashCheck::Mismatch { server_hex: hex::encode([9u8; 32]), computed_hex: hex::encode(computed) };
         let uncomputed = HashCheck::Uncomputed { reason: "no transaction".into() };
-        let cases = [
-            (verification(computed, HashCheck::Match), BASE64.encode(computed), TxHash::SelfComputed(computed)),
-            (verification([0u8; 32], mismatch.clone()), server_b64.clone(), TxHash::ServerFallback(server)),
-            (verification([0u8; 32], uncomputed.clone()), server_b64, TxHash::ServerFallback(server)),
-        ];
-        for (v, server_hash, expected) in &cases {
-            assert_eq!(select_hash_to_sign(v, server_hash).unwrap(), *expected);
-            assert_eq!(legacy_hash_to_sign(v, server_hash).unwrap(), *expected);
-        }
-        // A server hash that is not 32 non-zero base64 bytes is refused either way
-        for bad in [BASE64.encode([1u8; 31]), BASE64.encode([0u8; 32]), "not base64!".to_string()] {
-            for check in [mismatch.clone(), uncomputed.clone()] {
-                let v = verification([0u8; 32], check);
-                assert!(select_hash_to_sign(&v, &bad).is_err(), "{bad}");
-                assert!(legacy_hash_to_sign(&v, &bad).is_err(), "{bad}");
-            }
+        // Whatever else the verification holds, no hash but a matching non-zero one is signed
+        for v in [
+            verification([0u8; 32], mismatch.clone()),
+            verification(computed, mismatch),
+            verification([0u8; 32], uncomputed.clone()),
+            verification(computed, uncomputed),
+            verification([0u8; 32], HashCheck::Match),
+            // A matching hash of a refused transaction is not signed either
+            tx_verifier::VerificationResult { accepted: false, refusal: Some(tx_verifier::RefusalKind::Field), ..verification(computed, HashCheck::Match) },
+        ] {
+            let err = select_hash_to_sign(&v).unwrap_err();
+            assert!(format!("{err:#}").contains(NO_HASH_TO_SIGN), "{v:?}: {err:#}");
         }
     }
 
@@ -5403,7 +5537,6 @@ mod bounded_io_tests {
         use v2::{Identifier, Record, RecordField, Value};
 
         const DSO: &str = "dso::1220dd";
-        const BOB: &str = "bob::1220bb";
         const EVE: &str = "eve::1220ee";
 
         fn ident(module: &str, entity: &str) -> Identifier {
@@ -5504,6 +5637,7 @@ mod bounded_io_tests {
                         act_as: act_as.iter().map(|p| p.to_string()).collect(),
                         command_id: "cmd-1".into(),
                     }),
+                    synchronizer_id: crate::test_util::SYNCHRONIZER.into(),
                     ..Default::default()
                 }),
             }
@@ -5514,22 +5648,6 @@ mod bounded_io_tests {
         fn signed_prepare_of(party: &str, prepared: &[u8], wrong_hash: bool) -> Vec<u8> {
             let computed = tx_verifier::hasher::try_compute_hash(prepared, "V2").expect("the fixture hashes");
             signed_prepare_hashed(party, prepared, if wrong_hash { [3u8; 32] } else { computed })
-        }
-
-        /// A signed prepare carrying `prepared` and `server_hash`, whatever `prepared` hashes to.
-        fn signed_prepare_hashed(party: &str, prepared: &[u8], server_hash: [u8; 32]) -> Vec<u8> {
-            let hash = BASE64.encode(server_hash);
-            let (txid, cmd, version, fees) = ("tx-1", "cmd-1", "V2", "[]");
-            let mut m = Vec::new();
-            put_bytes(1, txid.as_bytes(), &mut m);
-            put_bytes(2, hash.as_bytes(), &mut m);
-            put_bytes(3, cmd.as_bytes(), &mut m);
-            put_bytes(5, prepared, &mut m);
-            put_bytes(6, version.as_bytes(), &mut m);
-            put_bytes(8, fees.as_bytes(), &mut m);
-            signature_field(30, &message_signing::canonical_prepare_response(txid, &hash, cmd, prepared, version), &mut m);
-            signature_field(31, &message_signing::canonical_tx_fees_authorization(party, txid, fees), &mut m);
-            m
         }
 
         /// [`SigningLedger`] that counts the executes, which carry the signature.
@@ -5675,13 +5793,15 @@ mod bounded_io_tests {
                 summary: String::new(),
                 warnings: Vec::new(),
                 rejection_reason: None,
+                refusal: None,
                 burn_holding_cids: Vec::new(),
                 hash_check: HashCheck::Match,
                 coverage: tx_verifier::Coverage::Fields,
                 would_refuse: Vec::new(),
+                packages: Default::default(),
             };
             let facts = tx_verifier::facts::extract_facts(body, me).map_err(|e| e.to_string());
-            let settings = crate::control::SigningSettings::default();
+            let settings = crate::test_util::signing_settings();
             let request = crate::control::OwnRequest::Ledger(None);
             dry_run_signing_checks(guard, strict, &settings, me, expectation, request, &matched, &facts, body).await
         }
@@ -5768,7 +5888,7 @@ mod bounded_io_tests {
             };
             let body = |me: &str| fixture::token_transfer(&shape(me, EVE, me, "5", "5", "cmd-1"), token);
             let o = submit_linked(seed, merge_req, merge, body, false, false).await;
-            refused_before_signing(&o, &rejected(format!("unexpected holding of 5 for {EVE}")));
+            refused_before_signing(&o, &rejected(format!("the self-transfer's result names a holding of {EVE}, not the sender's")));
             // A traffic top-up whose content pays a party other than the pinned one.
             let traffic_req = PrepayTrafficParams { amount: "20".into(), command_id: "c".into(), ..Default::default() };
             let traffic_req = PrepareTransactionRequest { params: Some(Params::PrepayTraffic(traffic_req)), ..Default::default() };
@@ -5844,7 +5964,7 @@ mod bounded_io_tests {
                 })
             };
             let o = submit_linked(seed, transfer_request(), transfer_expectation(&me), body, false, false).await;
-            refused_before_signing(&o, &rejected("expected 1 root node, got 2"));
+            refused_before_signing(&o, &rejected("the transaction has 2 root node(s); TransferCc transactions have 1"));
             // act_as with an extra party.
             let body = |me: &str| {
                 transfer_with(me, |p| p.metadata.as_mut().unwrap().submitter_info.as_mut().unwrap().act_as.push(EVE.into()))
@@ -5860,7 +5980,7 @@ mod bounded_io_tests {
                 })
             };
             let o = submit_linked(seed, transfer_request(), transfer_expectation(&me), body, false, false).await;
-            refused_before_signing(&o, &rejected("unexpected Create of Foo.Bar.Baz in the transfer"));
+            refused_before_signing(&o, &rejected("node 11: unexpected Create of Foo.Bar.Baz in the transfer"));
             // A mismatched hash is refused for every operation once linked.
             let body = |me: &str| transfer_bytes(me, "cmd-1");
             let o = submit_linked(seed, transfer_request(), transfer_expectation(&me), body, true, false).await;
@@ -5964,7 +6084,9 @@ mod bounded_io_tests {
             agent_logic::signer::install(Arc::clone(&guard)).unwrap();
             let me = party.to_string();
             let executes = Arc::new(AtomicU32::new(0));
-            let body = root_creating(&me, &[("0a", &me, "1.0"), ("0b", EVE, "5.0")]);
+            // A top-up whose receiver the expectation does not pin: the verifier accepts it,
+            // linked too, and only the content check knows the platform's traffic party
+            let body = fixture::cc_transfer(&shape(&me, EVE, EVE, "20", "100", "c"));
             let ledger = LinkingOnPrepare {
                 inner: Counting {
                     inner: SigningLedger {
@@ -5982,13 +6104,69 @@ mod bounded_io_tests {
                 .unwrap()
                 .with_bounds(short_bounds());
             assert!(!c.signer.guard().strict(), "unlinked when the transaction starts");
-            let split = OperationExpectation::SplitCc { party: me.clone(), output_amounts: vec!["1".into()], amulet_cids: vec![], dso_party: None };
-            let submit = c.submit_with_retries(split_request(), &split, false, false, false, 1);
+            let traffic_req = PrepayTrafficParams { amount: "20".into(), command_id: "c".into(), ..Default::default() };
+            let traffic_req = PrepareTransactionRequest { params: Some(Params::PrepayTraffic(traffic_req)), ..Default::default() };
+            let traffic = OperationExpectation::PrepayTraffic {
+                sender_party: me.clone(),
+                amount: "20".into(),
+                command_id: "c".into(),
+                receiver_party: None,
+                dso_party: None,
+            };
+            let submit = c.submit_with_retries(traffic_req, &traffic, false, false, false, 1);
             let err = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded").unwrap_err();
             server.abort();
             assert!(c.signer.guard().strict(), "linked by the time it would sign");
             let outcome = Outcome { err, executes: executes.load(AtomicOrdering::SeqCst) };
             refused_before_signing(&outcome, "content check refused before signing");
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        #[tokio::test]
+        async fn a_link_landing_mid_transaction_verifies_it_again_as_linked() {
+            let seed = [0x9b; 32];
+            let party = party_for(seed, "agent-1").unwrap();
+            let base = std::env::temp_dir().join(format!("linked-reverify-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+            let store = ControlStore::open(&base, Network::Devnet, &party);
+            let chain = TestChain::build(seed, &party, Network::Devnet, 1).unwrap();
+            {
+                let lock = store.lock().await.unwrap();
+                store.append(&lock, &chain.entries, &[]).unwrap();
+            }
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            let guard = Arc::new(ControlGuard::unlinked(public));
+            agent_logic::signer::install(Arc::clone(&guard)).unwrap();
+            let me = party.to_string();
+            let executes = Arc::new(AtomicU32::new(0));
+            // Under another command id than the requested one: a field check that an unlinked
+            // agent's default settings observe and a linked agent enforces
+            let ledger = LinkingOnPrepare {
+                inner: Counting {
+                    inner: SigningLedger {
+                        prepare: signed_prepare_of(&me, &transfer_bytes(&me, "cmd-2"), false),
+                        execute: Ok(signed_failure("Transaction failed: rejected", 4)),
+                    },
+                    executes: Arc::clone(&executes),
+                },
+                guard: Arc::clone(&guard),
+                store,
+            };
+            let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
+            let key = Secret::seal(&mut { seed }).unwrap();
+            let mut c = DAppProviderClient::from_channel(lazy_channel(&url), &me, "agent", &key, 3600, None, &server_key())
+                .unwrap()
+                .with_bounds(short_bounds())
+                .with_signing(crate::test_util::signing_settings());
+            assert!(!c.signer.guard().strict(), "unlinked when the transaction starts");
+            let expectation = transfer_expectation(&me);
+            let submit = c.submit_with_retries(transfer_request(), &expectation, false, false, false, 1);
+            let err = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded").unwrap_err();
+            server.abort();
+            assert!(c.signer.guard().strict(), "linked by the time it would sign");
+            let outcome = Outcome { err, executes: executes.load(AtomicOrdering::SeqCst) };
+            // Verified again as linked, before the content check and any signature
+            refused_before_signing(&outcome, &format!("{VERIFICATION_REJECTED}: command id cmd-2 is not the requested cmd-1"));
             let _ = std::fs::remove_dir_all(&base);
         }
 
@@ -6068,6 +6246,11 @@ mod bounded_io_tests {
                 dso_party: None,
             };
             (command, req, expectation)
+        }
+
+        /// A ticket batch of `party` that issues no ticket, of package `package_id`.
+        fn tickets_bytes(party: &str, package_id: &str) -> Vec<u8> {
+            crate::test_util::tickets_transaction_in(party, package_id)
         }
 
         fn transfer_bytes(party: &str, command_id: &str) -> Vec<u8> {
@@ -6162,7 +6345,7 @@ mod bounded_io_tests {
             let ids = ids.iter().map(|id| agent_control::PackageId::parse(id).unwrap()).collect();
             crate::control::SigningSettings {
                 vetted_packages: agent_logic::config::VettedPackages::Selected(ids),
-                ..Default::default()
+                ..crate::test_util::signing_settings()
             }
         }
 
@@ -6217,10 +6400,10 @@ mod bounded_io_tests {
         }
 
         /// Ticket issuance of an unlinked agent on the atomic path, under `settings`; the
-        /// transaction is a CC transfer of [`fixture::PKG`] unless `body` gives one.
+        /// transaction is a ticket batch of [`fixture::PKG`] unless `body` gives one.
         async fn tickets_under(seed: [u8; 32], settings: crate::control::SigningSettings, body: Option<Vec<u8>>) -> Outcome {
             let prepare = |party: &str| {
-                let body = body.unwrap_or_else(|| transfer_bytes(party, "cmd-1"));
+                let body = body.unwrap_or_else(|| tickets_bytes(party, fixture::PKG));
                 signed_prepare_of(party, &body, false)
             };
             tickets_prepared(seed, settings, prepare).await
@@ -6231,6 +6414,16 @@ mod bounded_io_tests {
             seed: [u8; 32],
             settings: crate::control::SigningSettings,
             prepare: impl FnOnce(&str) -> Vec<u8>,
+        ) -> Outcome {
+            tickets_forced(seed, settings, prepare, false).await
+        }
+
+        /// [`tickets_prepared`] with `force`.
+        async fn tickets_forced(
+            seed: [u8; 32],
+            settings: crate::control::SigningSettings,
+            prepare: impl FnOnce(&str) -> Vec<u8>,
+            force: bool,
         ) -> Outcome {
             let party = party_for(seed, "agent-1").unwrap().to_string();
             let key = Secret::seal(&mut { seed }).unwrap();
@@ -6252,7 +6445,7 @@ mod bounded_io_tests {
                 ..Default::default()
             };
             let tickets = OperationExpectation::IssueTickets { lp_party: party.clone(), ticket_count: 1 };
-            let submit = c.submit_atomic_with_retries(req, &tickets, false, false, false, 1);
+            let submit = c.submit_atomic_with_retries(req, &tickets, false, false, force, 1);
             let err = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded").unwrap_err();
             server.abort();
             Outcome { err, executes: executes.load(AtomicOrdering::SeqCst) }
@@ -6280,10 +6473,10 @@ mod bounded_io_tests {
             reached_the_execute(&transfer_under([0xe1; 32], vetted(&[OFF_LIST, fixture::PKG])).await);
             reached_the_execute(&tickets_under([0xe1; 32], vetted(&[fixture::PKG]), None).await);
             // `all`, the default, checks nothing, not even package ids it could not read.
-            let unreadable = || Some(root_creating("agent-1::1220aa", &[("0a", BOB, "1")]));
-            reached_the_execute(&transfer_under([0xe1; 32], crate::control::SigningSettings::default()).await);
-            reached_the_execute(&tickets_under([0xe1; 32], crate::control::SigningSettings::default(), None).await);
-            reached_the_execute(&tickets_under([0xe1; 32], crate::control::SigningSettings::default(), unreadable()).await);
+            let unreadable = || Some(crate::test_util::tickets_transaction(&party_for([0xe1; 32], "agent-1").unwrap().to_string()));
+            reached_the_execute(&transfer_under([0xe1; 32], crate::test_util::signing_settings()).await);
+            reached_the_execute(&tickets_under([0xe1; 32], crate::test_util::signing_settings(), None).await);
+            reached_the_execute(&tickets_under([0xe1; 32], crate::test_util::signing_settings(), unreadable()).await);
             // A selection refuses a transaction whose package ids cannot be read.
             let o = tickets_under([0xe1; 32], vetted(&[fixture::PKG]), unreadable()).await;
             refused_before_signing(&o, "package_not_allowed: the transaction's packages are unreadable");
@@ -6316,7 +6509,7 @@ mod bounded_io_tests {
                 }
                 let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
                 agent_logic::signer::install(Arc::new(ControlGuard::load(store, public, None).unwrap())).unwrap();
-                let settings = if local.is_empty() { crate::control::SigningSettings::default() } else { vetted(local) };
+                let settings = if local.is_empty() { crate::test_util::signing_settings() } else { vetted(local) };
                 let o = transfer_under(seed, settings).await;
                 match refused {
                     Some(expected) => {
@@ -6336,59 +6529,106 @@ mod bounded_io_tests {
         }
 
         #[tokio::test]
-        async fn a_package_selection_signs_only_a_hash_the_agent_computed_itself() {
-            use crate::control::intent::{PackageRefusal, UnmatchedHash};
-            let mismatch = "package_not_allowed: the local transaction hash does not match the server's, so its packages are unverified";
+        async fn a_hash_the_agent_did_not_compute_and_match_is_refused_before_any_package_check() {
+            use crate::control::intent::PackageRefusal;
             let mismatched = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), true);
             let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&transfer_bytes(party, "cmd-1")), [3u8; 32]);
+            let tickets_mismatched = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), true);
+            let tickets_uncomputed =
+                |party: &str| signed_prepare_hashed(party, &unseeded(&tickets_bytes(party, fixture::PKG)), [3u8; 32]);
             assert!(tx_verifier::hasher::try_compute_hash(&unseeded(&transfer_bytes("p", "cmd-1")), "V2").is_err());
-            let listed = || vetted(&[fixture::PKG]);
-            for o in [
-                transfer_prepared([0xe2; 32], listed(), mismatched, false).await,
-                tickets_prepared([0xe2; 32], listed(), mismatched).await,
-            ] {
-                refused_before_signing(&o, mismatch);
-                let typed = o.err.downcast_ref::<PackageRefusal>();
-                assert_eq!(typed, Some(&PackageRefusal::HashUnmatched(UnmatchedHash::Mismatch)), "{:#}", o.err);
+            // With a package selection or without one (`all`, the default), on both paths
+            for selected in [true, false] {
+                let settings = || if selected { vetted(&[fixture::PKG]) } else { crate::test_util::signing_settings() };
+                for (o, rejected) in [
+                    (transfer_prepared([0xe2; 32], settings(), mismatched, false).await, VERIFICATION_REJECTED),
+                    (tickets_prepared([0xe2; 32], settings(), tickets_mismatched).await, ATOMIC_VERIFICATION_REJECTED),
+                ] {
+                    refused_before_signing(&o, &format!("{rejected}: Hash mismatch: server={}", hex::encode([3u8; 32])));
+                    assert!(o.err.downcast_ref::<PackageRefusal>().is_none(), "{:#}", o.err);
+                }
+                for (o, rejected) in [
+                    (transfer_prepared([0xe2; 32], settings(), uncomputed, false).await, VERIFICATION_REJECTED),
+                    (tickets_prepared([0xe2; 32], settings(), tickets_uncomputed).await, ATOMIC_VERIFICATION_REJECTED),
+                ] {
+                    refused_before_signing(&o, &format!("{rejected}: The transaction hash could not be computed: "));
+                    assert!(o.err.downcast_ref::<PackageRefusal>().is_none(), "{:#}", o.err);
+                }
             }
-            for o in [
-                transfer_prepared([0xe2; 32], listed(), uncomputed, false).await,
-                tickets_prepared([0xe2; 32], listed(), uncomputed).await,
-            ] {
-                refused_before_signing(&o, "package_not_allowed: the local transaction hash was not computed (");
-                refused_before_signing(&o, "), so its packages are unverified");
-                let typed = o.err.downcast_ref::<PackageRefusal>();
-                assert!(matches!(typed, Some(PackageRefusal::HashUnmatched(UnmatchedHash::Uncomputed(_)))), "{:#}", o.err);
-            }
-            // `all` signs the server hash after the same mismatch, as before
-            let all = crate::control::SigningSettings::default;
-            reached_the_execute(&transfer_prepared([0xe2; 32], all(), mismatched, false).await);
-            reached_the_execute(&tickets_prepared([0xe2; 32], all(), mismatched).await);
-            reached_the_execute(&transfer_prepared([0xe2; 32], all(), uncomputed, false).await);
-            reached_the_execute(&tickets_prepared([0xe2; 32], all(), uncomputed).await);
         }
 
         #[tokio::test]
-        async fn force_does_not_skip_the_hash_rule_of_a_package_selection() {
-            use crate::control::intent::{PackageRefusal, UnmatchedHash};
+        async fn force_never_passes_a_hash_refusal() {
             use crate::control::SigningSettings;
             let mismatched = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), true);
+            let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&transfer_bytes(party, "cmd-1")), [3u8; 32]);
             let enforce = |vetted_packages| SigningSettings {
                 verify: tx_verifier::VerifySetting::Enforce,
                 vetted_packages,
-                ..Default::default()
+                ..crate::test_util::signing_settings()
             };
             let listed = || enforce(vetted(&[fixture::PKG]).vetted_packages);
-            // Enforce refuses the mismatch, and --force of an unlinked agent passes that refusal
-            let o = transfer_prepared([0xe4; 32], listed(), mismatched, false).await;
-            refused_before_signing(&o, VERIFICATION_REJECTED);
-            let o = transfer_prepared([0xe4; 32], listed(), mismatched, true).await;
-            refused_before_signing(&o, "package_not_allowed: the local transaction hash does not match the server's");
-            let typed = o.err.downcast_ref::<PackageRefusal>();
-            assert_eq!(typed, Some(&PackageRefusal::HashUnmatched(UnmatchedHash::Mismatch)), "{:#}", o.err);
-            // Without a selection, --force signs the server hash as before
-            let all = enforce(agent_logic::config::VettedPackages::All);
-            reached_the_execute(&transfer_prepared([0xe4; 32], all, mismatched, true).await);
+            let all = || enforce(agent_logic::config::VettedPackages::All);
+            for force in [false, true] {
+                for settings in [listed(), all(), crate::test_util::signing_settings()] {
+                    let o = transfer_prepared([0xe4; 32], settings.clone(), mismatched, force).await;
+                    refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: Hash mismatch"));
+                    let o = transfer_prepared([0xe4; 32], settings, uncomputed, force).await;
+                    refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: The transaction hash could not be computed"));
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn force_on_the_atomic_path_passes_only_a_field_refusal() {
+            use crate::control::SigningSettings;
+            let enforce = || SigningSettings { verify: tx_verifier::VerifySetting::Enforce, ..crate::test_util::signing_settings() };
+            // A batch that issues no ticket: the ticket-count check, a field check, refuses it, enforced here
+            let empty = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), false);
+            let o = tickets_forced([0xeb; 32], enforce(), empty, false).await;
+            refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: IssueTickets"));
+            reached_the_execute(&tickets_forced([0xeb; 32], enforce(), empty, true).await);
+            // A CC transfer is no ticket batch: its structure is refused, and never forced
+            let transfer = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), false);
+            for force in [false, true] {
+                let o = tickets_forced([0xeb; 32], enforce(), transfer, force).await;
+                refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: node 1 is a Fetch, which IssueTickets transactions do not contain"));
+            }
+            // A hash that does not match, or that cannot be computed, is never forced
+            let mismatched = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), true);
+            let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&tickets_bytes(party, fixture::PKG)), [3u8; 32]);
+            for settings in [enforce(), crate::test_util::signing_settings()] {
+                let o = tickets_forced([0xeb; 32], settings.clone(), mismatched, true).await;
+                refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: Hash mismatch"));
+                let o = tickets_forced([0xeb; 32], settings, uncomputed, true).await;
+                refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: The transaction hash could not be computed"));
+            }
+        }
+
+        #[tokio::test]
+        async fn force_passes_only_a_field_refusal_and_signs_the_matching_hash() {
+            use crate::control::SigningSettings;
+            let enforce = || SigningSettings { verify: tx_verifier::VerifySetting::Enforce, ..crate::test_util::signing_settings() };
+            // A transaction under another command id than the requested one: a field check, enforced here
+            let other_id = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-2"), false);
+            let o = transfer_prepared([0xe5; 32], enforce(), other_id, false).await;
+            refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: command id cmd-2 is not the requested cmd-1"));
+            reached_the_execute(&transfer_prepared([0xe5; 32], enforce(), other_id, true).await);
+            // Observed by default, the same check refuses nothing, forced or not
+            reached_the_execute(&transfer_prepared([0xe5; 32], crate::test_util::signing_settings(), other_id, false).await);
+            // A structural refusal is never forced: the transfer pays another receiver than requested
+            let elsewhere =
+                |party: &str| signed_prepare_of(party, &fixture::cc_transfer(&shape(party, EVE, EVE, "10", "100", "cmd-1")), false);
+            for force in [false, true] {
+                for settings in [enforce(), crate::test_util::signing_settings()] {
+                    let o = transfer_prepared([0xe5; 32], settings, elsewhere, force).await;
+                    refused_before_signing(&o, VERIFICATION_REJECTED);
+                }
+            }
+            // Nor is a field refusal whose hash does not match
+            let both = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-2"), true);
+            let o = transfer_prepared([0xe5; 32], enforce(), both, true).await;
+            refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: Hash mismatch"));
         }
 
         /// `bytes` with every use of [`fixture::PKG`] replaced by `id`, of the same length.
@@ -6424,7 +6664,10 @@ mod bounded_io_tests {
                 let id = id.to_string();
                 move |party: &str| signed_prepare_of(party, &with_package(&transfer_bytes(party, "cmd-1"), &id), false)
             };
-            let atomic = v1;
+            let atomic = |id: &str| {
+                let id = id.to_string();
+                move |party: &str| signed_prepare_of(party, &tickets_bytes(party, &id), false)
+            };
             let listing = |packages: &[(&str, &str)]| ListNodePackagesResponse {
                 network: "devnet".into(),
                 packages: packages
@@ -6470,17 +6713,21 @@ mod bounded_io_tests {
             // A signature makes no lookup, with a selection or without
             reached_the_execute(&transfer_prepared([0xe2; 32], with(vetted(&[unmapped])), v1(unmapped), false).await);
             reached_the_execute(&tickets_prepared([0xe2; 32], with(vetted(&[unmapped])), atomic(unmapped)).await);
-            reached_the_execute(&transfer_prepared([0xe2; 32], with(SigningSettings::default()), v1(unmapped), false).await);
+            reached_the_execute(&transfer_prepared([0xe2; 32], with(crate::test_util::signing_settings()), v1(unmapped), false).await);
             assert_eq!(calls(), 3);
 
             // Off a control network there is no catalog, so no lookup
             assert!(SigningSettings::from_config(&agent.config).catalog.is_some());
             let mut config = agent.config.clone();
             config.canton_chain = Some("testnet".into());
+            config.agent_network = Some("testnet".into());
             let off_list = agent_control::PackageId::parse(OFF_LIST).unwrap();
             config.vetted_packages = agent_logic::config::VettedPackages::Selected([off_list].into());
             let settings = SigningSettings::from_config(&config);
             assert!(settings.catalog.is_none());
+            // On TestNet the agent's synchronizer is TestNet's: the test transaction runs on another
+            assert!(matches!(settings.synchronizer, tx_verifier::Synchronizer::NotConfigured(_)), "{:?}", settings.synchronizer);
+            let settings = SigningSettings { synchronizer: crate::test_util::signing_settings().synchronizer, ..settings };
             let o = transfer_prepared([0xe2; 32], settings, v1(unmapped), false).await;
             refused_before_signing(&o, &refusal(unmapped));
             assert_eq!((calls(), logs.count(&line(unmapped, ""))), (3, 1));
@@ -6608,6 +6855,8 @@ mod composite_execute_v2_tests {
                 channel.clone(),
                 AuthInterceptor { identity: None },
             ),
+            #[cfg(feature = "usdcx")]
+            usdcx_relay: relay_client(channel.clone(), AuthInterceptor { identity: None }),
             bounds: CallBounds::for_request_secs(None),
             party_id: party_id.to_string(),
             signer: signer.clone(),

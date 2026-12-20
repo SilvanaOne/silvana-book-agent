@@ -5,12 +5,25 @@ use prost::Message;
 use crate::decode::canton_proto::com::daml::ledger::api::v2 as v2;
 use v2::interactive::metadata::input_contract::Contract as InputContractOneof;
 use v2::interactive::metadata::{InputContract, SubmitterInfo};
-use v2::interactive::transaction::v1::{node::NodeType, Create, Exercise, Fetch, Node as V1Node, Rollback};
+use v2::interactive::transaction::v1::{node::NodeType, Create, Exercise, Fetch, Node as V1Node, QueryByKey, Rollback};
 use v2::interactive::{daml_transaction, DamlTransaction, Metadata, PreparedTransaction};
 use v2::value::Sum;
 use v2::{Identifier, Record, RecordField, Value};
 
 pub(crate) use daml_transaction::{Node, NodeSeed};
+
+/// The synchronizer every fixture of [`prepared`] runs on, as a physical id of it.
+pub(crate) const SYNC: &str = "global-domain::1220c0ffee::37-8";
+
+/// The agent's synchronizer for the fixtures of [`prepared`].
+pub(crate) fn sync() -> crate::Synchronizer {
+    crate::Synchronizer::expected(SYNC)
+}
+
+/// An agent on the fixtures' synchronizer: linked (`strict_all`) or not, under `setting`.
+pub(crate) fn mode(strict_all: bool, setting: crate::VerifySetting) -> crate::VerifyMode {
+    crate::VerifyMode { strict_all, setting, synchronizer: sync(), packages: Default::default() }
+}
 
 pub(crate) fn ident(module: &str, entity: &str) -> Identifier {
     Identifier {
@@ -145,6 +158,36 @@ pub(crate) fn rollback_node(id: &str, children: Vec<String>) -> Node {
     node(id, NodeType::Rollback(Rollback { children }))
 }
 
+/// A lookup-by-key node of `template`.
+pub(crate) fn query_by_key_node(id: &str, template: Identifier) -> Node {
+    node(
+        id,
+        NodeType::QueryByKey(QueryByKey {
+            lf_version: "2".into(),
+            package_name: "pkg".into(),
+            template_id: Some(template),
+            ..Default::default()
+        }),
+    )
+}
+
+/// Adds lookup-by-key node `id` as the last child of the first root, an exercise.
+pub(crate) fn with_lookup_by_key(mut p: PreparedTransaction, id: &str) -> PreparedTransaction {
+    if let Some(tx) = p.transaction.as_mut() {
+        let root = tx.roots.first().cloned().unwrap_or_default();
+        for n in &mut tx.nodes {
+            if n.node_id == root
+                && let Some(daml_transaction::node::VersionedNode::V1(v1)) = n.versioned_node.as_mut()
+                && let Some(NodeType::Exercise(e)) = v1.node_type.as_mut()
+            {
+                e.children.push(id.into());
+            }
+        }
+        tx.nodes.push(query_by_key_node(id, ident("M", "T")));
+    }
+    p
+}
+
 pub(crate) fn seed(node_id: i32, byte: u8) -> NodeSeed {
     NodeSeed {
         node_id,
@@ -174,6 +217,7 @@ pub(crate) fn prepared(
                 act_as: ids(act_as),
                 command_id: "cmd".into(),
             }),
+            synchronizer_id: SYNC.into(),
             ..Default::default()
         }),
     }
@@ -193,4 +237,149 @@ pub(crate) fn with_input_contract(mut p: PreparedTransaction, c: Create) -> Prep
 
 pub(crate) fn encode(p: &PreparedTransaction) -> Vec<u8> {
     p.encode_to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Transactions as the honest builders make them, for the structural checks
+// ---------------------------------------------------------------------------
+
+/// The agent of the built transactions.
+pub(crate) const AGENT: &str = "agent::1220a1";
+/// Another party: a counterparty, a fee receiver, an operator.
+pub(crate) const OTHER: &str = "other::1220b2";
+/// A registry.
+pub(crate) const REGISTRY: &str = "registry::1220c3";
+
+pub(crate) fn variant(constructor: &str, value: Value) -> Value {
+    val(Sum::Variant(Box::new(v2::Variant {
+        variant_id: None,
+        constructor: constructor.into(),
+        value: Some(Box::new(value)),
+    })))
+}
+
+/// An exercise of `choice` on `template` and contract `cid` by `acting`.
+pub(crate) fn exercise_on(
+    (module, entity): (&str, &str),
+    choice: &str,
+    cid: &str,
+    acting: &[&str],
+    children: &[&str],
+) -> Exercise {
+    Exercise { template_id: Some(ident(module, entity)), contract_id: cid.into(), ..exercise(choice, acting, ids(children)) }
+}
+
+/// A create of `template` with contract id `cid`.
+pub(crate) fn create_of((module, entity): (&str, &str), cid: &str, argument: Value, signatories: &[&str]) -> Create {
+    Create { contract_id: cid.into(), ..create(ident(module, entity), argument, signatories) }
+}
+
+/// A transaction of `AGENT` with root "0", `nodes` and a seed for every node.
+pub(crate) fn tx_of(nodes: Vec<Node>) -> PreparedTransaction {
+    let seeds = nodes
+        .iter()
+        .filter_map(|n| n.node_id.parse::<u8>().ok())
+        .map(|id| seed(i32::from(id), id.wrapping_add(1)))
+        .collect();
+    prepared(&["0"], nodes, seeds, &[AGENT])
+}
+
+/// The agent's multicall that accepts proposal `00dd` and allocates its leg from holding `00a1`.
+pub(crate) fn multicall_tx() -> PreparedTransaction {
+    let operation = variant(
+        "Op_AcceptDvpAndAllocate",
+        record(vec![
+            ("userServiceCid", contract_id("00ee")),
+            ("dvpProposalCid", contract_id("00dd")),
+            ("allocationFactoryCid", contract_id("00af")),
+            ("expectedAdmin", party(REGISTRY)),
+            ("allocations", list(vec![record(vec![])])),
+            ("allocateExtraArgs", list(vec![record(vec![])])),
+            ("instrumentIds", list(vec![record(vec![("admin", party(REGISTRY)), ("id", text("TOK"))])])),
+        ]),
+    );
+    let mut root = exercise_on(("MultiCall", "MultiCall"), "Execute_MultiCall", "00ac", &[AGENT], &["1", "5", "6"]);
+    root.consuming = false;
+    root.chosen_value = Some(record(vec![
+        ("sender", party(AGENT)),
+        ("inputHoldings", list(vec![contract_id("00a1")])),
+        ("operations", list(vec![operation])),
+    ]));
+    let mut accept =
+        exercise_on(("Utility.Settlement.App.V1.Service.User", "UserService"), "UserService_AcceptDvpProposal", "00ee", &[AGENT], &["2", "3"]);
+    accept.consuming = false;
+    accept.chosen_value = Some(record(vec![("cid", contract_id("00dd")), ("payload", record(vec![]))]));
+    let dvp_proposal = ("Utility.Settlement.App.V1.Model.Dvp", "DvpProposal");
+    let mut allocate =
+        exercise_on(("Utility.Registry.App.V0.Service.AllocationFactory", "AllocationFactory"), "AllocationFactory_Allocate", "00af", &[AGENT], &["7"]);
+    allocate.interface_id = Some(ident("Splice.Api.Token.AllocationInstructionV1", "AllocationFactory"));
+    allocate.consuming = false;
+    let mut internal = exercise_on(
+        ("Utility.Registry.App.V0.Service.AllocationFactory", "AllocationFactory"),
+        "AllocationFactory_AllocateInternal",
+        "00af",
+        &[AGENT, REGISTRY],
+        &["8", "9"],
+    );
+    internal.consuming = false;
+    tx_of(vec![
+        exercise_node("0", root),
+        exercise_node("1", accept),
+        fetch_node("2", fetch(ident(dvp_proposal.0, dvp_proposal.1), "00dd", &[AGENT])),
+        exercise_node("3", exercise_on(dvp_proposal, "DvpProposal_Accept", "00dd", &[AGENT], &["4"])),
+        create_node("4", create_of(("Utility.Settlement.App.V1.Model.Dvp", "Dvp"), "00d4", record(vec![]), &[AGENT])),
+        fetch_node("5", fetch(ident("Utility.Registry.Holding.V0.Holding", "Holding"), "00a1", &[AGENT])),
+        exercise_node("6", allocate),
+        exercise_node("7", internal),
+        exercise_node("8", exercise_on(("Utility.Registry.Holding.V0.Holding", "Holding"), "Archive", "00a1", &[AGENT, REGISTRY], &[])),
+        create_node(
+            "9",
+            create_of(("Utility.Registry.V0.Holding.Allocation", "DvpLegAllocation"), "00a9", record(vec![]), &[AGENT, REGISTRY]),
+        ),
+    ])
+}
+
+/// The expectation of [`multicall_tx`].
+pub(crate) fn multicall_expectation() -> crate::OperationExpectation {
+    crate::OperationExpectation::ExecuteMulticall {
+        party: AGENT.into(),
+        op_count: 1,
+        terms: None,
+        calls: vec![crate::MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "00dd".into() }],
+        holding_cids: vec!["00a1".into()],
+    }
+}
+
+/// The agent's batch payment of 1 CC to [`OTHER`] from coin `00a2`: one `Execute_MultiCall`
+/// running one `Op_BatchTransfer`, paid by one CC transfer completed by a preapproval send.
+pub(crate) fn batch_pay_tx() -> PreparedTransaction {
+    let mut batch = exercise_on(("MultiCall", "MultiCall"), "Execute_MultiCall", "00ac", &[AGENT], &["1"]);
+    batch.consuming = false;
+    batch.chosen_value = Some(record(vec![
+        ("sender", party(AGENT)),
+        ("inputHoldings", list(vec![contract_id("00a2")])),
+        (
+            "operations",
+            list(vec![variant(
+                "Op_BatchTransfer",
+                record(vec![("transferTargets", list(vec![record(vec![("receiver", party(OTHER)), ("amount", numeric("1.0"))])]))]),
+            )]),
+        ),
+    ]));
+    let mut transfer =
+        exercise_on(("Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules"), "TransferFactory_Transfer", "00e2", &[AGENT], &["2"]);
+    transfer.interface_id = Some(ident("Splice.Api.Token.TransferInstructionV1", "TransferFactory"));
+    transfer.consuming = false;
+    let send = exercise_on(("Splice.AmuletRules", "TransferPreapproval"), "TransferPreapproval_SendV2", "00e3", &[AGENT], &[]);
+    tx_of(vec![exercise_node("0", batch), exercise_node("1", transfer), exercise_node("2", send)])
+}
+
+/// The expectation of [`batch_pay_tx`].
+pub(crate) fn batch_pay_expectation() -> crate::OperationExpectation {
+    crate::OperationExpectation::BatchPayCc {
+        party: AGENT.into(),
+        targets: vec![crate::BatchPayTarget { receiver: OTHER.into(), amount: "1".into() }],
+        holding_cids: vec!["00a2".into()],
+        dso_party: None,
+    }
 }

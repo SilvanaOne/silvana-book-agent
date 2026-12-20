@@ -10,10 +10,11 @@
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_logic::clock;
-use anyhow::{Context, Result, anyhow, bail, ensure};
+use anyhow::{Result, anyhow, bail, ensure};
 use orderbook_proto::ledger::{
     PrepareTransactionRequest, TransactionOperation, UsdcxBurnParams, UsdcxReclaimHoldingParams,
     prepare_transaction_request::Params,
@@ -26,9 +27,10 @@ use alloy_primitives::{B256, U256};
 
 use super::acs::{self, WithdrawalSeen};
 use super::chain::EthNetwork;
-use super::eth::{AlloyChain, EthChain, Release};
+use super::eth::{EthChain, Release};
 use super::progress::{self, Progress};
 use super::state::{BURNS_FILE, BurnEntry, BurnLog, BurnStatus, LogLock, Payout, Signature};
+use super::relay::is_rate_limited;
 use super::{Ctx, circle, ethaddr, in_doubt, pending};
 use crate::ledger_client::{PreSignContext, SubmitOptions};
 
@@ -41,7 +43,7 @@ const OUTCOME_POLL: Duration = Duration::from_secs(20);
 const PAID_HEARTBEAT: Duration = Duration::from_secs(5 * 60);
 /// What Digital Asset's confirmation usually takes after the burn (MainNet).
 const CONFIRMATION_USUALLY: &str = "about 20 minutes";
-const FEE_QUOTE_TIMEOUT: Duration = Duration::from_secs(20);
+const FEE_QUOTE_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub(crate) struct BurnArgs {
     pub amount: String,
@@ -884,8 +886,27 @@ pub(crate) async fn confirmed_payout(
     entry: &BurnEntry,
     trace: Option<&str>,
 ) -> std::result::Result<Payout, PayoutError> {
+    let limited = AtomicBool::new(false);
+    let result = payout_named(ctx, eth, entry, trace, &limited).await;
+    eth.limited |= limited.load(Ordering::Relaxed);
+    result
+}
+
+/// [`confirmed_payout`]; `limited` is set when the rpc refused a read for the party's limit.
+async fn payout_named(
+    ctx: &Ctx,
+    eth: &mut EthWatch,
+    entry: &BurnEntry,
+    trace: Option<&str>,
+    limited: &AtomicBool,
+) -> std::result::Result<Payout, PayoutError> {
     use PayoutError::{NotFound, Unreadable};
-    let unreadable = |e: anyhow::Error| Unreadable(progress::short_error(&e));
+    let unreadable = |e: anyhow::Error| {
+        if is_rate_limited(&e) {
+            limited.store(true, Ordering::Relaxed);
+        }
+        Unreadable(progress::short_error(&e))
+    };
     if let Some(p) = entry.payout.as_ref().filter(|p| p.confirmed) {
         return Ok(p.clone());
     }
@@ -922,12 +943,11 @@ pub(crate) async fn confirmed_payout(
         found
     } else {
         // A Circle withdrawal id: its transferSpecHashes tag the releases.
-        let http = super::http::client_builder()
-            .timeout(FEE_QUOTE_TIMEOUT)
-            .build()
-            .map_err(|e| Unreadable(e.to_string()))?;
-        let withdrawal = circle::withdrawal(&http, ctx.eth, trace)
+        let relay = ctx.relay();
+        let read = circle::withdrawal(relay.as_ref(), ctx.eth.name, trace);
+        let withdrawal = tokio::time::timeout(FEE_QUOTE_TIMEOUT, read)
             .await
+            .map_err(|_| Unreadable("Circle did not answer in time".to_string()))?
             .map_err(unreadable)?
             .ok_or_else(|| NotFound(format!("Circle has no withdrawal with id {trace}")))?;
         let specs: Vec<String> = withdrawal
@@ -961,7 +981,7 @@ const SEARCH_MARGIN_BLOCKS: u64 = 25;
 /// Seconds per Ethereum block (slots are 12 s; a missed slot only widens the search).
 pub(super) const ETH_BLOCK_SECS: u64 = 12;
 /// Longest wait for the Ethereum block read before a burn is signed.
-const ETH_BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const ETH_BLOCK_TIMEOUT: Duration = Duration::from_secs(15);
 /// The fee assumed when Circle's quote is unknown (and the least one assumed).
 const FALLBACK_FEE: Decimal = Decimal::TWO;
 
@@ -1020,9 +1040,11 @@ impl Window {
 /// Ethereum as a withdrawal's wait sees it: for information only.
 #[derive(Default)]
 pub(crate) struct EthWatch {
-    chain: Option<AlloyChain>,
+    chain: Option<Box<dyn EthChain>>,
     /// The last connection attempt failed.
     unreachable: bool,
+    /// The rpc refused a read for the party's limit.
+    limited: bool,
     next_look: Option<tokio::time::Instant>,
     shown: bool,
     /// Why Ethereum could not be read at the last look.
@@ -1031,17 +1053,15 @@ pub(crate) struct EthWatch {
 
 impl EthWatch {
     /// The connection: made on first use, and again after a failed attempt.
-    async fn chain(&mut self, ctx: &Ctx) -> Result<&AlloyChain> {
+    async fn chain(&mut self, ctx: &Ctx) -> Result<&dyn EthChain> {
         if self.chain.is_none() {
-            let connected = super::deposit::chain(ctx).await.and_then(|chain| {
-                chain.ok_or_else(|| anyhow!("no Ethereum RPC endpoint is set (ETHEREUM_RPC_URL)"))
-            });
+            let connected = super::deposit::chain(ctx).await;
             self.unreachable = connected.is_err();
             self.chain = Some(connected?);
         }
         self.chain
-            .as_ref()
-            .ok_or_else(|| anyhow!("no Ethereum RPC endpoint is set (ETHEREUM_RPC_URL)"))
+            .as_deref()
+            .ok_or_else(|| anyhow!("Ethereum is not connected"))
     }
 
     /// Circle's payout of `entry`: the one already recorded, else looked for
@@ -1529,7 +1549,7 @@ fn timeout_lines(
 /// looked for; none when Ethereum cannot be read within a few seconds.
 pub(crate) async fn latest_eth_block(ctx: &Ctx) -> Option<u64> {
     let read = async {
-        let chain = super::deposit::chain(ctx).await.ok()??;
+        let chain = super::deposit::chain(ctx).await.ok()?;
         chain.block_number().await.ok()
     };
     tokio::time::timeout(ETH_BLOCK_TIMEOUT, read)
@@ -1545,11 +1565,11 @@ pub(crate) async fn fee_quote(
     amount: Decimal,
     fee_on_top: bool,
 ) -> Result<Decimal> {
-    let http = super::http::client_builder()
-        .timeout(FEE_QUOTE_TIMEOUT)
-        .build()
-        .context("HTTP client")?;
-    circle::quote_withdrawal_fee(&http, ctx.eth, &ctx.party, to, amount, !fee_on_top).await
+    let relay = ctx.relay();
+    let quote = circle::quote_withdrawal_fee(relay.as_ref(), ctx.eth.name, to, amount, !fee_on_top);
+    tokio::time::timeout(FEE_QUOTE_TIMEOUT, quote)
+        .await
+        .map_err(|_| anyhow!("Circle's fee quote did not arrive within {}s", FEE_QUOTE_TIMEOUT.as_secs()))?
 }
 
 /// ` for CMD-<id>` after a withdrawal a direct command carries out; empty otherwise.
@@ -1621,6 +1641,13 @@ pub(crate) async fn track(ctx: &mut Ctx, wait: bool, timeout: Duration) -> Resul
             agent_logic::out!(
                 "  (Ethereum could not be reached: the payouts of other confirmed withdrawals are \
                  read by a later `usdcx track`.)"
+            );
+            break;
+        }
+        if eth.limited {
+            agent_logic::out!(
+                "  (The rpc's limit for this party is reached: the payouts of other confirmed \
+                 withdrawals are read by a later `usdcx track`.)"
             );
             break;
         }

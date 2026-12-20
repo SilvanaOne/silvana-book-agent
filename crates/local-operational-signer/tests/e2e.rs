@@ -104,7 +104,7 @@ fn sign_tx(
 }
 
 fn own_hash(tx: &Tx) -> TxHash {
-    TxHash::self_computed(tx.hash).unwrap()
+    TxHash::for_tests(tx.hash).unwrap()
 }
 
 #[test]
@@ -204,9 +204,6 @@ fn a_transaction_signs_only_as_the_signer_rebuilds_it() {
     let auth = agent.authorization();
     let err = agent.signer.sign_transaction(&auth, &own_hash(&m.propose)).err().unwrap();
     assert!(code(&err).is_none() && err.to_string().contains("needs the transaction"), "{err:#}");
-    let fallback = TxHash::server_fallback(&m.propose.hash).unwrap();
-    let err = sign_tx(&agent, &m.dvp, &m.propose, "tx-fallback", fallback).err().unwrap();
-    assert!(code(&err).is_none() && err.to_string().contains("not computed locally"), "{err:#}");
 
     let raw = signer.raw();
     let mut bare = m.propose.intent("tx-bare", false);
@@ -244,7 +241,7 @@ fn a_transaction_signs_only_as_the_signer_rebuilds_it() {
 }
 
 #[test]
-fn lock_and_multicall_kinds_and_foreign_venue_keys_are_refused() {
+fn retired_lock_and_multicall_kinds_and_foreign_venue_keys_are_refused() {
     let m = moved();
     let signer = Signer::start("kinds", &[&m.dvp, &m.venue], "");
     let raw = signer.raw();
@@ -254,14 +251,22 @@ fn lock_and_multicall_kinds_and_foreign_venue_keys_are_refused() {
         tx.expectation = expectation;
         raw.sign(request(&m.dvp, id, tx.intent("tx-kind", false)))
     };
+    // An older agent's expectation of a retired lock operation does not parse: refused for its content
     let lock = serde_json::json!({ "LockHoldings": {
         "party": party, "amount": "10", "instrument_id": "Amulet", "context": "lock"
     }});
+    let response = as_kind(1, lock);
+    assert_eq!(
+        refused(&response),
+        Some(CONTENT),
+        "retired lock: {response:?}"
+    );
     let multicall = serde_json::json!({ "ExecuteMulticall": { "party": party, "op_count": 2 } });
-    for (id, (what, expectation)) in [("lock", lock), ("multicall", multicall)].into_iter().enumerate() {
-        let response = as_kind(u8::try_from(id).unwrap() + 1, expectation);
-        assert!(matches!(refused(&response), Some(CONTENT | 7)), "{what}: {response:?}");
-    }
+    let response = as_kind(2, multicall);
+    assert!(
+        matches!(refused(&response), Some(CONTENT | 7)),
+        "multicall: {response:?}"
+    );
 
     let agent = signer.agent(&m.venue);
     for tx in [&m.foreign_create, &m.foreign_update] {
@@ -899,7 +904,7 @@ fn a_recovery_completes_with_the_roots_and_the_new_pair_alone() {
     };
     let connect = || {
         RemoteComposite::connect_recovery(
-            &signer.socket(),
+            &common::unix_link(&signer.socket()),
             agent_control::Network::Devnet,
             &record.party_id,
             root_p384,

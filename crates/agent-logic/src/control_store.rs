@@ -31,6 +31,10 @@ pub const LEGACY_BASE_DIR: &str = ".silvana-agent";
 pub const MARKER_ENV: &str = "AGENT_CONTROL_HEAD";
 /// The network of the agent, `devnet` or `mainnet` for control.
 pub const CHAIN_ENV: &str = "CANTON_CHAIN";
+/// The network the agent signs on, `mainnet`, `testnet`, `devnet` or `local`, as its operator
+/// set it: never taken from the server's configuration. It decides the synchronizer the
+/// agent's transactions must run on.
+pub const NETWORK_ENV: &str = "AGENT_NETWORK";
 
 pub const LOG_FILE: &str = "log.json";
 pub const HEAD_FILE: &str = "head.json";

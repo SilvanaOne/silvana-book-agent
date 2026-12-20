@@ -2,6 +2,7 @@
 name = "tx-verifier"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -19,3 +20,7 @@ rust_decimal = "1.36"
 
 [build-dependencies]
 prost-build.workspace = true
+
+[dev-dependencies]
+# tests/package_table.rs reads packages.toml
+toml = "1"

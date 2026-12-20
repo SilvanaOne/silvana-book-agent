@@ -128,6 +128,7 @@ async fn run(args: Args) -> Result<()> {
         atomic: false,
         fee_tokens: vec![],
         prune_fee_tokens: false,
+        dry_run: false,
     };
 
     // Keep backend alive so its ACS worker keeps refreshing amulets

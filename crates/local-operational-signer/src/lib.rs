@@ -6,6 +6,7 @@
 
 pub mod keys;
 pub mod store;
+pub mod store_admit;
 
 use std::fs;
 use std::future::Future;
@@ -35,6 +36,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::store::FileStore;
+use agent_store::server::{AgentStoreServer, StoreService};
 
 /// The gate the reference signer runs.
 pub type LocalGate = Gate<LocalKeys, FileStore, RecordCaller, NoApprovals, SystemClock>;
@@ -115,7 +117,10 @@ async fn detached<T: Send + 'static>(work: impl Future<Output = T> + Send + 'sta
         .map_err(|_| Status::unavailable("the signing task stopped"))
 }
 
+/// The line of one call; `packages` is what the verifier's package pass found in a transaction,
+/// and a signed request is a warning when it found more than anchored packages.
 fn log(rpc: &'static str, trace: &Trace) {
+    let packages = trace.packages_text();
     match &trace.refusal {
         Some(refusal) => warn!(
             rpc,
@@ -125,7 +130,20 @@ fn log(rpc: &'static str, trace: &Trace) {
             code = refusal.code.code_name(),
             reason = ?refusal.reason,
             replayed = trace.replayed,
+            packages = %packages,
             "refused"
+        ),
+        None if trace.packages_need_warning() => warn!(
+            rpc,
+            party = ?trace.party,
+            request_id = ?trace.request_id,
+            intent = ?trace.intent,
+            rules = ?trace.rules_sha256,
+            observed = ?trace.observed.as_ref().map(|r| &r.reason),
+            replayed = trace.replayed,
+            store_error = ?trace.store_error,
+            packages = %packages,
+            "done"
         ),
         None => info!(
             rpc,
@@ -136,6 +154,7 @@ fn log(rpc: &'static str, trace: &Trace) {
             observed = ?trace.observed.as_ref().map(|r| &r.reason),
             replayed = trace.replayed,
             store_error = ?trace.store_error,
+            packages = %packages,
             "done"
         ),
     }
@@ -357,12 +376,17 @@ pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) ->
     let service = OperationalSignerServer::new(Service::new(gate, config.caller.clone(), uids.clone()))
         .max_decoding_message_size(MAX_SIGN_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
+    let backend = agent_store::dir::DirStore::open(config.records.clone()).map_err(|e| anyhow!("agent store: {e}"))?;
+    let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::TokenAuthorize::new(config.records.clone(), own)))
+        .max_decoding_message_size(agent_store::client::MAX_MESSAGE)
+        .max_encoding_message_size(agent_store::client::MAX_MESSAGE);
     let slots = slots(MAX_CONNECTIONS)?;
     let incoming = UnixListenerStream::new(listener).filter_map(move |accepted| admit(accepted, &uids, &slots));
     let served = tonic::transport::Server::builder()
         .timeout(REQUEST_TIMEOUT)
         .concurrency_limit_per_connection(STREAMS_PER_CONNECTION)
         .add_service(service)
+        .add_service(store)
         .serve_with_incoming_shutdown(incoming, shutdown)
         .await;
     let removed = fs::remove_file(&config.socket);

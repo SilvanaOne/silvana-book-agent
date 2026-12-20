@@ -58,14 +58,20 @@ pub enum PinState {
     Unset,
 }
 
-/// The pins an agent config template names, each checked as a party id.
+/// The pins an agent config template names, each checked as a party id; a template line is
+/// read as the env-file loader reads it, so an exported or quoted pin is a pin too, and a pin
+/// on a line the loader would not read as one value is refused.
 pub fn template_pins(env: &str) -> Result<Vec<(&'static str, String)>> {
+    use crate::server_template::Skipped;
+    let (settings, unreadable) = crate::server_template::read(env);
     let mut pins = Vec::new();
     for key in PIN_KEYS {
-        let named = env.lines().find_map(|line| {
-            let (name, value) = line.trim().split_once('=')?;
-            (name.trim() == key).then(|| value.trim().trim_matches('"').trim().to_string())
-        });
+        if unreadable.iter().any(|s| matches!(s, Skipped::Unreadable { key: Some(k), .. } if k == key)) {
+            return Err(anyhow!(
+                "refusing to pin {key}: the agent config sets it on a line that does not read as one value"
+            ));
+        }
+        let named = settings.iter().find(|s| s.key == key).map(|s| s.value.trim().to_string());
         let Some(party) = named.filter(|v| !v.is_empty()) else {
             continue;
         };

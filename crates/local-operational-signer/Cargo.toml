@@ -11,6 +11,7 @@ name = "local-operational-signer"
 path = "src/main.rs"
 
 [dependencies]
+agent-store = { path = "../agent-store", features = ["grpc-server", "dir"] }
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive", "env"] }
 hex.workspace = true
@@ -19,6 +20,7 @@ prost.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 signing-gate = { path = "../signing-gate", features = ["local"] }
 tokio.workspace = true
 tokio-stream = { workspace = true, features = ["net"] }
@@ -29,12 +31,12 @@ zeroize.workspace = true
 
 [dev-dependencies]
 agent-control = { path = "../agent-control" }
-agent-logic = { path = "../agent-logic" }
+agent-store = { path = "../agent-store", features = ["testing", "grpc"] }
+agent-logic = { path = "../agent-logic", features = ["testkit"] }
 atomic-quote = { path = "../atomic-quote" }
 base64.workspace = true
 hyper-util = { version = "0.1", features = ["tokio"] }
 message-signing = { path = "../message-signing" }
 rust_decimal = "1.36"
-sha2.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tx-verifier = { path = "../tx-verifier" }

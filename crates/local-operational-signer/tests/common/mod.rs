@@ -269,13 +269,18 @@ pub struct Agent {
     rt: tokio::runtime::Runtime,
 }
 
+/// The agent's link to a signer on a Unix socket, with no token.
+pub fn unix_link(socket: &Path) -> agent_logic::signer::SignerLink {
+    agent_logic::signer::SignerLink { endpoint: agent_logic::signer::SignerEndpoint::Unix(socket.to_path_buf()), token: None }
+}
+
 impl Agent {
     pub fn connect(socket: &Path, record: &PartyRecord) -> anyhow::Result<Self> {
         let [root_p384, root_mldsa65] = record.root_keys.current.public_keys()?;
         let (PartyPublicKey::EcP384(root_p384), PartyPublicKey::MlDsa65(root_mldsa65)) = (root_p384, root_mldsa65) else {
             anyhow::bail!("not a composite root pair");
         };
-        let remote = RemoteComposite::connect(socket, Network::Devnet, &record.party_id, root_p384, root_mldsa65)?;
+        let remote = RemoteComposite::connect(&unix_link(socket), Network::Devnet, &record.party_id, root_p384, root_mldsa65)?;
         let signer = agent_logic::signer::resolve_with(
             SealedPartyKey::RemoteCompositeP384MlDsa65(Arc::clone(&remote)),
             &ControlEnv::default(),

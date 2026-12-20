@@ -73,14 +73,22 @@ pub fn install_platform_parties(parties: PlatformParties) {
     *agent_logic::sync::write(&PLATFORM) = Some(parties);
 }
 
-/// The agent.toml settings every signature of this process applies: `[verify]` and
-/// `[vetted_packages]`; the defaults until attach installs them.
+/// The agent.toml settings every signature of this process applies: `[verify]`,
+/// `[vetted_packages]` and `[trusted_packages]`, and the agent's synchronizer; the defaults until
+/// attach installs them. The default knows no synchronizer, so nothing is signed until settings
+/// are installed.
 #[derive(Clone, Default)]
 pub struct SigningSettings {
     pub verify: tx_verifier::VerifySetting,
     pub vetted_packages: agent_logic::config::VettedPackages,
+    /// The verifier's package pass: its release table and `[trusted_packages]`.
+    pub packages: tx_verifier::PackagePolicy,
     /// Where a refusal's package name is looked up; only on a control network.
     pub catalog: Option<Arc<dyn crate::control_survey::PackageCatalog>>,
+    /// The synchronizer every signed transaction runs on: the network's pinned one on MainNet
+    /// and TestNet, else `SYNCHRONIZER_ID`; the network is the one the operator chose
+    /// ([`signing_network`]).
+    pub synchronizer: tx_verifier::Synchronizer,
 }
 
 impl std::fmt::Debug for SigningSettings {
@@ -88,7 +96,9 @@ impl std::fmt::Debug for SigningSettings {
         f.debug_struct("SigningSettings")
             .field("verify", &self.verify)
             .field("vetted_packages", &self.vetted_packages)
+            .field("trusted_packages", &self.packages.trusted().entries().len())
             .field("catalog", &self.catalog.is_some())
+            .field("synchronizer", &self.synchronizer)
             .finish()
     }
 }
@@ -103,20 +113,165 @@ impl SigningSettings {
         };
         let catalog = crate::control_survey::RpcCatalog::for_config(config)
             .map(|catalog| Arc::new(catalog) as Arc<dyn crate::control_survey::PackageCatalog>);
-        Self { verify, vetted_packages: config.vetted_packages.clone(), catalog }
+        let synchronizer =
+            agent_synchronizer(config.agent_network.as_deref(), &config.orderbook_grpc_url, &config.synchronizer_id);
+        let packages = tx_verifier::PackagePolicy::new(config.trusted_packages.clone());
+        Self { verify, vetted_packages: config.vetted_packages.clone(), packages, catalog, synchronizer }
+    }
+
+    /// How a transaction is verified: by a linked agent (`strict`) or not, under `[verify]`,
+    /// on the agent's synchronizer, with its trusted packages.
+    pub fn verify_mode(&self, strict: bool) -> tx_verifier::VerifyMode {
+        tx_verifier::VerifyMode {
+            strict_all: strict,
+            setting: self.verify,
+            synchronizer: self.synchronizer.clone(),
+            packages: self.packages.clone(),
+        }
+    }
+
+    /// The verification `--force` signs after a field check's refusal ([`tx_verifier::VerifyMode::forced`]).
+    pub fn forced_mode(&self) -> tx_verifier::VerifyMode {
+        self.verify_mode(false).forced()
     }
 }
 
-static SIGNING: RwLock<Option<Arc<SigningSettings>>> = RwLock::new(None);
+/// The networks an agent signs on; MainNet and TestNet pin their synchronizer.
+const SIGNING_NETWORKS: [&str; 4] = ["mainnet", "testnet", "devnet", "local"];
+
+/// Earlier MainNet rpc hosts.
+const EARLIER_MAINNET_HOSTS: [&str; 2] = ["book-rpc.silvana.link", "rpc.silvana.one"];
+
+/// The network of a known rpc endpoint, by its host.
+fn endpoint_network(rpc: &str) -> Option<&'static str> {
+    let host = |url: &str| {
+        let uri: tonic::codegen::http::Uri = url.trim().parse().ok()?;
+        uri.host().map(str::to_ascii_lowercase)
+    };
+    let of = host(rpc)?;
+    if host(crate::MAINNET_RPC_URL).as_ref() == Some(&of) || EARLIER_MAINNET_HOSTS.contains(&of.as_str()) {
+        Some("mainnet")
+    } else if host(crate::DEVNET_RPC_URL).as_ref() == Some(&of) {
+        Some("devnet")
+    } else {
+        None
+    }
+}
+
+/// The network the agent signs on, from its operator's choices only: `AGENT_NETWORK`, else the
+/// network of a known rpc endpoint (`rpc`, which is never server data either). The server's
+/// configuration (`CANTON_CHAIN`, the `SYNCHRONIZER_ID` prefix) never decides it; an rpc that is
+/// not a known endpoint needs `AGENT_NETWORK`, and the two must agree when both name one.
+pub fn signing_network(set: Option<&str>, rpc: &str) -> std::result::Result<&'static str, String> {
+    use agent_logic::control_store::NETWORK_ENV;
+    let known = endpoint_network(rpc);
+    let Some(set) = set.map(str::trim).filter(|s| !s.is_empty()) else {
+        return known.ok_or_else(|| {
+            format!(
+                "the agent's network is not set and its rpc {rpc:?} is not a known endpoint: set {NETWORK_ENV} \
+                 to mainnet, testnet, devnet or local in the agent's env file"
+            )
+        });
+    };
+    let network = SIGNING_NETWORKS
+        .into_iter()
+        .find(|n| n.eq_ignore_ascii_case(set))
+        .ok_or_else(|| format!("{NETWORK_ENV}={set:?} is not mainnet, testnet, devnet or local"))?;
+    match known {
+        Some(other) if other != network => {
+            Err(format!("{NETWORK_ENV}={network}, but the agent's rpc {rpc:?} is the {other} endpoint"))
+        }
+        _ => Ok(network),
+    }
+}
+
+/// The synchronizer of an agent: on the network its operator chose ([`signing_network`]), the
+/// pinned one on MainNet and TestNet (which `configured` must name, if set), else `configured`;
+/// when there is none, the reason nothing is signed.
+fn agent_synchronizer(set: Option<&str>, rpc: &str, configured: &str) -> tx_verifier::Synchronizer {
+    use tx_verifier::Synchronizer;
+    let synchronizer = match signing_network(set, rpc) {
+        Err(why) => Synchronizer::NotConfigured(why.into()),
+        Ok(network) => match (Synchronizer::for_network(network, configured), Synchronizer::pinned(network)) {
+            (Synchronizer::Unknown, Some(pin)) => Synchronizer::NotConfigured(
+                format!("SYNCHRONIZER_ID {configured:?} is not {network}'s synchronizer {pin}").into(),
+            ),
+            (Synchronizer::Unknown, None) => {
+                Synchronizer::NotConfigured(format!("SYNCHRONIZER_ID is not set for {network}").into())
+            }
+            (known, _) => known,
+        },
+    };
+    if let Synchronizer::NotConfigured(why) = &synchronizer {
+        error!("nothing will be signed: {why}");
+    }
+    synchronizer
+}
+
+/// Where a process keeps its signing settings.
+pub(crate) struct SettingsSlot(RwLock<Option<Arc<SigningSettings>>>);
+
+impl SettingsSlot {
+    pub(crate) const fn new() -> Self {
+        Self(RwLock::new(None))
+    }
+
+    fn install(&self, settings: SigningSettings) {
+        *agent_logic::sync::write(&self.0) = Some(Arc::new(settings));
+    }
+
+    fn install_unless_installed(&self, settings: SigningSettings) {
+        let mut installed = agent_logic::sync::write(&self.0);
+        if installed.is_none() {
+            *installed = Some(Arc::new(settings));
+        }
+    }
+
+    /// The installed settings, else `uninstalled()`.
+    fn get_or(&self, uninstalled: fn() -> SigningSettings) -> Arc<SigningSettings> {
+        agent_logic::sync::read(&self.0).clone().unwrap_or_else(|| Arc::new(uninstalled()))
+    }
+}
+
+static SIGNING: SettingsSlot = SettingsSlot::new();
 
 /// Installs the signing settings of this process; clients made later carry them.
 pub fn install_signing_settings(settings: SigningSettings) {
-    *agent_logic::sync::write(&SIGNING) = Some(Arc::new(settings));
+    SIGNING.install(settings);
 }
 
-/// The installed signing settings, else the defaults.
+/// The signing settings of an agent that is onboarding: it has no `agent.toml` yet and does not
+/// attach, so it signs with the default checks, on the network its operator chose (`network`,
+/// from `AGENT_NETWORK`, else that of a known `rpc`) and the synchronizer `synchronizer_id`.
+pub fn onboarding_signing_settings(synchronizer_id: &str, network: Option<&str>, rpc: &str) -> SigningSettings {
+    SigningSettings { synchronizer: agent_synchronizer(network, rpc, synchronizer_id), ..SigningSettings::default() }
+}
+
+/// Installs `settings` unless settings are installed already (by attach).
+pub fn install_signing_settings_unless_installed(settings: SigningSettings) {
+    SIGNING.install_unless_installed(settings);
+}
+
+/// The installed signing settings, else the defaults, which know no synchronizer; a test
+/// process defaults to the tests' synchronizer instead.
 pub fn signing_settings() -> Arc<SigningSettings> {
-    agent_logic::sync::read(&SIGNING).clone().unwrap_or_default()
+    SIGNING.get_or(uninstalled)
+}
+
+/// The settings of a process that installed none: the defaults, which know no synchronizer, so
+/// nothing is signed.
+pub(crate) fn production_uninstalled() -> SigningSettings {
+    SigningSettings::default()
+}
+
+#[cfg(not(test))]
+fn uninstalled() -> SigningSettings {
+    production_uninstalled()
+}
+
+#[cfg(test)]
+fn uninstalled() -> SigningSettings {
+    crate::test_util::signing_settings()
 }
 
 /// The installed platform parties, else `PARTY_FEE`, `PARTY_PREPAID_TRAFFIC` and
@@ -839,18 +994,48 @@ pub struct ControlOptions {
     pub control_dir: Option<PathBuf>,
     /// The agent's env file, for the marker.
     pub env_file: Option<PathBuf>,
-    /// `--dry-run`: nothing a controller directs is executed.
+    /// `--dry-run`: only the commands that change nothing run.
     pub dry_run: bool,
 }
 
-/// What `--dry-run` refuses outright: executing a direct command, before anything is
-/// recorded or signed.
+/// The name of a control command that records, signs or sends something, which `--dry-run`
+/// cannot hold back; `None` for one that only reads.
+fn changes_something(command: &ControlCommands) -> Option<&'static str> {
+    match command {
+        ControlCommands::Show { .. }
+        | ControlCommands::Policy {
+            command: PolicyCommands::Show { .. },
+        }
+        | ControlCommands::Commands => None,
+        ControlCommands::Link { .. } => Some("link"),
+        ControlCommands::Add { .. } => Some("add"),
+        ControlCommands::Remove { .. } => Some("remove"),
+        ControlCommands::Capabilities { .. } => Some("capabilities"),
+        ControlCommands::Policy {
+            command: PolicyCommands::Accept { .. },
+        } => Some("policy accept"),
+        ControlCommands::Execute { .. } => Some("execute"),
+        ControlCommands::Restore => Some("restore"),
+        ControlCommands::Sync => Some("sync"),
+        ControlCommands::DiscardPending => Some("discard-pending"),
+    }
+}
+
+/// What `--dry-run` refuses outright: a command that records, signs or sends, such as
+/// executing a direct command, before anything is recorded or signed.
 pub fn refuse_dry_run(options: &ControlOptions, command: &ControlCommands) -> Result<()> {
-    ensure!(
-        !(options.dry_run && matches!(command, ControlCommands::Execute { .. })),
-        "--dry-run cannot execute a direct command: nothing was recorded or signed; run it without --dry-run"
-    );
-    Ok(())
+    match changes_something(command).filter(|_| options.dry_run) {
+        Some("execute") => {
+            bail!(
+                "--dry-run cannot execute a direct command: nothing was recorded or signed; run it without --dry-run"
+            )
+        }
+        Some(name) => bail!(
+            "--dry-run cannot run `control {name}`, which records, signs or sends: nothing was recorded or signed; \
+             run it without --dry-run"
+        ),
+        None => Ok(()),
+    }
 }
 
 /// Runs one `control` command on the terminal.
@@ -974,6 +1159,9 @@ pub async fn run_control_with(
         }
         ControlCommands::Execute { code } => {
             let rpc = connect(&ctx.config).await?;
+            // Control commands do not attach, so the directed transaction gets the agent's
+            // signing settings here: without its synchronizer, nothing would be signed.
+            install_signing_settings(SigningSettings::from_config(&ctx.config));
             let mut ledger = commands::LazyLedger::new(ctx.config.clone());
             let handled = Box::pin(commands::run_execute(&ctx, &rpc, &mut ledger, prompter, out, &code)).await?;
             commands::exit_status(&handled)

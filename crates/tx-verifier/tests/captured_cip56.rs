@@ -7,11 +7,11 @@ use common::Captured;
 use prost::Message;
 use rust_decimal::Decimal;
 use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2 as v2;
-use tx_verifier::{OperationExpectation, VerifyMode};
+use tx_verifier::{OperationExpectation, VerifySetting};
 use v2::interactive::daml_transaction::{node::VersionedNode, Node};
 use v2::interactive::metadata::input_contract::Contract as InputContractOneof;
 use v2::interactive::transaction::v1::node::NodeType;
-use v2::interactive::transaction::v1::{Create, Exercise, Node as V1Node};
+use v2::interactive::transaction::v1::{Create, Exercise, Node as V1Node, QueryByKey};
 use v2::interactive::PreparedTransaction;
 use v2::value::Sum;
 use v2::{Identifier, Record, RecordField, Value};
@@ -299,7 +299,7 @@ fn cip56(sender: &str, receiver: &str, id: &str, admin: &str, amount: &str, inpu
 fn verify_linked(c: &Captured, bytes: &[u8], exp: &OperationExpectation) -> tx_verifier::VerificationResult {
     let hash = tx_verifier::hasher::try_compute_hash(bytes, &c.hashing_scheme_version).expect("hash");
     let hash = base64::engine::general_purpose::STANDARD.encode(hash);
-    let mode = VerifyMode { strict_all: true, ..VerifyMode::default() };
+    let mode = common::mode(true, VerifySetting::Default);
     tx_verifier::verify_and_hash_with(bytes, &hash, &c.hashing_scheme_version, exp, mode, false).expect("verification")
 }
 
@@ -364,6 +364,18 @@ fn transfer_cip56_mutations_refuse() {
             let bytes = mutated(&c, mutation);
             assert!(refusal(&bytes, &exp).is_some(), "{}: {name} is accepted", c.fixture_id);
         }
+    }
+}
+
+#[test]
+fn transfer_cip56_with_a_lookup_by_key_refuses() {
+    for c in common::load("transfer_cip56") {
+        let bytes = mutated(&c, |p| {
+            root_mut(p).children.push("901".into());
+            push_node(p, "901", NodeType::QueryByKey(QueryByKey { lf_version: "2".into(), ..Default::default() }));
+        });
+        let reason = refusal(&bytes, &as_built(&c)).unwrap_or_else(|| panic!("{}: a lookup by key is accepted", c.fixture_id));
+        assert!(reason.contains("lookup by key"), "{}: {reason}", c.fixture_id);
     }
 }
 
@@ -776,5 +788,30 @@ fn a_cip56_transfer_names_its_reason_as_its_memo() {
         let facts = tx_verifier::facts::extract_facts(&common::encode(&p), &c.party)
             .unwrap_or_else(|e| panic!("{}: facts: {e}", c.fixture_id));
         assert_eq!(facts.memos, ["buy-01"], "{}", c.fixture_id);
+    }
+}
+
+#[test]
+fn a_token_transfer_of_another_shape_is_refused_in_every_mode() {
+    for c in common::load("transfer_cip56") {
+        let p = common::prepared_transaction(&c);
+        let what = |w: &str| format!("{} {w}", c.fixture_id);
+        // An exercise a registry transfer never makes, below the transfer or its direct transfer
+        let moved = common::bare_exercise(("Utility.Registry.Holding.V0.Holding", "Holding"), "Holding_Transfer", &c.party);
+        for parent in ["0", "1"] {
+            let bytes = common::encode(&common::with_exercise_below(&p, parent, "90", moved.clone()));
+            common::assert_structure_refused(&bytes, &c.expectation, "node 90: unexpected Holding_Transfer", &what(parent));
+        }
+        // A second direct transfer
+        let direct = common::bare_exercise(("Utility.Registry.V0.Rule.Transfer", "TransferRule"), "TransferRule_DirectTransfer", &c.party);
+        let bytes = common::encode(&common::with_exercise_below(&p, "0", "91", direct));
+        common::assert_structure_refused(&bytes, &c.expectation, "expected 1 TransferRule_DirectTransfer", &what("two directs"));
+        // Another factory, or the transfer not through the TransferFactory interface
+        let mut other = p.clone();
+        common::exercise_of(&mut other, "0").template_id.as_mut().unwrap().entity_name = "Lookalike".into();
+        common::assert_structure_refused(&common::encode(&other), &c.expectation, "the transfer factory is", &what("factory"));
+        let mut direct_call = p.clone();
+        common::exercise_of(&mut direct_call, "0").interface_id = None;
+        common::assert_structure_refused(&common::encode(&direct_call), &c.expectation, "TransferFactory interface", &what("interface"));
     }
 }

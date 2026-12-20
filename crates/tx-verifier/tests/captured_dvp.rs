@@ -177,27 +177,62 @@ fn an_allocation_settling_long_after_its_request_is_flagged() {
     }
 }
 
-/// The accept record's transaction as a multicall that accepts and allocates it.
-fn as_multicall(c: &Captured, terms: Option<ExpectedDvpTerms>) -> OperationExpectation {
-    let OperationExpectation::AcceptDvp { acceptor, .. } = &c.expectation else { panic!("{}: not an accept", c.fixture_id) };
-    OperationExpectation::ExecuteMulticall { party: acceptor.clone(), op_count: 1, terms }
+/// `e`, a multicall expectation, with recorded `terms`.
+fn with_multicall_terms(e: &OperationExpectation, recorded: Option<ExpectedDvpTerms>) -> OperationExpectation {
+    let mut e = e.clone();
+    if let OperationExpectation::ExecuteMulticall { terms, .. } = &mut e {
+        *terms = recorded;
+    }
+    e
+}
+
+/// The captured accept and allocate of each proposal, as the one multicall the agent signs.
+fn multicalls() -> Vec<(Captured, PreparedTransaction, OperationExpectation)> {
+    let pairs = common::accept_allocate_pairs();
+    assert!(pairs.len() >= 2, "{} pairs", pairs.len());
+    pairs
+        .into_iter()
+        .map(|(accept, allocate)| {
+            let (p, e) = common::multicall_of(&accept, &allocate);
+            (accept, p, e)
+        })
+        .collect()
+}
+
+#[test]
+fn a_multicall_of_the_captured_accept_and_allocate_is_signed_with_its_own_hash() {
+    use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+    use tx_verifier::{HashCheck, RefusalKind, VerifySetting};
+    for (c, p, e) in multicalls() {
+        let bytes = common::encode(&p);
+        let h = tx_verifier::hasher::try_compute_hash(&bytes, "V2").expect("the multicall hashes");
+        for strict_all in [false, true] {
+            let mode = common::mode(strict_all, VerifySetting::Default);
+            let v = tx_verifier::verify_and_hash_with(&bytes, &BASE64.encode(h), "V2", &e, mode.clone(), false).unwrap();
+            assert!(v.accepted && v.hash_check == HashCheck::Match, "{} {strict_all}: {:?}", c.fixture_id, v.rejection_reason);
+            assert!(v.warnings.iter().any(|w| w.starts_with("no recorded DvP terms")), "{:?}", v.warnings);
+            let v = tx_verifier::verify_and_hash_with(&bytes, &BASE64.encode([7u8; 32]), "V2", &e, mode, false).unwrap();
+            assert_eq!((v.accepted, v.refusal), (false, Some(RefusalKind::Hash)), "{}", c.fixture_id);
+        }
+    }
 }
 
 #[test]
 fn a_multicall_compares_its_dvp_terms_with_the_recorded_terms() {
-    for c in common::load("accept_dvp") {
+    for (c, p, e) in multicalls() {
         let OperationExpectation::AcceptDvp { proposal_id, .. } = &c.expectation else { panic!("not an accept") };
+        let bytes = common::encode(&p);
         let recorded = recorded_terms(proposal_id);
-        let (r, observed) = common::inspect_bytes(&c.prepared, &as_multicall(&c, Some(recorded.clone())));
+        let (r, observed) = common::inspect_bytes(&bytes, &with_multicall_terms(&e, Some(recorded.clone())));
         assert!(r.accepted && observed.is_empty(), "{}: {:?} {observed:?}", c.fixture_id, r.rejection_reason);
-        let (_, unrecorded) = common::inspect_bytes(&c.prepared, &as_multicall(&c, None));
+        let (_, unrecorded) = common::inspect_bytes(&bytes, &e);
         assert!(unrecorded.is_empty(), "{}: {unrecorded:?}", c.fixture_id);
         let mut more = recorded.clone();
         more.payment.amount = format!("{}1", more.payment.amount);
-        assert_flagged(&c.prepared, &as_multicall(&c, Some(more)), "not the recorded terms", &c.fixture_id);
+        assert_flagged(&bytes, &with_multicall_terms(&e, Some(more)), "not the recorded terms", &c.fixture_id);
         let mut other = recorded;
         other.proposal_id = "another-proposal".into();
-        assert_flagged(&c.prepared, &as_multicall(&c, Some(other)), "not the recorded terms", &c.fixture_id);
+        assert_flagged(&bytes, &with_multicall_terms(&e, Some(other)), "not the recorded terms", &c.fixture_id);
     }
 }
 

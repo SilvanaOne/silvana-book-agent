@@ -46,7 +46,8 @@ pub enum BindingError {
     WrongAgent,
     /// The transaction is not submitted by the agent alone.
     ActAs,
-    /// The transaction creates or exercises templates outside the model.
+    /// The transaction creates or exercises templates outside the model, or a recurring
+    /// payment request or service, which no directed command runs.
     Unmodelled,
     /// The transaction creates or reads DvP terms, which no directed command runs.
     UnexpectedDvp,

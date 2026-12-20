@@ -95,8 +95,9 @@ state of other parties there is left alone.
 - A pending controller can sign nothing.
 - A policy's command scopes may name only controllers the log has recorded, which is checked when
   the policy is submitted and accepted rather than on replay, because a scope only restricts.
-- From the first link on, the agent checks every transaction against what it asked for, hashes
-  every transaction locally, and refuses `--force`, `--no-reject` and the `sign` command.
+- From the first link on, the agent checks every transaction against what it asked for, and refuses
+  `--force`, `--no-reject` and the `sign` command. Linked or not, it signs only its own hash of a
+  transaction, and only when that hash matches the server's.
 - These checks read contracts by template name, so they assume genuine packages. Only a policy
   whose packages rule lists the vetted packages, instead of allowing any, or a `[vetted_packages]`
   selection in agent.toml, enforces that.
@@ -153,8 +154,10 @@ A linked agent signs a fee payment only to `PARTY_FEE` and a prepaid traffic top
 it refuses: at startup, or when it becomes linked while running. A running linked agent takes a pin
 that is unset from its own env file on its next poller round, and never replaces one that is set.
 
-The ledger service names both parties, when it has them, in the agent config it serves. Onboarding
-refuses a config that names one that is not a party id, writes each one only when neither the
+The ledger service names both parties, when it has them, in the agent config it serves. Each line
+of the config is read as the agent reads its env file, so an `export` prefix or quotes still name a
+party. Onboarding refuses a config that names one that is not a party id, or names one on a line
+that does not read as one value, writes each one only when neither the
 process environment nor the env file sets it, and prints how both stand. `control link` and the link
 step of onboarding read the agent config for
 a party that is still unset, show it before the typed confirmation and write it once the link is
@@ -270,10 +273,16 @@ packages = [
 
 [verify]
 mode = "default"                # or "observe" or "enforce"
+
+[trusted_packages]              # package ids package pinning knows besides its release table
+packages = [
+  { id = "<64 lowercase hex package id>", name = "utility-registry-app-v0", version = "0.11.0" },
+]
 ```
 
 The sections are optional and read strictly: an unknown key, a value out of range, or a key of
-`[control]`, `[vetted_packages]`, `[controller]` or `[verify]` placed at the top level of agent.toml,
+`[control]`, `[vetted_packages]`, `[controller]`, `[verify]` or `[trusted_packages]` placed at the
+top level of agent.toml,
 or below the header of another table such as `[liquidity_provider]` or `[[markets]]` (TOML adds a
 key to the table above it), stops the agent with a message naming the section, the key and where it
 is. The running agent reads them only when it starts, so restart it after a change; each `control`
@@ -287,19 +296,115 @@ or fetch must be listed, or the transaction is refused unsigned with `package_no
 with the package's name and version when the agent knows them or the rpc lists them (it asks at
 most once a minute). A linked
 agent also checks the packages rule of the policy in force, so a transaction passes only when both
-allow it. With a selection, local or the policy's, the agent signs only when its own hash of the
-transaction matches the server's, so the bytes it checked are the bytes it signs; a hash that does
-not match or cannot be computed is refused unsigned with `package_not_allowed`. `all` checks
-nothing.
+allow it. The packages are read only off bytes whose hash the agent computed and matched with the
+server's, the only bytes it signs. `all` checks nothing.
 
 `[verify]` sets how the verifier's newer checks act while the agent is not linked: `default` takes
 each operation's own setting (the newer checks of most operations observe for now), `observe` logs
-and counts what enforcing would refuse and signs as before, and `enforce` refuses. For an operation
-whose fields are checked, enforcing also refuses a transaction whose hash does not match or cannot
-be computed, where observing signs the server's hash and counts it, unless `[vetted_packages]`
-selects packages. A check that refused before refuses in every mode, the USDCx operations and
-accepting a DvP always need a matching hash, and a linked agent enforces everything whatever the
-setting.
+and counts what enforcing would refuse and signs as before, and `enforce` refuses. These field
+checks include routing fields of several operations: the receiver and amount of a traffic top-up
+and of a token transfer, a CC split's outputs, the receivers and amounts of a batch payment, and
+the legs and outflows of a multicall or an atomic settlement. So under `default`
+an agent that is not linked signs such a transaction even when one of these differs from what it
+asked for, and only logs and counts the finding; a later release makes them refuse by default,
+operation by operation. `--force` signs past such a refusal: the agent verifies the transaction
+again with that check only observed. The hash is not one of these checks. In every mode, every agent signs only its own hash of a
+transaction, and only when it matches the server's: a hash that does not match or cannot be
+computed (an unknown hashing scheme, say) is refused unsigned, and `--force` does not pass it. A
+check that refused before refuses in every mode and is not forced either, and so do the structural
+checks: every transaction must be one its operation's builder makes, with each node reached from
+the roots once, only the operation's node kinds and number of roots, no lookup by key and no
+contract key, each input contract listed once, the agent alone in `act_as` and as the root's
+controller, and the agent's synchronizer (the network's own on MainNet and TestNet, else
+`SYNCHRONIZER_ID`; the network is `AGENT_NETWORK`, else that of a known rpc endpoint, never the
+server's configuration); and a multicall must make exactly the calls the agent asked for. Every
+operation has an inspector but PayFee, which no
+server builds any more: it is refused in every mode and never forced. The checks of the USDCx
+operations and of accepting a DvP enforce in every mode and are never forced; and a linked agent
+enforces everything whatever the setting and refuses `--force`.
+
+## Package pinning
+
+Every agent, linked or not, checks the package ids of each transaction right after the
+structural checks: each node's template package, the interface package of each exercise or fetch
+made through an interface, and the package each input contract was created with. A package
+declares its own name and version, so only its id, the SHA-256 of its payload, identifies it. The
+ids are checked against the effective table:
+
+- the release table compiled into the agent, `crates/tx-verifier/packages.toml`: each entry's
+  name, version, id and the DAR file the id was taken from;
+- the USDCx bridge packages, whose ids are the pins the USDCx operations already check;
+- agent.toml `[trusted_packages]`.
+
+**In this release every rule only reports.** Nothing is refused for a package, in any mode,
+linked or not. The findings go to the logs, so that a later release can make the rules that
+never fire on honest transactions refuse.
+
+| Rule | What it checks | Findings |
+|---|---|---|
+| R1, node known | A node's known template id carries the name the node declares (`package_name`); its module, and an interface's, belongs to that name; the operation uses that name | `name-mismatch`, `unexpected-package` |
+| R2, DSO anchor | An unknown `splice-amulet` id, in an operation that uses that package, on a Create or Exercise the network's DSO signs, or on a Fetch of a contract the DSO signs right below an exercise that passes R1 or is anchored. Such a node commits only if the DSO's confirmers vet its package. Never an interface or another package | `anchored` (information) |
+| R3, inputs | A known input id carries the name its contract declares; an unknown one is told apart by whether the operation uses the name it declares | `name-mismatch`, `input-unknown`, `input-foreign` |
+| R4, revoked | An id the release table revokes, even where R2 would anchor it | `revoked` |
+| R5, everything else | A template or interface id outside the table | `unknown`, `unknown-interface` |
+
+The DSO party is pinned for MainNet
+(`DSO::1220b1431ef217342db44d516bb9befde802be7d8899637d290895fa58880f19accc`) and TestNet
+(`DSO::1220f22a8b8f2d813c25b9a684dc4dd52b532a0174d8e73a13cdf2baabfff7518337`), the namespaces of
+their synchronizers. On DevNet and a local network it is `DSO::` and the namespace of
+`SYNCHRONIZER_ID`; without a known synchronizer nothing is anchored. The signing gate checks
+against the release table and the USDCx pins (it reads no agent.toml), and anchors nothing on a
+network that pins no synchronizer.
+
+The inspectors still match templates by module and entity. The public `inspect*` and `facts`
+functions of `tx-verifier` apply no pinning: only its transaction verification runs the check.
+
+### Reading the logs
+
+The agent adds `package_findings=` to its line of each prepared transaction (`Transaction
+prepared: ...` and `Atomic transaction prepared: ...`). The line is a warning when a finding other
+than `anchored` is there.
+
+- `package_findings=0`: every id is known and bound to its name.
+- `package_findings=unchecked`: the check did not run, because the verification failed first.
+- `package_findings=N [finding; finding; ...]`: N findings, the first 16 shown, then `+K more`.
+
+Each finding reads `rule location kind module:entity package-id`, then the package name the node
+or input declares and, when the table knows the id, its version, or `(table: name version)` when
+the table gives the id another name. An interface has no declared name: a known one shows the
+table's name and version, an unknown one nothing. The location is `node <id>` or `input`. For
+example:
+
+```
+R2 node 7 anchored Splice.Amulet:Amulet <64 hex> splice-amulet
+R3 input input-unknown Splice.Amulet:Amulet <64 hex> splice-amulet
+R1 node 3 name-mismatch Splice.Amulet:Amulet <64 hex> splice-wallet (table: splice-amulet 0.1.25)
+R5 node 4 unknown-interface Splice.Api.Token.HoldingV1:Holding <64 hex>
+```
+
+The reference signer (`local-operational-signer`) adds a `packages` field to its `done` and
+`refused` lines, with the same text (`-` for a request that is not a transaction), and logs `done`
+as a warning when it shows more than anchored packages. The control survey's summary adds
+`package_findings=` (transactions with a finding other than `anchored`) and `packages_anchored=`
+to an operation kind once one of its transactions had a finding.
+
+### `[trusted_packages]`
+
+```toml
+[trusted_packages]
+packages = [
+  { id = "<64 lowercase hex package id>", name = "utility-registry-app-v0", version = "0.11.0" },
+]
+```
+
+It takes at most 256 entries, each with an id (64 lowercase hex characters, listed once), a name
+the release table knows and a version (numbers separated by dots). An id the release table
+already has must carry the table's name and version: an entry may not rename it, nor bring back a
+revoked id. A bad entry stops the agent at startup with a message naming it, and the agent logs
+the section at startup. When a network moves to a package version the release does not list yet,
+add its id here, taken from the DAR file you hold, until a release lists it; the entry may stay
+after that, since one equal to the table's entry is accepted. An entry only keeps the check from
+reporting the id: in this release the check refuses nothing either way.
 
 ## Direct commands
 

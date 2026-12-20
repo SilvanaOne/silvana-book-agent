@@ -62,7 +62,7 @@ mod abi {
         }
     }
 }
-use abi::{IERC20, IGatewayMinter, IXReserve};
+pub(super) use abi::{IERC20, IGatewayMinter, IXReserve};
 
 /// Longest wait for one Ethereum receipt. On timeout the tx is never resent.
 pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -77,10 +77,10 @@ const APPROVE_GAS: u64 = 70_000;
 const LOG_CHUNK_BLOCKS: u64 = 5_000;
 const MIN_LOG_CHUNK_BLOCKS: u64 = 100;
 /// Receipt polling interval while waiting.
-const RECEIPT_POLL: Duration = Duration::from_secs(4);
+pub(super) const RECEIPT_POLL: Duration = Duration::from_secs(4);
 /// Gas estimates right after an approve may not see the new allowance yet.
-const ESTIMATE_ATTEMPTS: u32 = 3;
-const ESTIMATE_RETRY: Duration = Duration::from_secs(4);
+pub(super) const ESTIMATE_ATTEMPTS: u32 = 3;
+pub(super) const ESTIMATE_RETRY: Duration = Duration::from_secs(4);
 
 pub fn approve_calldata(net: &EthNetwork, value: U256) -> Bytes {
     IERC20::approveCall {
@@ -233,34 +233,71 @@ impl ReceiptInfo {
 }
 
 fn receipt_info(net: &EthNetwork, receipt: &TransactionReceipt) -> Result<ReceiptInfo> {
+    let logs: Vec<RawLog> = receipt
+        .inner
+        .logs()
+        .iter()
+        .map(|l| RawLog {
+            address: l.address(),
+            topics: l.topics().to_vec(),
+            data: l.data().data.clone(),
+            log_index: l.log_index,
+        })
+        .collect();
+    receipt_info_of(
+        net,
+        receipt.transaction_hash,
+        receipt.block_number,
+        receipt.block_hash,
+        receipt.status(),
+        &logs,
+    )
+}
+
+/// One log of a receipt, as a node or the rpc relay gives it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct RawLog {
+    pub address: Address,
+    pub topics: Vec<B256>,
+    pub data: Bytes,
+    pub log_index: Option<u64>,
+}
+
+/// [`ReceiptInfo`] from a receipt's fields and logs.
+pub(super) fn receipt_info_of(
+    net: &EthNetwork,
+    tx_hash: B256,
+    block_number: Option<u64>,
+    block_hash: Option<B256>,
+    success: bool,
+    logs: &[RawLog],
+) -> Result<ReceiptInfo> {
     let mut deposits = Vec::new();
-    for log in receipt.inner.logs().iter().filter(|l| {
-        l.address() == addr(net.xreserve)
-            && l.topics().first() == Some(&IXReserve::DepositedToRemote::SIGNATURE_HASH)
+    for log in logs.iter().filter(|l| {
+        l.address == addr(net.xreserve)
+            && l.topics.first() == Some(&IXReserve::DepositedToRemote::SIGNATURE_HASH)
     }) {
         deposits.push(observed_from_log(
             net,
-            receipt.transaction_hash,
-            receipt
-                .block_number
-                .ok_or_else(|| anyhow!("receipt without block number"))?,
+            tx_hash,
+            block_number.ok_or_else(|| anyhow!("receipt without block number"))?,
             log.log_index
                 .ok_or_else(|| anyhow!("receipt log without logIndex"))?,
-            log.address(),
-            log.topics(),
-            &log.data().data,
+            log.address,
+            &log.topics,
+            &log.data,
         )?);
     }
-    let approves_xreserve = receipt.inner.logs().iter().any(|l| {
-        l.address() == addr(net.usdc)
-            && l.topics().first() == Some(&IERC20::Approval::SIGNATURE_HASH)
-            && l.topics().get(2) == Some(&addr(net.xreserve).into_word())
+    let approves_xreserve = logs.iter().any(|l| {
+        l.address == addr(net.usdc)
+            && l.topics.first() == Some(&IERC20::Approval::SIGNATURE_HASH)
+            && l.topics.get(2) == Some(&addr(net.xreserve).into_word())
     });
     Ok(ReceiptInfo {
-        tx_hash: receipt.transaction_hash,
-        block_number: receipt.block_number,
-        block_hash: receipt.block_hash,
-        success: receipt.status(),
+        tx_hash,
+        block_number,
+        block_hash,
+        success,
         deposits,
         approves_xreserve,
     })
@@ -310,15 +347,13 @@ pub fn release_owner_key(entry: &str) -> String {
 pub struct SignedTx {
     pub hash: B256,
     pub nonce: u64,
+    /// Gas limit times max fee per gas: the most its gas can cost (wei).
+    pub max_cost: U256,
     /// The EIP-2718 encoding sent by `eth_sendRawTransaction`.
     raw: Bytes,
 }
 
 impl SignedTx {
-    pub fn new(hash: B256, nonce: u64, raw: Bytes) -> Self {
-        Self { hash, nonce, raw }
-    }
-
     /// The signed EIP-2718 bytes (contain no key material).
     pub fn raw(&self) -> &Bytes {
         &self.raw
@@ -471,8 +506,21 @@ fn log_position(log: &Log) -> Result<(B256, u64, u64)> {
 }
 
 /// Gas with the signer's margin: estimate + 20%.
-fn with_margin(gas: u64) -> u64 {
+pub(super) fn with_margin(gas: u64) -> u64 {
     gas.saturating_add(gas / 5)
+}
+
+/// Rough upper bound of the gas cost (wei, ETH) of approve (if needed) + deposit at this fee.
+pub(super) fn max_gas_cost_at(max_fee_per_gas: u128, needs_approve: bool) -> Result<(U256, Decimal)> {
+    let gas = if needs_approve {
+        DEPOSIT_GAS.saturating_add(APPROVE_GAS)
+    } else {
+        DEPOSIT_GAS
+    };
+    let wei = U256::from(with_margin(gas))
+        .checked_mul(U256::from(max_fee_per_gas))
+        .ok_or_else(|| anyhow!("gas cost is out of range"))?;
+    Ok((wei, wei_to_eth(wei)))
 }
 
 /// [`EthChain`] over an HTTP JSON-RPC provider.
@@ -609,15 +657,7 @@ impl EthChain for AlloyChain {
             .estimate_eip1559_fees()
             .await
             .context("estimate EIP-1559 fees")?;
-        let gas = if needs_approve {
-            DEPOSIT_GAS.saturating_add(APPROVE_GAS)
-        } else {
-            DEPOSIT_GAS
-        };
-        let wei = U256::from(with_margin(gas))
-            .checked_mul(U256::from(fees.max_fee_per_gas))
-            .ok_or_else(|| anyhow!("gas cost is out of range"))?;
-        Ok((wei, wei_to_eth(wei)))
+        max_gas_cost_at(fees.max_fee_per_gas, needs_approve)
     }
 
     async fn usdc_balance(&self, owner: Address) -> Result<U256> {
@@ -821,7 +861,7 @@ async fn send_raw(provider: &Provider, raw: &[u8]) -> Result<B256> {
 /// A secp256k1 key from its hex form: exactly 32 bytes as 64 hex
 /// characters, with or without `0x`, surrounding whitespace ignored. The
 /// decoded bytes are wiped on drop and the input never appears in an error.
-fn parse_private_key(key: &str) -> Result<SigningKey> {
+pub(super) fn parse_private_key(key: &str) -> Result<SigningKey> {
     let text = key.trim();
     let text = text.strip_prefix("0x").unwrap_or(text);
     let mut bytes = Zeroizing::new([0u8; 32]);
@@ -833,7 +873,7 @@ fn parse_private_key(key: &str) -> Result<SigningKey> {
 }
 
 /// The Ethereum address of a key, from its uncompressed public point.
-fn address_of(key: &SigningKey) -> Result<Address> {
+pub(super) fn address_of(key: &SigningKey) -> Result<Address> {
     let point = key.verifying_key().to_sec1_point(false);
     match point.as_bytes() {
         [0x04, xy @ ..] if xy.len() == 64 => Ok(Address::from_raw_public_key(xy)),
@@ -841,9 +881,32 @@ fn address_of(key: &SigningKey) -> Result<Address> {
     }
 }
 
+/// Gas limits a signer accepts for the bridge's approve and deposit calls.
+const MIN_GAS: u64 = 21_000;
+const MAX_GAS: u64 = 1_000_000;
+
+/// Signs `tx` when its gas limit is in range and its priority fee is within its max fee.
+pub(super) fn sign_checked(key: &SigningKey, tx: TxEip1559) -> Result<SignedTx> {
+    ensure!(
+        (MIN_GAS..=MAX_GAS).contains(&tx.gas_limit),
+        "refusing to sign: the gas limit {} is outside {MIN_GAS}..={MAX_GAS}",
+        tx.gas_limit
+    );
+    ensure!(
+        tx.max_priority_fee_per_gas <= tx.max_fee_per_gas,
+        "refusing to sign: the priority fee is above the max fee per gas"
+    );
+    let max_cost = U256::from(tx.gas_limit)
+        .checked_mul(U256::from(tx.max_fee_per_gas))
+        .ok_or_else(|| anyhow!("refusing to sign: the gas cost is out of range"))?;
+    let nonce = tx.nonce;
+    let (hash, raw) = sign(key, tx);
+    Ok(SignedTx { hash, nonce, max_cost, raw })
+}
+
 /// Signs as alloy's local signer does, with k256 0.14 in place of its 0.13: the transaction's
 /// hash and its EIP-2718 bytes.
-fn sign(key: &SigningKey, tx: TxEip1559) -> (B256, Bytes) {
+pub(super) fn sign(key: &SigningKey, tx: TxEip1559) -> (B256, Bytes) {
     let (signature, recovery_id) = key.sign_prehash_recoverable(tx.signature_hash().as_slice());
     let (r, s) = signature.split_bytes();
     let (r, s) = (B256::new(r.into()), B256::new(s.into()));
@@ -935,12 +998,12 @@ impl EthSigner for AlloySigner {
             access_list: Default::default(),
             input,
         };
-        let (hash, raw) = sign(&self.key, tx);
+        let signed = sign_checked(&self.key, tx)?;
         *self
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))? = Some(nonce);
-        Ok(SignedTx::new(hash, nonce, raw))
+        Ok(signed)
     }
 
     async fn broadcast(&self, tx: SignedTx) -> Result<()> {
@@ -1332,8 +1395,8 @@ mod tests {
         assert!(asserter.read_q().is_empty());
     }
 
-    /// Transaction hashes recorded from alloy 1.7's signer for the same keys, calls and node answers.
-    /// A hash covers every signed byte.
+    /// Transaction hashes recorded from alloy's signer (1.7, 1.8) for the same keys, calls and
+    /// node answers. A hash covers every signed byte.
     #[tokio::test]
     async fn signed_transactions_match_alloys() {
         let tips = |tips: &[u128]| Some(tips.iter().map(|t| vec![*t]).collect::<Vec<_>>());
@@ -1359,9 +1422,9 @@ mod tests {
                 "0x1c5185f7527cea85c095402a071cd41b07f9444b4380deda7766787af46ad69a",
             ),
             (
-                (&TESTNET, 4, 4_294_967_299, 5_000_000),
+                (&TESTNET, 4, 4_294_967_299, 800_000),
                 history(55_000_000_000, None),
-                "0x53929634d0a0d57bee813a51b56122787e6b537b1b4a3a0f87e76aa4bcf3409c",
+                "0xea499a218b7b7f20dcce6afc0ba9ff45a78caffc93f521a318f1c30671375cce",
             ),
         ];
         for ((net, index, nonce, gas), fees, hash) in recorded {
@@ -1734,5 +1797,39 @@ mod tests {
             "{err:#}"
         );
         assert!(asserter.read_q().is_empty());
+    }
+
+    fn call_tx(gas_limit: u64, max_fee: u128, tip: u128) -> TxEip1559 {
+        TxEip1559 {
+            chain_id: 1,
+            nonce: 3,
+            gas_limit,
+            max_fee_per_gas: max_fee,
+            max_priority_fee_per_gas: tip,
+            to: Address::repeat_byte(0x33).into(),
+            value: U256::ZERO,
+            access_list: Default::default(),
+            input: Bytes::from_static(&[1]),
+        }
+    }
+
+    #[test]
+    fn signing_checks_the_gas_and_fees() {
+        let key = parse_private_key(&test_key()).unwrap();
+        let signed = sign_checked(&key, call_tx(60_000, 30_000_000_000, 1_000_000_000)).unwrap();
+        assert_eq!(signed.max_cost, U256::from(60_000u64 * 30_000_000_000u64));
+        assert_eq!(signed.nonce, 3);
+        assert_eq!(signed.hash, keccak256(signed.raw()));
+        assert!(sign_checked(&key, call_tx(MIN_GAS, 1, 1)).is_ok());
+        assert!(sign_checked(&key, call_tx(MAX_GAS, u128::MAX, 0)).is_ok());
+        for (tx, text) in [
+            (call_tx(0, 1, 0), "gas limit 0"),
+            (call_tx(MIN_GAS - 1, 1, 0), "gas limit 20999"),
+            (call_tx(MAX_GAS + 1, 1, 0), "gas limit 1000001"),
+            (call_tx(60_000, 10, 11), "priority fee"),
+        ] {
+            let err = sign_checked(&key, tx).unwrap_err();
+            assert!(format!("{err:#}").contains(text), "{err:#}");
+        }
     }
 }

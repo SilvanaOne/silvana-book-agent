@@ -16,7 +16,7 @@ use prost::Message as _;
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
 use tx_verifier::facts::TxFacts;
-use tx_verifier::{HashCheck, OperationExpectation, VerificationResult, VerifyMode};
+use tx_verifier::{HashCheck, OperationExpectation, Synchronizer, VerificationResult, VerifyMode};
 
 use crate::bytes;
 use crate::content::{ContentEnv, OwnRequest, check_before_signing};
@@ -232,6 +232,17 @@ impl Owned {
     }
 }
 
+/// The synchronizer a transaction of a party on `network` runs on: MainNet's pinned one. A
+/// party record names no synchronizer, and DevNet's changes at each reset, so on DevNet the
+/// gate checks none: the agent asking for the signature refused any other synchronizer than its
+/// configured one before it asked.
+fn synchronizer_of(network: Network) -> Synchronizer {
+    match Synchronizer::pinned(network.as_str()) {
+        Some(pin) => Synchronizer::expected(pin),
+        None => Synchronizer::CheckedByAgent,
+    }
+}
+
 fn transaction(env: &Env<'_>, tx: &proto::TransactionIntent) -> Result<Recomputed, Refusal> {
     let expectation: OperationExpectation = serde_json::from_str(&tx.expectation_json)
         .map_err(|e| content(format!("the expectation does not parse: {e}")))?;
@@ -250,6 +261,7 @@ fn transaction(env: &Env<'_>, tx: &proto::TransactionIntent) -> Result<Recompute
         &expectation,
         VerifyMode {
             strict_all: true,
+            synchronizer: synchronizer_of(env.network),
             ..VerifyMode::default()
         },
         false,
@@ -849,6 +861,13 @@ mod tests {
             ticket_id: String::new(),
             lp_fees: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_gate_pins_the_mainnet_synchronizer_and_leaves_devnets_to_the_agent() {
+        let mainnet = synchronizer_of(Network::Mainnet);
+        assert_eq!(mainnet, Synchronizer::expected(tx_verifier::synchronizer::MAINNET_SYNCHRONIZER));
+        assert_eq!(synchronizer_of(Network::Devnet), Synchronizer::CheckedByAgent);
     }
 
     #[test]

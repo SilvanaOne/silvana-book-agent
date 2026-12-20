@@ -19,6 +19,24 @@ use crate::control_store::{ControlMarker, ControlStore, StoredLog};
 /// Length of the Canton onboarding multihash.
 pub const ONBOARDING_MULTIHASH_LEN: usize = 34;
 
+/// First bytes of a Canton SHA-256 multihash: the algorithm code 0x12, then the length 32 (0x20).
+pub const MULTIHASH_SHA256_PREFIX: [u8; 2] = [0x12, 0x20];
+
+/// A Canton SHA-256 multihash, as onboarding and topology transactions are signed: exactly
+/// [`ONBOARDING_MULTIHASH_LEN`] bytes, starting with [`MULTIHASH_SHA256_PREFIX`].
+pub fn check_multihash(multihash: &[u8]) -> Result<()> {
+    ensure!(
+        multihash.len() == ONBOARDING_MULTIHASH_LEN,
+        "signing refused: a multihash must be {ONBOARDING_MULTIHASH_LEN} bytes, got {}",
+        multihash.len()
+    );
+    ensure!(
+        multihash.starts_with(&MULTIHASH_SHA256_PREFIX),
+        "signing refused: a multihash must start with 0x12 0x20 (SHA-256)"
+    );
+    Ok(())
+}
+
 /// First bytes of an order's canonical JSON (sorted keys).
 const ORDER_PREFIX: &[u8] = b"{\"market_id\":";
 
@@ -315,10 +333,6 @@ impl ControlGuard {
                     hash.bytes().iter().any(|b| *b != 0),
                     "signing refused: a transaction hash must be 32 non-zero bytes"
                 );
-                ensure!(
-                    !(hash.is_server_fallback() && self.strict()),
-                    "signing refused: the transaction hash was not computed locally"
-                );
                 Ok(())
             }
             SigningIntent::Order(data) => {
@@ -329,10 +343,7 @@ impl ControlGuard {
                 Ok(())
             }
             SigningIntent::OnboardingMultihash(multihash) => {
-                ensure!(
-                    multihash.len() == ONBOARDING_MULTIHASH_LEN,
-                    "signing refused: the onboarding multihash must be {ONBOARDING_MULTIHASH_LEN} bytes"
-                );
+                check_multihash(multihash)?;
                 self.require_unlinked()
             }
             SigningIntent::RawCli(bytes) => {
