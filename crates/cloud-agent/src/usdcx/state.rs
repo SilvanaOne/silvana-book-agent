@@ -18,15 +18,56 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use agent_logic::store::{Expect, LeaseBusy, LeaseGuard, StateKey, StoreHandle, lease};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use time::OffsetDateTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 /// The burn log of a party directory.
 pub const BURNS_FILE: &str = "burns.json";
 /// The deposit log of a party directory.
 pub const DEPOSITS_FILE: &str = "deposits.json";
+/// The onboarding request in flight, in a party directory.
+pub const ONBOARD_FILE: &str = "onboard.json";
+/// A log past this size is logged, since the store keeps at most 3 MiB per value.
+const STORE_WARN_BYTES: usize = 1024 * 1024;
+/// How long writing the onboarding request waits for another command's.
+const ONBOARD_LEASE_WAIT: Duration = Duration::from_secs(10);
+
+/// Where a party's files are: its folder, or the agent's store.
+#[derive(Clone)]
+pub(crate) enum At {
+    Dir,
+    Store(StoreHandle),
+}
+
+/// In signer mode ([`agent_logic::store::installed`]) the agent's store keeps the files.
+fn at() -> At {
+    match agent_logic::store::installed() {
+        Some(handle) => At::Store(handle),
+        None => At::Dir,
+    }
+}
+
+/// The store keeps a party's files under `usdcx/`, by the names its folder uses.
+fn store_key(file: &str) -> Result<StateKey> {
+    ensure!([BURNS_FILE, DEPOSITS_FILE, ONBOARD_FILE].contains(&file), "{file} is not a USDCx file the store keeps");
+    StateKey::new(&format!("usdcx/{file}")).map_err(|e| anyhow!("usdcx/{file}: {}", e.code()))
+}
+
+fn file_name(path: &Path) -> Result<&str> {
+    path.file_name().and_then(OsStr::to_str).ok_or_else(|| anyhow!("{} names no file", path.display()))
+}
+
+fn lease_of(file: &str) -> Result<&'static str> {
+    match file {
+        BURNS_FILE => Ok(lease::USDCX_BURNS),
+        DEPOSITS_FILE => Ok(lease::USDCX_DEPOSITS),
+        other => bail!("{other} has no lock"),
+    }
+}
 
 /// How long a command waits for another one holding the same log.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
@@ -55,6 +96,9 @@ pub fn settle_party_dir(
     party: &str,
 ) -> Result<PathBuf> {
     let dir = party_dir(base, network, party);
+    if matches!(at(), At::Store(_)) {
+        return Ok(dir);
+    }
     if let Some(legacy) = legacy_base.map(|b| party_dir(b, network, party)) {
         let verify = |copy: &Path| -> Result<()> {
             BurnLog::load(copy)?;
@@ -87,17 +131,34 @@ fn file_component(party: &str) -> String {
         .collect()
 }
 
-/// An exclusive lock on one log of a party directory, released on drop.
+/// An exclusive lock on one log of a party directory, released on drop: a lock file, or in signer
+/// mode the log's lease.
 pub struct LogLock {
-    file: File,
+    held: Held,
+}
+
+enum Held {
+    File(File),
+    Lease { _guard: LeaseGuard },
 }
 
 impl LogLock {
     /// The lock of `dir/file` when no one holds it; `None` when another holds it.
     pub fn try_acquire(dir: &Path, file: &str) -> Result<Option<Self>> {
+        Self::try_acquire_at(&at(), dir, file)
+    }
+
+    pub(crate) fn try_acquire_at(at: &At, dir: &Path, file: &str) -> Result<Option<Self>> {
+        if let At::Store(store) = at {
+            return match store.lease_blocking(lease_of(file)?, Duration::ZERO) {
+                Ok(guard) => Ok(Some(Self { held: Held::Lease { _guard: guard } })),
+                Err(e) if e.downcast_ref::<LeaseBusy>().is_some() => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
         let (path, handle) = Self::open(dir, file)?;
         match handle.try_lock() {
-            Ok(()) => Ok(Some(Self { file: handle })),
+            Ok(()) => Ok(Some(Self { held: Held::File(handle) })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => {
                 Err(e).with_context(|| format!("lock {}", path.display()))
@@ -120,11 +181,24 @@ impl LogLock {
 
     /// Waits up to [`LOCK_WAIT`] for the lock of `dir/file`.
     pub async fn acquire(dir: &Path, file: &str) -> Result<Self> {
+        Self::acquire_at(&at(), dir, file).await
+    }
+
+    pub(crate) async fn acquire_at(at: &At, dir: &Path, file: &str) -> Result<Self> {
+        if let At::Store(store) = at {
+            return match store.lease(lease_of(file)?, LOCK_WAIT).await {
+                Ok(guard) => Ok(Self { held: Held::Lease { _guard: guard } }),
+                Err(e) if e.downcast_ref::<LeaseBusy>().is_some() => {
+                    bail!("another usdcx command of this party holds the store's usdcx/{file} — retry when it finishes")
+                }
+                Err(e) => Err(e),
+            };
+        }
         let (path, handle) = Self::open(dir, file)?;
         let deadline = tokio::time::Instant::now().checked_add(LOCK_WAIT);
         loop {
             match handle.try_lock() {
-                Ok(()) => return Ok(Self { file: handle }),
+                Ok(()) => return Ok(Self { held: Held::File(handle) }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if deadline.is_none_or(|d| tokio::time::Instant::now() >= d) {
                         bail!(
@@ -144,7 +218,9 @@ impl LogLock {
 
 impl Drop for LogLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let Held::File(file) = &self.held {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -163,6 +239,18 @@ fn create_private_dir(dir: &Path) -> Result<()> {
 
 /// Reads `path`; a missing file is the default value.
 pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    load_at(&at(), path)
+}
+
+pub(crate) fn load_at<T: DeserializeOwned + Default>(at: &At, path: &Path) -> Result<T> {
+    if let At::Store(store) = at {
+        let file = file_name(path)?;
+        let item = store.get_blocking(&store_key(file)?).map_err(|e| anyhow!("the store's usdcx/{file} ({})", e.code()))?;
+        return match item {
+            Some(item) => serde_json::from_slice(&item.value).with_context(|| format!("the store's usdcx/{file} is not a valid usdcx log")),
+            None => Ok(T::default()),
+        };
+    }
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .with_context(|| format!("{} is not a valid usdcx log", path.display())),
@@ -173,6 +261,23 @@ pub(crate) fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
 
 /// Writes `value` to `path` atomically and durably.
 pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    save_at(&at(), path, value)
+}
+
+pub(crate) fn save_at<T: Serialize>(at: &At, path: &Path, value: &T) -> Result<()> {
+    if let At::Store(store) = at {
+        let file = file_name(path)?;
+        let json = serde_json::to_vec_pretty(value)?;
+        if json.len() > STORE_WARN_BYTES {
+            warn!(file, bytes = json.len(), "A USDCx log in the store is past 1 MiB; the store keeps at most 3 MiB per value");
+        }
+        let key = store_key(file)?;
+        // The logs are written under their locks; the onboarding request takes its lease here.
+        let guard = if file == ONBOARD_FILE { Some(store.lease_blocking(lease::USDCX_ONBOARD, ONBOARD_LEASE_WAIT)?) } else { None };
+        let saved = store.put_blocking(&key, &json, &Expect::Any);
+        drop(guard);
+        return saved.map(|_| ()).map_err(|e| anyhow!("the store refused usdcx/{file} ({})", e.code()));
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -198,6 +303,27 @@ pub(crate) fn save<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("replace {}", path.display()))?;
     sync_dir(dir).with_context(|| format!("sync {}", dir.display()))?;
     Ok(())
+}
+
+/// Removes a party file; a missing one is fine.
+pub(crate) fn remove(path: &Path) -> Result<()> {
+    remove_at(&at(), path)
+}
+
+pub(crate) fn remove_at(at: &At, path: &Path) -> Result<()> {
+    if let At::Store(store) = at {
+        let file = file_name(path)?;
+        let key = store_key(file)?;
+        let guard = if file == ONBOARD_FILE { Some(store.lease_blocking(lease::USDCX_ONBOARD, ONBOARD_LEASE_WAIT)?) } else { None };
+        let removed = store.delete_blocking(&key, &Expect::Any);
+        drop(guard);
+        return removed.map_err(|e| anyhow!("the store refused to remove usdcx/{file} ({})", e.code()));
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
 }
 
 #[cfg(unix)]
@@ -638,6 +764,39 @@ mod tests {
 
     fn cids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
+    }
+
+    // In signer mode the logs live in the store under their leases and the onboarding request
+    // under its own; the guard holds after a reload, and no folder is made.
+    #[tokio::test]
+    async fn the_logs_live_in_the_store_under_their_leases() {
+        use agent_logic::store::{MemoryStore, Scope, StoreHandle};
+        let handle = StoreHandle::in_memory(Scope::new("mainnet", "party::1").unwrap(), &MemoryStore::new()).unwrap();
+        let store = At::Store(handle.clone());
+        let dir = std::env::temp_dir().join(format!("usdcx-store-{}", std::process::id())).join("never-made");
+        let burns = dir.join(BURNS_FILE);
+        let mut log: BurnLog = load_at(&store, &burns).unwrap();
+        log.record_signature(&sig("r1", &cids(&["h1", "h2"]), "c1")).unwrap();
+        assert!(save_at(&store, &burns, &log).is_err(), "not without the log's lock");
+
+        let lock = LogLock::acquire_at(&store, &dir, BURNS_FILE).await.unwrap();
+        assert!(LogLock::try_acquire_at(&store, &dir, BURNS_FILE).unwrap().is_none(), "a second taker is told it is held");
+        save_at(&store, &burns, &log).unwrap();
+        drop(lock);
+        let mut back: BurnLog = load_at(&store, &burns).unwrap();
+        assert!(back.get("r1").is_some());
+        let err = back.record_signature(&sig("r1", &cids(&["h3"]), "c2")).unwrap_err();
+        assert!(format!("{err:#}").contains("could burn twice"), "the guard holds after a reload: {err:#}");
+
+        let onboard = dir.join(ONBOARD_FILE);
+        save_at(&store, &onboard, &serde_json::json!({ "request_id": "r-1" })).unwrap();
+        let record: serde_json::Value = load_at(&store, &onboard).unwrap();
+        assert_eq!(record["request_id"], "r-1");
+        remove_at(&store, &onboard).unwrap();
+        assert_eq!(load_at::<serde_json::Value>(&store, &onboard).unwrap(), serde_json::Value::Null);
+        assert!(save_at(&store, &dir.join("other.json"), &1).is_err(), "only the USDCx files");
+        assert!(!dir.exists(), "no folder is made");
+        handle.shutdown(std::time::Duration::from_secs(10)).unwrap();
     }
 
     #[test]

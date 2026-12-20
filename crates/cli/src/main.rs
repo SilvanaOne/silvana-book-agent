@@ -221,6 +221,11 @@ enum Commands {
         #[command(subcommand)]
         command: ControlCommands,
     },
+    /// Move the agent's state between its folder and its signer's store (signer mode, agent stopped)
+    Store {
+        #[command(subcommand)]
+        command: cloud_agent::store_cmd::StoreCommands,
+    },
     /// A local Ed25519 controller key: generate it, sign documents with it (no config needed)
     Controller {
         #[command(subcommand)]
@@ -394,6 +399,22 @@ const STTY_WAIT: Duration = Duration::from_secs(2);
 /// `ETHEREUM_RPC_URL` as the shell exported it, before an explicit env file may replace it.
 static SHELL_ETHEREUM_RPC: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
+/// Signer mode's start: the agent.toml its config holds, and its store; unset in disk mode.
+struct SignerStart {
+    agent_toml: Option<agent_logic::store::EnvValue>,
+    store: agent_logic::store::StoreHandle,
+}
+
+static SIGNER_START: std::sync::OnceLock<SignerStart> = std::sync::OnceLock::new();
+/// How long reading the agent's config from its signer may take.
+const SIGNER_START_LIMIT: Duration = Duration::from_secs(30);
+/// How long the store's last releases may take once the work is done.
+const STORE_STOP_LIMIT: Duration = Duration::from_secs(10);
+/// How agent.toml from the store is named in errors.
+const STORE_AGENT_TOML: &str = "the store's agent.toml";
+/// The exit code when another holder takes the agent's lease, so its unit starts it again.
+const LEASE_LOST_EXIT: i32 = 75;
+
 fn main() -> Result<()> {
     agent_logic::memory::configure_allocator();
     let mut cli = Cli::parse();
@@ -429,6 +450,7 @@ fn main() -> Result<()> {
     // What the shell exported, before an explicit env file may replace it.
     let _ = SHELL_ETHEREUM_RPC.set(std::env::var("ETHEREUM_RPC_URL").ok());
     load_env_file(cli.env_file.as_deref(), onboarding)?;
+    start_signer_mode()?;
     agent_logic::agent_dir::set(agent_folder(cli.env_file.as_deref(), onboarding)?)?;
 
     // Initialize logging (LOG_DESTINATION=console|file)
@@ -447,8 +469,8 @@ fn main() -> Result<()> {
         }
     }
 
-    match prepare(cli)? {
-        Some(job) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
+    let ran = match prepare(cli) {
+        Ok(Some(job)) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
                 agent_logic::errln!("Error: {}", cloud_agent::usdcx::rpc::redact(&format!("{e:#}")));
@@ -457,8 +479,111 @@ fn main() -> Result<()> {
             // The Ethereum endpoint may carry a key: an error shows it by its host only.
             other => other.map_err(|e| anyhow!("{}", cloud_agent::usdcx::rpc::redact(&format!("{e:?}")))),
         },
-        None => Ok(()),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Some(start) = SIGNER_START.get()
+        && let Err(e) = start.store.shutdown(STORE_STOP_LIMIT)
+    {
+        tracing::warn!("the store stopped late: {e:#}");
     }
+    ran
+}
+
+/// In signer mode: the config from the signer, applied as an explicit env file is, with the
+/// store's control marker; then the store. Disk mode leaves everything as it is.
+fn start_signer_mode() -> Result<()> {
+    use agent_logic::signer::SignerMode;
+    use agent_logic::store::StoreMode;
+    let get = |k: &str| std::env::var(k).ok();
+    let signer = SignerMode::from_lookup(&get)?;
+    if StoreMode::from_lookup(&get, &signer)? != StoreMode::Signer {
+        return Ok(());
+    }
+    let SignerMode::Remote { link } = signer else {
+        return Ok(());
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to start the runtime that reads the agent's config")?;
+    let fetched = runtime.block_on(async { tokio::time::timeout(SIGNER_START_LIMIT, agent_logic::store::start_signer(&link)).await });
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let start = fetched.map_err(|_| anyhow!("the signer at {link} gave no config in time"))??;
+    let marker = start.marker.as_deref().map(|m| (agent_logic::control_store::MARKER_ENV, m));
+    let pairs = start.config.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(marker);
+    // SAFETY: the runtime above has stopped, and no other thread has started yet
+    unsafe { cloud_agent::env::apply_env_pairs(pairs) }.context("the store's config")?;
+    let store = agent_logic::store::StoreHandle::connect(&link, start.scope.clone())?;
+    agent_logic::store::install(store.clone());
+    let _ = SIGNER_START.set(SignerStart { agent_toml: start.config.agent_toml, store });
+    Ok(())
+}
+
+/// agent.toml as a command that may do without it reads it: in signer mode, the config's.
+fn load_lenient(path: &Path, overrides: agent_logic::config::ConfigOverrides) -> Result<BaseConfig> {
+    match SIGNER_START.get() {
+        Some(start) => {
+            let text = start.agent_toml.as_ref().map(agent_logic::store::EnvValue::as_str);
+            config::load_or_defaults_with_text(text, STORE_AGENT_TOML, overrides)
+        }
+        None => config::load_or_defaults_with(path, overrides),
+    }
+}
+
+/// Signer mode refuses a store an import did not finish, and a folder that still holds the
+/// agent's state while its store holds none.
+async fn refuse_unimported_folder(store: &agent_logic::store::StoreHandle) -> Result<()> {
+    let held = store.list("").await.map_err(|e| anyhow!("the store could not be listed ({})", e.code()))?;
+    ensure!(
+        !held.iter().any(|k| k.as_str() == agent_logic::store::IMPORT_INCOMPLETE),
+        "a `cloud-agent store import` did not finish: run it again"
+    );
+    let work = std::env::current_dir().ok();
+    let agent = agent_logic::agent_dir::current();
+    let places: [(Option<&Path>, &[&str]); 2] = [
+        (work.as_deref(), &["agent-state.json", "net-positions.json", "agent-state.json.sessions"]),
+        (agent.as_deref(), &["control", "usdcx", "ceremonies", "traffic-topup-payment.json"]),
+    ];
+    let found: Vec<String> = places
+        .iter()
+        .filter_map(|(base, names)| base.map(|base| (base, *names)))
+        .flat_map(|(base, names)| names.iter().map(move |name| base.join(name)))
+        .filter(|path| path.exists())
+        .map(|path| path.display().to_string())
+        .collect();
+    if found.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        !held.is_empty(),
+        "this folder holds the agent's state ({}) but its store holds none: run `cloud-agent store import` first",
+        found.join(", ")
+    );
+    Ok(())
+}
+
+/// Signer mode: the agent's lease, waited for while a replaced host still holds it, and watched,
+/// since another holder taking it ends this process at once.
+async fn take_agent_lease(store: &agent_logic::store::StoreHandle) -> Result<agent_logic::store::LeaseGuard> {
+    let lease = store
+        .lease(agent_logic::store::lease::AGENT, agent_logic::store::START_WAIT)
+        .await
+        .map_err(|e| match e.downcast_ref::<agent_logic::store::LeaseBusy>() {
+            Some(_) => anyhow!("another agent holds this agent's lease; exiting so its unit tries again"),
+            None => e,
+        })?;
+    let mut lost = lease.lost();
+    let watch = agent_logic::supervise::try_spawn("agent lease", async move {
+        while lost.changed().await.is_ok() {
+            if *lost.borrow() {
+                tracing::error!("another holder took the agent's lease; stopping at once");
+                std::process::exit(LEASE_LOST_EXIT);
+            }
+        }
+    });
+    ensure!(watch.is_some(), "nothing could watch the agent's lease");
+    Ok(lease)
 }
 
 /// Refuses, before any key is read, a command that loads the agent's own keys while the
@@ -606,6 +731,7 @@ enum Job {
     Hosting { base_dir: PathBuf, env_file: Option<PathBuf>, command: HostingCommands },
     NetworkInfo { grpc_url: String },
     Controller(Box<ControllerCommands>, ControllerOptions),
+    Store(cloud_agent::store_cmd::StoreCommands),
     Command(Box<ConfiguredCommand>),
 }
 
@@ -741,6 +867,7 @@ impl Job {
             Job::Controller(command, options) => {
                 Box::pin(cloud_agent::control::run_controller(*command, options)).await
             }
+            Job::Store(command) => Box::pin(cloud_agent::store_cmd::run(command, &mut std::io::stdout())).await,
             Job::Command(command) => Box::pin(run_configured(*command)).await,
         }
     }
@@ -794,6 +921,10 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         let base_dir = agent_logic::agent_dir::current().unwrap_or_else(|| PathBuf::from("."));
         scrub_private_key_env();
         return Ok(Some(Job::Hosting { base_dir, env_file: cli.env_file, command }));
+    }
+    if let Commands::Store { command } = cli.command {
+        // It moves state before anything else may write to the store: no session, no attach.
+        return Ok(Some(Job::Store(command)));
     }
     if let Commands::Controller { command } = cli.command {
         // Controller mode never loads an agent key or the agent's config.
@@ -1001,7 +1132,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
             Some(k) => run_sign_standalone(command, &k),
             None => {
                 let overrides = resolve_key_overrides(top_party, None, top_quote)?;
-                run_sign(config::load_or_defaults_with(&cli.config, overrides)?, command)
+                run_sign(load_lenient(&cli.config, overrides)?, command)
             }
         };
         return signed.map(|()| None);
@@ -1013,7 +1144,15 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         None => cloud_agent::env::find_dotenv()?,
     };
 
-    let base_config = if needs_agent_toml {
+    let base_config = if let Some(start) = SIGNER_START.get().filter(|_| needs_agent_toml) {
+        let text = start
+            .agent_toml
+            .as_ref()
+            .ok_or_else(|| anyhow!("the store's config holds no agent.toml; `cloud-agent agent` needs one"))?;
+        config::load_with_text(text.as_str(), STORE_AGENT_TOML, overrides)?
+    } else if SIGNER_START.get().is_some() {
+        load_lenient(&cli.config, overrides)?
+    } else if needs_agent_toml {
         if !cli.config.exists() {
             tracing::warn!(
                 "agent.toml not found at {}. This file is required for `cloud-agent agent`.",
@@ -1114,6 +1253,19 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Checks that need no network fail before any registry wait
     preflight(&base_config, &command)?;
 
+    // In signer mode nothing runs on a folder the store has not imported, and the daemon's
+    // lease comes before anything writes.
+    let agent_lease = match agent_logic::store::installed() {
+        Some(store) => {
+            refuse_unimported_folder(&store).await?;
+            match &command {
+                Commands::Agent { .. } => Some(take_agent_lease(&store).await?),
+                _ => None,
+            }
+        }
+        None => None,
+    };
+
     // Activate 1-hour ML-DSA-65 session before control::attach and load_registry so
     // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
     // Skip `control` commands so `control show --offline` makes zero network calls.
@@ -1145,7 +1297,13 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Idempotent; a no-op for commands that never report.
     agent_logic::error_reporter::init_from_config(&base_config);
 
-    dispatch(base_config, command, flags, quote_for_atomic, eth_key, env_file).await
+    let ran = dispatch(base_config, command, flags, quote_for_atomic, eth_key, env_file).await;
+    if let Some(lease) = agent_lease
+        && let Err(e) = lease.release().await
+    {
+        tracing::warn!("the agent's lease was not released; it runs out by itself: {e:#}");
+    }
+    ran
 }
 
 /// How a configured command attaches to the control log; `None` for the control commands.
@@ -1221,6 +1379,7 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::Faucet { .. }
         | Commands::Usdcx { .. }
         | Commands::Controller { .. }
+        | Commands::Store { .. }
         | Commands::Key { .. }
         | Commands::Hosting { .. }
         | Commands::GeneratePrivateKey { .. }
@@ -1389,6 +1548,7 @@ async fn dispatch(
         Commands::GeneratePrivateKey { .. }
         | Commands::Onboard { .. }
         | Commands::Controller { .. }
+        | Commands::Store { .. }
         | Commands::Key { .. }
         | Commands::Hosting { .. }
         | Commands::Airgap { .. } => {

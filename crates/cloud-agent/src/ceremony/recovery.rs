@@ -223,8 +223,9 @@ fn kept_first_stages(remote: &RemoteComposite, folder: &Path, keys: &RemoteKeys)
         if !first_stage_of(&request, &party, keys) {
             continue;
         }
-        let kept = read_document(&response_path(&path))
+        let kept = super::flow::kept_read(&response_path(&path))
             .ok()
+            .flatten()
             .and_then(|bytes| CeremonyResponse::from_json(&bytes).ok())
             .filter(|response| ceremony::check_response(&json, response).is_ok());
         let response = match kept {

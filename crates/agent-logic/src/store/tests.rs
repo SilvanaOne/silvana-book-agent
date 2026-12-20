@@ -177,6 +177,27 @@ async fn an_agent_with_only_its_token_reads_its_config() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn signer_mode_starts_from_its_config_its_scope_and_its_marker() {
+    let (dir, link) = signer_with(&[("CANTON_CHAIN", "DevNet"), ("PARTY_AGENT", "lp-01::1220ab")]).await;
+    let start = start_signer(&link).await.unwrap();
+    assert_eq!((&start.scope, start.marker.as_deref()), (&scope(), None));
+    let wire = Wire::open(&link).unwrap();
+    let client = SignerStore::new(wire.channel().clone()).with_bearer(TOKEN).unwrap();
+    let held = client.acquire(&scope(), &LeaseName::new(lease::CONTROL).unwrap(), &holder().unwrap(), now_ms().unwrap(), 60_000).await.unwrap();
+    let key = StateKey::new(crate::control_store::MARKER_KEY).unwrap();
+    client.put(&scope(), &held, &key, b"devnet:3:abcd\n", &Expect::Absent).await.unwrap();
+    assert_eq!(start_signer(&link).await.unwrap().marker.as_deref(), Some("devnet:3:abcd"), "the store's marker comes with it");
+    let _ = std::fs::remove_dir_all(dir);
+
+    let (dir, link) = signer_with(&[("PARTY_AGENT", "lp-01::1220ab")]).await;
+    assert!(start_signer(&link).await.unwrap_err().to_string().contains("CANTON_CHAIN"), "no network, no scope");
+    let _ = std::fs::remove_dir_all(dir);
+    let (dir, link) = signer_with(&[("CANTON_CHAIN", "devnet"), ("PARTY_AGENT", "lp-01::1220ab"), ("AGENT_CONTROL_HEAD", "devnet:1:ab")]).await;
+    assert!(start_signer(&link).await.unwrap_err().to_string().contains("AGENT_CONTROL_HEAD"), "the store keeps the marker");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_store_s_config_may_not_redirect_the_signer_or_hold_keys() {
     for name in HOST_KEYS.iter().chain(PRIVATE_KEY_ENV_VARS.iter()) {

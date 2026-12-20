@@ -59,6 +59,7 @@ pub mod rfq_handler;
 pub mod rfq_v2;
 mod server_template;
 pub mod split_worker;
+pub mod store_cmd;
 #[cfg(test)]
 mod test_util;
 pub mod ticket_pool;
@@ -595,7 +596,12 @@ pub async fn run_cloud_agent(
     config.validate_instrument_registry().context(
         "refusing to start: the instrument registry cannot back settlement verification",
     )?;
-    let _agent_lock = ceremony::daemon::agent_lock()?;
+    // In signer mode the CLI holds the agent lease instead of agent.lock.
+    let store = agent_logic::store::installed();
+    let _agent_lock = match store {
+        Some(_) => None,
+        None => Some(ceremony::daemon::agent_lock()?),
+    };
     ceremony::daemon::check_before_start(&config).await?;
     // Linked agents refuse to start on a missing, stale or forked control log.
     let control_guard =
@@ -747,7 +753,11 @@ pub async fn run_cloud_agent(
     let mut preloaded_state = if no_restore {
         None
     } else {
-        agent_logic::state::load_state(&state_file).map(|mut saved| {
+        let loaded = match &store {
+            Some(handle) => agent_logic::state::Snapshot::Store(handle.clone()).load()?,
+            None => agent_logic::state::load_state(&state_file),
+        };
+        loaded.map(|mut saved| {
             if saved.party_id == config.party_id {
                 agent_logic::state::prune_state(&mut saved);
             }
@@ -797,11 +807,18 @@ pub async fn run_cloud_agent(
             .unwrap_or_else(|| {
                 agent_logic::config::RfqV2Config::default().stale_pending_after()
             });
-        let tracker = agent_logic::net_position::NetPositionTracker::load_or_new(
-            PathBuf::from("net-positions.json"),
-            window_hours,
-            stale_pending_after,
-        );
+        let tracker = match &store {
+            Some(handle) => agent_logic::net_position::NetPositionTracker::load_or_new_at(
+                agent_logic::net_position::NetPositionsAt::Store(handle.clone()),
+                window_hours,
+                stale_pending_after,
+            )?,
+            None => agent_logic::net_position::NetPositionTracker::load_or_new(
+                PathBuf::from("net-positions.json"),
+                window_hours,
+                stale_pending_after,
+            ),
+        };
         net_positions = Some(tracker.clone());
 
         let mut rfq_handler = rfq_handler::RfqHandler::new(&config)
@@ -998,9 +1015,10 @@ pub async fn run_cloud_agent(
                 liquidity_manager.set_auto_topup(Some(topup_cc)).await;
             }
             let mut runner = runner.with_token_topups(tokens, Some(stable));
-            match agent_logic::agent_dir::current() {
-                Some(dir) => runner = runner.with_payment_file(dir.join(topup::PAYMENT_FILE)),
-                None => warn!("No agent folder: a restart forgets a top-up payment in flight"),
+            match (&store, agent_logic::agent_dir::current()) {
+                (Some(handle), _) => runner = runner.with_payment_at(topup::PaymentAt::Store(handle.clone()))?,
+                (None, Some(dir)) => runner = runner.with_payment_file(dir.join(topup::PAYMENT_FILE)),
+                (None, None) => warn!("No agent folder: a restart forgets a top-up payment in flight"),
             }
             Some(Arc::new(runner).spawn(lp_shutdown.clone())?)
         }
@@ -1061,6 +1079,7 @@ pub async fn run_cloud_agent(
             quoted_rfq_trades,
             lp_shutdown: Some(lp_shutdown),
             state_file: Some(state_file),
+            state_store: store.clone(),
             preloaded_state,
             no_restore,
             fill_state: None,
@@ -1629,6 +1648,9 @@ fn split_targets_from_denominations(
     out
 }
 
+/// How long a fill waits for another fill's lease in signer mode.
+const FILL_LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// Run a buyer/seller fill loop with background settlement processing
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
@@ -1671,9 +1693,22 @@ pub async fn run_fill(
     }
     let (fee_tokens, prune_fee_tokens) = fill_loop::fill_fee_tokens(fee_tokens, &config.rfq_v2_fee_tokens);
 
-    // Check for saved fill state
+    // Check for saved fill state; in signer mode it is the fill's own, under the fill lease
     let state_file = PathBuf::from("agent-state.json");
-    let saved_fill_state = fill_loop::load_fill_state(&state_file, &config.party_id)?;
+    let store = agent_logic::store::installed();
+    let _fill_lease = match &store {
+        Some(handle) => Some(handle.lease(agent_logic::store::lease::FILL, FILL_LEASE_WAIT).await.map_err(|e| {
+            match e.downcast_ref::<agent_logic::store::LeaseBusy>() {
+                Some(_) => anyhow::anyhow!("another fill of this agent is running; retry when it finishes"),
+                None => e,
+            }
+        })?),
+        None => None,
+    };
+    let saved_fill_state = match &store {
+        Some(handle) => fill_loop::load_fill_state_from(handle, &config.party_id)?,
+        None => fill_loop::load_fill_state(&state_file, &config.party_id)?,
+    };
 
     let confirm_lock = agent_logic::confirm::new_confirm_lock();
     let fill_lm = agent_logic::liquidity::LiquidityManager::new(
@@ -1780,13 +1815,14 @@ pub async fn run_fill(
 
     // Keep `backend` alive so its ACS worker keeps refreshing amulets until return.
     let _backend_guard = backend;
-    let result = fill_loop::run_fill_loop(
+    let result = fill_loop::run_fill_loop_in(
         config,
         settler,
         params,
         atomic_swapper,
         saved_fill_state,
-        Some(state_file),
+        store.is_none().then_some(state_file),
+        store.clone(),
     )
     .await;
     // Signal backend shutdown on natural completion too — covers paths where

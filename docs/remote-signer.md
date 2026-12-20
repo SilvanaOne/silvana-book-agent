@@ -74,8 +74,8 @@ Files written there are never replaced.
 
 ## The agent beside a ceremony
 
-- **One agent per folder.** While it runs, the agent holds `agent.lock` in its folder. A second
-  agent started from the same folder refuses to start.
+- **One agent per folder.** While it runs, the agent holds `agent.lock` in its folder, or in
+  signer mode the `agent` lease. A second agent started from the same folder refuses to start.
 - **Stop the agent before the finish step.** Every ceremony except a genesis changes the keys, and
   until the record is closed the signer signs with the old keys and serials. So the finish step
   refuses while the agent runs. `run` can wait for the roots while the agent trades. If `run`
@@ -92,6 +92,41 @@ Files written there are never replaced.
 
 Under a service manager, restart the agent on failure with a delay of a few minutes, since each
 start opens a session.
+
+## The agent's state in the signer's store
+
+With `SIGNER_JWT` set, the agent keeps its config and its state in the signer's store, not in its
+folder, so its host can be replaced without moving files. This is signer mode; `AGENT_STORE=disk`
+keeps the folder.
+
+| Variable | Value |
+| --- | --- |
+| `SIGNER_ENDPOINT` | In place of `SIGNER_SOCKET`: `unix:<path>`, `https://host[:port]`, or `http://` to `127.0.0.1` or `[::1]` only |
+| `SIGNER_JWT` | The agent's token, sent with every call to the signer and its store |
+| `AGENT_STORE` | `signer`, the default when `SIGNER_JWT` is set, or `disk` |
+
+- **The start.** The agent reads its env values and `agent.toml` from the store, and they replace
+  the env file's values as `--env-file` does. The config must set `CANTON_CHAIN` and
+  `PARTY_AGENT`, which name the agent's place in the store. It may not set
+  `AGENT_CONTROL_HEAD`: the store keeps that marker, and the agent raises it there.
+- **Leases in place of lock files.** The agent holds the `agent` lease while it runs. A second
+  agent waits up to 90 seconds for it, then exits, so that its service manager starts it again.
+  Commands take only the leases of what they write: `control`, `counters`, `usdcx-burns`,
+  `usdcx-deposits`, and `fill` for `buy` and `sell`. A lease runs 60 seconds and is renewed every
+  20. If another holder takes the agent's lease, the agent exits at once with code 75.
+- **What stays on the host:** the logs. The snapshot, the session records and every other file
+  live in the store. The op-cert is read from the signer at each start and kept in memory.
+- **Pins** come only from the config: in signer mode the agent writes no env file.
+- **Moving an agent in.** With the agent stopped, `cloud-agent store import --from <agent folder>`
+  copies its state into the store, which must hold none, and reads each value back. The folder is
+  left as it was. In signer mode, the agent and its commands refuse to run while the folder holds
+  state and the store holds none, and while an import has not finished.
+- **Moving back.** `cloud-agent store export --to <new folder>` writes the state into a new
+  folder and prints the `AGENT_CONTROL_HEAD` line for its env file. `--usdcx-network` names the
+  network the USDCx logs belong to.
+
+The reference signer serves the store from `--records`, for the parties it holds records for, to
+callers whose token it lists under `store-tokens/`.
 
 ## Running the reference signer
 

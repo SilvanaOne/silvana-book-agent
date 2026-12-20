@@ -24,6 +24,16 @@ pub fn load_with<P: AsRef<Path>>(
     BaseConfig::load_with(agent_toml_path, overrides)
 }
 
+/// [`load_with`] from agent.toml's text, as signer mode's config holds it.
+pub fn load_with_text(agent_toml: &str, source: &str, overrides: ConfigOverrides) -> Result<BaseConfig> {
+    BaseConfig::load_with_text(agent_toml, source, overrides)
+}
+
+/// [`load_or_defaults_with`] from agent.toml's text, when the config holds one.
+pub fn load_or_defaults_with_text(agent_toml: Option<&str>, source: &str, overrides: ConfigOverrides) -> Result<BaseConfig> {
+    BaseConfig::load_or_defaults_with_text(agent_toml, source, overrides)
+}
+
 /// Lenient loader — missing `agent.toml` is OK (serde defaults fill in).
 /// Use for commands that only touch env-sourced fields (faucet, transfer, etc.).
 pub fn load_or_defaults<P: AsRef<Path>>(agent_toml_path: P) -> Result<BaseConfig> {

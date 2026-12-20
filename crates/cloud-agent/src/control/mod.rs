@@ -295,6 +295,9 @@ pub fn network_of(config: &BaseConfig) -> ChainNetwork {
 /// Raises the marker `AGENT_CONTROL_HEAD=<network>:<seq>:<hash>` in the env file, under
 /// control.lock; a higher seq is kept, another network or hash at the same seq refused.
 pub fn record_marker(env_file: &Path, network: Network, head: HeadRef) -> Result<()> {
+    if let Some(store) = agent_logic::store::installed() {
+        return record_marker_in(&store, network, head);
+    }
     let marker = ControlMarker { network, head };
     let current = crate::read_env_value(env_file, MARKER_ENV).filter(|text| !text.trim().is_empty());
     if let Some(text) = current {
@@ -320,6 +323,39 @@ pub fn record_marker(env_file: &Path, network: Network, head: HeadRef) -> Result
     }
     crate::upsert_env_value_private(env_file, MARKER_ENV, &marker.to_string())
         .with_context(|| format!("could not record {MARKER_ENV} in {}", env_file.display()))
+}
+
+/// [`record_marker`] in the agent's store, under the control lease the caller holds: the same
+/// rules, on the key `env/agent-control-head`.
+pub(crate) fn record_marker_in(store: &agent_logic::store::StoreHandle, network: Network, head: HeadRef) -> Result<()> {
+    use agent_logic::store::{Expect, StateKey};
+    let key = StateKey::new(agent_logic::control_store::MARKER_KEY).map_err(|e| anyhow!("{MARKER_ENV}'s key: {}", e.code()))?;
+    let marker = ControlMarker { network, head };
+    let item = store.get_blocking(&key).map_err(|e| anyhow!("{MARKER_ENV} could not be read from the store ({})", e.code()))?;
+    let current = item.as_ref().map(|item| String::from_utf8_lossy(&item.value).trim().to_string()).filter(|text| !text.is_empty());
+    if let Some(text) = current {
+        let current = ControlMarker::parse(&text).context("refusing to replace the store's marker")?;
+        ensure!(
+            current.network == network,
+            "refusing to replace the store's marker {current}: it names another network than {network}"
+        );
+        if current.head.seq > head.seq {
+            return Ok(());
+        }
+        if current.head.seq == head.seq {
+            ensure!(
+                current.head.hash == head.hash,
+                "refusing to replace the store's marker {current}: the control log has another entry at seq {}",
+                head.seq
+            );
+            return Ok(());
+        }
+    }
+    let expect = item.map_or(Expect::Absent, |item| Expect::Version(item.version));
+    store
+        .put_blocking(&key, marker.to_string().as_bytes(), &expect)
+        .map(|_| ())
+        .map_err(|e| anyhow!("could not record {MARKER_ENV} in the store ({})", e.code()))
 }
 
 /// Appends the pending entry the rpc accepted as `accepted`, records the marker and
@@ -755,9 +791,10 @@ impl ControlContext {
     /// never replaced. With `linked_now` a pin still unset is warned about.
     pub fn pick_up_pins(&self, linked_now: bool) {
         let current = self.platform();
+        // In signer mode the pins come only from the config the agent started with.
         let next = match &self.env_file {
-            Some(file) => pins::fill_unset(file, &current, linked_now),
-            None => current.clone(),
+            Some(file) if agent_logic::store::installed().is_none() => pins::fill_unset(file, &current, linked_now),
+            _ => current.clone(),
         };
         if next != current {
             *agent_logic::sync::write(&self.platform) = next.clone();
@@ -790,7 +827,10 @@ impl ControlContext {
     ) -> Result<Self> {
         let (network, party, store) = Self::parts(&config, env)?;
         let signer = agent_logic::signer::resolve_with(&config.private_key, env)?;
-        if signer.is_composite() {
+        if signer.is_composite() && agent_logic::store::installed().is_some() {
+            // Signer mode keeps no op-cert on disk: the signer serves it, as at session setup.
+            agent_logic::signer::SessionManager::load_op_cert(&signer)?;
+        } else if signer.is_composite() {
             // The env that located the store, so --control-dir applies here too.
             let op_cert_file = env.op_cert_file()?;
             if op_cert_file.is_file()

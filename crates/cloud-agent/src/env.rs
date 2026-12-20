@@ -75,6 +75,18 @@ pub unsafe fn apply_env_file(body: &[u8], overwrite: bool) -> Result<()> {
     Ok(())
 }
 
+/// # Safety
+/// Only while no other thread uses the environment; each pair replaces a set variable.
+#[expect(clippy::disallowed_methods, reason = "a config applied while no other thread uses the environment")]
+pub unsafe fn apply_env_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
+    for (k, v) in pairs {
+        check_env_pair(k, v)?;
+        // SAFETY: the caller upholds the # Safety contract.
+        unsafe { std::env::set_var(k, v) };
+    }
+    Ok(())
+}
+
 /// A dotenvy error without file text, which can hold values; `parsed` variables came
 /// before it, and the last one is named only when it has the shape of a name.
 fn parse_error(err: dotenvy::Error, parsed: usize, last: Option<&str>) -> anyhow::Error {

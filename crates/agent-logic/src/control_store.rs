@@ -5,6 +5,8 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
+
+use crate::store::{Expect, StateKey, StoreHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,6 +47,12 @@ pub const POLICIES_DIR: &str = "policies";
 pub const EVIDENCE_DIR: &str = "evidence";
 pub const REGISTER_EVIDENCE_FILE: &str = "register_agent.json";
 pub const PENDING_INVITE_LINK_FILE: &str = "pending_invite_link.json";
+/// In signer mode, the agent store's key for the marker `AGENT_CONTROL_HEAD`.
+pub const MARKER_KEY: &str = "env/agent-control-head";
+/// How a store in the agent's store shows where it is.
+const IN_STORE: &str = "the agent's store";
+/// commands.json's budget in the agent's store, whose values are at most 3 MiB.
+const STORE_COMMANDS_BUDGET_BYTES: usize = 2 * 1024 * 1024;
 const CONTROL_LOCK: &str = "control.lock";
 const COUNTERS_LOCK: &str = "counters.lock";
 
@@ -304,11 +312,18 @@ fn legacy_dir(base: &Path, network: Network, party: &PartyId) -> PathBuf {
         .join(CONTROL_DIR)
 }
 
-/// An exclusive lock on one lock file of a control directory, released on drop.
+/// An exclusive lock on one lock file of a control directory, released on drop; in the agent's
+/// store, the lease of the same name.
 #[derive(Debug)]
 pub struct ControlLock {
-    file: File,
+    held: LockHeld,
     dir: PathBuf,
+}
+
+#[derive(Debug)]
+enum LockHeld {
+    File(File),
+    Lease { _guard: crate::store::LeaseGuard },
 }
 
 impl ControlLock {
@@ -335,7 +350,7 @@ impl ControlLock {
             match handle.try_lock() {
                 Ok(()) => {
                     return Ok(Self {
-                        file: handle,
+                        held: LockHeld::File(handle),
                         dir: dir.to_path_buf(),
                     });
                 }
@@ -363,7 +378,7 @@ impl ControlLock {
             match handle.try_lock() {
                 Ok(()) => {
                     return Ok(Self {
-                        file: handle,
+                        held: LockHeld::File(handle),
                         dir: dir.to_path_buf(),
                     });
                 }
@@ -384,9 +399,31 @@ impl ControlLock {
     }
 }
 
+impl ControlLock {
+    async fn lease(store: &StoreHandle, dir: &Path, name: &'static str, wait: Duration) -> Result<Self> {
+        let guard = store.lease(name, wait).await.map_err(|e| lease_refusal(e, name))?;
+        Ok(Self { held: LockHeld::Lease { _guard: guard }, dir: dir.to_path_buf() })
+    }
+
+    fn lease_blocking(store: &StoreHandle, dir: &Path, name: &'static str, wait: Duration) -> Result<Self> {
+        let guard = store.lease_blocking(name, wait).map_err(|e| lease_refusal(e, name))?;
+        Ok(Self { held: LockHeld::Lease { _guard: guard }, dir: dir.to_path_buf() })
+    }
+}
+
+fn lease_refusal(e: anyhow::Error, name: &str) -> anyhow::Error {
+    if e.downcast_ref::<crate::store::LeaseBusy>().is_some() {
+        anyhow!("another process holds the store's {name} lease — retry when it finishes")
+    } else {
+        e
+    }
+}
+
 impl Drop for ControlLock {
     fn drop(&mut self) {
-        let _ = self.file.unlock();
+        if let LockHeld::File(file) = &self.held {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -1030,6 +1067,8 @@ pub struct ControlStore {
     dir: PathBuf,
     network: Network,
     party: PartyId,
+    /// In signer mode, the agent's store: its `control/` keys stand for the folder's files.
+    store: Option<StoreHandle>,
 }
 
 impl ControlStore {
@@ -1039,12 +1078,32 @@ impl ControlStore {
             dir: base.join(CONTROL_DIR),
             network,
             party: party.clone(),
+            store: None,
         }
     }
 
+    /// The store of `party` in the agent's store; its locks are the leases of their names.
+    pub fn in_store(handle: StoreHandle, network: Network, party: &PartyId) -> Self {
+        Self {
+            dir: Path::new(IN_STORE).join(CONTROL_DIR),
+            network,
+            party: party.clone(),
+            store: Some(handle),
+        }
+    }
+
+    /// Whether this store is in the agent's store.
+    pub fn is_in_store(&self) -> bool {
+        self.store.is_some()
+    }
+
     /// The store of `party` in the folder of `env`, after the one-time move of the copy an
-    /// earlier version kept; a store of another party or network is refused.
+    /// earlier version kept; a store of another party or network is refused. In signer mode,
+    /// the agent's store ([`crate::store::installed`]).
     pub fn locate(env: &ControlEnv, network: Network, party: &PartyId) -> Result<Self> {
+        if let Some(handle) = crate::store::installed() {
+            return Ok(Self::in_store(handle, network, party));
+        }
         let store = Self::open(&env.base()?, network, party);
         store.check_owner()?;
         if let Some(legacy) = env.legacy_store_dir(network, party) {
@@ -1061,6 +1120,11 @@ impl ControlStore {
         network: Network,
         public_key: &[u8],
     ) -> Result<Option<Self>> {
+        if let Some(handle) = crate::store::installed() {
+            // The store serves only its token's party, which is this agent's.
+            let party = PartyId::parse(handle.scope().party()).map_err(|_| anyhow!("the store's party is not a party id"))?;
+            return Ok(Some(Self::in_store(handle, network, &party)));
+        }
         let party = match Self::find(&env.base()?, network, public_key)? {
             Some(store) => store.party,
             None => {
@@ -1096,6 +1160,7 @@ impl ControlStore {
             dir,
             network,
             party,
+            store: None,
         }))
     }
 
@@ -1138,6 +1203,7 @@ impl ControlStore {
                 dir,
                 network,
                 party,
+                store: None,
             });
         }
         ensure!(
@@ -1179,6 +1245,7 @@ impl ControlStore {
                 dir: copy.to_path_buf(),
                 network: self.network,
                 party: self.party.clone(),
+                store: None,
             };
             store.verify_moved(marker)
         };
@@ -1236,14 +1303,119 @@ impl ControlStore {
 
     /// True when a log, a head or a pending entry is stored.
     pub fn exists(&self) -> bool {
-        [LOG_FILE, HEAD_FILE, PENDING_FILE]
-            .iter()
-            .any(|name| self.path(name).exists())
+        [LOG_FILE, HEAD_FILE, PENDING_FILE].iter().any(|name| self.holds(name))
+    }
+
+    /// Whether the store file `name` is there; one the store cannot answer for counts as not.
+    pub fn holds(&self, name: &str) -> bool {
+        match &self.store {
+            None => self.path(name).exists(),
+            Some(store) => self.key_of(&self.path(name)).is_ok_and(|key| matches!(store.get_blocking(&key), Ok(Some(_)))),
+        }
+    }
+
+    /// The bytes of the store file `name`, if it is there.
+    pub fn read_raw(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.path(name);
+        match &self.store {
+            None => match fs::read(&path) {
+                Ok(bytes) => Ok(Some(bytes)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+            },
+            Some(store) => Ok(store
+                .get_blocking(&self.key_of(&path)?)
+                .map_err(|e| anyhow!("{} could not be read from the store ({})", path.display(), e.code()))?
+                .map(|item| item.value)),
+        }
+    }
+
+    /// In the agent's store: keeps the file `name` aside as `<name>.<now_secs>.bak`.
+    pub fn set_aside_in_store(&self, name: &str, now_secs: u64) -> Result<()> {
+        let store = self.store.as_ref().ok_or_else(|| anyhow!("this control store is a folder"))?;
+        let from = self.path(name);
+        let Some(bytes) = self.read_raw(name)? else {
+            return Ok(());
+        };
+        let to = self.path(&format!("{name}.{now_secs}.bak"));
+        put_in(store, &self.key_of(&to)?, &bytes, &to, &Expect::Absent)?;
+        store
+            .delete_blocking(&self.key_of(&from)?, &Expect::Any)
+            .map_err(|e| anyhow!("{} could not be removed from the store ({})", from.display(), e.code()))
+    }
+
+    /// In the agent's store: keeps `evidence` once under `evidence/<name>`, then removes the
+    /// pending entry; the caller holds the lock.
+    pub fn discard_pending_in_store(&self, lock: &ControlLock, name: &str, evidence: &[u8]) -> Result<PathBuf> {
+        self.check_lock(lock)?;
+        let store = self.store.as_ref().ok_or_else(|| anyhow!("this control store is a folder"))?;
+        let kept = self.dir.join(EVIDENCE_DIR).join(name);
+        put_in(store, &self.key_of(&kept)?, evidence, &kept, &Expect::Absent)?;
+        self.remove_at(&self.path(PENDING_FILE))?;
+        Ok(kept)
     }
 
     /// Waits up to [`LOCK_WAIT`] for `control.lock`.
     pub async fn lock(&self) -> Result<ControlLock> {
-        ControlLock::acquire(&self.dir, CONTROL_LOCK, LOCK_WAIT).await
+        match &self.store {
+            None => ControlLock::acquire(&self.dir, CONTROL_LOCK, LOCK_WAIT).await,
+            Some(store) => ControlLock::lease(store, &self.dir, crate::store::lease::CONTROL, LOCK_WAIT).await,
+        }
+    }
+
+    fn counters_lock(&self) -> Result<ControlLock> {
+        match &self.store {
+            None => ControlLock::acquire_blocking(&self.dir, COUNTERS_LOCK, COUNTERS_LOCK_WAIT),
+            Some(store) => ControlLock::lease_blocking(store, &self.dir, crate::store::lease::COUNTERS, COUNTERS_LOCK_WAIT),
+        }
+    }
+
+    /// The agent store's key for a path under this store's folder.
+    fn key_of(&self, path: &Path) -> Result<StateKey> {
+        let rel = path
+            .strip_prefix(&self.dir)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| anyhow!("{} is not a file of this control store", path.display()))?;
+        StateKey::new(&format!("{CONTROL_DIR}/{rel}")).map_err(|e| anyhow!("{CONTROL_DIR}/{rel}: {}", e.code()))
+    }
+
+    fn read_file<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
+        let Some(store) = &self.store else {
+            return read_json(path);
+        };
+        match store
+            .get_blocking(&self.key_of(path)?)
+            .map_err(|e| anyhow!("{} could not be read from the store ({})", path.display(), e.code()))?
+        {
+            None => Ok(None),
+            Some(item) => serde_json::from_slice(&item.value)
+                .map(Some)
+                .with_context(|| format!("{} is not a valid control file", path.display())),
+        }
+    }
+
+    fn save_file<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {
+        let Some(store) = &self.store else {
+            return save_json(path, value);
+        };
+        put_in(store, &self.key_of(path)?, &serde_json::to_vec_pretty(value)?, path, &Expect::Any)
+    }
+
+    fn save_file_bytes(&self, path: &Path, json: &[u8]) -> Result<()> {
+        let Some(store) = &self.store else {
+            return save_bytes(path, json);
+        };
+        put_in(store, &self.key_of(path)?, json, path, &Expect::Any)
+    }
+
+    fn remove_at(&self, path: &Path) -> Result<()> {
+        let Some(store) = &self.store else {
+            return remove_file(path);
+        };
+        store
+            .delete_blocking(&self.key_of(path)?, &Expect::Any)
+            .map_err(|e| anyhow!("{} could not be removed from the store ({})", path.display(), e.code()))
     }
 
     fn check_lock(&self, lock: &ControlLock) -> Result<()> {
@@ -1268,9 +1440,9 @@ impl ControlStore {
     /// Saves are atomic (temp file, fsync, rename); head.json is read first because
     /// the log is written first, so a lock-free reader never sees the log behind it.
     fn read(&self, repair: bool) -> Result<Contents> {
-        let head: Option<HeadFile> = read_json(&self.path(HEAD_FILE))?;
-        let log: Option<LogFile> = read_json(&self.path(LOG_FILE))?;
-        let pending: Option<PendingFile> = read_json(&self.path(PENDING_FILE))?;
+        let head: Option<HeadFile> = self.read_file(&self.path(HEAD_FILE))?;
+        let log: Option<LogFile> = self.read_file(&self.path(LOG_FILE))?;
+        let pending: Option<PendingFile> = self.read_file(&self.path(PENDING_FILE))?;
         let log = match (log, &head) {
             (None, Some(_)) => bail!(
                 "{} exists but {} is missing: run `cloud-agent control restore`",
@@ -1373,7 +1545,7 @@ impl ControlStore {
 
     fn write_head(&self, log: &VerifiedLog) -> Result<()> {
         let head = log.head();
-        save_json(
+        self.save_file(
             &self.path(HEAD_FILE),
             &HeadFile {
                 network: self.network.as_str().to_string(),
@@ -1474,7 +1646,7 @@ impl ControlStore {
         for document in documents {
             self.put_policy(document)?;
         }
-        save_json(
+        self.save_file(
             &self.path(LOG_FILE),
             &LogFile {
                 network: self.network.as_str().to_string(),
@@ -1489,7 +1661,7 @@ impl ControlStore {
     /// Stores a policy document under its SHA-256.
     pub fn put_policy(&self, bytes: &[u8]) -> Result<Hash32> {
         let hash = Hash32(Sha256::digest(bytes).into());
-        save_json(
+        self.save_file(
             &self.policy_path(&hash),
             &PolicyFile {
                 hash: hash.to_string(),
@@ -1506,7 +1678,7 @@ impl ControlStore {
     /// The document stored under `hash`; one whose bytes hash otherwise is refused.
     pub fn get_policy(&self, hash: &Hash32) -> Result<Option<Vec<u8>>> {
         let path = self.policy_path(hash);
-        let Some(file) = read_json::<PolicyFile>(&path)? else {
+        let Some(file) = self.read_file::<PolicyFile>(&path)? else {
             return Ok(None);
         };
         let bytes = BASE64
@@ -1565,7 +1737,7 @@ impl ControlStore {
         refused_code: Option<u16>,
         now: i64,
     ) -> Result<()> {
-        save_json(
+        self.save_file(
             &self.path(PENDING_FILE),
             &PendingFile {
                 network: self.network.as_str().to_string(),
@@ -1611,7 +1783,7 @@ impl ControlStore {
         );
         let documents: Vec<Vec<u8>> = pending.document.iter().cloned().collect();
         let head = self.append(lock, std::slice::from_ref(&pending.entry), &documents)?;
-        remove_file(&self.path(PENDING_FILE))?;
+        self.remove_at(&self.path(PENDING_FILE))?;
         Ok(head)
     }
 
@@ -1649,7 +1821,7 @@ impl ControlStore {
     /// Reads commands.json under the lock.
     pub fn commands(&self, lock: &ControlLock) -> Result<CommandBook> {
         self.check_lock(lock)?;
-        Ok(read_json(&self.path(COMMANDS_FILE))?.unwrap_or_default())
+        Ok(self.read_file(&self.path(COMMANDS_FILE))?.unwrap_or_default())
     }
 
     /// Reads and updates commands.json under the lock, pruning old records.
@@ -1659,7 +1831,8 @@ impl ControlStore {
         now: i64,
         f: impl FnOnce(&mut CommandBook) -> Result<T>,
     ) -> Result<T> {
-        self.update_commands_within(lock, now, COMMANDS_BUDGET_BYTES, f)
+        let budget = if self.store.is_some() { STORE_COMMANDS_BUDGET_BYTES } else { COMMANDS_BUDGET_BYTES };
+        self.update_commands_within(lock, now, budget, f)
     }
 
     /// [`Self::update_commands`] with commands.json kept within `budget` bytes, as far as
@@ -1673,7 +1846,7 @@ impl ControlStore {
     ) -> Result<T> {
         self.check_lock(lock)?;
         let path = self.path(COMMANDS_FILE);
-        let mut book: CommandBook = read_json(&path)?.unwrap_or_default();
+        let mut book: CommandBook = self.read_file(&path)?.unwrap_or_default();
         book.prune(now);
         let before = book.commands.len();
         let out = f(&mut book)?;
@@ -1684,7 +1857,7 @@ impl ControlStore {
             "{} is full: no new command is kept until older ones expire",
             path.display()
         );
-        save_bytes(&path, &json)?;
+        self.save_file_bytes(&path, &json)?;
         Ok(out)
     }
 
@@ -1694,14 +1867,14 @@ impl ControlStore {
         T: Send + 'static,
         F: FnOnce(&mut CounterBook) -> Result<T> + Send + 'static,
     {
-        let dir = self.dir.clone();
+        let this = self.clone();
         let work = move || -> Result<T> {
-            let _lock = ControlLock::acquire_blocking(&dir, COUNTERS_LOCK, COUNTERS_LOCK_WAIT)?;
-            let path = dir.join(COUNTERS_FILE);
-            let mut book: CounterBook = read_json(&path)?.unwrap_or_default();
+            let _lock = this.counters_lock()?;
+            let path = this.path(COUNTERS_FILE);
+            let mut book: CounterBook = this.read_file(&path)?.unwrap_or_default();
             book.prune(now);
             let out = f(&mut book)?;
-            save_json(&path, &book)?;
+            this.save_file(&path, &book)?;
             Ok(out)
         };
         let runtime = tokio::runtime::Handle::try_current()
@@ -1723,30 +1896,33 @@ impl ControlStore {
                 self.dir.join(EVIDENCE_DIR).display()
             );
         }
-        save_json(
+        self.save_file(
             &self.dir.join(EVIDENCE_DIR).join(REGISTER_EVIDENCE_FILE),
             evidence,
         )
     }
 
     pub fn read_evidence(&self) -> Result<Option<RegisterEvidence>> {
-        read_json(&self.dir.join(EVIDENCE_DIR).join(REGISTER_EVIDENCE_FILE))
+        self.read_file(&self.dir.join(EVIDENCE_DIR).join(REGISTER_EVIDENCE_FILE))
     }
 
     /// Persists a pending invite link atomically (mode 0600) so onboarding reruns can finish linking.
     pub fn write_pending_invite_link(&self, pending: &PendingInviteLink) -> Result<()> {
-        save_json(
+        self.save_file(
             &self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE),
             pending,
         )
     }
 
     pub fn read_pending_invite_link(&self) -> Result<Option<PendingInviteLink>> {
-        read_json(&self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE))
+        self.read_file(&self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE))
     }
 
     pub fn clear_pending_invite_link(&self) -> Result<()> {
         let path = self.dir.join(EVIDENCE_DIR).join(PENDING_INVITE_LINK_FILE);
+        if self.store.is_some() {
+            return self.remove_at(&path);
+        }
         if !path.exists() {
             return Ok(());
         }
@@ -1801,6 +1977,20 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     builder
         .create(dir)
         .with_context(|| format!("create {}", dir.display()))
+}
+
+/// A value for the agent's store, within what the store keeps.
+fn put_in(store: &StoreHandle, key: &StateKey, bytes: &[u8], shown: &Path, expect: &Expect) -> Result<()> {
+    ensure!(
+        bytes.len() <= agent_store::MAX_VALUE,
+        "{} would be {} bytes, more than the store keeps; nothing was written",
+        shown.display(),
+        bytes.len()
+    );
+    store
+        .put_blocking(key, bytes, expect)
+        .map(|_| ())
+        .map_err(|e| anyhow!("the store refused {} ({})", shown.display(), e.code()))
 }
 
 /// Reads `path` as JSON; a missing file is `None`.
@@ -2219,6 +2409,48 @@ mod tests {
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    // In signer mode the files are the agent store's control/ keys and the locks its leases: the
+    // log round-trips, a locked load repairs a missing head, and commands and counters keep.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_store_in_the_agent_store_round_trips_under_its_leases() {
+        use crate::store::{MemoryStore, Scope, StoreHandle, lease};
+        let party = party_for(SEED, "agent-1").unwrap();
+        let memory = MemoryStore::new();
+        let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
+        let other = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
+        let store = ControlStore::in_store(handle.clone(), Network::Devnet, &party);
+        assert!(store.is_in_store() && !store.exists());
+        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
+
+        let lock = store.lock().await.unwrap();
+        assert!(other.lease(lease::CONTROL, Duration::from_millis(100)).await.is_err(), "another process waits for it");
+        let head = store.append(&lock, &chain.entries, &[]).unwrap();
+        assert_eq!(head, chain.state.head().unwrap());
+        drop(lock);
+        let loaded = store.snapshot().unwrap().unwrap();
+        assert_eq!(loaded.log.entries(), chain.entries.as_slice());
+        assert!(store.exists() && store.holds(LOG_FILE));
+
+        let lock = store.lock().await.unwrap();
+        handle.delete_blocking(&StateKey::new("control/head.json").unwrap(), &Expect::Any).unwrap();
+        assert!(!store.holds(HEAD_FILE));
+        assert_eq!(store.load(&lock).unwrap().unwrap().log.head(), head);
+        assert!(store.holds(HEAD_FILE), "a locked load writes the head again");
+        store.update_commands(&lock, 100, |_book| Ok(())).unwrap();
+        assert!(store.holds(COMMANDS_FILE));
+        store.set_aside_in_store(COMMANDS_FILE, 42).unwrap();
+        assert!(!store.holds(COMMANDS_FILE) && store.holds("commands.json.42.bak"));
+        let kept = store.discard_pending_in_store(&lock, "discarded-4-abcd1234.json", b"{}").unwrap();
+        assert!(kept.ends_with("evidence/discarded-4-abcd1234.json"));
+        assert!(store.discard_pending_in_store(&lock, "discarded-4-abcd1234.json", b"{}").is_err(), "evidence is kept once");
+        drop(lock);
+
+        assert_eq!(store.update_counters(100, |book| Ok(book.spends().len())).await.unwrap(), 0);
+        assert!(store.holds(COUNTERS_FILE));
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        other.shutdown(Duration::from_secs(10)).unwrap();
     }
 
     #[tokio::test]

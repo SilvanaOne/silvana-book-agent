@@ -319,6 +319,31 @@ fn a_request_is_kept_once_as_handed_over() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// In signer mode the same files are kept once each in the store, under the ceremonies lease
+#[test]
+fn a_request_is_kept_once_in_the_store() {
+    use agent_logic::store::{MemoryStore, Scope, StoreHandle};
+    let record = record();
+    let (_, request) = op_rotation(&record);
+    let json = request_bytes(&request).unwrap();
+    let handle = StoreHandle::in_memory(Scope::new("devnet", "party::1").unwrap(), &MemoryStore::new()).unwrap();
+    let store = Some(&handle);
+    let folder = std::env::temp_dir().join(format!("flow-keep-store-{}", std::process::id()));
+    let path = folder.join(format!("{}.json", document_sha256(&json)));
+    keep_in(store, &path, &json).unwrap();
+    keep_in(store, &path, &json).unwrap();
+    assert!(keep_in(store, &path, b"{}").is_err(), "another document under the same name");
+    assert_eq!(kept_read_in(store, &path).unwrap(), Some(json.clone()));
+    keep_in(store, &path.with_extension("response.json"), b"{}\n").unwrap();
+    let kept = kept_requests_in(store, &folder);
+    assert_eq!(kept.len(), 1, "a response is not a request");
+    assert_eq!(kept[0].0, path);
+    assert_eq!(kept[0].1, json);
+    assert_eq!(kept[0].2, request);
+    assert!(!folder.exists(), "no folder is made");
+    handle.shutdown(std::time::Duration::from_secs(10)).unwrap();
+}
+
 /// The linked `state` rotated to `key` at `serial`, made at `made`.
 fn rotation_entry(state: &agent_control::ControlState, key: AgentKey, serial: u64, made: i64) -> Vec<u8> {
     agent_control::EntryBuilder::new(state)
