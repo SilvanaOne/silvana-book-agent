@@ -484,6 +484,7 @@ mod tests {
                     summary: String::new(),
                     warnings: Vec::new(),
                     rejection_reason: None,
+                    refusal: None,
                     burn_holding_cids: Vec::new(),
                     hash_check: HashCheck::Match,
                     coverage,

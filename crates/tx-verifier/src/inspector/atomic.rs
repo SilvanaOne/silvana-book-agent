@@ -11,28 +11,41 @@ use crate::facts::{
 use crate::types::ExpectedFee;
 
 /// AtomicDvpSettle: the one settle of the agent's request, its signed fees and only
-/// the outflows the quote explains; every finding observes first.
+/// the outflows the quote explains. Its structure refuses in every mode: readable facts, the
+/// user alone in `act_as`, one root settle on the requested venue, and only modelled
+/// templates. Every other finding observes first.
 pub(super) fn inspect_atomic_settle(
     prepared_transaction_bytes: &[u8],
     expectation: &OperationExpectation,
     observed: &mut Vec<String>,
 ) -> Result<InspectionResult> {
-    let OperationExpectation::AtomicDvpSettle { user_party, quote_id, fee_party, .. } = expectation else {
+    let OperationExpectation::AtomicDvpSettle { user_party, quote_id, venue_cid, fee_party, .. } = expectation else {
         return Err(wrong_expectation("AtomicDvpSettle"));
     };
+    let op = "AtomicDvpSettle";
     let mut warnings = Vec::new();
-    match extract_facts(prepared_transaction_bytes, user_party) {
-        Ok(facts) => {
-            observed.extend(settle_findings(&facts, expectation));
-            let fees = facts.atomic_settle.as_ref().map_or(0, |s| s.fees.len());
-            if fee_party.is_none() && fees > 0 {
-                let (noun, verb) = if fees == 1 { ("fee", "is") } else { ("fees", "are") };
-                warnings.push(format!(
-                    "AtomicDvpSettle: no fee party is pinned (PARTY_FEE); {fees} settle {noun} {verb} checked against the signed request only"
-                ));
-            }
+    let facts = match extract_facts(prepared_transaction_bytes, user_party) {
+        Ok(facts) => facts,
+        Err(e) => {
+            let reason = format!("{op}: the transaction facts are unreadable: {e}");
+            return Ok(refused(format!("{op} REJECTED: {reason}"), reason));
         }
-        Err(e) => observed.push(format!("AtomicDvpSettle: the transaction facts are unreadable: {e}")),
+    };
+    let root = (VENUE_TEMPLATE, SETTLE_CHOICE, Some(venue_cid.as_str()));
+    if let Err(reason) = atomic_structure(op, &facts, user_party, root) {
+        return Ok(refused(format!("{op} REJECTED: {reason}"), reason));
+    }
+    if facts.atomic_settle.is_none() {
+        let reason = format!("{op}: the transaction runs no settle");
+        return Ok(refused(format!("{op} REJECTED: {reason}"), reason));
+    }
+    observed.extend(settle_findings(&facts, expectation));
+    let fees = facts.atomic_settle.as_ref().map_or(0, |s| s.fees.len());
+    if fee_party.is_none() && fees > 0 {
+        let (noun, verb) = if fees == 1 { ("fee", "is") } else { ("fees", "are") };
+        warnings.push(format!(
+            "AtomicDvpSettle: no fee party is pinned (PARTY_FEE); {fees} settle {noun} {verb} checked against the signed request only"
+        ));
     }
     let summary = format!(
         "AtomicDvpSettle checked: {} settles quote {}",
@@ -55,8 +68,36 @@ const UPDATE_KEY_CHOICE: &str = "AtomicDVP_UpdateKey";
 const RETIRE_CHOICE: &str = "AtomicDVP_Retire";
 const CANCEL_TICKETS_CHOICE: &str = "AtomicDVPService_CancelTickets";
 
+/// The structure of an atomic settle or upkeep transaction, refused in every mode: `party`
+/// alone in `act_as`, one root `choice` on `template` (and on contract `cid` when given), and
+/// no template the facts do not model.
+fn atomic_structure(
+    op: &str,
+    facts: &TxFacts,
+    party: &str,
+    (template, choice, cid): (&str, &str, Option<&str>),
+) -> Result<(), String> {
+    if facts.act_as != [party] {
+        return Err(format!("{op}: act_as {:?} is not exactly {}", facts.act_as, short(party, 16)));
+    }
+    let one_root = facts.root_nodes == 1
+        && facts.roots.len() == 1
+        && facts.roots.first().is_some_and(|r| r.template == template && r.choice == choice && cid.is_none_or(|c| r.contract_id == c));
+    if !one_root {
+        return Err(match cid {
+            Some(cid) => format!("{op}: expected one root {choice} on {}, got {} root nodes", short(cid, 16), facts.root_nodes),
+            None => format!("{op}: expected one root {choice}, got {} root nodes", facts.root_nodes),
+        });
+    }
+    if !facts.unmodelled.is_empty() {
+        return Err(format!("{op}: unmodelled templates {:?}", facts.unmodelled));
+    }
+    Ok(())
+}
+
 /// Venue, ticket and split upkeep: the LP's one choice on the service or its venue, with
-/// no value leaving the LP; every finding observes first.
+/// no value leaving the LP. Its structure refuses in every mode ([`upkeep_structure`]); the
+/// counts, terms, keys and value flows observe first.
 pub(super) fn inspect_atomic_upkeep(
     prepared_transaction_bytes: &[u8],
     expectation: &OperationExpectation,
@@ -83,10 +124,17 @@ pub(super) fn inspect_atomic_upkeep(
         }
         _ => return Err(wrong_expectation("atomic upkeep")),
     };
-    let found = match extract_facts(prepared_transaction_bytes, lp) {
-        Ok(facts) => upkeep_findings(op, &facts, expectation, prepared_transaction_bytes),
-        Err(e) => vec![format!("{op}: the transaction facts are unreadable: {e}")],
+    let facts = match extract_facts(prepared_transaction_bytes, lp) {
+        Ok(facts) => facts,
+        Err(e) => {
+            let reason = format!("{op}: the transaction facts are unreadable: {e}");
+            return Ok(refused(format!("{op} REJECTED: {reason}"), reason));
+        }
     };
+    if let Err(reason) = upkeep_structure(op, &facts, expectation) {
+        return Ok(refused(format!("{op} REJECTED: {reason}"), reason));
+    }
+    let found = upkeep_findings(op, &facts, expectation, prepared_transaction_bytes);
     let summary = match found.first() {
         None => format!("{op} checked: {detail} of {}", short(lp, 8)),
         Some(first) => format!("{op} check failed: {first}"),
@@ -103,7 +151,10 @@ fn input_venue(bytes: &[u8], cid: &str) -> Result<Option<VenueTerms>, String> {
     crate::facts::venue_terms(metadata, cid).map_err(|e| e.to_string())
 }
 
-fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation, bytes: &[u8]) -> Vec<String> {
+/// What an upkeep transaction is, refused in every mode: [`atomic_structure`], and nothing
+/// another operation does: no settle, allocation, venue, ticket, holding move or ticket
+/// archive the operation does not make, and no contract consumed that is not listed.
+fn upkeep_structure(op: &str, facts: &TxFacts, expectation: &OperationExpectation) -> Result<(), String> {
     use OperationExpectation as E;
     let (lp, template, choice, root_cid) = match expectation {
         E::IssueTickets { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, ISSUE_TICKETS_CHOICE, None),
@@ -114,20 +165,36 @@ fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation
         }
         E::RetireVenue { lp_party, venue_cid } => (lp_party, VENUE_TEMPLATE, RETIRE_CHOICE, Some(venue_cid.as_str())),
         E::CancelTickets { lp_party, .. } => (lp_party, SERVICE_TEMPLATE, CANCEL_TICKETS_CHOICE, None),
-        _ => return vec![format!("{op}: not an upkeep expectation")],
+        _ => return Err(format!("{op}: not an upkeep expectation")),
     };
+    atomic_structure(op, facts, lp, (template, choice, root_cid))?;
+    if let Some(cid) = facts.unlisted_inputs.first() {
+        return Err(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
+    }
+    if facts.atomic_settle.is_some() || !facts.dvp.is_empty() || !facts.allocations.is_empty() {
+        return Err(format!("{op}: the transaction also settles or allocates"));
+    }
+    if !matches!(expectation, E::IssueTickets { .. }) && !facts.tickets.is_empty() {
+        return Err(format!("{op}: the transaction creates {} ticket(s)", facts.tickets.len()));
+    }
+    if !matches!(expectation, E::CreateAtomicDvpVenue { .. } | E::UpdateVenueKey { .. }) && !facts.venues.is_empty() {
+        return Err(format!("{op}: the transaction creates a venue"));
+    }
+    if !matches!(expectation, E::SplitHoldings { .. }) && (!facts.consumed.is_empty() || !facts.inflows.is_empty()) {
+        return Err(format!("{op}: the transaction moves the LP's holdings"));
+    }
+    if !matches!(expectation, E::CancelTickets { .. }) && !facts.archived_tickets.is_empty() {
+        return Err(format!("{op}: the transaction archives {} ticket(s)", facts.archived_tickets.len()));
+    }
+    Ok(())
+}
+
+/// The findings of an upkeep transaction whose structure [`upkeep_structure`] accepted: no
+/// value leaves the LP, and the operation's counts, terms and keys are the requested ones.
+fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation, bytes: &[u8]) -> Vec<String> {
+    use OperationExpectation as E;
+    let lp = expectation.party();
     let mut found = Vec::new();
-    if facts.act_as != [lp.as_str()] {
-        found.push(format!("{op}: act_as {:?} is not exactly the LP", facts.act_as));
-    }
-    let one_root = facts.root_nodes == 1
-        && facts.roots.len() == 1
-        && facts.roots.first().is_some_and(|r| {
-            r.template == template && r.choice == choice && root_cid.is_none_or(|cid| r.contract_id == cid)
-        });
-    if !one_root {
-        found.push(format!("{op}: expected one root {choice}, got {} root nodes", facts.root_nodes));
-    }
     if let Some(flow) = facts.outflows.first() {
         found.push(format!(
             "{op}: an outflow of {} {} ({:?}) to {} leaves the LP",
@@ -136,31 +203,6 @@ fn upkeep_findings(op: &str, facts: &TxFacts, expectation: &OperationExpectation
             flow.kind,
             short(&flow.to, 16)
         ));
-    }
-    if let Some(cid) = facts.unlisted_inputs.first() {
-        found.push(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
-    }
-    if !facts.unmodelled.is_empty() {
-        found.push(format!("{op}: unmodelled templates {:?}", facts.unmodelled));
-    }
-    if facts.atomic_settle.is_some() || !facts.dvp.is_empty() || !facts.allocations.is_empty() {
-        found.push(format!("{op}: the transaction also settles or allocates"));
-    }
-    let tickets = matches!(expectation, E::IssueTickets { .. });
-    if !tickets && !facts.tickets.is_empty() {
-        found.push(format!("{op}: the transaction creates {} ticket(s)", facts.tickets.len()));
-    }
-    let venues = matches!(expectation, E::CreateAtomicDvpVenue { .. } | E::UpdateVenueKey { .. });
-    if !venues && !facts.venues.is_empty() {
-        found.push(format!("{op}: the transaction creates a venue"));
-    }
-    let split = matches!(expectation, E::SplitHoldings { .. });
-    if !split && (!facts.consumed.is_empty() || !facts.inflows.is_empty()) {
-        found.push(format!("{op}: the transaction moves the LP's holdings"));
-    }
-    let cancel = matches!(expectation, E::CancelTickets { .. });
-    if !cancel && !facts.archived_tickets.is_empty() {
-        found.push(format!("{op}: the transaction archives {} ticket(s)", facts.archived_tickets.len()));
     }
     match expectation {
         E::IssueTickets { ticket_count, .. } => found.extend(ticket_findings(facts, lp, *ticket_count)),

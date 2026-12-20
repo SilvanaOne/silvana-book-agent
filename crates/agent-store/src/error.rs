@@ -23,10 +23,12 @@ pub enum StoreCode {
     NotFound,
     /// The store does not serve this scope to this caller.
     Denied,
+    /// No token, or one the store does not accept.
+    Unauthenticated,
 }
 
 impl StoreCode {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Malformed,
         Self::Conflict,
         Self::LeaseHeld,
@@ -36,6 +38,7 @@ impl StoreCode {
         Self::Internal,
         Self::NotFound,
         Self::Denied,
+        Self::Unauthenticated,
     ];
 
     pub fn as_u32(self) -> u32 {
@@ -49,6 +52,7 @@ impl StoreCode {
             Self::Internal => 7,
             Self::NotFound => 8,
             Self::Denied => 9,
+            Self::Unauthenticated => 10,
         }
     }
 
@@ -67,6 +71,7 @@ impl StoreCode {
             Self::Internal => "internal",
             Self::NotFound => "not-found",
             Self::Denied => "denied",
+            Self::Unauthenticated => "unauthenticated",
         }
     }
 }

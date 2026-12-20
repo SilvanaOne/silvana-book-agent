@@ -1,7 +1,7 @@
 //! Types for transaction verification
 //!
 //! `OperationExpectation` describes what the agent expects a transaction to do.
-//! `VerificationResult` is the output of `verify_and_hash()`.
+//! `VerificationResult` is the output of `verify_and_hash_with()`.
 
 /// An instrument and an exact decimal amount.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -35,6 +35,39 @@ pub struct ExpectedFee {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BatchPayTarget {
     pub receiver: String,
+    pub amount: String,
+}
+
+/// One call of a multicall the agent asks for.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MulticallCall {
+    /// Accept the DvP proposal `dvp_proposal_cid` of `proposal_id` and allocate the agent's leg.
+    AcceptDvpAndAllocate { proposal_id: String, dvp_proposal_cid: String },
+}
+
+/// A voting allocation of a lock: `amount` allocated to `context`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockAllocation {
+    pub context: String,
+    /// Decimal text, compared exactly.
+    pub amount: String,
+}
+
+/// A request to change a lock's voting allocation of `context` by `amount`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockRequest {
+    pub context: String,
+    /// Decimal text, compared exactly.
+    pub amount: String,
+    /// `VoteLock` or `VoteUnlock`.
+    pub direction: String,
+}
+
+/// A CC fee a lock operation pays: `amount` to `receiver`, through the receiver's preapproval.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockFee {
+    pub receiver: String,
+    /// Decimal text, compared exactly.
     pub amount: String,
 }
 
@@ -162,6 +195,12 @@ pub enum OperationExpectation {
         /// The DvP terms the agent recorded for the proposal its operations accept and allocate.
         #[serde(default)]
         terms: Option<ExpectedDvpTerms>,
+        /// The calls the agent asks for, in order: the transaction makes exactly these.
+        #[serde(default)]
+        calls: Vec<MulticallCall>,
+        /// The holdings the agent puts in the multicall's pool.
+        #[serde(default)]
+        holding_cids: Vec<String>,
     },
     /// CC payments to several receivers in one multicall.
     BatchPayCc {
@@ -171,22 +210,59 @@ pub enum OperationExpectation {
         #[serde(default)]
         dso_party: Option<String>,
     },
+    /// Lock `amount` of the party's `instrument_id` holdings through the LockService
+    /// `lock_service_cid`, under `context`.
     LockHoldings {
         party: String,
         amount: String,
         instrument_id: String,
         context: String,
+        #[serde(default)]
+        lock_service_cid: String,
+        /// The voting allocations the lock starts with.
+        #[serde(default)]
+        allocations: Vec<LockAllocation>,
+        /// The CC fees paid with the lock, and the coins they are paid from.
+        #[serde(default)]
+        fees: Vec<LockFee>,
+        #[serde(default)]
+        fee_amulet_cids: Vec<String>,
     },
+    /// Apply `requests` to the voting allocations of the LockController `lock_controller_cid`.
     ProcessLockUnlockRequests {
         party: String,
         request_count: usize,
+        #[serde(default)]
+        lock_controller_cid: String,
+        #[serde(default)]
+        requests: Vec<LockRequest>,
+        #[serde(default)]
+        fees: Vec<LockFee>,
+        #[serde(default)]
+        fee_amulet_cids: Vec<String>,
     },
+    /// Lock `new_amount` instead, through the LockController `lock_controller_cid`.
     ResizeLock {
         party: String,
         new_amount: String,
+        #[serde(default)]
+        lock_controller_cid: String,
+        #[serde(default)]
+        requests: Vec<LockRequest>,
+        #[serde(default)]
+        fees: Vec<LockFee>,
+        #[serde(default)]
+        fee_amulet_cids: Vec<String>,
     },
+    /// End the lock of the LockController `lock_controller_cid`, unlocking its holding.
     TerminateLock {
         party: String,
+        #[serde(default)]
+        lock_controller_cid: String,
+        #[serde(default)]
+        fees: Vec<LockFee>,
+        #[serde(default)]
+        fee_amulet_cids: Vec<String>,
     },
     /// RFQ V2 (AtomicDVP) single-transaction settle — the user's own funds are
     /// at risk, so `user_input_holding_cids` must match the prepared exercise
@@ -311,9 +387,90 @@ impl OperationExpectation {
         )
     }
 
-    /// Whether only a self-computed hash equal to the server's may be signed (USDCx and AcceptDvp):
-    /// a mismatch or an uncomputable hash rejects, and callers must not override a rejection.
-    pub fn requires_hash_match(&self) -> bool {
+    /// The operation's name, as its variant names it.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::PayFee { .. } => "PayFee",
+            Self::ProposeDvp { .. } => "ProposeDvp",
+            Self::AcceptDvp { .. } => "AcceptDvp",
+            Self::Allocate { .. } => "Allocate",
+            Self::CancelDvpProposal { .. } => "CancelDvpProposal",
+            Self::RejectDvpProposal { .. } => "RejectDvpProposal",
+            Self::TransferCc { .. } => "TransferCc",
+            Self::PrepayTraffic { .. } => "PrepayTraffic",
+            Self::RequestPreapproval { .. } => "RequestPreapproval",
+            Self::RequestRecurringPrepaid { .. } => "RequestRecurringPrepaid",
+            Self::RequestRecurringPayasyougo { .. } => "RequestRecurringPayasyougo",
+            Self::RequestUserService { .. } => "RequestUserService",
+            Self::TransferCip56 { .. } => "TransferCip56",
+            Self::AcceptCip56 { .. } => "AcceptCip56",
+            Self::SplitCc { .. } => "SplitCc",
+            Self::ExecuteMulticall { .. } => "ExecuteMulticall",
+            Self::BatchPayCc { .. } => "BatchPayCc",
+            Self::LockHoldings { .. } => "LockHoldings",
+            Self::ProcessLockUnlockRequests { .. } => "ProcessLockUnlockRequests",
+            Self::ResizeLock { .. } => "ResizeLock",
+            Self::TerminateLock { .. } => "TerminateLock",
+            Self::AtomicDvpSettle { .. } => "AtomicDvpSettle",
+            Self::IssueTickets { .. } => "IssueTickets",
+            Self::SplitHoldings { .. } => "SplitHoldings",
+            Self::CreateAtomicDvpVenue { .. } => "CreateAtomicDvpVenue",
+            Self::UpdateVenueKey { .. } => "UpdateVenueKey",
+            Self::RetireVenue { .. } => "RetireVenue",
+            Self::CancelTickets { .. } => "CancelTickets",
+            Self::UsdcxRequestAgreement { .. } => "UsdcxRequestAgreement",
+            Self::UsdcxMint { .. } => "UsdcxMint",
+            Self::UsdcxBurn { .. } => "UsdcxBurn",
+            Self::UsdcxReclaimHolding { .. } => "UsdcxReclaimHolding",
+            Self::UsdcxUpdatePreApproval { .. } => "UsdcxUpdatePreApproval",
+            Self::UsdcxTerminateAgreement { .. } => "UsdcxTerminateAgreement",
+        }
+    }
+
+    /// The party that submits the transaction: its one `act_as` party, the controller of its root.
+    pub fn party(&self) -> &str {
+        match self {
+            Self::PayFee { sender_party, .. }
+            | Self::TransferCc { sender_party, .. }
+            | Self::PrepayTraffic { sender_party, .. }
+            | Self::TransferCip56 { sender_party, .. } => sender_party,
+            Self::ProposeDvp { proposer, .. } => proposer,
+            Self::AcceptDvp { acceptor, .. } => acceptor,
+            Self::AcceptCip56 { receiver_party, .. } => receiver_party,
+            Self::AtomicDvpSettle { user_party, .. } => user_party,
+            Self::IssueTickets { lp_party, .. }
+            | Self::SplitHoldings { lp_party, .. }
+            | Self::CreateAtomicDvpVenue { lp_party, .. }
+            | Self::UpdateVenueKey { lp_party, .. }
+            | Self::RetireVenue { lp_party, .. }
+            | Self::CancelTickets { lp_party, .. } => lp_party,
+            Self::Allocate { party, .. }
+            | Self::CancelDvpProposal { party, .. }
+            | Self::RejectDvpProposal { party, .. }
+            | Self::RequestPreapproval { party, .. }
+            | Self::RequestRecurringPrepaid { party, .. }
+            | Self::RequestRecurringPayasyougo { party, .. }
+            | Self::RequestUserService { party, .. }
+            | Self::SplitCc { party, .. }
+            | Self::ExecuteMulticall { party, .. }
+            | Self::BatchPayCc { party, .. }
+            | Self::LockHoldings { party, .. }
+            | Self::ProcessLockUnlockRequests { party, .. }
+            | Self::ResizeLock { party, .. }
+            | Self::TerminateLock { party, .. }
+            | Self::UsdcxRequestAgreement { party, .. }
+            | Self::UsdcxMint { party, .. }
+            | Self::UsdcxBurn { party, .. }
+            | Self::UsdcxReclaimHolding { party, .. }
+            | Self::UsdcxUpdatePreApproval { party, .. }
+            | Self::UsdcxTerminateAgreement { party, .. } => party,
+        }
+    }
+
+    /// Whether the operation is always strict (USDCx and AcceptDvp): its checks enforce whatever
+    /// the setting, and callers must not override any of its refusals. Every operation, strict
+    /// or not, is signed only with a self-computed hash equal to the server's.
+    pub fn is_strict(&self) -> bool {
         self.is_usdcx() || matches!(self, Self::AcceptDvp { .. })
     }
 
@@ -358,11 +515,13 @@ impl OperationExpectation {
         }
     }
 
-    /// Whether the inspector checks this operation's fields.
+    /// Whether the inspector checks this operation's fields; an operation it does not check is
+    /// [`Coverage::Unverified`], and refused. PayFee is: its fees are paid off-chain, no server
+    /// builds its transaction, and the type stays only so that older messages still decode.
     pub fn coverage(&self) -> Coverage {
         match self {
-            Self::PayFee { .. }
-            | Self::ProposeDvp { .. }
+            Self::PayFee { .. } => Coverage::Unverified,
+            Self::ProposeDvp { .. }
             | Self::AcceptDvp { .. }
             | Self::Allocate { .. }
             | Self::CancelDvpProposal { .. }
@@ -389,12 +548,12 @@ impl OperationExpectation {
             | Self::CreateAtomicDvpVenue { .. }
             | Self::UpdateVenueKey { .. }
             | Self::RetireVenue { .. }
-            | Self::CancelTickets { .. } => Coverage::Fields,
-            Self::ExecuteMulticall { .. }
+            | Self::CancelTickets { .. }
+            | Self::ExecuteMulticall { .. }
             | Self::LockHoldings { .. }
             | Self::ProcessLockUnlockRequests { .. }
             | Self::ResizeLock { .. }
-            | Self::TerminateLock { .. } => Coverage::Unverified,
+            | Self::TerminateLock { .. } => Coverage::Fields,
         }
     }
 }
@@ -413,7 +572,8 @@ pub enum HashCheck {
     Uncomputed { reason: String },
 }
 
-/// How the checks that are newer than an operation's signing behaviour act.
+/// How the checks that are newer than an operation's signing behaviour act. The hash check is
+/// not one of them: a hash that does not match refuses in either mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckMode {
     /// Logged and counted as "would refuse"; the transaction is signed as before.
@@ -437,7 +597,7 @@ pub enum VerifySetting {
     /// Each operation's entry in [`OperationExpectation::default_check_mode`].
     #[default]
     Default,
-    /// Every operation observes, except those that always refuse a hash mismatch.
+    /// Every operation observes, except the strict ones ([`OperationExpectation::is_strict`]).
     Observe,
     /// Every operation enforces.
     Enforce,
@@ -453,13 +613,37 @@ impl VerifySetting {
     }
 }
 
-/// A check that refuses under [`CheckMode::Enforce`] and was only observed.
+/// A check that refuses under [`CheckMode::Enforce`] and was only observed. A hash that does
+/// not match, or that was not computed, is never only observed: it is always refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WouldRefuse {
-    /// The hash did not match, or none was computed, so the server hash was signed.
-    Hash(String),
     /// A field check of the inspector.
     Inspector(String),
+}
+
+/// What kind of check refused a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// The self-computed hash differs from the server's, none was computed (an unknown scheme
+    /// name, a transaction the scheme does not cover, an all-zero hash), or the server hash is
+    /// not 32 bytes of base64.
+    Hash,
+    /// A check of the transaction's shape or contents that refuses in every mode.
+    Structure,
+    /// The operation's fields are not checked ([`Coverage::Unverified`]), so it is refused in
+    /// every mode.
+    Unverified,
+    /// A field check that refuses only under [`CheckMode::Enforce`].
+    Field,
+}
+
+impl RefusalKind {
+    /// Whether `--force` may sign past this refusal of `expectation` by an agent that is not
+    /// linked: only a field check's refusal of an operation that is not strict. What is signed
+    /// then is a verification under [`crate::VerifyMode::forced`], whose hash must match.
+    pub fn forceable(self, expectation: &OperationExpectation) -> bool {
+        self == Self::Field && !expectation.is_strict()
+    }
 }
 
 /// Whether the inspector checked the operation's fields.
@@ -467,7 +651,8 @@ pub enum WouldRefuse {
 pub enum Coverage {
     /// The fields were checked against the expectation.
     Fields,
-    /// The fields were not checked.
+    /// The fields are not checked: such an operation is refused ([`RefusalKind::Unverified`]).
+    /// Only PayFee, which no server builds any more, is unverified.
     Unverified,
 }
 
@@ -476,8 +661,8 @@ pub enum Coverage {
 pub struct VerificationResult {
     /// Whether all checks passed
     pub accepted: bool,
-    /// Computed hash (32 bytes) — sign THIS, not the server hash.
-    /// `[0u8; 32]` is a sentinel meaning "Phase A stub, use server hash".
+    /// The self-computed hash, equal to the server's: set only when `accepted`, otherwise all
+    /// zero. It is the only transaction hash ever signed; the server's is only compared with it.
     pub computed_hash: [u8; 32],
     /// Human-readable summary of what was verified
     pub summary: String,
@@ -485,6 +670,8 @@ pub struct VerificationResult {
     pub warnings: Vec<String>,
     /// Rejection reason if accepted=false
     pub rejection_reason: Option<String>,
+    /// What kind of check refused the transaction; `None` exactly when `accepted`.
+    pub refusal: Option<RefusalKind>,
     /// The holdings a USDCx burn spends, as inspected (empty otherwise): a
     /// caller that guards against signing two burns for one withdrawal
     /// compares them across signatures.
@@ -544,6 +731,38 @@ mod tests {
     }
 
     #[test]
+    fn multicall_and_lock_expectations_written_without_their_calls_still_load() {
+        let multicall = load(r#"{"ExecuteMulticall":{"party":"a","op_count":1}}"#);
+        assert!(
+            matches!(&multicall, OperationExpectation::ExecuteMulticall { terms: None, calls, holding_cids, .. }
+                if calls.is_empty() && holding_cids.is_empty()),
+            "{multicall:?}"
+        );
+        let lock = load(r#"{"LockHoldings":{"party":"a","amount":"10","instrument_id":"TOK","context":"c"}}"#);
+        assert!(
+            matches!(&lock, OperationExpectation::LockHoldings { lock_service_cid, allocations, fees, fee_amulet_cids, .. }
+                if lock_service_cid.is_empty() && allocations.is_empty() && fees.is_empty() && fee_amulet_cids.is_empty()),
+            "{lock:?}"
+        );
+        for json in [
+            r#"{"ProcessLockUnlockRequests":{"party":"a","request_count":1}}"#,
+            r#"{"ResizeLock":{"party":"a","new_amount":"5"}}"#,
+            r#"{"TerminateLock":{"party":"a"}}"#,
+        ] {
+            let e = load(json);
+            assert_eq!(e.party(), "a", "{e:?}");
+        }
+    }
+
+    #[test]
+    fn every_operation_names_its_party_and_itself() {
+        let e = load(r#"{"TransferCc":{"sender_party":"s","receiver_party":"r","amount":"1","command_id":"c"}}"#);
+        assert_eq!((e.party(), e.name()), ("s", "TransferCc"));
+        let e = load(r#"{"IssueTickets":{"lp_party":"lp","ticket_count":1}}"#);
+        assert_eq!((e.party(), e.name()), ("lp", "IssueTickets"));
+    }
+
+    #[test]
     fn the_new_fields_survive_a_round_trip() {
         let quantity = |id: &str| ExpectedQuantity { instrument_admin: "admin".into(), instrument_id: id.into(), amount: "1.5".into() };
         let terms = ExpectedDvpTerms {
@@ -566,6 +785,31 @@ mod tests {
                 targets: vec![BatchPayTarget { receiver: "r".into(), amount: "2".into() }],
                 holding_cids: vec!["h".into()],
                 dso_party: Some("dso".into()),
+            },
+            OperationExpectation::ExecuteMulticall {
+                party: "a".into(),
+                op_count: 1,
+                terms: Some(terms.clone()),
+                calls: vec![MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "c".into() }],
+                holding_cids: vec!["h".into()],
+            },
+            OperationExpectation::LockHoldings {
+                party: "a".into(),
+                amount: "10".into(),
+                instrument_id: "TOK".into(),
+                context: "c".into(),
+                lock_service_cid: "ls".into(),
+                allocations: vec![LockAllocation { context: "v".into(), amount: "4".into() }],
+                fees: vec![LockFee { receiver: "f".into(), amount: "1".into() }],
+                fee_amulet_cids: vec!["a1".into()],
+            },
+            OperationExpectation::ResizeLock {
+                party: "a".into(),
+                new_amount: "12".into(),
+                lock_controller_cid: "lc".into(),
+                requests: vec![LockRequest { context: "v".into(), amount: "2".into(), direction: "VoteLock".into() }],
+                fees: vec![],
+                fee_amulet_cids: vec![],
             },
         ] {
             let back = load(&serde_json::to_string(&e).unwrap());

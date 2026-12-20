@@ -353,19 +353,23 @@ pub fn extract_facts(
                 }
             }
             NodeType::Fetch(_) | NodeType::Rollback(_) => {}
+            NodeType::QueryByKey(_) => return Err(lookup_by_key()),
         }
     }
 
-    // A contract listed twice among the inputs has no single amount to read (`None`).
-    let mut inputs: HashMap<&str, Option<&Create>> = HashMap::new();
+    // The hash covers only one copy of a contract listed twice among the inputs, so no copy
+    // is read.
+    let mut inputs: HashMap<&str, &Create> = HashMap::new();
     for input in &metadata.input_contracts {
         let Some(InputContract::V1(c)) = &input.contract else {
             continue;
         };
-        inputs
-            .entry(c.contract_id.as_str())
-            .and_modify(|seen| *seen = None)
-            .or_insert(Some(c));
+        if inputs.insert(c.contract_id.as_str(), c).is_some() {
+            return Err(malformed(format!(
+                "input contract {} is listed more than once",
+                c.contract_id
+            )));
+        }
         if let Some(model @ (Model::DvpProposal | Model::Dvp)) =
             c.template_id.as_ref().and_then(model_of)
         {
@@ -483,14 +487,8 @@ pub fn extract_facts(
             .extend(locked_amulet(arg, cid, party, &backing)?);
     }
     for cid in consumed_in_order {
-        let c = match inputs.get(cid) {
-            None => continue,
-            Some(None) => {
-                return Err(malformed(format!(
-                    "consumed contract {cid} is an input contract twice"
-                )))
-            }
-            Some(Some(c)) => *c,
+        let Some(&c) = inputs.get(cid) else {
+            continue;
         };
         let (owner, held) = match c.template_id.as_ref().and_then(model_of) {
             Some(model @ (Model::Amulet | Model::RegistryHolding)) => {
@@ -532,6 +530,7 @@ pub fn package_ids(prepared_transaction_bytes: &[u8]) -> Result<PackageIds, Fact
             NodeType::Exercise(e) => (e.template_id.as_ref(), e.interface_id.as_ref()),
             NodeType::Fetch(f) => (f.template_id.as_ref(), f.interface_id.as_ref()),
             NodeType::Rollback(_) => continue,
+            NodeType::QueryByKey(_) => return Err(lookup_by_key()),
         };
         let id = template_id.ok_or_else(|| malformed("a node has no template id"))?;
         enforced.insert(package_id(id)?);
@@ -606,6 +605,7 @@ fn walk(tx: &DamlTransaction) -> Result<Vec<Visit<'_>>, FactsError> {
             NodeType::Exercise(e) => (e.children.as_slice(), rolled_back),
             NodeType::Rollback(r) => (r.children.as_slice(), true),
             NodeType::Create(_) | NodeType::Fetch(_) => (no_children, rolled_back),
+            NodeType::QueryByKey(_) => return Err(lookup_by_key()),
         };
         let depth = depth.saturating_add(1);
         stack.extend(
@@ -1157,6 +1157,11 @@ fn memo(e: &Exercise) -> Option<&str> {
 
 fn malformed(reason: impl Into<String>) -> FactsError {
     FactsError::Malformed(reason.into())
+}
+
+/// A lookup-by-key node: a node kind the facts do not read, refused like a node without content.
+fn lookup_by_key() -> FactsError {
+    malformed("the transaction has a lookup-by-key node")
 }
 
 fn argument(c: &Create) -> Result<&Record, FactsError> {
@@ -2626,6 +2631,14 @@ mod tests {
     }
 
     #[test]
+    fn a_lookup_by_key_node_is_malformed() {
+        let p = with_lookup_by_key(transfer_tx(vec![amulet("c1", Q, "1.0")]), "q");
+        assert!(malformed_reason(&p).contains("lookup-by-key"));
+        let p = with_lookup_by_key(packaged_tx(), "q");
+        assert!(package_reason(&p).contains("lookup-by-key"));
+    }
+
+    #[test]
     fn nesting_is_bounded() {
         let chain = |len: usize| {
             let nodes = (0..len)
@@ -3018,8 +3031,10 @@ mod tests {
         assert_eq!(facts(&cancel).archived_tickets, vec!["tk1".to_string()]);
         assert!(facts(&retire).archived_tickets.is_empty() && facts(&retire).venues.is_empty());
 
+        // What the inspection refuses, or else what it observes
         let findings = |p: &PreparedTransaction, e: &OperationExpectation| {
-            crate::inspector::inspect_observing(&p.encode_to_vec(), e, false).unwrap().1
+            let (r, observed) = crate::inspector::inspect_observing(&p.encode_to_vec(), e, false).unwrap();
+            if r.accepted { observed } else { r.rejection_reason.into_iter().collect() }
         };
         let retire_venue = |cid: &str| OperationExpectation::RetireVenue { lp_party: P.into(), venue_cid: cid.into() };
         let cancel_tickets = |n: usize| OperationExpectation::CancelTickets { lp_party: P.into(), ticket_count: n };
@@ -3285,12 +3300,15 @@ mod tests {
         assert!(f.inflows.is_empty(), "{f:?}");
         assert_eq!(f.unlisted_inputs, vec!["in6"]);
 
-        // a consumed contract listed twice among the inputs has no single amount
-        let twice = with_input_contract(p.clone(), amulet("in1", P, "100.0"));
-        assert!(malformed_reason(&twice).contains("input contract twice"));
-        // a duplicate that is not consumed is not read
-        let twice = with_input_contract(p.clone(), amulet("in3", P, "100.0"));
-        assert_eq!(facts(&twice).consumed, f.consumed);
+        // a contract listed twice among the inputs is read in no copy, consumed or not: the
+        // hash covers only one of them
+        for cid in ["in1", "in3"] {
+            let twice = with_input_contract(p.clone(), amulet(cid, P, "100.0"));
+            assert_eq!(
+                malformed_reason(&twice),
+                format!("input contract {cid} is listed more than once")
+            );
+        }
         // an input holding of the party with a bad amount is an error
         let bad = with_input_contract(
             prepared(
@@ -3519,6 +3537,7 @@ mod tests {
                     NodeType::Exercise(e) => set(&mut e.template_id),
                     NodeType::Fetch(f) => set(&mut f.template_id),
                     NodeType::Rollback(_) => panic!("no template on a rollback"),
+                    NodeType::QueryByKey(_) => panic!("no lookup by key in the fixture"),
                 }
                 cases.push(p);
             }

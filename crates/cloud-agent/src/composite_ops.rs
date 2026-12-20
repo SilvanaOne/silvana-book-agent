@@ -1449,7 +1449,8 @@ fn atomic_update_env_file(
     };
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| anyhow!("{} is not UTF-8 text", env_file.display()))?;
-    let mut after = env_after_updates(text, updates);
+    let mut after = env_after_updates(text, updates)
+        .with_context(|| format!("cannot update {}", env_file.display()))?;
     if let Some(old_values) = strip_root_priv_values {
         let split = split_env_keys(&after, &ROOT_PRIVATE_KEY_VARS, old_values);
         if !split.moved.is_empty() && existed {
@@ -1533,13 +1534,14 @@ fn ensure_env_reads_back(env_file: &Path, expected: &[(&str, &str)]) -> Result<(
     }
 }
 
-/// Env file `text` after `updates`, set in order as [`upsert_env_value`] sets them.
-fn env_after_updates(text: &str, updates: &[(&str, &str)]) -> Zeroizing<String> {
+/// Env file `text` after `updates`, set in order as [`upsert_env_value`] sets them; refused when
+/// one of them cannot be written as a line the loader reads back.
+fn env_after_updates(text: &str, updates: &[(&str, &str)]) -> Result<Zeroizing<String>> {
     let mut after = Zeroizing::new(text.to_owned());
     for (key, value) in updates {
-        after = crate::upserted_env_text(&after, key, value);
+        after = crate::upserted_env_text(&after, key, value)?;
     }
-    after
+    Ok(after)
 }
 
 /// Refuses `updates` to `env_file` that would not read back on every line, judged on the text
@@ -1563,7 +1565,8 @@ fn ensure_env_update_reads_back(
     };
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| anyhow!("{} is not UTF-8 text; nothing was signed", env_file.display()))?;
-    let mut after = env_after_updates(text, updates);
+    let mut after = env_after_updates(text, updates)
+        .with_context(|| format!("cannot update {}; nothing was signed", env_file.display()))?;
     if let Some(values) = detached {
         let split = split_env_keys(&after, &ROOT_PRIVATE_KEY_VARS, values);
         ensure_root_keys_removed(&split).with_context(|| {
@@ -8748,7 +8751,7 @@ mod tests {
             crate::upsert_env_value(&env, key, value).unwrap();
         }
         let written = std::fs::read_to_string(&env).unwrap();
-        assert_eq!(env_after_updates(body, &OP_UPDATES).as_str(), written);
+        assert_eq!(env_after_updates(body, &OP_UPDATES).unwrap().as_str(), written);
         ensure_env_reads_back(&env, &OP_UPDATES).unwrap();
 
         std::fs::write(&env, format!("{written}export\u{a0}PARTY_AGENT_OP_P384_PUBLIC_KEY=stale\n")).unwrap();

@@ -104,7 +104,7 @@ fn sign_tx(
 }
 
 fn own_hash(tx: &Tx) -> TxHash {
-    TxHash::self_computed(tx.hash).unwrap()
+    TxHash::for_tests(tx.hash).unwrap()
 }
 
 #[test]
@@ -204,9 +204,6 @@ fn a_transaction_signs_only_as_the_signer_rebuilds_it() {
     let auth = agent.authorization();
     let err = agent.signer.sign_transaction(&auth, &own_hash(&m.propose)).err().unwrap();
     assert!(code(&err).is_none() && err.to_string().contains("needs the transaction"), "{err:#}");
-    let fallback = TxHash::server_fallback(&m.propose.hash).unwrap();
-    let err = sign_tx(&agent, &m.dvp, &m.propose, "tx-fallback", fallback).err().unwrap();
-    assert!(code(&err).is_none() && err.to_string().contains("not computed locally"), "{err:#}");
 
     let raw = signer.raw();
     let mut bare = m.propose.intent("tx-bare", false);
@@ -899,7 +896,7 @@ fn a_recovery_completes_with_the_roots_and_the_new_pair_alone() {
     };
     let connect = || {
         RemoteComposite::connect_recovery(
-            &signer.socket(),
+            &common::unix_link(&signer.socket()),
             agent_control::Network::Devnet,
             &record.party_id,
             root_p384,

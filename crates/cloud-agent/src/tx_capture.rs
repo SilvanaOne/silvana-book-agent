@@ -190,11 +190,11 @@ struct Record {
 
 impl Record {
     fn of(signing: Signing<'_>, at: OffsetDateTime) -> Self {
-        // A mismatch leaves `computed_hash` zero and keeps the local hash in the check
-        let computed = signing.verification.computed_hash;
+        // Only a matching hash is signed; a check of another outcome keeps its own local hash
         let computed_hash_hex = match &signing.verification.hash_check {
+            HashCheck::Match => Some(hex::encode(signing.verification.computed_hash)),
             HashCheck::Mismatch { computed_hex, .. } => Some(computed_hex.clone()),
-            HashCheck::Match | HashCheck::Uncomputed { .. } => (computed != [0u8; 32]).then(|| hex::encode(computed)),
+            HashCheck::Uncomputed { .. } => None,
         };
         Self {
             at,
@@ -368,13 +368,16 @@ mod tests {
         std::env::temp_dir().join(format!("tx-capture-{tag}-{}", hex::encode(bytes)))
     }
 
+    /// A verification with `hash_check`, refused for its hash unless it matched.
     fn verification(computed_hash: [u8; 32], hash_check: HashCheck) -> VerificationResult {
+        let refusal = (hash_check != HashCheck::Match).then_some(tx_verifier::RefusalKind::Hash);
         VerificationResult {
-            accepted: true,
+            accepted: refusal.is_none(),
             computed_hash,
             summary: String::new(),
             warnings: Vec::new(),
             rejection_reason: None,
+            refusal,
             burn_holding_cids: Vec::new(),
             hash_check,
             coverage: Coverage::Fields,
@@ -606,7 +609,7 @@ mod tests {
         let bytes: Arc<[u8]> = vec![1u8; 10].into();
         let request = request();
         let expectation = expectation();
-        let checked = verification([0u8; 32], HashCheck::Match);
+        let checked = verification([9u8; 32], HashCheck::Match);
         let signing = Signing {
             party: ME,
             expectation: &expectation,
@@ -641,7 +644,7 @@ mod tests {
         let bytes: Arc<[u8]> = vec![1u8; 4].into();
         let request = request();
         let expectation = expectation();
-        let checked = verification([0u8; 32], HashCheck::Match);
+        let checked = verification([9u8; 32], HashCheck::Match);
         let record = Record::of(
             Signing {
                 party: ME,

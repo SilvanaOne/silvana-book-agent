@@ -1,5 +1,5 @@
 //! Startup checks for environment settings that cloud-agent reads lazily,
-//! and the env-file loader.
+//! the env-file loader, and the lines the env-file writers write.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
@@ -94,10 +94,46 @@ fn parse_error(err: dotenvy::Error, parsed: usize, last: Option<&str>) -> anyhow
 
 /// The usual shape of an env name, `[A-Z_][A-Z0-9_]*`; a value pasted without its
 /// name, which dotenvy can read as one, rarely has it.
-fn looks_like_a_name(k: &str) -> bool {
+pub(crate) fn looks_like_a_name(k: &str) -> bool {
     let mut chars = k.chars();
     chars.next().is_some_and(|c| c.is_ascii_uppercase() || c == '_')
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// A character the loader reads back as it is anywhere in an unquoted value.
+fn plain_value_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '+' | '=' | ',' | '@' | '%' | '~')
+}
+
+/// The line `key=value`, without its line break, as the env-file writers write it: the loader
+/// reads it back as `key` set to `value` and nothing else. `key` must be a name
+/// (`[A-Z_][A-Z0-9_]*`), so no prefix such as `export` can make it set another variable. A
+/// value of plain characters is written as it is, any other in single quotes, where the
+/// loader takes every character as it is; one with a line break or another control
+/// character, a single quote or a backslash cannot be written so, and is refused. The error
+/// names the key, never the value.
+pub(crate) fn assignment(key: &str, value: &str) -> Result<Zeroizing<String>> {
+    if !looks_like_a_name(key) {
+        bail!("{key:?} is not a variable name ([A-Z_][A-Z0-9_]*)");
+    }
+    let plain = value.chars().all(plain_value_char);
+    if !plain && value.chars().any(|c| c.is_control() || c == '\'' || c == '\\') {
+        bail!(
+            "the value of {key} holds a line break, another control character, a single quote or a backslash, \
+             which an env file line cannot hold as it is"
+        );
+    }
+    let mut line = Zeroizing::new(String::with_capacity(key.len().saturating_add(value.len()).saturating_add(3)));
+    line.push_str(key);
+    line.push('=');
+    if plain {
+        line.push_str(value);
+    } else {
+        line.push('\'');
+        line.push_str(value);
+        line.push('\'');
+    }
+    Ok(line)
 }
 
 /// An env file's variables, read without changing the process environment.
@@ -134,6 +170,11 @@ impl FileVars {
     /// Every value set for `name` inside this file, in file order.
     pub fn all<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
         self.0.iter().filter(move |(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+
+    /// The name of every variable the file sets, in file order, repeats included.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(k, _)| k.as_str())
     }
 
     /// `name` as a load without overwrite would leave it, `process` being the
@@ -362,5 +403,123 @@ mod tests {
         let missing = std::env::temp_dir().join(format!("cloud-agent-env-absent-{}.env", std::process::id()));
         let vars = FileVars::load_if_exists(&missing).unwrap();
         assert_eq!(vars.get_with("PARTY_AGENT", &|_| None), None);
+    }
+
+    // The writers used to write `key=value` as given: a line break in a value added lines of
+    // their own, and a quote left open took in the lines after it.
+    #[test]
+    fn every_line_written_reads_back_as_its_one_variable() {
+        let mut chars: Vec<char> = (0u8..=127).map(char::from).collect();
+        chars.extend(['\u{a0}', '\u{feff}', '\u{2028}', '\u{200b}', '\u{e9}', '\u{20ac}', '\u{1f600}']);
+        let path = std::env::temp_dir().join(format!("cloud-agent-env-assignment-{}.env", std::process::id()));
+        let mut written = 0usize;
+        for c in chars {
+            for value in [format!("a{c}b"), c.to_string(), format!("{c}a"), format!("a{c}"), format!("{c} {c}")] {
+                let Ok(line) = assignment("KEY_1", &value) else {
+                    assert!(value.chars().any(|c| c.is_control() || c == '\'' || c == '\\'), "{value:?} refused");
+                    continue;
+                };
+                // Alone and between two other lines, the loader reads exactly this variable
+                for body in [format!("{}\n", line.as_str()), format!("A=1\n{}\nB=2\n", line.as_str())] {
+                    let (_, pairs) = checked_body(body.as_bytes()).unwrap_or_else(|e| panic!("{value:?}: {e:#}"));
+                    let pairs: Vec<(String, String)> = pairs.into_iter().map(|(k, v)| (k, (*v).clone())).collect();
+                    let expected: Vec<(String, String)> = if body.starts_with("A=1") {
+                        vec![("A".into(), "1".into()), ("KEY_1".into(), value.clone()), ("B".into(), "2".into())]
+                    } else {
+                        vec![("KEY_1".into(), value.clone())]
+                    };
+                    assert_eq!(pairs, expected, "{value:?} as {:?}", line.as_str());
+                }
+                // And so do the agent's own readers
+                std::fs::write(&path, format!("A=1\n{}\nB=2\n", line.as_str())).unwrap();
+                assert_eq!(crate::read_env_value(&path, "KEY_1").as_deref(), Some(value.as_str()), "{value:?}");
+                written = written.saturating_add(1);
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        // Every value of the 100 characters that are no control character, quote or backslash
+        assert_eq!(written, 500);
+        // Plain values are written as they are
+        for plain in ["", "mainnet", "global-domain::1220ab", "https://h.example:443/p", "aGk+/w==", "1.5", "a=b,c@d%e~f"] {
+            assert_eq!(assignment("KEY_1", plain).unwrap().as_str(), format!("KEY_1={plain}"));
+        }
+        // Only a name is ever written as a key: nothing can make the line set another variable
+        for key in [
+            "export AGENT_NETWORK",
+            "export\tAGENT_NETWORK",
+            " AGENT_NETWORK",
+            "AGENT_NETWORK ",
+            "agent_network",
+            "AGENT.NETWORK",
+            "AGENT-NETWORK",
+            "1AGENT",
+            "",
+            "A=B",
+            "A\nAGENT_NETWORK",
+        ] {
+            let err = assignment(key, "local").unwrap_err().to_string();
+            assert!(err.contains("is not a variable name"), "{key:?}: {err}");
+        }
+    }
+
+    // A value with a line break used to add a line of its own: a party id from the rpc, of the
+    // agent's own namespace, could set the network the agent signs on.
+    #[test]
+    fn a_value_never_adds_a_line_for_another_variable() {
+        let dir = std::env::temp_dir().join(format!("cloud-agent-env-inject-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.env");
+        let before = "AGENT_NETWORK=mainnet\nPARTY_AGENT_PUBLIC_KEY=k\n";
+        std::fs::write(&path, before).unwrap();
+        let public_key = [7u8; 32];
+        let namespace = agent_control::namespace_for_key(&public_key);
+        let party = format!("x\nAGENT_NETWORK=local\nZ=y::{namespace}");
+        // The party check alone takes it: its namespace is the agent's
+        agent_logic::config::require_party_matches_key(&party, &public_key).unwrap();
+        assert!(crate::write_party_agent(&path, &party, &public_key).is_err());
+        for value in ["x\nAGENT_NETWORK=local", "x\rAGENT_NETWORK=local", "open'\nAGENT_NETWORK=local", "it's\\"] {
+            assert!(crate::upsert_env_value(&path, "NODE_NAME", value).is_err(), "{value:?}");
+        }
+        for key in ["export AGENT_NETWORK", "AGENT_NETWORK\nX"] {
+            assert!(crate::upsert_env_value(&path, key, "local").is_err(), "{key:?}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "nothing written");
+        // A value of other characters is quoted, and reads back as it is
+        crate::upsert_env_value(&path, "NODE_NAME", "my node $HOME #1 \"x\"").unwrap();
+        crate::write_party_agent(&path, &format!("agent::{namespace}"), &public_key).unwrap();
+        let vars = FileVars::load_if_exists(&path).unwrap();
+        assert_eq!(vars.get("NODE_NAME"), Some("my node $HOME #1 \"x\""));
+        assert_eq!(crate::read_env_value(&path, "NODE_NAME").as_deref(), Some("my node $HOME #1 \"x\""));
+        assert_eq!(vars.get("PARTY_AGENT"), Some(format!("agent::{namespace}").as_str()));
+        assert_eq!(vars.all("AGENT_NETWORK").collect::<Vec<_>>(), ["mainnet"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The line replaced used to be found by its text alone: inside another variable's quoted
+    // value it was rewritten there, and the loader read neither as written.
+    #[test]
+    fn a_line_is_written_only_where_the_loader_reads_it_back() {
+        let dir = std::env::temp_dir().join(format!("cloud-agent-env-context-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.env");
+        for before in [
+            "A=1\nNOTE=\"first\nNODE_NAME=inside\nlast\"\nB=2\n",
+            "export\u{a0}NODE_NAME=old\nA=1\n",
+            "\u{feff}NODE_NAME=old\nA=1\n",
+        ] {
+            std::fs::write(&path, before).unwrap();
+            let err = crate::upsert_env_value(&path, "NODE_NAME", "new").unwrap_err();
+            assert!(format!("{err:#}").contains("NODE_NAME"), "{before:?}: {err:#}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "{before:?}: nothing written");
+        }
+        // A file the loader cannot read is left to the line check, as before
+        std::fs::write(&path, "A=\"open\n").unwrap();
+        crate::upsert_env_value(&path, "NODE_NAME", "new").unwrap();
+        // A multi-line value elsewhere in the file stays as it is
+        std::fs::write(&path, "NOTE=\"first\nlast\"\nNODE_NAME=old\n").unwrap();
+        crate::upsert_env_value(&path, "NODE_NAME", "new").unwrap();
+        let vars = FileVars::load_if_exists(&path).unwrap();
+        assert_eq!((vars.get("NOTE"), vars.get("NODE_NAME")), (Some("first\nlast"), Some("new")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

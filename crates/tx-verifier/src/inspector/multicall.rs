@@ -1,10 +1,11 @@
 //! Multicall inspection: CC batch payments.
 
 use super::cc::{
-    check_cc_transfer_node, check_window, child_exercises, chosen_record, cids_at, exercise_name, is_template,
-    list_at, only_acting, only_submitter, party_at, record_at, resolve_dso, same_set, single_root_exercise,
-    text_at, tx_parts, variant_of, CcLeg,
+    cc_transfer_structure, check_cc_transfer_node, check_window, child_exercises, chosen_record, cids_at,
+    exercise_name, is_template, list_at, only_acting, only_submitter, party_at, record_at, resolve_dso, same_set,
+    single_root_exercise, text_at, tx_parts, variant_of, CcLeg,
 };
+use super::tree::{single_root, MULTICALL};
 use super::*;
 use crate::facts::FlowKind;
 use crate::types::BatchPayTarget;
@@ -23,6 +24,9 @@ pub(super) fn inspect_batch_pay(
         return Err(wrong_expectation("BatchPayCc"));
     };
     let prepared = decode_prepared(prepared_transaction_bytes)?;
+    if let Err(reason) = batch_pay_structure(&prepared, party) {
+        return Ok(refused(format!("BatchPayCc REJECTED: {reason}"), reason));
+    }
     let summary = match check_batch_pay(
         &prepared,
         prepared_transaction_bytes,
@@ -40,6 +44,38 @@ pub(super) fn inspect_batch_pay(
     };
     debug!("TX INSPECT: {}", summary);
     Ok(InspectionResult { accepted: true, summary, warnings: vec![], rejection_reason: None })
+}
+
+/// The structure of a batch payment, refused in every mode: one `Execute_MultiCall` of the
+/// party alone that runs only `Op_BatchTransfer` operations, and below it only reads and one
+/// CC transfer ([`cc_transfer_structure`]) per transfer target, in operation order.
+fn batch_pay_structure(prepared: &PreparedTransaction, party: &str) -> Result<(), String> {
+    let (root, nodes) = single_root(prepared, party, MULTICALL, "Execute_MultiCall")?;
+    let mut targets = 0usize;
+    for op in list_at(chosen_record(root)?, "operations")? {
+        let (constructor, inner) = variant_of(op).ok_or("a batch operation is not a variant")?;
+        if constructor != "Op_BatchTransfer" {
+            return Err(format!("the batch runs {constructor}"));
+        }
+        let op = inner.and_then(as_record).ok_or("an Op_BatchTransfer has no record")?;
+        targets = targets.saturating_add(list_at(op, "transferTargets")?.len());
+    }
+    let mut transfers = 0usize;
+    for id in &root.children {
+        match nodes.get(id).copied().and_then(get_node_type) {
+            Some(NodeType::Exercise(e)) => {
+                cc_transfer_structure(e, &nodes, party)?;
+                transfers = transfers.saturating_add(1);
+            }
+            Some(NodeType::Fetch(_)) => {}
+            Some(other) => return Err(format!("unexpected {} in the batch", node_kind(other))),
+            None => return Err(format!("node {id} is missing")),
+        }
+    }
+    if transfers != targets || targets == 0 {
+        return Err(format!("the batch runs {transfers} transfer(s) for {targets} transfer target(s)"));
+    }
+    Ok(())
 }
 
 /// The targets summed per receiver, in first-seen order.
@@ -193,5 +229,76 @@ fn node_kind(node: &NodeType) -> &'static str {
         NodeType::Exercise(_) => "Exercise",
         NodeType::Fetch(_) => "Fetch",
         NodeType::Rollback(_) => "Rollback",
+        NodeType::QueryByKey(_) => "lookup by key",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+
+    #[track_caller]
+    fn assert_refused(p: &PreparedTransaction, needle: &str) {
+        let (r, _) = crate::inspector::inspect_observing(&encode(p), &batch_pay_expectation(), false).unwrap();
+        assert!(!r.accepted, "accepted, expected a refusal containing {needle:?}");
+        let reason = r.rejection_reason.unwrap_or_default();
+        assert!(reason.contains(needle), "{reason:?} does not contain {needle:?}");
+    }
+
+    fn mutated(f: impl FnOnce(&mut PreparedTransaction)) -> PreparedTransaction {
+        let mut p = batch_pay_tx();
+        f(&mut p);
+        p
+    }
+
+    fn exercise_mut<'a>(p: &'a mut PreparedTransaction, id: &str) -> &'a mut Exercise {
+        let node = p.transaction.as_mut().unwrap().nodes.iter_mut().find(|n| n.node_id == id).unwrap();
+        let Some(daml_transaction::node::VersionedNode::V1(v1)) = node.versioned_node.as_mut() else { panic!("no node") };
+        match v1.node_type.as_mut() {
+            Some(NodeType::Exercise(e)) => e,
+            _ => panic!("node {id} is no exercise"),
+        }
+    }
+
+    fn with_below(parent: &str, node: Node) -> PreparedTransaction {
+        mutated(|p| {
+            exercise_mut(p, parent).children.push(node.node_id.clone());
+            p.transaction.as_mut().unwrap().nodes.push(node);
+        })
+    }
+
+    #[test]
+    fn a_batch_payment_runs_only_its_transfers() {
+        let (r, _) = crate::inspector::inspect_observing(&encode(&batch_pay_tx()), &batch_pay_expectation(), false).unwrap();
+        assert!(r.accepted, "{r:?}");
+        let other_op = mutated(|p| {
+            let Some(Sum::Record(chosen)) = exercise_mut(p, "0").chosen_value.as_mut().and_then(|v| v.sum.as_mut()) else {
+                panic!("no argument")
+            };
+            chosen.fields[2].value = Some(list(vec![variant("Op_Transfer", record(vec![]))]));
+        });
+        assert_refused(&other_op, "the batch runs Op_Transfer");
+        let alien = exercise_node("9", exercise_on(("M", "T"), "Archive", "0099", &[AGENT], &[]));
+        assert_refused(&with_below("0", alien), "the transfer is Archive on M.T");
+        let fetched = fetch_node("9", fetch(ident("M", "T"), "0099", &[AGENT]));
+        let (r, _) = crate::inspector::inspect_observing(&encode(&with_below("0", fetched)), &batch_pay_expectation(), false).unwrap();
+        assert!(r.accepted, "a read of the pool: {r:?}");
+        let created = create_node("9", create(ident("M", "T"), record(vec![]), &[AGENT]));
+        assert_refused(&with_below("0", created), "unexpected Create in the batch");
+        let moved = exercise_node("9", exercise_on(("Splice.Amulet", "Amulet"), "Amulet_Transfer", "0099", &[AGENT], &[]));
+        assert_refused(&with_below("1", moved), "node 9: unexpected Amulet_Transfer on Splice.Amulet.Amulet in the transfer");
+        let mut second = exercise_on(("Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules"), "TransferFactory_Transfer", "00e2", &[AGENT], &["10"]);
+        second.interface_id = Some(ident("Splice.Api.Token.TransferInstructionV1", "TransferFactory"));
+        let send = exercise_node("10", exercise_on(("Splice.AmuletRules", "TransferPreapproval"), "TransferPreapproval_SendV2", "00e3", &[AGENT], &[]));
+        let two = mutated(|p| {
+            exercise_mut(p, "0").children.push("9".into());
+            p.transaction.as_mut().unwrap().nodes.extend([exercise_node("9", second), send]);
+        });
+        assert_refused(&two, "the batch runs 2 transfer(s) for 1 transfer target(s)");
+        let by_other = mutated(|p| exercise_mut(p, "1").acting_parties = vec![OTHER.into()]);
+        assert_refused(&by_other, "is exercised by");
+        let lookalike = mutated(|p| exercise_mut(p, "0").template_id = Some(ident("MultiCall", "Lookalike")));
+        assert_refused(&lookalike, "the root is Execute_MultiCall on MultiCall.Lookalike");
     }
 }

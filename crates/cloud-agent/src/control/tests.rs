@@ -421,3 +421,172 @@ fn upsert_env_value_rewrites_atomically_and_matches_keys_as_dotenv_does() {
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "A=2\n");
     }
 }
+
+#[test]
+fn the_signing_settings_carry_the_agents_synchronizer() {
+    use tx_verifier::Synchronizer;
+    let not_configured = |s: &Synchronizer, why: &str| matches!(s, Synchronizer::NotConfigured(w) if w.contains(why));
+    // Nothing is signed before settings name a synchronizer
+    assert_eq!(SigningSettings::default().synchronizer, Synchronizer::Unknown);
+    let mut config = BaseConfig::test_minimal().unwrap();
+    config.agent_network = Some("devnet".into());
+    config.synchronizer_id = "global-domain::1220d1::37-8".into();
+    let settings = SigningSettings::from_config(&config);
+    assert_eq!(settings.synchronizer, Synchronizer::expected("global-domain::1220d1"));
+    let linked = settings.verify_mode(true);
+    assert!(linked.strict_all && linked.synchronizer == settings.synchronizer);
+    let forced = settings.forced_mode();
+    assert_eq!((forced.strict_all, forced.setting), (false, tx_verifier::VerifySetting::Observe));
+    assert_eq!(forced.synchronizer, settings.synchronizer);
+    // MainNet's is pinned; a configured id that names another leaves the agent without one
+    config.agent_network = Some("mainnet".into());
+    let pinned = tx_verifier::synchronizer::MAINNET_SYNCHRONIZER;
+    let refused = SigningSettings::from_config(&config).synchronizer;
+    assert!(not_configured(&refused, "is not mainnet's synchronizer"), "{refused:?}");
+    config.synchronizer_id = format!("{pinned}::36-7");
+    assert_eq!(SigningSettings::from_config(&config).synchronizer, Synchronizer::expected(pinned));
+    config.agent_network = Some("devnet".into());
+    config.synchronizer_id = String::new();
+    let refused = SigningSettings::from_config(&config).synchronizer;
+    assert!(not_configured(&refused, "SYNCHRONIZER_ID is not set for devnet"), "{refused:?}");
+    // An onboarding agent, which does not attach, signs with the default checks on the network
+    // its operator chose and the synchronizer of its env file, by the same rules
+    let onboarding = crate::control::onboarding_signing_settings("global-domain::1220d1::37-8", Some("devnet"), "http://127.0.0.1:1");
+    assert_eq!(onboarding.synchronizer, Synchronizer::expected("global-domain::1220d1"));
+    assert_eq!(onboarding.verify, tx_verifier::VerifySetting::Default);
+    let on = |id: &str, network, rpc| crate::control::onboarding_signing_settings(id, network, rpc).synchronizer;
+    assert_eq!(on(&format!("{pinned}::36-7"), None, crate::MAINNET_RPC_URL), Synchronizer::expected(pinned));
+    assert_eq!(on("", Some("mainnet"), "http://127.0.0.1:1"), Synchronizer::expected(pinned));
+    assert!(not_configured(&on("global-domain::1220d1", Some("mainnet"), "http://127.0.0.1:1"), "is not mainnet's"));
+    assert!(not_configured(&on("", Some("devnet"), "http://127.0.0.1:1"), "is not set for devnet"));
+    assert!(not_configured(&on(&format!("{pinned}::36-7"), None, "http://127.0.0.1:1"), "AGENT_NETWORK"));
+}
+
+#[test]
+fn the_network_comes_from_the_operator_never_from_the_server() {
+    use crate::control::signing_network;
+    use tx_verifier::Synchronizer;
+    use tx_verifier::synchronizer::{MAINNET_SYNCHRONIZER, TESTNET_SYNCHRONIZER};
+    // A known endpoint names its network; AGENT_NETWORK names any, and must agree with it
+    assert_eq!(signing_network(None, crate::MAINNET_RPC_URL), Ok("mainnet"));
+    assert_eq!(signing_network(None, "https://ORDERBOOK-MAINNET.silvana.dev/"), Ok("mainnet"));
+    assert_eq!(signing_network(None, "https://book-rpc.silvana.link:443"), Ok("mainnet"));
+    assert_eq!(signing_network(None, crate::DEVNET_RPC_URL), Ok("devnet"));
+    assert_eq!(signing_network(Some(" DevNet "), crate::DEVNET_RPC_URL), Ok("devnet"));
+    for (set, network) in [("mainnet", "mainnet"), ("testnet", "testnet"), ("devnet", "devnet"), ("local", "local")] {
+        assert_eq!(signing_network(Some(set), "http://127.0.0.1:50051"), Ok(network));
+    }
+    for (set, rpc, why) in [
+        (None, "http://127.0.0.1:50051", "set AGENT_NETWORK to mainnet, testnet, devnet or local"),
+        (None, "https://orderbook-mainnet.example.org", "is not a known endpoint"),
+        (Some(" "), "http://127.0.0.1:50051", "is not a known endpoint"),
+        (Some("prod"), "http://127.0.0.1:50051", "AGENT_NETWORK=\"prod\" is not mainnet, testnet, devnet or local"),
+        (Some("devnet"), crate::MAINNET_RPC_URL, "is the mainnet endpoint"),
+        (Some("local"), crate::DEVNET_RPC_URL, "is the devnet endpoint"),
+    ] {
+        let err = signing_network(set, rpc).unwrap_err();
+        assert!(err.contains(why), "{set:?} {rpc}: {err}");
+    }
+    // What a server's configuration names never moves an agent off its network's synchronizer:
+    // not CANTON_CHAIN, and not the network a SYNCHRONIZER_ID prefix would suggest
+    let mut config = BaseConfig::test_minimal().unwrap();
+    config.agent_network = None;
+    config.orderbook_grpc_url = crate::MAINNET_RPC_URL.into();
+    for (chain, id) in [
+        (Some("devnet"), "global-domain::1220d1"),
+        (Some("testnet"), TESTNET_SYNCHRONIZER),
+        (None, TESTNET_SYNCHRONIZER),
+    ] {
+        config.canton_chain = chain.map(str::to_string);
+        config.synchronizer_id = id.into();
+        let synchronizer = SigningSettings::from_config(&config).synchronizer;
+        assert!(
+            matches!(&synchronizer, Synchronizer::NotConfigured(why) if why.contains("is not mainnet's synchronizer")),
+            "{chain:?} {id}: {synchronizer:?}"
+        );
+    }
+    config.canton_chain = Some("devnet".into());
+    config.synchronizer_id = String::new();
+    assert_eq!(SigningSettings::from_config(&config).synchronizer, Synchronizer::expected(MAINNET_SYNCHRONIZER));
+    // On an rpc that is not a known endpoint, the server's CANTON_CHAIN and SYNCHRONIZER_ID
+    // alone sign nothing; the operator's AGENT_NETWORK decides
+    config.orderbook_grpc_url = "https://rpc.example.org:443".into();
+    config.canton_chain = Some("devnet".into());
+    config.synchronizer_id = "global-domain::1220d1".into();
+    let unset = SigningSettings::from_config(&config).synchronizer;
+    assert!(matches!(&unset, Synchronizer::NotConfigured(why) if why.contains("AGENT_NETWORK")), "{unset:?}");
+    config.agent_network = Some("mainnet".into());
+    assert!(matches!(SigningSettings::from_config(&config).synchronizer, Synchronizer::NotConfigured(_)));
+    config.agent_network = Some("local".into());
+    assert_eq!(SigningSettings::from_config(&config).synchronizer, Synchronizer::expected("global-domain::1220d1"));
+}
+
+/// A transfer of `me` on the tests' synchronizer, its expectation and its own hash.
+fn transfer_signed_by(me: &str) -> (Vec<u8>, tx_verifier::OperationExpectation, String) {
+    use base64::Engine as _;
+    use crate::control::commands::tests::fixture;
+    let bytes = fixture::cc_transfer(&fixture::Shape {
+        agent: me.into(),
+        paid: fixture::bob(),
+        declared: fixture::bob(),
+        amount: "10".into(),
+        input: "100".into(),
+        change: "90".into(),
+        extra: None,
+        second_root: false,
+        command_id: "cmd-1".into(),
+    });
+    let expectation = tx_verifier::OperationExpectation::TransferCc {
+        sender_party: me.into(),
+        receiver_party: fixture::bob(),
+        amount: "10".into(),
+        command_id: "cmd-1".into(),
+        dso_party: None,
+    };
+    let hash = tx_verifier::hasher::try_compute_hash(&bytes, "V2").unwrap();
+    (bytes, expectation, base64::engine::general_purpose::STANDARD.encode(hash))
+}
+
+#[test]
+fn a_process_that_installed_no_settings_signs_nothing_and_installed_ones_sign() {
+    use crate::control::{SettingsSlot, production_uninstalled};
+    let me = crate::control::commands::tests::fixture::party("agent", 0xa7);
+    let (bytes, expectation, hash) = transfer_signed_by(&me);
+    let verify = |settings: &SigningSettings| {
+        tx_verifier::verify_and_hash_with(&bytes, &hash, "V2", &expectation, settings.verify_mode(false), false).unwrap()
+    };
+    // The production default, not the tests' fallback: no synchronizer, so nothing is signed
+    let slot = SettingsSlot::new();
+    let r = verify(&slot.get_or(production_uninstalled));
+    assert_eq!((r.accepted, r.refusal), (false, Some(tx_verifier::RefusalKind::Structure)), "{r:?}");
+    assert!(r.rejection_reason.unwrap().contains("the agent's synchronizer is not known"));
+    // What the daemon's attach and `control execute` install: the agent's own settings
+    let mut config = BaseConfig::test_minimal().unwrap();
+    slot.install(SigningSettings::from_config(&config));
+    let r = verify(&slot.get_or(production_uninstalled));
+    assert!(r.accepted, "{r:?}");
+    // Onboarding installs its settings only where none are: what attach installed stays
+    slot.install_unless_installed(crate::control::onboarding_signing_settings("", Some("local"), "http://127.0.0.1:1"));
+    assert!(verify(&slot.get_or(production_uninstalled)).accepted);
+    let onboarding = SettingsSlot::new();
+    onboarding.install_unless_installed(crate::control::onboarding_signing_settings(
+        crate::test_util::SYNCHRONIZER,
+        Some("local"),
+        "http://127.0.0.1:1",
+    ));
+    assert!(verify(&onboarding.get_or(production_uninstalled)).accepted);
+    // Without its network, an onboarding agent on an rpc that is not a known endpoint signs nothing
+    let unset = SettingsSlot::new();
+    unset.install_unless_installed(crate::control::onboarding_signing_settings(
+        crate::test_util::SYNCHRONIZER,
+        None,
+        "http://127.0.0.1:1",
+    ));
+    let r = verify(&unset.get_or(production_uninstalled));
+    assert_eq!(r.refusal, Some(tx_verifier::RefusalKind::Structure));
+    assert!(r.rejection_reason.unwrap().contains("set AGENT_NETWORK"));
+    // `control execute` installs over what is installed: the agent's [verify] is what it signs with
+    config.verify.mode = agent_logic::config::VerifyModeSetting::Enforce;
+    slot.install(SigningSettings::from_config(&config));
+    assert_eq!(slot.get_or(production_uninstalled).verify, tx_verifier::VerifySetting::Enforce);
+}

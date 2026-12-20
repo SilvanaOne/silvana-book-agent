@@ -480,7 +480,7 @@ The `onboard` command performs 12 steps automatically:
 
 1. Load the agent key (from `--private-key`, a prompt, or `.env`) or generate one (following the server's advertised default — Ed25519 unless the server advertises P-384 — or `--key-spec ed25519|p384`); only a generated key is written to `.env` as `PARTY_AGENT_PRIVATE_KEY`, and the file is then mode 0600. The party and public key already recorded are checked against the key before anything is written.
 2. Connect to the orderbook RPC (raw gRPC, no auth yet).
-3. Fetch server configuration (`GetAgentConfig`) → write `.env` and seed `agent.toml`; `PARTY_FEE` and `PARTY_PREPAID_TRAFFIC` are written only where none is set, and never replaced.
+3. Fetch server configuration (`GetAgentConfig`) → write `.env` and seed `agent.toml`; `PARTY_FEE` and `PARTY_PREPAID_TRAFFIC` are written only where none is set, and never replaced. Only the variables listed below the [`.env` table](#env--environment-variables) as taken from the rpc are written from it, each line read as the agent reads its `.env` (an `export` prefix, quotes and comments included); any other line is named in a warning and not written.
 4. Register on the waiting list (`RegisterAgent`, signed).
 5. Poll for `SIGNATURE_REQUIRED` status. Steps 5 to 8 share one time limit (`--timeout`); a status the agent does not know ends the run with the server's message, and an unavailable rpc is retried within the limit.
 6. Fetch and sign the Canton topology multihash, once the key type the server records matches the agent key.
@@ -557,7 +557,8 @@ cloud-agent --quote-private-key <HEX> agent
 | `PARTY_AGENT_PUBLIC_KEY`         | Base58 public key (32-byte Ed25519 key or 120-byte P-384 SubjectPublicKeyInfo), derived from the private key |         yes          |
 | `ORDERBOOK_GRPC_URL`             | Orderbook gRPC endpoint                                                |         yes          |
 | `CANTON_CHAIN`                   | `devnet` \| `testnet` \| `mainnet`                                     |         yes          |
-| `SYNCHRONIZER_ID`                | Canton synchronizer ID                                                 |         yes          |
+| `AGENT_NETWORK`                  | The network the agent signs on: `mainnet` \| `testnet` \| `devnet` \| `local`. Only you set it: the server's configuration never does, and neither `CANTON_CHAIN` nor `SYNCHRONIZER_ID` decides the network. Unset, the network is that of `ORDERBOOK_GRPC_URL` when it is the MainNet or DevNet endpoint; with any other rpc the agent signs nothing until it is set. When both name a network, they must agree |          no          |
+| `SYNCHRONIZER_ID`                | Canton synchronizer ID; the agent signs only transactions on it (on MainNet and TestNet it must name the network's own) |         yes          |
 | `NODE_NAME`                      | Canton node name for routing                                           |         yes          |
 | `VENUE_BRANCH`                   | RFQ V2 analytics branch stamped into this agent's JWT; slug `^[a-z0-9][a-z0-9-]{1,19}$`. Unset = server default `main`. Production cloud-agents: `agent` |          no          |
 | `RFQ_V2_ONLY`                    | Overrides the top-level `rfq_v2_only` flag in `agent.toml` (same idiom as `RFQ_V2_ENABLED`: inert without a `[liquidity_provider]` section) — see the `agent.toml` section below |          no          |
@@ -582,6 +583,8 @@ cloud-agent --quote-private-key <HEX> agent
 | `PREPAID_TRAFFIC_TOPUP_CC`       | CC moved into the prepaid-traffic balance per top-up                   |         yes          |
 | `MAX_SETTLEMENT_RETRIES`         | Failed attempts of one settlement step before the agent abandons the settlement and, if it has not allocated yet, cancels it; permanent errors abandon at once (default `30`, about 28 min of backoff) | no |
 | `AGENT_MAX_PENDING_PER_COUNTERPARTY` | Open settlements allowed with one counterparty; further proposals are rejected (default `10`) | no |
+
+**Taken from the rpc.** `onboard` writes these variables from the rpc's configuration: `CANTON_CHAIN`, `SYNCHRONIZER_ID`, `NODE_NAME`, `LEDGER_SERVICE_PUBLIC_KEY`, `DSO`, `PARTY_SETTLEMENT_OPERATOR`, `PARTY_ORDERBOOK_FEE`, `MERGE_THRESHOLD`, `MERGE_MAX_AMULETS`, `MERGE_POLL_INTERVAL_SEC`, `LOG_DESTINATION`, `RECURRING_PAYMENT_PACKAGE_NAME`, `MIN_PREPAID_TRAFFIC_BALANCE_CC` and `PREPAID_TRAFFIC_TOPUP_CC`, each from the first line that sets it. The platform parties are pinned only where the env sets none, and `ORDERBOOK_GRPC_URL` is always the rpc you gave. Any other variable the configuration sets, whatever its spelling, is named in a warning and not written: the agent's keys and party, `AGENT_NETWORK`, `ETHEREUM_RPC_URL`, the signer, the folders and log files (`LOG_DIR`, `LOG_FILE_PREFIX`) and every setting not listed here stay yours. A line with a `$`, which the loader would replace with another variable's value, and a value that an env file line cannot hold as it is (one with a line break or another control character, a single quote or a backslash) are not written either.
 
 #### Sequencer congestion (advanced)
 
@@ -692,7 +695,7 @@ packages = [
 ]
 ```
 
-`selected` takes 1 to 256 different package ids. The Agent page's Packages tab copies this section for you. With `selected`, the agent checks every transaction before it signs it and refuses one that uses a package outside the list (`package_not_allowed`), and it signs only when its own hash of the transaction matches the server's, so the bytes it checked are the bytes it signs; `all` checks nothing. A linked agent also checks the packages rule of its signed policy before every signature, and the ledger service can refuse a transaction that uses a package outside it.
+`selected` takes 1 to 256 different package ids. The Agent page's Packages tab copies this section for you. With `selected`, the agent checks every transaction before it signs it and refuses one that uses a package outside the list (`package_not_allowed`); `all` checks nothing. Either way the agent signs only its own hash of the transaction, and only when it matches the server's, so the bytes it checked are the bytes it signs. A linked agent also checks the packages rule of its signed policy before every signature, and the ledger service can refuse a transaction that uses a package outside it.
 
 An optional `[verify]` section sets `mode = "default"`, `"observe"` or `"enforce"`: how the verifier's newer checks act while the agent is not linked (see [docs/control.md](docs/control.md)). A linked agent enforces them all.
 
@@ -765,7 +768,7 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `--no-restore`      | Skip loading previous state from `agent-state.json`          |
 | `--no-reject`       | Accept all proposals without RFQ-state verification          |
 | `--dry-run`         | Prepare and verify transactions without signing or executing (not available for `agent`; `buy` and `sell` still accept real quotes); also shows what the checks before a signature would answer: the content check of a linked agent and the packages check |
-| `--force`           | Sign and execute even if verification fails (never under a `[vetted_packages]` selection) |
+| `--force`           | Sign and execute even if a field check that enforces (see `[verify]`) refuses the transaction: the agent verifies it again with that check only observed, and its own hash must still match the server's. Never past a hash or structural refusal, for a USDCx operation or a DvP acceptance, or for a linked agent |
 | `--confirm`         | Prompt for confirmation before signing each transaction; no answer within 120s, or 120s waiting behind another prompt, declines it |
 | `--verbose`         | Enable verbose logging                                       |
 | `--config <PATH>`   | Path to agent.toml (default: `agent.toml`)                   |
@@ -808,9 +811,9 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `lock vote …`                                                                                 | Process voting lock/unlock requests on `LockController` |
 | `lock resize …`                                                                               | Resize lock amount on `LockController`                  |
 | `lock terminate …`                                                                            | Terminate lock on `LockController`                      |
-| `sign multihash --input <B64>`                                                                | Sign a Canton 34-byte multihash                         |
-| `sign message --input <TEXT>`                                                                 | Sign a UTF-8 text message                               |
-| `sign binary --input <HEX>`                                                                   | Sign hex-encoded binary data                            |
+| `sign multihash --input <B64>`                                                                | Sign a Canton 34-byte multihash, unverified: manual use only, and refused for a linked agent |
+| `sign message --input <TEXT>`                                                                 | Sign a UTF-8 text message, unverified: manual use only, and refused for a linked agent |
+| `sign binary --input <HEX>`                                                                   | Sign hex-encoded binary data, unverified: the bytes could be a transaction hash, so sign only bytes you produced; refused for a linked agent |
 | `usdcx status` / `usdcx onboard` / `usdcx deposit` / `usdcx mint` / `usdcx burn` / `usdcx track` | USDCx bridge (see below)                             |
 | `control link --code <LNK-…>` / `control add` / `control remove` / `control capabilities`     | Link the agent with a link code, and change its controllers. The Agent page makes no link code for an existing agent yet: a new agent links during `onboard` with an `AGT-<invite>-<link>` code |
 | `control show [--offline] [--json]`                                                           | Controllers, pending changes, policy, log head, marker  |
@@ -895,7 +898,13 @@ The agent opens this stream when `[liquidity_provider]` is configured in `agent.
 
 ### Security Model
 
-- **Two-phase signing** — The server prepares a transaction and returns the bytes and a hash. The agent independently recomputes the hash, verifies the transaction with `tx-verifier`, and only then signs.
-- **Transaction verification** — Before signing, `tx-verifier` checks that the prepared transaction matches the requested operation (correct template, parties, amounts). This prevents the server from tricking the agent into signing unexpected transactions.
+- **Two-phase signing** — The server prepares a transaction and returns the bytes and a hash. The agent verifies the transaction with `tx-verifier` and recomputes its hash from the bytes; it signs only that hash, and only when it equals the server's. A hash that differs, or that cannot be computed (a hashing scheme the agent does not recompute, say), is refused for every operation and in every mode, and `--force` does not override that.
+- **Transaction verification** — Before signing, `tx-verifier` checks the prepared transaction against the requested operation. In every mode and for every agent, and past any `--force`, it refuses a transaction that fails:
+  - the hash rule above;
+  - the shape every transaction must have: each node reached from the roots once, only the node kinds and the number of roots the operation's transactions have, no lookup by key and no contract key, each input contract listed once, the agent alone in `act_as` and as the root's controller, and the agent's synchronizer (the network's own on MainNet and TestNet, else `SYNCHRONIZER_ID`; the network is `AGENT_NETWORK`, else that of a known rpc endpoint, never the server's configuration);
+  - the operation's own structure, the templates and choices it runs: a multicall must make exactly the calls the agent asked for, a lock operation must exercise the contract the agent named and make as many fee payments as it asked for, and a token transfer is read as a transfer to oneself or to another party from the transfer the transaction records, and keeps every coin it creates;
+  - the checks that refused before, such as a CC transfer's receiver and amount.
+
+  These checks name templates and choices by module and entity, not by package id, so they assume the packages are genuine: a package that reuses those names would pass them. Only a `[vetted_packages]` selection in agent.toml (see [`[control]` and `[vetted_packages]`](#agenttoml--agent-settings)) or, for a linked agent, a policy whose packages rule lists the vetted packages enforces that ([docs/control.md](docs/control.md)). PayFee, which no server builds any more, is never signed. The other checks are field checks, and some are routing fields: the receiver and amount of a traffic top-up and of a token transfer, the outputs of a CC split, the receivers and amounts of a batch payment and of a lock's fees, and the legs and outflows of a multicall or an atomic settlement. While the agent is not linked and `[verify]` is `default`, a field check only logs and counts what it finds, and the transaction is still signed. Field checks refuse under `[verify] mode = "enforce"`, always for a linked agent, and always for a DvP acceptance and the six USDCx operations. A later release makes them refuse by default, operation by operation.
 - **JWT authentication** — Self-describing JWTs embed the agent's public key (EdDSA per RFC 8037, ES384 per RFC 7518); the server verifies the public key fingerprint matches the party ID.
 - **Private key isolation** — The agent private key is only used locally for signing transaction hashes and JWTs. It is never transmitted to the server.

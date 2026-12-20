@@ -23,7 +23,7 @@ use orderbook_proto::rfqv2::{
 };
 use prost::Message;
 use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2;
-use tx_verifier::{OperationExpectation, VerifyMode};
+use tx_verifier::OperationExpectation;
 use v2::interactive::metadata::input_contract::Contract as InputContractOneof;
 use v2::interactive::metadata::{InputContract, SubmitterInfo};
 use v2::interactive::transaction::v1::{Create, Exercise, Node as V1Node, node::NodeType};
@@ -43,7 +43,8 @@ use crate::control::{ControlCommands, ControlOptions, FromAgentConfig, RpcError}
 use crate::holdings_cache::{CC_INSTRUMENT, CachedHolding, instrument_key};
 use crate::ledger_client::{ATOMIC_EXECUTE_AMBIGUOUS, CommandSearch};
 
-const SYNC: &str = "sync::1";
+/// The agent's synchronizer: the one the transactions built in tests run on.
+const SYNC: &str = "global-domain::1220c0ffee";
 const VENUE: &str = "00fe01";
 const LP_INPUT: &str = "00fe02";
 const PKG: &str = fixture::PKG;
@@ -428,6 +429,7 @@ fn encode(s: &Settle) -> Vec<u8> {
                 act_as: vec![s.agent.clone()],
                 command_id: s.command_id.clone(),
             }),
+            synchronizer_id: crate::test_util::SYNCHRONIZER.into(),
             input_contracts: inputs
                 .into_iter()
                 .map(|c| InputContract {
@@ -639,9 +641,9 @@ impl DirectedSubmit for Submit {
         };
         let server = base64::engine::general_purpose::STANDARD.encode(server);
         let mode = if self.observe {
-            VerifyMode { strict_all: false, setting: tx_verifier::VerifySetting::Observe }
+            crate::test_util::verify_mode(false, tx_verifier::VerifySetting::Observe)
         } else {
-            VerifyMode { strict_all: true, ..VerifyMode::default() }
+            crate::test_util::verify_mode(true, tx_verifier::VerifySetting::Default)
         };
         let verification =
             tx_verifier::verify_and_hash_with(&bytes, &server, "V2", expectation, mode, false)?;
@@ -1728,7 +1730,7 @@ async fn every_rewrite_of_the_settle_is_refused_with_zero_signatures() {
         &hash,
         "V2",
         &expectation,
-        VerifyMode { strict_all: true, ..VerifyMode::default() },
+        crate::test_util::verify_mode(true, tx_verifier::VerifySetting::Default),
         false,
     )
     .unwrap();

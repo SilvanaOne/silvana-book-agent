@@ -1396,6 +1396,7 @@ pub(crate) mod burn_tx {
                     act_as: vec![agent.to_string()],
                     command_id: s.command_id.clone(),
                 }),
+                synchronizer_id: crate::test_util::SYNCHRONIZER.into(),
                 input_contracts: inputs
                     .into_iter()
                     .map(|c| InputContract {
@@ -1669,6 +1670,7 @@ pub(crate) mod burn_desk {
                 summary: "UsdcxBurn VERIFIED".into(),
                 warnings: Vec::new(),
                 rejection_reason: None,
+                refusal: None,
                 burn_holding_cids: burn_tx::INPUTS.iter().map(|c| c.to_string()).collect(),
                 hash_check: HashCheck::Match,
                 coverage: Coverage::Fields,

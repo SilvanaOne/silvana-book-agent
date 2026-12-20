@@ -266,6 +266,9 @@ pub struct BaseConfig {
 
     /// `CANTON_CHAIN`: the network; control supports `devnet` and `mainnet`.
     pub canton_chain: Option<String>,
+    /// `AGENT_NETWORK`: the network the agent signs on, as its operator set it; the server's
+    /// configuration never sets it. Unset, it is the network of a known rpc endpoint.
+    pub agent_network: Option<String>,
     /// `PARTY_FEE`: the platform fee party, pinned locally.
     pub party_fee: Option<String>,
     /// `PARTY_PREPAID_TRAFFIC`: the prepaid traffic party, pinned locally.
@@ -380,7 +383,8 @@ impl BaseConfig {
         );
         Ok(Self {
             orderbook_grpc_url: String::new(),
-            synchronizer_id: String::new(),
+            // A synchronizer of no network, which the agent's checks expect its transactions on
+            synchronizer_id: "global-domain::1220c0ffee".to_string(),
             party_id: "test-party".to_string(),
             private_key: SealedPartyKey::seal_ed25519(&mut seed)?,
             public_key_hex: String::new(),
@@ -426,6 +430,7 @@ impl BaseConfig {
             rfq_v2_fee_tokens: Vec::new(),
             atomic_quote_key: None,
             canton_chain: None,
+            agent_network: Some("local".to_string()),
             party_fee: None,
             party_prepaid_traffic: None,
             party_traffic_fee: None,
@@ -834,6 +839,7 @@ impl BaseConfig {
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            agent_network: optional_env(crate::control_store::NETWORK_ENV),
             party_fee: None,
             party_prepaid_traffic: None,
             party_traffic_fee: None,
@@ -1031,12 +1037,12 @@ impl BaseConfig {
                 overrides.private_key.as_deref().map(String::as_str),
                 &env_lookup,
             )?,
-            crate::signer::SignerMode::Remote { socket } => {
+            crate::signer::SignerMode::Remote { link } => {
                 let set = |v: &Option<Zeroizing<String>>| v.as_deref().is_some_and(|k| !k.trim().is_empty());
                 if set(&overrides.private_key) || set(&overrides.quote_private_key) {
                     bail!("--private-key and --quote-private-key cannot be used when the operational signer holds the keys");
                 }
-                remote_party_key(&socket, party_id.trim(), &env_lookup)?
+                remote_party_key(&link, party_id.trim(), &env_lookup)?
             }
         };
         let agent_key = derive_agent_key(&private_key)?;
@@ -1561,6 +1567,7 @@ impl BaseConfig {
             rfq_v2_fee_tokens: rfq_v2_fee_tokens(std::env::var("RFQ_V2_FEE_TOKENS").ok().as_deref())?,
             atomic_quote_key,
             canton_chain: optional_env(crate::control_store::CHAIN_ENV),
+            agent_network: optional_env(crate::control_store::NETWORK_ENV),
             party_fee: pinned_party_env("PARTY_FEE")?,
             party_prepaid_traffic: pinned_party_env("PARTY_PREPAID_TRAFFIC")?,
             party_traffic_fee: pinned_party_env("PARTY_TRAFFIC_FEE")?,
@@ -2396,9 +2403,9 @@ fn resolve_party_private_key_from_lookup(
 /// The env var both the agent and the operational signer read the ticket thresholds from.
 pub const TICKET_THRESHOLD_AMOUNTS_ENV: &str = "TICKET_THRESHOLD_AMOUNTS";
 
-/// The party key held by the operational signer at `socket`, under the pinned root keys.
+/// The party key held by the operational signer at `link`, under the pinned root keys.
 fn remote_party_key(
-    socket: &Path,
+    link: &crate::signer::SignerLink,
     party_id: &str,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<SealedPartyKey> {
@@ -2435,7 +2442,7 @@ fn remote_party_key(
     else {
         bail!("PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY must be an ML-DSA-65 SPKI public key");
     };
-    let remote = crate::signer::RemoteComposite::connect(socket, network, party_id, root_p384, root_mldsa65)?;
+    let remote = crate::signer::RemoteComposite::connect(link, network, party_id, root_p384, root_mldsa65)?;
     Ok(SealedPartyKey::RemoteCompositeP384MlDsa65(remote))
 }
 

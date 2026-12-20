@@ -1,34 +1,79 @@
-//! The store's service on a signer's socket: the signer's side, over any backend. The signer's
-//! clock times leases; only codes leave, the reasons go to the signer's log.
+//! The store's service on a signer's socket: the signer's side, over any backend, or relayed raw
+//! to a service elsewhere. The serving side's clock times leases; only codes leave.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orderbook_proto::signer as proto;
 use orderbook_proto::signer::agent_store_server::AgentStore;
+use prost::Message as _;
 use tonic::{Request, Response, Status};
 
 use crate::error::{Result, StoreCode, StoreError};
 use crate::names::{Holder, LeaseName, Scope, StateKey};
-use crate::store::{ConfigSource, LeaseStore, LogSink, StateStore};
+use crate::store::{ConfigSource, Lease, LeaseStore, LogSink, StateStore};
 use crate::wire::{config_to, event_from, expect_from, lease_from, lease_to, refused, scope_from};
 
 pub use orderbook_proto::signer::agent_store_server::AgentStoreServer;
 
-/// Which scopes this signer serves; anything else is `Denied`.
-pub trait Admit: Send + Sync + 'static {
-    fn admits(&self, scope: &Scope) -> impl Future<Output = bool> + Send;
+/// Who may use which scope. `bearer` is the token from `authorization: Bearer`, if one came.
+pub trait Authorize: Send + Sync + 'static {
+    /// `Unauthenticated` without a token it accepts, `Denied` for a scope the token does not grant.
+    fn authorize(&self, bearer: Option<&str>, scope: &Scope) -> impl Future<Output = Result<()>> + Send;
+    /// The token's own scope, for an agent that starts knowing only its token.
+    fn own_scope(&self, bearer: Option<&str>) -> impl Future<Output = Result<Scope>> + Send;
 }
 
-/// The service over a backend that keeps config, state, leases and logs.
-pub struct StoreService<B, A> {
-    backend: B,
-    admit: A,
+/// The store's calls, by the names a relay carries them under.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreMethod {
+    GetConfig,
+    GetState,
+    PutState,
+    DeleteState,
+    ListState,
+    AcquireLease,
+    RenewLease,
+    ReleaseLease,
+    AppendLogs,
 }
 
-impl<B, A> StoreService<B, A> {
-    pub fn new(backend: B, admit: A) -> Self {
-        Self { backend, admit }
+impl StoreMethod {
+    pub const ALL: [Self; 9] = [
+        Self::GetConfig,
+        Self::GetState,
+        Self::PutState,
+        Self::DeleteState,
+        Self::ListState,
+        Self::AcquireLease,
+        Self::RenewLease,
+        Self::ReleaseLease,
+        Self::AppendLogs,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GetConfig => "store.get_config",
+            Self::GetState => "store.get_state",
+            Self::PutState => "store.put_state",
+            Self::DeleteState => "store.delete_state",
+            Self::ListState => "store.list_state",
+            Self::AcquireLease => "store.acquire_lease",
+            Self::RenewLease => "store.renew_lease",
+            Self::ReleaseLease => "store.release_lease",
+            Self::AppendLogs => "store.append_logs",
+        }
     }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.as_str() == name)
+    }
+}
+
+/// The token after `Bearer `, if the request carries one a header can hold.
+fn bearer<T>(request: &Request<T>) -> Option<String> {
+    let value = request.metadata().get("authorization")?.to_str().ok()?;
+    let token = value.strip_prefix("Bearer ")?;
+    (!token.is_empty() && token.len() <= crate::client::MAX_BEARER).then(|| token.to_string())
 }
 
 fn now_ms() -> Result<i64> {
@@ -36,10 +81,11 @@ fn now_ms() -> Result<i64> {
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_millis()).ok())
-        .ok_or_else(|| StoreError::new(StoreCode::Internal, "the signer's clock"))
+        .ok_or_else(|| StoreError::new(StoreCode::Internal, "the store's clock"))
 }
 
-fn refuse(call: &'static str, e: &StoreError) -> proto::StoreRefused {
+fn refuse(call: StoreMethod, e: &StoreError) -> proto::StoreRefused {
+    let call = call.as_str();
     match e.code() {
         StoreCode::Conflict | StoreCode::LeaseHeld | StoreCode::NotFound => {
             tracing::debug!(target: "agent_store", call, code = %e.code(), reason = e.reason(), "store call refused");
@@ -49,42 +95,50 @@ fn refuse(call: &'static str, e: &StoreError) -> proto::StoreRefused {
     refused(e)
 }
 
-impl<B, A: Admit> StoreService<B, A> {
-    async fn scope(&self, scope: Option<&proto::StoreScope>) -> Result<Scope> {
-        let scope = scope_from(scope)?;
-        if self.admit.admits(&scope).await {
-            Ok(scope)
-        } else {
-            Err(StoreError::new(StoreCode::Denied, "a scope this signer does not serve"))
-        }
+/// The service over a backend that keeps config, state, leases and logs.
+pub struct StoreService<B, A> {
+    backend: B,
+    auth: A,
+}
+
+impl<B, A> StoreService<B, A> {
+    pub fn new(backend: B, auth: A) -> Self {
+        Self { backend, auth }
     }
 }
 
-#[tonic::async_trait]
-impl<B, A> AgentStore for StoreService<B, A>
+impl<B, A> StoreService<B, A>
 where
     B: StateStore + LeaseStore + ConfigSource + LogSink + 'static,
-    A: Admit,
+    A: Authorize,
 {
-    async fn get_config(&self, request: Request<proto::GetConfigRequest>) -> std::result::Result<Response<proto::GetConfigResponse>, Status> {
+    async fn scope(&self, bearer: Option<&str>, scope: Option<&proto::StoreScope>) -> Result<Scope> {
+        let scope = scope_from(scope)?;
+        self.auth.authorize(bearer, &scope).await?;
+        Ok(scope)
+    }
+
+    pub async fn handle_get_config(&self, bearer: Option<&str>, r: proto::GetConfigRequest) -> proto::GetConfigResponse {
         use proto::get_config_response::Result as R;
-        let r = request.into_inner();
-        let result = match self.scope(r.scope.as_ref()).await {
+        let scope = match r.scope.as_ref() {
+            Some(_) => self.scope(bearer, r.scope.as_ref()).await,
+            None => self.auth.own_scope(bearer).await,
+        };
+        let result = match scope {
             Ok(scope) => self.backend.config(&scope).await,
             Err(e) => Err(e),
         };
         let result = match result {
             Ok(config) => R::Config(config_to(&config)),
-            Err(e) => R::Refused(refuse("get_config", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::GetConfig, &e)),
         };
-        Ok(Response::new(proto::GetConfigResponse { result: Some(result) }))
+        proto::GetConfigResponse { result: Some(result) }
     }
 
-    async fn get_state(&self, request: Request<proto::GetStateRequest>) -> std::result::Result<Response<proto::GetStateResponse>, Status> {
+    pub async fn handle_get_state(&self, bearer: Option<&str>, r: proto::GetStateRequest) -> proto::GetStateResponse {
         use proto::get_state_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let key = StateKey::new(&r.key)?;
             self.backend.get(&scope, &key).await
         }
@@ -92,16 +146,15 @@ where
         let result = match result {
             Ok(Some(item)) => R::Item(proto::StoreItem { value: item.value, version: item.version.as_str().to_string() }),
             Ok(None) => R::Absent(proto::StoreDone {}),
-            Err(e) => R::Refused(refuse("get_state", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::GetState, &e)),
         };
-        Ok(Response::new(proto::GetStateResponse { result: Some(result) }))
+        proto::GetStateResponse { result: Some(result) }
     }
 
-    async fn put_state(&self, request: Request<proto::PutStateRequest>) -> std::result::Result<Response<proto::PutStateResponse>, Status> {
+    pub async fn handle_put_state(&self, bearer: Option<&str>, r: proto::PutStateRequest) -> proto::PutStateResponse {
         use proto::put_state_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             let key = StateKey::new(&r.key)?;
             let expect = expect_from(r.expect, &r.expect_version)?;
@@ -110,16 +163,15 @@ where
         .await;
         let result = match result {
             Ok(version) => R::Version(version.as_str().to_string()),
-            Err(e) => R::Refused(refuse("put_state", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::PutState, &e)),
         };
-        Ok(Response::new(proto::PutStateResponse { result: Some(result) }))
+        proto::PutStateResponse { result: Some(result) }
     }
 
-    async fn delete_state(&self, request: Request<proto::DeleteStateRequest>) -> std::result::Result<Response<proto::DeleteStateResponse>, Status> {
+    pub async fn handle_delete_state(&self, bearer: Option<&str>, r: proto::DeleteStateRequest) -> proto::DeleteStateResponse {
         use proto::delete_state_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             let key = StateKey::new(&r.key)?;
             let expect = expect_from(r.expect, &r.expect_version)?;
@@ -128,70 +180,65 @@ where
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
-            Err(e) => R::Refused(refuse("delete_state", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::DeleteState, &e)),
         };
-        Ok(Response::new(proto::DeleteStateResponse { result: Some(result) }))
+        proto::DeleteStateResponse { result: Some(result) }
     }
 
-    async fn list_state(&self, request: Request<proto::ListStateRequest>) -> std::result::Result<Response<proto::ListStateResponse>, Status> {
+    pub async fn handle_list_state(&self, bearer: Option<&str>, r: proto::ListStateRequest) -> proto::ListStateResponse {
         use proto::list_state_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             self.backend.list(&scope, &r.prefix).await
         }
         .await;
         let result = match result {
             Ok(keys) => R::Keys(proto::StoreKeys { keys: keys.iter().map(|k| k.as_str().to_string()).collect() }),
-            Err(e) => R::Refused(refuse("list_state", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::ListState, &e)),
         };
-        Ok(Response::new(proto::ListStateResponse { result: Some(result) }))
+        proto::ListStateResponse { result: Some(result) }
     }
 
-    async fn acquire_lease(&self, request: Request<proto::AcquireLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
-        let r = request.into_inner();
+    pub async fn handle_acquire_lease(&self, bearer: Option<&str>, r: proto::AcquireLeaseRequest) -> proto::LeaseResponse {
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let name = LeaseName::new(&r.name)?;
             let holder = Holder::new(&r.instance, &r.boot)?;
             self.backend.acquire(&scope, &name, &holder, now_ms()?, r.ttl_ms).await
         }
         .await;
-        Ok(Response::new(lease_response("acquire_lease", result)))
+        lease_response(StoreMethod::AcquireLease, result)
     }
 
-    async fn renew_lease(&self, request: Request<proto::RenewLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
-        let r = request.into_inner();
+    pub async fn handle_renew_lease(&self, bearer: Option<&str>, r: proto::RenewLeaseRequest) -> proto::LeaseResponse {
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             self.backend.renew(&scope, &lease, now_ms()?, r.ttl_ms).await
         }
         .await;
-        Ok(Response::new(lease_response("renew_lease", result)))
+        lease_response(StoreMethod::RenewLease, result)
     }
 
-    async fn release_lease(&self, request: Request<proto::ReleaseLeaseRequest>) -> std::result::Result<Response<proto::ReleaseLeaseResponse>, Status> {
+    pub async fn handle_release_lease(&self, bearer: Option<&str>, r: proto::ReleaseLeaseRequest) -> proto::ReleaseLeaseResponse {
         use proto::release_lease_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             let lease = lease_from(r.lease.as_ref())?;
             self.backend.release(&scope, &lease).await
         }
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
-            Err(e) => R::Refused(refuse("release_lease", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::ReleaseLease, &e)),
         };
-        Ok(Response::new(proto::ReleaseLeaseResponse { result: Some(result) }))
+        proto::ReleaseLeaseResponse { result: Some(result) }
     }
 
-    async fn append_logs(&self, request: Request<proto::AppendLogsRequest>) -> std::result::Result<Response<proto::AppendLogsResponse>, Status> {
+    pub async fn handle_append_logs(&self, bearer: Option<&str>, r: proto::AppendLogsRequest) -> proto::AppendLogsResponse {
         use proto::append_logs_response::Result as R;
-        let r = request.into_inner();
         let result = async {
-            let scope = self.scope(r.scope.as_ref()).await?;
+            let scope = self.scope(bearer, r.scope.as_ref()).await?;
             if r.events.len() > crate::MAX_LOG_EVENTS {
                 return Err(StoreError::too_large("log batch events"));
             }
@@ -201,17 +248,169 @@ where
         .await;
         let result = match result {
             Ok(()) => R::Done(proto::StoreDone {}),
-            Err(e) => R::Refused(refuse("append_logs", &e)),
+            Err(e) => R::Refused(refuse(StoreMethod::AppendLogs, &e)),
         };
-        Ok(Response::new(proto::AppendLogsResponse { result: Some(result) }))
+        proto::AppendLogsResponse { result: Some(result) }
+    }
+
+    /// One call from its raw request, as a relay delivers it: the raw response, or `Malformed`
+    /// for a request that does not decode.
+    pub async fn dispatch(&self, method: StoreMethod, bearer: Option<&str>, body: &[u8]) -> Result<Vec<u8>> {
+        fn decode<M: prost::Message + Default>(body: &[u8]) -> Result<M> {
+            M::decode(body).map_err(|_| StoreError::malformed("a request that does not decode"))
+        }
+        Ok(match method {
+            StoreMethod::GetConfig => self.handle_get_config(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::GetState => self.handle_get_state(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::PutState => self.handle_put_state(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::DeleteState => self.handle_delete_state(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::ListState => self.handle_list_state(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::AcquireLease => self.handle_acquire_lease(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::RenewLease => self.handle_renew_lease(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::ReleaseLease => self.handle_release_lease(bearer, decode(body)?).await.encode_to_vec(),
+            StoreMethod::AppendLogs => self.handle_append_logs(bearer, decode(body)?).await.encode_to_vec(),
+        })
     }
 }
 
-fn lease_response(call: &'static str, result: Result<crate::Lease>) -> proto::LeaseResponse {
+fn lease_response(call: StoreMethod, result: Result<Lease>) -> proto::LeaseResponse {
     use proto::lease_response::Result as R;
     let result = match result {
         Ok(lease) => R::Lease(lease_to(&lease)),
         Err(e) => R::Refused(refuse(call, &e)),
     };
     proto::LeaseResponse { result: Some(result) }
+}
+
+#[tonic::async_trait]
+impl<B, A> AgentStore for StoreService<B, A>
+where
+    B: StateStore + LeaseStore + ConfigSource + LogSink + 'static,
+    A: Authorize,
+{
+    async fn get_config(&self, request: Request<proto::GetConfigRequest>) -> std::result::Result<Response<proto::GetConfigResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_get_config(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn get_state(&self, request: Request<proto::GetStateRequest>) -> std::result::Result<Response<proto::GetStateResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_get_state(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn put_state(&self, request: Request<proto::PutStateRequest>) -> std::result::Result<Response<proto::PutStateResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_put_state(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn delete_state(&self, request: Request<proto::DeleteStateRequest>) -> std::result::Result<Response<proto::DeleteStateResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_delete_state(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn list_state(&self, request: Request<proto::ListStateRequest>) -> std::result::Result<Response<proto::ListStateResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_list_state(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn acquire_lease(&self, request: Request<proto::AcquireLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_acquire_lease(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn renew_lease(&self, request: Request<proto::RenewLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_renew_lease(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn release_lease(&self, request: Request<proto::ReleaseLeaseRequest>) -> std::result::Result<Response<proto::ReleaseLeaseResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_release_lease(bearer.as_deref(), request.into_inner()).await))
+    }
+
+    async fn append_logs(&self, request: Request<proto::AppendLogsRequest>) -> std::result::Result<Response<proto::AppendLogsResponse>, Status> {
+        let bearer = bearer(&request);
+        Ok(Response::new(self.handle_append_logs(bearer.as_deref(), request.into_inner()).await))
+    }
+}
+
+/// Answers a store call given raw: a service elsewhere, which checks the token itself.
+pub trait Relay: Send + Sync + 'static {
+    fn call(&self, method: StoreMethod, bearer: Option<&str>, body: Vec<u8>) -> impl Future<Output = Result<Vec<u8>>> + Send;
+}
+
+/// The store's service on a socket, each call handed raw to a relay with the caller's token. A
+/// relay that fails answers with its code, as a refusal.
+pub struct RelayService<R> {
+    relay: R,
+}
+
+impl<R> RelayService<R> {
+    pub fn new(relay: R) -> Self {
+        Self { relay }
+    }
+}
+
+async fn relayed<R: Relay, Q: prost::Message, P: prost::Message + Default>(
+    relay: &R,
+    method: StoreMethod,
+    request: Request<Q>,
+    refused: impl FnOnce(proto::StoreRefused) -> P,
+) -> std::result::Result<Response<P>, Status> {
+    let bearer = bearer(&request);
+    let body = request.into_inner().encode_to_vec();
+    let code = |code: StoreCode| proto::StoreRefused { code: code.as_u32() };
+    let reply = match relay.call(method, bearer.as_deref(), body).await {
+        Ok(bytes) => P::decode(bytes.as_slice()).unwrap_or_else(|_| refused(code(StoreCode::Internal))),
+        Err(e) => refused(code(e.code())),
+    };
+    Ok(Response::new(reply))
+}
+
+#[tonic::async_trait]
+impl<R: Relay> AgentStore for RelayService<R> {
+    async fn get_config(&self, request: Request<proto::GetConfigRequest>) -> std::result::Result<Response<proto::GetConfigResponse>, Status> {
+        use proto::get_config_response::Result as R;
+        relayed(&self.relay, StoreMethod::GetConfig, request, |r| proto::GetConfigResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn get_state(&self, request: Request<proto::GetStateRequest>) -> std::result::Result<Response<proto::GetStateResponse>, Status> {
+        use proto::get_state_response::Result as R;
+        relayed(&self.relay, StoreMethod::GetState, request, |r| proto::GetStateResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn put_state(&self, request: Request<proto::PutStateRequest>) -> std::result::Result<Response<proto::PutStateResponse>, Status> {
+        use proto::put_state_response::Result as R;
+        relayed(&self.relay, StoreMethod::PutState, request, |r| proto::PutStateResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn delete_state(&self, request: Request<proto::DeleteStateRequest>) -> std::result::Result<Response<proto::DeleteStateResponse>, Status> {
+        use proto::delete_state_response::Result as R;
+        relayed(&self.relay, StoreMethod::DeleteState, request, |r| proto::DeleteStateResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn list_state(&self, request: Request<proto::ListStateRequest>) -> std::result::Result<Response<proto::ListStateResponse>, Status> {
+        use proto::list_state_response::Result as R;
+        relayed(&self.relay, StoreMethod::ListState, request, |r| proto::ListStateResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn acquire_lease(&self, request: Request<proto::AcquireLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
+        use proto::lease_response::Result as R;
+        relayed(&self.relay, StoreMethod::AcquireLease, request, |r| proto::LeaseResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn renew_lease(&self, request: Request<proto::RenewLeaseRequest>) -> std::result::Result<Response<proto::LeaseResponse>, Status> {
+        use proto::lease_response::Result as R;
+        relayed(&self.relay, StoreMethod::RenewLease, request, |r| proto::LeaseResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn release_lease(&self, request: Request<proto::ReleaseLeaseRequest>) -> std::result::Result<Response<proto::ReleaseLeaseResponse>, Status> {
+        use proto::release_lease_response::Result as R;
+        relayed(&self.relay, StoreMethod::ReleaseLease, request, |r| proto::ReleaseLeaseResponse { result: Some(R::Refused(r)) }).await
+    }
+
+    async fn append_logs(&self, request: Request<proto::AppendLogsRequest>) -> std::result::Result<Response<proto::AppendLogsResponse>, Status> {
+        use proto::append_logs_response::Result as R;
+        relayed(&self.relay, StoreMethod::AppendLogs, request, |r| proto::AppendLogsResponse { result: Some(R::Refused(r)) }).await
+    }
 }

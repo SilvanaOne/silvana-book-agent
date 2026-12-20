@@ -656,10 +656,16 @@ impl MulticallSettler {
         let op_count = final_batches.len().saturating_add(1); // + AcceptDvpAndAllocate
         let params_final =
             self.build_multicall_params(proposal_id, dvp_proposal_cid, final_batches, &holding_cids);
+        // The one call the multicall makes: accept this proposal and allocate the agent's leg
         let expectation = OperationExpectation::ExecuteMulticall {
             party: self.config.party_id.clone(),
             op_count,
             terms,
+            calls: vec![tx_verifier::MulticallCall::AcceptDvpAndAllocate {
+                proposal_id: proposal_id.to_string(),
+                dvp_proposal_cid: dvp_proposal_cid.to_string(),
+            }],
+            holding_cids: holding_cids.clone(),
         };
         let request = PrepareTransactionRequest {
             operation: TransactionOperation::ExecuteMulticall as i32,
@@ -870,7 +876,13 @@ mod settle_tests {
             client,
             holding_cids: vec![AMULET.to_string()],
             request: PrepareTransactionRequest::default(),
-            expectation: OperationExpectation::ExecuteMulticall { party: "p".into(), op_count: 1, terms: None },
+            expectation: OperationExpectation::ExecuteMulticall {
+                party: "p".into(),
+                op_count: 1,
+                terms: None,
+                calls: vec![],
+                holding_cids: vec![],
+            },
         })
     }
 

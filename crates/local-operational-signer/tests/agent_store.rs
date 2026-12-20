@@ -12,6 +12,7 @@ use agent_store::{ConfigSource, Holder, LeaseName, LeaseStore, Scope, StateStore
 use hyper_util::rt::TokioIo;
 use local_operational_signer::keys::{self, KeyKind};
 use local_operational_signer::{Config, serve};
+use sha2::{Digest as _, Sha256};
 use signing_gate::local::sample;
 use signing_gate::policy::tickets::TicketThresholds;
 use signing_gate::record::PartyRecord;
@@ -19,6 +20,8 @@ use tokio::net::UnixStream;
 use tokio::sync::oneshot;
 use tonic::transport::{Endpoint, Uri};
 use tower::service_fn;
+
+const TOKEN: &str = "eyJhbGciOiJNTC1EU0EtNjUifQ.lp-01.token";
 
 struct Fixture {
     dir: PathBuf,
@@ -61,6 +64,16 @@ impl Fixture {
         Scope::new("devnet", &self.record.party_id).unwrap()
     }
 
+    /// What the admin writes: the token's hash, in a file only the signer may read.
+    fn allow_token(&self, token: &str, mode: u32) -> PathBuf {
+        let dir = self.records().join("store-tokens/devnet");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(&self.record.party_id);
+        fs::write(&file, format!("# agent lp-01\n{}\n", hex::encode(Sha256::digest(token.as_bytes())))).unwrap();
+        set_mode(&file, mode);
+        file
+    }
+
     async fn start(&self) -> (oneshot::Sender<()>, SignerStore) {
         let config = Config {
             socket: self.socket(),
@@ -90,7 +103,7 @@ impl Fixture {
             let socket = socket.clone();
             async move { UnixStream::connect(socket).await.map(TokioIo::new) }
         }));
-        (stop, SignerStore::new(channel))
+        (stop, SignerStore::new(channel).with_bearer(TOKEN).unwrap())
     }
 }
 
@@ -103,6 +116,7 @@ impl Drop for Fixture {
 #[tokio::test]
 async fn a_party_with_a_record_gets_a_store_that_passes_the_suite() {
     let f = Fixture::new("suite");
+    f.allow_token(TOKEN, 0o600);
     let (stop, store) = f.start().await;
     let ground = Ground::with(f.scope(), None, "t1").unwrap();
     let failures = conformance(|| store.clone(), Caps { lease_expiry: false }, &ground).await;
@@ -120,6 +134,16 @@ async fn a_party_with_a_record_gets_a_store_that_passes_the_suite() {
 async fn other_parties_are_refused_and_the_config_is_the_admins_file() {
     let f = Fixture::new("refusals");
     let (stop, store) = f.start().await;
+    let key0 = agent_store::StateKey::new("agent-state.json").unwrap();
+    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "no token listed yet");
+    assert_eq!(store.own_config().await.unwrap_err().code(), StoreCode::Unauthenticated, "no party lists the token yet");
+    let file = f.allow_token(TOKEN, 0o640);
+    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "a token file others may read");
+    set_mode(&file, 0o600);
+    assert_eq!(store.get(&f.scope(), &key0).await.unwrap(), None);
+    f.allow_token("another-token", 0o600);
+    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "a token no longer listed");
+    f.allow_token(TOKEN, 0o600);
     let stranger = Scope::new("devnet", &format!("stranger::1220{}", "a".repeat(64))).unwrap();
     let key = agent_store::StateKey::new("agent-state.json").unwrap();
     assert_eq!(store.get(&stranger, &key).await.unwrap_err().code(), StoreCode::Denied);
@@ -137,6 +161,7 @@ async fn other_parties_are_refused_and_the_config_is_the_admins_file() {
     fs::write(config_dir.join("env"), "LOG_LEVEL=info\n").unwrap();
     let config = store.config(&f.scope()).await.unwrap();
     assert_eq!(config.env, vec![("LOG_LEVEL".to_string(), "info".to_string())]);
+    assert_eq!(store.own_config().await.unwrap(), config, "the token finds its own party's config");
     assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
     let _ = stop.send(());
 }

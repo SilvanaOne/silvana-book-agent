@@ -95,8 +95,9 @@ state of other parties there is left alone.
 - A pending controller can sign nothing.
 - A policy's command scopes may name only controllers the log has recorded, which is checked when
   the policy is submitted and accepted rather than on replay, because a scope only restricts.
-- From the first link on, the agent checks every transaction against what it asked for, hashes
-  every transaction locally, and refuses `--force`, `--no-reject` and the `sign` command.
+- From the first link on, the agent checks every transaction against what it asked for, and refuses
+  `--force`, `--no-reject` and the `sign` command. Linked or not, it signs only its own hash of a
+  transaction, and only when that hash matches the server's.
 - These checks read contracts by template name, so they assume genuine packages. Only a policy
   whose packages rule lists the vetted packages, instead of allowing any, or a `[vetted_packages]`
   selection in agent.toml, enforces that.
@@ -153,8 +154,10 @@ A linked agent signs a fee payment only to `PARTY_FEE` and a prepaid traffic top
 it refuses: at startup, or when it becomes linked while running. A running linked agent takes a pin
 that is unset from its own env file on its next poller round, and never replaces one that is set.
 
-The ledger service names both parties, when it has them, in the agent config it serves. Onboarding
-refuses a config that names one that is not a party id, writes each one only when neither the
+The ledger service names both parties, when it has them, in the agent config it serves. Each line
+of the config is read as the agent reads its env file, so an `export` prefix or quotes still name a
+party. Onboarding refuses a config that names one that is not a party id, or names one on a line
+that does not read as one value, writes each one only when neither the
 process environment nor the env file sets it, and prints how both stand. `control link` and the link
 step of onboarding read the agent config for
 a party that is still unset, show it before the typed confirmation and write it once the link is
@@ -287,19 +290,33 @@ or fetch must be listed, or the transaction is refused unsigned with `package_no
 with the package's name and version when the agent knows them or the rpc lists them (it asks at
 most once a minute). A linked
 agent also checks the packages rule of the policy in force, so a transaction passes only when both
-allow it. With a selection, local or the policy's, the agent signs only when its own hash of the
-transaction matches the server's, so the bytes it checked are the bytes it signs; a hash that does
-not match or cannot be computed is refused unsigned with `package_not_allowed`. `all` checks
-nothing.
+allow it. The packages are read only off bytes whose hash the agent computed and matched with the
+server's, the only bytes it signs. `all` checks nothing.
 
 `[verify]` sets how the verifier's newer checks act while the agent is not linked: `default` takes
 each operation's own setting (the newer checks of most operations observe for now), `observe` logs
-and counts what enforcing would refuse and signs as before, and `enforce` refuses. For an operation
-whose fields are checked, enforcing also refuses a transaction whose hash does not match or cannot
-be computed, where observing signs the server's hash and counts it, unless `[vetted_packages]`
-selects packages. A check that refused before refuses in every mode, the USDCx operations and
-accepting a DvP always need a matching hash, and a linked agent enforces everything whatever the
-setting.
+and counts what enforcing would refuse and signs as before, and `enforce` refuses. These field
+checks include routing fields of several operations: the receiver and amount of a traffic top-up
+and of a token transfer, a CC split's outputs, the receivers and amounts of a batch payment and of
+a lock's fees, and the legs and outflows of a multicall or an atomic settlement. So under `default`
+an agent that is not linked signs such a transaction even when one of these differs from what it
+asked for, and only logs and counts the finding; a later release makes them refuse by default,
+operation by operation. `--force` signs past such a refusal: the agent verifies the transaction
+again with that check only observed. The hash is not one of these checks. In every mode, every agent signs only its own hash of a
+transaction, and only when it matches the server's: a hash that does not match or cannot be
+computed (an unknown hashing scheme, say) is refused unsigned, and `--force` does not pass it. A
+check that refused before refuses in every mode and is not forced either, and so do the structural
+checks: every transaction must be one its operation's builder makes, with each node reached from
+the roots once, only the operation's node kinds and number of roots, no lookup by key and no
+contract key, each input contract listed once, the agent alone in `act_as` and as the root's
+controller, and the agent's synchronizer (the network's own on MainNet and TestNet, else
+`SYNCHRONIZER_ID`; the network is `AGENT_NETWORK`, else that of a known rpc endpoint, never the
+server's configuration); a multicall must make exactly the calls the agent asked for, and a lock
+operation must exercise the contract it named and make as many fee payments as it asked for (their
+receivers and amounts are field checks). Every operation has an inspector but PayFee, which no
+server builds any more: it is refused in every mode and never forced. The checks of the USDCx
+operations and of accepting a DvP enforce in every mode and are never forced; and a linked agent
+enforces everything whatever the setting and refuses `--force`.
 
 ## Direct commands
 

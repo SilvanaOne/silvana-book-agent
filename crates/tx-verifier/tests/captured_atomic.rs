@@ -5,7 +5,7 @@ mod common;
 use common::Captured;
 use prost::Message;
 use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2 as v2;
-use tx_verifier::{Coverage, ExpectedFee, OperationExpectation, VerifyMode, WouldRefuse};
+use tx_verifier::{Coverage, ExpectedFee, OperationExpectation, VerifySetting, WouldRefuse};
 use v2::interactive::daml_transaction::node::VersionedNode;
 use v2::interactive::daml_transaction::Node;
 use v2::interactive::metadata::input_contract::Contract as InputContract;
@@ -195,7 +195,7 @@ fn an_unpinned_fee_party_is_a_warning_never_a_refusal() {
         assert!(r.warnings.iter().any(|w| w.contains("PARTY_FEE")), "{}: {:?}", c.fixture_id, r.warnings);
         // Observed or enforced, the missing pin alone is no inspector refusal.
         for strict_all in [false, true] {
-            let mode = VerifyMode { strict_all, ..VerifyMode::default() };
+            let mode = common::mode(strict_all, VerifySetting::Default);
             let v = tx_verifier::verify_and_hash_with(&c.prepared, &c.server_hash_base64, &c.hashing_scheme_version, &e, mode, false)
                 .expect("verification");
             assert!(v.accepted, "{} strict_all={strict_all}: {:?}", c.fixture_id, v.rejection_reason);
@@ -353,7 +353,7 @@ fn upkeep_inspects_clean_in_every_mode() {
             let r = common::inspect(&c);
             assert!(r.summary.contains(" checked: "), "{}: {}", c.fixture_id, r.summary);
             for strict_all in [false, true] {
-                let v = common::verify(&c, VerifyMode { strict_all, ..VerifyMode::default() });
+                let v = common::verify(&c, common::mode(strict_all, VerifySetting::Default));
                 assert!(v.accepted && v.would_refuse.is_empty(), "{} {strict_all}: {:?} {:?}", c.fixture_id, v.rejection_reason, v.would_refuse);
             }
         }
@@ -493,7 +493,8 @@ fn venue_key_mutations_are_flagged() {
         let cases = [
             ("another pair", "terms", mutated(&c, |p| set_created(p, &venue, "pairName", Sum::Text("CBTC-USDC".into()))), c.expectation.clone()),
             ("another key", "quote key", mutated(&c, |p| set_created(p, &venue, "quotePublicKey", Sum::Text("30aa".into()))), c.expectation.clone()),
-            ("no input venue", "not an input contract", mutated(&c, |p| {
+            // The consumed venue unlisted: a structural refusal, before its terms are read
+            ("no input venue", "consumes unlisted contract", mutated(&c, |p| {
                 let inputs = &mut p.metadata.as_mut().expect("metadata").input_contracts;
                 inputs.retain(|ic| !matches!(ic.contract.as_ref(), Some(InputContract::V1(v)) if v.contract_id == old));
             }), c.expectation.clone()),
@@ -511,5 +512,72 @@ fn venue_key_mutations_are_flagged() {
         for (what, needle, bytes, e) in cases {
             assert_flagged(&bytes, &e, needle, &format!("{} {what}", c.fixture_id));
         }
+    }
+}
+
+#[test]
+fn a_settle_or_upkeep_of_another_shape_is_refused_in_every_mode() {
+    use v2::interactive::transaction::v1::Create;
+    use v2::{Identifier, Record, RecordField, Value};
+    let record = |fields: Vec<(&str, Value)>| Value {
+        sum: Some(Sum::Record(Record {
+            record_id: None,
+            fields: fields.into_iter().map(|(l, v)| RecordField { label: l.into(), value: Some(v) }).collect(),
+        })),
+    };
+    let create = |module: &str, entity: &str, cid: &str, argument: Value, party: &str| {
+        NodeType::Create(Create {
+            lf_version: "2.1".into(),
+            contract_id: cid.into(),
+            package_name: "pkg".into(),
+            template_id: Some(Identifier { package_id: "ab".repeat(32), module_name: module.into(), entity_name: entity.into() }),
+            argument: Some(argument),
+            signatories: vec![party.into()],
+            ..Default::default()
+        })
+    };
+    for c in common::load("atomic_dvp_settle") {
+        let e = settle_expectation(&c, false);
+        let p = common::prepared_transaction(&c);
+        let root = root_id(&p);
+        let what = |w: &str| format!("{} {w}", c.fixture_id);
+        // A template outside the model, a create whose record the facts cannot read, a settle of another venue
+        let foreign = create("Foo", "Bar", "00f0", record(vec![]), &c.party);
+        let bytes = common::encode(&common::with_exercise_below(&p, &root, "990", foreign));
+        common::assert_structure_refused(&bytes, &e, "unmodelled templates [\"Foo:Bar\"]", &what("foreign"));
+        let unreadable = create("Splice.Amulet", "Amulet", "00f1", record(vec![("owner", Value { sum: Some(Sum::Party(c.party.clone())) })]), &c.party);
+        let bytes = common::encode(&common::with_exercise_below(&p, &root, "991", unreadable));
+        common::assert_structure_refused(&bytes, &e, "the transaction facts are unreadable", &what("unreadable"));
+        let mut other_venue = settle_expectation(&c, false);
+        if let OperationExpectation::AtomicDvpSettle { venue_cid, .. } = &mut other_venue {
+            *venue_cid = format!("00{}", "03".repeat(32));
+        }
+        common::assert_structure_refused(&c.prepared, &other_venue, "expected one root AtomicDVP_Settle", &what("venue"));
+    }
+    // An upkeep that makes what another operation makes
+    for c in common::load("create_atomic_dvp_venue") {
+        let p = common::prepared_transaction(&c);
+        let ticket = record(vec![
+            ("lp", Value { sum: Some(Sum::Party(c.party.clone())) }),
+            ("ticketId", Value { sum: Some(Sum::Text("t-1".into())) }),
+        ]);
+        let ticket = create("AtomicDVP", "SettlementTicket", "00f2", ticket, &c.party);
+        let bytes = common::encode(&common::with_exercise_below(&p, "0", "90", ticket));
+        common::assert_structure_refused(&bytes, &c.expectation, "the transaction creates 1 ticket(s)", &c.fixture_id);
+        let lp = expecting(&c, |e| {
+            if let OperationExpectation::CreateAtomicDvpVenue { lp_party, .. } = e {
+                *lp_party = OTHER.into();
+            }
+        });
+        common::assert_structure_refused(&c.prepared, &lp, "act_as", &c.fixture_id);
+    }
+    for c in common::load("issue_tickets") {
+        let as_split = OperationExpectation::SplitHoldings {
+            lp_party: c.party.clone(),
+            instrument_id: "USDC".into(),
+            split_count: 1,
+            input_cids: vec![],
+        };
+        common::assert_structure_refused(&c.prepared, &as_split, "expected one root AtomicDVPService_SplitHoldings", &c.fixture_id);
     }
 }

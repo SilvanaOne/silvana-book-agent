@@ -26,7 +26,7 @@ pub use error::{Result, StoreCode, StoreError};
 pub use names::{Holder, LeaseName, Scope, StateKey, Version, check_prefix};
 pub use store::{
     AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, Level, LogEvent, LogSink, StateStore, check_batch,
-    check_config, check_ttl, check_value, expected,
+    check_config, check_ttl, check_value, expected, parse_env_text,
 };
 
 /// The longest state key.

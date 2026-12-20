@@ -360,7 +360,7 @@ pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) ->
         .max_decoding_message_size(MAX_SIGN_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
     let backend = agent_store::dir::DirStore::open(config.records.clone()).map_err(|e| anyhow!("agent store: {e}"))?;
-    let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::RecordAdmit::new(config.records.clone(), own)))
+    let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::TokenAuthorize::new(config.records.clone(), own)))
         .max_decoding_message_size(agent_store::client::MAX_MESSAGE)
         .max_encoding_message_size(agent_store::client::MAX_MESSAGE);
     let slots = slots(MAX_CONNECTIONS)?;

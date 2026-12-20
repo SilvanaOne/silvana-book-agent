@@ -1,10 +1,11 @@
 //! Transaction field inspection
 //!
-//! Verifies `PreparedTransaction` protobuf fields against `OperationExpectation`.
+//! Verifies `PreparedTransaction` protobuf fields against `OperationExpectation`: every
+//! operation has an inspector. A refused inspection refuses in every mode; a finding it only
+//! reports (`observed`) refuses when the operation enforces ([`crate::CheckMode`]).
 //!
-//! Fully verified: TransferCc, AcceptCip56, RequestUserService, PayFee,
-//!                 ProposeDvp, AcceptDvp, Allocate, RequestPreapproval, RequestRecurringPayasyougo.
-//! Stub: TransferCip56 (send-side).
+//! Each inspector reads the transaction's one root; [`crate::structure`] refuses any other
+//! number of roots before an inspector runs.
 
 use std::collections::{HashMap, HashSet};
 
@@ -20,13 +21,15 @@ use proto_v2::interactive::transaction::v1::{Create, Exercise};
 use proto_v2::{value::Sum, Identifier, Record, Value};
 
 use crate::text::{logical_synchronizer_id, short};
-use crate::types::{InspectionResult, OperationExpectation};
+use crate::types::{Coverage, InspectionResult, OperationExpectation};
 
 mod atomic;
 mod cc;
 mod cip56;
 mod dvp;
+mod lock;
 mod multicall;
+mod tree;
 
 /// Verbose mode skips the JSON dump of transactions larger than this.
 const VERBOSE_DUMP_MAX_BYTES: usize = 256 * 1024;
@@ -251,14 +254,14 @@ fn inspect_accept_cip56(
 
     // --- Metadata checks ---
 
-    // act_as should contain receiver_party
-    if !submitter.act_as.contains(&receiver_party.to_string()) {
+    // act_as must be exactly receiver_party
+    if submitter.act_as != [receiver_party] {
         return Ok(InspectionResult {
             accepted: false,
             summary: "AcceptCip56 metadata check failed".to_string(),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain receiver_party {}",
+                "act_as {:?} is not exactly receiver_party {}",
                 submitter.act_as, receiver_party
             )),
         });
@@ -267,14 +270,25 @@ fn inspect_accept_cip56(
     // --- Build nodes dict ---
     let nodes_dict = build_nodes_dict(tx);
 
-    // --- Find root exercise node ---
-    let Some(root_id) = tx.roots.first() else {
-        return Ok(InspectionResult {
-            accepted: false,
-            summary: "AcceptCip56: no root nodes".to_string(),
-            warnings,
-            rejection_reason: Some("Transaction has no root nodes".to_string()),
-        });
+    // --- The one root exercise node ---
+    let root_id = match tx.roots.as_slice() {
+        [root_id] => root_id,
+        [] => {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: "AcceptCip56: no root nodes".to_string(),
+                warnings,
+                rejection_reason: Some("Transaction has no root nodes".to_string()),
+            });
+        }
+        roots => {
+            return Ok(InspectionResult {
+                accepted: false,
+                summary: format!("AcceptCip56: expected 1 root, got {}", roots.len()),
+                warnings,
+                rejection_reason: Some(format!("Expected 1 root node, got {}", roots.len())),
+            });
+        }
     };
 
     let root_node = nodes_dict
@@ -478,14 +492,14 @@ fn inspect_request_user_service(
         .as_ref()
         .context("Metadata missing submitter_info")?;
 
-    // --- Metadata: act_as must contain party ---
-    if !submitter.act_as.contains(&party.to_string()) {
+    // --- Metadata: act_as must be exactly party ---
+    if submitter.act_as != [party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: "RequestUserService: party not in act_as".to_string(),
+            summary: "RequestUserService: party not alone in act_as".to_string(),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain party {}",
+                "act_as {:?} is not exactly party {}",
                 submitter.act_as, party
             )),
         });
@@ -624,14 +638,14 @@ fn inspect_recurring_payasyougo(
         .as_ref()
         .context("Metadata missing submitter_info")?;
 
-    // --- Metadata: act_as must contain party ---
-    if !submitter.act_as.contains(&party.to_string()) {
+    // --- Metadata: act_as must be exactly party ---
+    if submitter.act_as != [party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: format!("{}: party not in act_as", op_name),
+            summary: format!("{}: party not alone in act_as", op_name),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain party {}",
+                "act_as {:?} is not exactly party {}",
                 submitter.act_as, party
             )),
         });
@@ -791,14 +805,14 @@ fn inspect_recurring_prepaid(
         Err(rejection) => return Ok(rejection),
     };
 
-    // --- Metadata: act_as must contain party ---
-    if !parts.submitter.act_as.contains(&party.to_string()) {
+    // --- Metadata: act_as must be exactly party ---
+    if parts.submitter.act_as != [party] {
         return Ok(InspectionResult {
             accepted: false,
-            summary: format!("{}: party not in act_as", op_name),
+            summary: format!("{}: party not alone in act_as", op_name),
             warnings,
             rejection_reason: Some(format!(
-                "act_as {:?} does not contain party {}",
+                "act_as {:?} is not exactly party {}",
                 parts.submitter.act_as, party
             )),
         });
@@ -981,13 +995,24 @@ fn extract_root_exercise<'a>(
 
     let nodes_dict = build_nodes_dict(tx);
 
-    let Some(root_id) = tx.roots.first() else {
-        return Err(InspectionResult {
-            accepted: false,
-            summary: format!("{}: no root nodes", op_name),
-            warnings: vec![],
-            rejection_reason: Some("Transaction has no root nodes".to_string()),
-        });
+    let root_id = match tx.roots.as_slice() {
+        [root_id] => root_id,
+        [] => {
+            return Err(InspectionResult {
+                accepted: false,
+                summary: format!("{}: no root nodes", op_name),
+                warnings: vec![],
+                rejection_reason: Some("Transaction has no root nodes".to_string()),
+            });
+        }
+        roots => {
+            return Err(InspectionResult {
+                accepted: false,
+                summary: format!("{}: expected 1 root, got {}", op_name, roots.len()),
+                warnings: vec![],
+                rejection_reason: Some(format!("Expected 1 root node, got {}", roots.len())),
+            });
+        }
     };
 
     let root_node = nodes_dict.get(root_id).ok_or_else(|| InspectionResult {
@@ -1015,160 +1040,6 @@ fn extract_root_exercise<'a>(
         metadata,
         nodes_dict,
         root_exercise,
-    })
-}
-
-// ============================================================================
-// PayFee inspection (Phase B)
-// ============================================================================
-
-fn inspect_pay_fee(
-    prepared: &PreparedTransaction,
-    sender_party: &str,
-    fee_party: &str,
-    proposal_id: &str,
-    fee_type: &str,
-) -> Result<InspectionResult> {
-    let mut warnings = Vec::new();
-
-    let parts = match extract_root_exercise(prepared, "PayFee") {
-        Ok(p) => p,
-        Err(rejection) => return Ok(rejection),
-    };
-
-    // --- Metadata: act_as ---
-    if !parts.submitter.act_as.contains(&sender_party.to_string()) {
-        return Ok(InspectionResult {
-            accepted: false,
-            summary: "PayFee: sender not in act_as".to_string(),
-            warnings,
-            rejection_reason: Some(format!(
-                "act_as {:?} does not contain sender_party {}",
-                parts.submitter.act_as, sender_party
-            )),
-        });
-    }
-
-    // --- command_id check ---
-    let expected_prefix = format!("fee-{}-", fee_type);
-    if !parts.submitter.command_id.starts_with(&expected_prefix) {
-        warnings.push(format!(
-            "command_id {} does not start with expected prefix {}",
-            parts.submitter.command_id, expected_prefix
-        ));
-    }
-    if !parts.submitter.command_id.ends_with(proposal_id) {
-        warnings.push(format!(
-            "command_id {} does not end with proposal_id {}",
-            parts.submitter.command_id, proposal_id
-        ));
-    }
-
-    // --- Root exercise: choice_id ---
-    if parts.root_exercise.choice_id != "TransferFactory_Transfer" {
-        return Ok(InspectionResult {
-            accepted: false,
-            summary: format!("PayFee: wrong choice_id: {}", parts.root_exercise.choice_id),
-            warnings,
-            rejection_reason: Some(format!(
-                "Expected choice_id=TransferFactory_Transfer, got={}",
-                parts.root_exercise.choice_id
-            )),
-        });
-    }
-
-    // --- Template: ExternalPartyAmuletRules ---
-    if let Some(tid) = &parts.root_exercise.template_id
-        && !template_matches(tid, "Splice.ExternalPartyAmuletRules", "ExternalPartyAmuletRules")
-    {
-        warnings.push(format!(
-            "Unexpected template: {}.{}",
-            tid.module_name, tid.entity_name
-        ));
-    }
-
-    // --- acting_parties ---
-    if !parts.root_exercise.acting_parties.contains(&sender_party.to_string()) {
-        return Ok(InspectionResult {
-            accepted: false,
-            summary: "PayFee: sender not in acting_parties".to_string(),
-            warnings,
-            rejection_reason: Some(format!(
-                "acting_parties {:?} does not contain sender {}",
-                parts.root_exercise.acting_parties, sender_party
-            )),
-        });
-    }
-
-    // --- chosen_value: transfer.receiver = fee_party ---
-    let chosen = parts.root_exercise.chosen_value.as_ref();
-    let chosen_record = chosen.and_then(as_record);
-
-    if let Some(cr) = chosen_record {
-        let transfer_val = get_record_field(cr, "transfer");
-        if let Some(transfer) = transfer_val.and_then(as_record) {
-            // Check receiver
-            if let Some(receiver_val) = get_record_field(transfer, "receiver") {
-                if let Some(receiver) = get_party(receiver_val)
-                    && receiver != fee_party
-                {
-                    return Ok(InspectionResult {
-                        accepted: false,
-                        summary: "PayFee: wrong receiver".to_string(),
-                        warnings,
-                        rejection_reason: Some(format!(
-                            "transfer.receiver={}, expected fee_party={}",
-                            receiver, fee_party
-                        )),
-                    });
-                }
-            } else {
-                warnings.push("Could not extract transfer.receiver".to_string());
-            }
-
-            // Check instrumentId.id == "Amulet"
-            let instrument_id = get_record_field(transfer, "instrumentId")
-                .and_then(as_record)
-                .and_then(|r| get_record_field(r, "id"))
-                .and_then(get_text);
-            if let Some(iid) = instrument_id {
-                if iid != "Amulet" {
-                    return Ok(InspectionResult {
-                        accepted: false,
-                        summary: format!("PayFee: wrong instrument: {}", iid),
-                        warnings,
-                        rejection_reason: Some(format!(
-                            "instrumentId.id={}, expected=Amulet",
-                            iid
-                        )),
-                    });
-                }
-            } else {
-                warnings.push("Could not extract instrumentId.id".to_string());
-            }
-        } else {
-            warnings.push("Could not extract 'transfer' from chosen_value".to_string());
-        }
-    } else {
-        warnings.push("Could not parse chosen_value as Record".to_string());
-    }
-
-    let summary = format!(
-        "PayFee({}) VERIFIED: {} pays fee to {} for {} | {}",
-        fee_type,
-        short(sender_party, 8),
-        short(fee_party, 8),
-        proposal_id,
-        node_summary(parts.tx),
-    );
-
-    debug!("TX INSPECT: {}", summary);
-
-    Ok(InspectionResult {
-        accepted: true,
-        summary,
-        warnings,
-        rejection_reason: None,
     })
 }
 
@@ -1202,6 +1073,7 @@ fn describe_node(node: &daml_transaction::Node) -> String {
         Some(NodeType::Create(c)) => format!("Create of {}", name(c.template_id.as_ref())),
         Some(NodeType::Fetch(f)) => format!("Fetch of {}", name(f.template_id.as_ref())),
         Some(NodeType::Rollback(_)) => "Rollback".to_string(),
+        Some(NodeType::QueryByKey(q)) => format!("Lookup by key of {}", name(q.template_id.as_ref())),
         None => "no node type".to_string(),
     }
 }
@@ -1211,10 +1083,6 @@ fn describe_node(node: &daml_transaction::Node) -> String {
 // ============================================================================
 
 /// Inspect the `PreparedTransaction` fields against expected operation.
-///
-/// Fully verified: TransferCc, AcceptCip56, RequestUserService, PayFee,
-///                 ProposeDvp, AcceptDvp, Allocate.
-/// Stub: TransferCip56 (send-side).
 pub fn inspect(
     prepared_transaction_bytes: &[u8],
     expectation: &OperationExpectation,
@@ -1224,7 +1092,7 @@ pub fn inspect(
 }
 
 /// [`inspect`], and the failed checks that refuse only when the operation enforces
-/// ([`crate::CheckMode`]); no operation has such a check yet.
+/// ([`crate::CheckMode`]).
 pub fn inspect_observing(
     prepared_transaction_bytes: &[u8],
     expectation: &OperationExpectation,
@@ -1235,6 +1103,18 @@ pub fn inspect_observing(
     // Verbose: dump full JSON
     if verbose {
         log_verbose(prepared_transaction_bytes, expectation);
+    }
+
+    // An operation no inspector checks is refused
+    if expectation.coverage() == Coverage::Unverified {
+        return Ok((unverified(prepared_transaction_bytes, expectation), would_refuse));
+    }
+    // An input contract listed twice is read in no copy: the hash covers only one of them
+    if let Ok(prepared) = PreparedTransaction::decode(prepared_transaction_bytes)
+        && let Some(cid) = prepared.metadata.as_ref().and_then(crate::structure::repeated_input)
+    {
+        let reason = format!("input contract {cid} is listed more than once");
+        return Ok((refused(format!("{} REJECTED: {reason}", op_name(expectation)), reason), would_refuse));
     }
 
     // Dispatch based on expectation type
@@ -1256,16 +1136,8 @@ pub fn inspect_observing(
                 .context("Failed to decode PreparedTransaction protobuf")?;
             inspect_request_user_service(&prepared, party)
         }
-        OperationExpectation::PayFee {
-            sender_party,
-            fee_party,
-            proposal_id,
-            fee_type,
-        } => {
-            let prepared = PreparedTransaction::decode(prepared_transaction_bytes)
-                .context("Failed to decode PreparedTransaction protobuf")?;
-            inspect_pay_fee(&prepared, sender_party, fee_party, proposal_id, fee_type)
-        }
+        // Its fees are paid off-chain and no server builds its transaction: refused above
+        OperationExpectation::PayFee { .. } => Ok(unverified(bytes, expectation)),
         OperationExpectation::ProposeDvp { .. } => dvp::inspect_propose_dvp(bytes, expectation, &mut would_refuse),
         OperationExpectation::AcceptDvp { .. } => dvp::inspect_accept_dvp(bytes, expectation, &mut would_refuse),
         OperationExpectation::Allocate { .. } => dvp::inspect_allocate(bytes, expectation, &mut would_refuse),
@@ -1289,6 +1161,10 @@ pub fn inspect_observing(
         OperationExpectation::ExecuteMulticall { .. } => {
             dvp::inspect_execute_multicall(bytes, expectation, &mut would_refuse)
         }
+        OperationExpectation::LockHoldings { .. }
+        | OperationExpectation::ProcessLockUnlockRequests { .. }
+        | OperationExpectation::ResizeLock { .. }
+        | OperationExpectation::TerminateLock { .. } => lock::inspect_lock(bytes, expectation, &mut would_refuse),
         OperationExpectation::RequestRecurringPayasyougo {
             party,
             app_party,
@@ -1318,7 +1194,6 @@ pub fn inspect_observing(
                 .map(|i| i.result)
                 .context("USDCx expectation without a USDCx inspector")
         }
-        _ => Ok(not_yet_verified(prepared_transaction_bytes, expectation)),
     }?;
     Ok((result, would_refuse))
 }
@@ -1402,30 +1277,22 @@ fn op_name(expectation: &OperationExpectation) -> String {
     }
 }
 
-/// The accepted result of an operation whose fields are not checked yet.
-fn not_yet_verified(prepared_transaction_bytes: &[u8], expectation: &OperationExpectation) -> InspectionResult {
+/// The refusal of an operation whose fields no inspector checks ([`Coverage::Unverified`]).
+fn unverified(prepared_transaction_bytes: &[u8], expectation: &OperationExpectation) -> InspectionResult {
     let op_name = op_name(expectation);
     debug!(
-        "TX INSPECT [{}]: {} bytes (not yet verified)",
+        "TX INSPECT [{}]: {} bytes, not verified: refused",
         op_name,
         prepared_transaction_bytes.len(),
     );
-    InspectionResult {
-        accepted: true,
-        summary: format!(
-            "[STUB] {} — {} bytes, not yet verified",
-            op_name,
-            prepared_transaction_bytes.len()
-        ),
-        warnings: vec![
-            "Transaction fields not yet verified for this operation".to_string()
-        ],
-        rejection_reason: None,
-    }
+    refused(
+        format!("{op_name} REJECTED: not verified"),
+        format!("{} is not verified: no inspector checks its fields", expectation.name()),
+    )
 }
 
 /// The prepared transaction an inspection reads.
-fn decode_prepared(prepared_transaction_bytes: &[u8]) -> Result<PreparedTransaction> {
+pub(crate) fn decode_prepared(prepared_transaction_bytes: &[u8]) -> Result<PreparedTransaction> {
     PreparedTransaction::decode(prepared_transaction_bytes)
         .context("Failed to decode PreparedTransaction protobuf")
 }
@@ -1497,7 +1364,7 @@ mod tests {
     }
 
     #[test]
-    fn pay_fee_summary_with_multibyte_parties() {
+    fn pay_fee_is_not_verified_and_refused() {
         let ex = root_exercise("TransferFactory_Transfer", &[P]);
         let r = run(
             &single_exercise(ex, &[P]),
@@ -1508,8 +1375,68 @@ mod tests {
                 fee_type: "dvp".into(),
             },
         );
-        assert!(r.accepted, "{r:?}");
-        assert!(r.summary.contains("€€€€€€€€ pays fee to ₿₿₿₿₿₿₿₿ for prop"), "{}", r.summary);
+        assert!(!r.accepted, "{r:?}");
+        assert_eq!(r.summary, "PayFee(dvp) REJECTED: not verified");
+        assert_eq!(r.rejection_reason.as_deref(), Some("PayFee is not verified: no inspector checks its fields"));
+    }
+
+    /// What each of these inspectors accepts is signed only with its own hash: a server hash
+    /// that differs, or bytes no hash can be computed for, refuse it in every mode.
+    #[test]
+    fn what_these_inspectors_accept_is_signed_only_with_its_own_hash() {
+        use crate::{RefusalKind, VerifySetting};
+        use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+        let single = |node: Node| prepared(&["0"], vec![node], vec![seed(0, 1)], &[P]);
+        let recurring = create(
+            ident("RecurringPaymentRequest", "RecurringPaymentRequest"),
+            record(vec![("user", party(P)), ("app", party(Q)), ("amountPerDayUsd", numeric("5.0"))]),
+            &[P],
+        );
+        let user_service = create(
+            ident("Utility.Settlement.App.V1.Service.User", "UserServiceRequest"),
+            record(vec![("user", party(P)), ("operator", party(Q))]),
+            &[P],
+        );
+        let mut accept = exercise("TransferInstruction_Accept", &[P], ids(&["1"]));
+        accept.contract_id = "00ab".into();
+        let accept_cip56 = prepared(
+            &["0"],
+            vec![exercise_node("0", accept), exercise_node("1", root_exercise("TransferRule_Transfer", &[P]))],
+            vec![seed(0, 1), seed(1, 2)],
+            &[P],
+        );
+        let cases = [
+            (
+                single(exercise_node("0", root_exercise("RecurringPaymentAppService_LockFundsForRequest", &[P]))),
+                OperationExpectation::RequestRecurringPrepaid { party: P.into(), app_party: Q.into(), amount: "5".into() },
+            ),
+            (
+                single(create_node("0", recurring)),
+                OperationExpectation::RequestRecurringPayasyougo { party: P.into(), app_party: Q.into(), amount: "5".into() },
+            ),
+            (single(create_node("0", user_service)), OperationExpectation::RequestUserService { party: P.into() }),
+            (accept_cip56, OperationExpectation::AcceptCip56 { receiver_party: P.into(), contract_id: "00ab".into() }),
+        ];
+        let settings = [VerifySetting::Default, VerifySetting::Observe, VerifySetting::Enforce];
+        let modes = [false, true].into_iter().flat_map(|strict_all| settings.map(|setting| mode(strict_all, setting)));
+        for mode in modes {
+            for (p, exp) in &cases {
+                assert!(run(p, exp.clone()).accepted, "{exp:?}");
+                let bytes = encode(p);
+                let h = crate::hasher::try_compute_hash(&bytes, "V2").unwrap();
+                let verify = |bytes: &[u8], server: [u8; 32]| {
+                    crate::verify_and_hash_with(bytes, &BASE64.encode(server), "V2", exp, mode.clone(), false).unwrap()
+                };
+                let r = verify(&bytes, h);
+                assert!(r.accepted && r.computed_hash == h, "{mode:?} {exp:?}: {r:?}");
+                let mut unseeded = p.clone();
+                unseeded.transaction.as_mut().unwrap().node_seeds.clear();
+                for r in [verify(&bytes, [7u8; 32]), verify(&encode(&unseeded), h)] {
+                    assert!(!r.accepted && r.computed_hash == [0u8; 32], "{mode:?} {exp:?}: {r:?}");
+                    assert_eq!(r.refusal, Some(RefusalKind::Hash), "{mode:?} {exp:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1597,6 +1524,15 @@ mod tests {
         );
         assert!(r.accepted, "{r:?}");
         assert!(!r.warnings.iter().any(|w| w.contains("TransferRule_Transfer")), "{:?}", r.warnings);
+    }
+
+    #[test]
+    fn an_operation_no_inspector_checks_would_be_refused() {
+        let exp = OperationExpectation::RetireVenue { lp_party: P.into(), venue_cid: "00".into() };
+        let r = unverified(&[1, 2, 3], &exp);
+        assert!(!r.accepted, "{r:?}");
+        assert_eq!(r.rejection_reason.as_deref(), Some("RetireVenue is not verified: no inspector checks its fields"));
+        assert!(r.summary.ends_with("REJECTED: not verified"), "{}", r.summary);
     }
 
     #[test]

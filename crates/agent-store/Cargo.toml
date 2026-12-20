@@ -12,13 +12,14 @@ testing = []
 # The store through the signer's socket.
 grpc = ["dep:orderbook-proto", "dep:tokio", "dep:tonic"]
 # The store's service, for a signer.
-grpc-server = ["grpc", "orderbook-proto/signer-server", "dep:tracing"]
+grpc-server = ["grpc", "orderbook-proto/signer-server", "dep:prost", "dep:tracing"]
 # A store in a folder, for a signer that keeps its agents' data on its own disk.
 dir = ["dep:hex", "dep:sha2", "dep:time", "dep:tokio", "tokio/rt"]
 
 [dependencies]
 hex = { workspace = true, optional = true }
 orderbook-proto = { path = "../orderbook-proto", optional = true }
+prost = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 time = { workspace = true, optional = true }
 tokio = { version = "1", default-features = false, features = ["time"], optional = true }

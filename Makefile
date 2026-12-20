@@ -1,4 +1,4 @@
-.PHONY: help lint build-arm build-x86 build-mac build-all update allow bump release-check release delete
+.PHONY: help lint oracle build-arm build-x86 build-mac build-all update allow bump release-check release delete
 
 .DEFAULT_GOAL := help
 
@@ -21,6 +21,11 @@ lint: ## Run clippy with the no-panic gates (deny attributes plus clippy.toml) a
 	LC_ALL=C sort $(PRECISION_ALLOW) > "$$tmp" || exit 2; \
 	new=$$(printf '%s\n' "$$hits" | grep -v '^$$' | LC_ALL=C sort | LC_ALL=C comm -23 - "$$tmp"); \
 	if [ -n "$$new" ]; then printf 'Unreviewed {:.N} formatting; use num::Dp on Decimal:\n%s\n' "$$new" >&2; exit 1; fi
+
+# The hash oracle is a workspace of its own (tools/hash-oracle, with its own Cargo.lock), so canton-ledger
+# from crates.io never enters this workspace's lockfile.
+oracle: ## Compare the agent's transaction hasher with canton-ledger's on Canton's vectors, the captured fixtures and generated transactions
+	cargo test --locked --manifest-path tools/hash-oracle/Cargo.toml
 
 # Each build prints the crate versions allowed although fresh or vulnerable; without python3 3.11 it only says so.
 ALLOWED_CRATES := scripts/ci/allowed-crates.toml

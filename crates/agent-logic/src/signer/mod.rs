@@ -23,6 +23,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use message_signing::{MessageSignatureData, PartyKeySpec, PartyPublicKey};
 use sha2::{Digest, Sha256};
 
+use agent_control::tx_verifier::{HashCheck, VerificationResult};
 use agent_control::{
     AgentKey, AgentSignable, AnyReceipt, HeadClaim, HeadRef, PartyId, PendingEntry, Receipt,
     SignedEntry, verify_party_key,
@@ -35,10 +36,15 @@ use crate::control_store::{
 use crate::secret::{IntoSealedPartyKey, SealedPartyKey};
 
 pub use authorize::{Authorization, Refusal, Spend};
-pub use guard::{ControlGuard, LinkedView, ONBOARDING_MULTIHASH_LEN, Reload};
+pub use guard::{
+    ControlGuard, LinkedView, MULTIHASH_SHA256_PREFIX, ONBOARDING_MULTIHASH_LEN, Reload, check_multihash,
+};
 pub use jwt::{CONTROL_TOKEN_MAX_TTL_SECS, JwtRequest, control_audience, control_ttl_secs};
 pub use remote::{RemoteP384Signer, der_p384_to_p1363, p1363_to_der_p384};
-pub use remote_composite::{RemoteComposite, RemoteKeys, SignerMode, SignerRefusal};
+pub use remote_composite::{
+    RemoteComposite, RemoteKeys, SIGNER_ENDPOINT_ENV, SIGNER_JWT_ENV, SignerEndpoint, SignerLink, SignerMode, SignerRefusal,
+    SignerToken, Wire,
+};
 pub use session::{
     AUTH_MODE_ENV, ActiveSession, AuthMode, OpCertBundle, PersistedRootLink, SessionManager,
     UNKNOWN_AGENT_SESSION_CODE, active_session_for, is_local_expired_session_error,
@@ -110,35 +116,37 @@ impl SigningIntent<'_> {
 
 pub use signing_gate::kind::{FeeConsentKind, RequestKind};
 
-/// A prepared-transaction hash to sign: exactly 32 bytes, never all zero.
+/// A prepared-transaction hash to sign: exactly 32 bytes, never all zero, computed locally
+/// from the prepared transaction and equal to the ledger service's hash. It is made only from
+/// a verification that accepted the transaction with that matching hash
+/// ([`TxHash::from_verification`]): a hash the ledger service sends is only compared with it,
+/// never signed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TxHash {
-    /// Computed locally from the prepared transaction.
-    SelfComputed([u8; 32]),
-    /// The ledger-service's hash, used when none was computed locally.
-    ServerFallback([u8; 32]),
-}
+pub struct TxHash([u8; 32]);
 
 impl TxHash {
-    pub fn self_computed(hash: [u8; 32]) -> Result<Self> {
-        non_zero(hash).map(Self::SelfComputed)
+    /// The self-computed hash of `verification`, which accepted the transaction with that hash
+    /// equal to the ledger service's; any other verification gives nothing to sign.
+    pub fn from_verification(verification: &VerificationResult) -> Result<Self> {
+        ensure!(
+            verification.accepted && verification.refusal.is_none(),
+            "signing refused: the transaction was not accepted"
+        );
+        ensure!(
+            verification.hash_check == HashCheck::Match,
+            "signing refused: the transaction's own hash does not match the ledger service's"
+        );
+        non_zero(verification.computed_hash).map(Self)
     }
 
-    pub fn server_fallback(hash: &[u8]) -> Result<Self> {
-        let hash: [u8; 32] = hash.try_into().map_err(|_| {
-            anyhow!("signing refused: a transaction hash must be 32 non-zero bytes")
-        })?;
-        non_zero(hash).map(Self::ServerFallback)
+    /// Any 32 non-zero bytes, for tests of the signing paths only.
+    #[cfg(any(test, feature = "testkit"))]
+    pub fn for_tests(hash: [u8; 32]) -> Result<Self> {
+        non_zero(hash).map(Self)
     }
 
     pub fn bytes(&self) -> &[u8; 32] {
-        match self {
-            Self::SelfComputed(hash) | Self::ServerFallback(hash) => hash,
-        }
-    }
-
-    pub fn is_server_fallback(&self) -> bool {
-        matches!(self, Self::ServerFallback(_))
+        &self.0
     }
 }
 
@@ -1524,19 +1532,15 @@ impl AgentSigner {
         self.message_signatures(&signature)
     }
 
-    /// Sign a 34-byte Canton topology transaction hash with the composite root 2-of-2 quorum
-    /// and/or operational 2-of-2 quorum.
+    /// Sign a 34-byte Canton topology transaction hash (a SHA-256 multihash, [`check_multihash`])
+    /// with the composite root 2-of-2 quorum and/or operational 2-of-2 quorum.
     pub fn sign_topology_tx_hash(
         &self,
         tx_hash: &[u8],
         with_root: bool,
         with_op: bool,
     ) -> Result<Vec<orderbook_proto::ledger::CantonSignature>> {
-        ensure!(
-            tx_hash.len() == ONBOARDING_MULTIHASH_LEN,
-            "topology transaction hash must be {ONBOARDING_MULTIHASH_LEN} bytes, got {}",
-            tx_hash.len()
-        );
+        check_multihash(tx_hash)?;
         ensure!(!self.is_remote(), "signing refused: topology is signed in a ceremony");
         let SignerBackend::Local(SealedPartyKey::CompositeP384MlDsa65(comp)) = &self.backend else {
             bail!("sign_topology_tx_hash requires a composite P-384+ML-DSA-65 signer");
@@ -2256,6 +2260,13 @@ mod tests {
         STANDARD.encode(SigningKey::from_bytes(seed).sign(hash).to_bytes())
     }
 
+    /// A Canton SHA-256 multihash of the digest `[fill; 32]`.
+    fn multihash(fill: u8) -> [u8; ONBOARDING_MULTIHASH_LEN] {
+        let mut out = [fill; ONBOARDING_MULTIHASH_LEN];
+        out[..2].copy_from_slice(&MULTIHASH_SHA256_PREFIX);
+        out
+    }
+
     fn iat_of(jwt: &str) -> u64 {
         let claims = jwt.split('.').nth(1).unwrap();
         let claims: serde_json::Value =
@@ -2451,24 +2462,18 @@ mod tests {
             &signed.signature
         ));
 
-        // Transaction hashes, computed locally or from the server.
+        // Transaction hashes, computed locally.
         let hash = [0x5au8; 32];
         let expected = legacy_sign_hash(&SEED, &hash);
         assert_eq!(
             signer
-                .sign_transaction(&auth, &TxHash::self_computed(hash).unwrap())
-                .unwrap(),
-            expected
-        );
-        assert_eq!(
-            signer
-                .sign_transaction(&auth, &TxHash::server_fallback(&hash).unwrap())
+                .sign_transaction(&auth, &TxHash::for_tests(hash).unwrap())
                 .unwrap(),
             expected
         );
 
         // The onboarding multihash and the `sign` command.
-        let multihash = [0x12u8; ONBOARDING_MULTIHASH_LEN];
+        let multihash = multihash(0x12);
         assert_eq!(
             signer.sign_onboarding_multihash(&multihash).unwrap(),
             legacy_sign_hash(&SEED, &multihash)
@@ -2483,31 +2488,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_hash_to_sign_comes_only_from_an_accepted_matching_verification() {
+        use agent_control::tx_verifier::{Coverage, RefusalKind};
+        let verification = |accepted: bool, hash: [u8; 32], check: HashCheck, refusal: Option<RefusalKind>| {
+            VerificationResult {
+                accepted,
+                computed_hash: hash,
+                summary: String::new(),
+                warnings: Vec::new(),
+                rejection_reason: None,
+                refusal,
+                burn_holding_cids: Vec::new(),
+                hash_check: check,
+                coverage: Coverage::Fields,
+                would_refuse: Vec::new(),
+            }
+        };
+        let own = [0x5au8; 32];
+        let signed = TxHash::from_verification(&verification(true, own, HashCheck::Match, None)).unwrap();
+        assert_eq!(signed.bytes(), &own);
+        let mismatch = HashCheck::Mismatch { server_hex: hex::encode([9u8; 32]), computed_hex: hex::encode(own) };
+        let uncomputed = HashCheck::Uncomputed { reason: "no transaction".into() };
+        for (v, why) in [
+            (verification(false, own, HashCheck::Match, Some(RefusalKind::Field)), "not accepted"),
+            (verification(false, own, HashCheck::Match, None), "not accepted"),
+            (verification(true, own, HashCheck::Match, Some(RefusalKind::Structure)), "not accepted"),
+            (verification(true, own, mismatch, None), "does not match"),
+            (verification(true, own, uncomputed, None), "does not match"),
+            (verification(true, [0u8; 32], HashCheck::Match, None), "32 non-zero bytes"),
+        ] {
+            let err = TxHash::from_verification(&v).unwrap_err().to_string();
+            assert!(err.starts_with("signing refused: ") && err.contains(why), "{v:?}: {err}");
+        }
+    }
+
     #[tokio::test]
     async fn sign_transaction_requires_32_non_zero_bytes() {
         let signer = signer_for([21u8; 32]);
         let auth = unrestricted(&signer).await;
-        for bad in [&[1u8; 31][..], &[1u8; 33][..], &[][..], &[0u8; 32][..]] {
-            let err = TxHash::server_fallback(bad).unwrap_err().to_string();
-            assert!(err.contains("32 non-zero bytes"), "{err}");
-        }
-        assert!(TxHash::self_computed([0u8; 32]).is_err());
-        // A hash built without the constructors is checked again before signing.
-        for zero in [
-            TxHash::SelfComputed([0u8; 32]),
-            TxHash::ServerFallback([0u8; 32]),
-        ] {
-            let err = signer
-                .sign_transaction(&auth, &zero)
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("32 non-zero bytes"), "{err}");
-        }
-        let fallback = TxHash::server_fallback(&[1u8; 32]).unwrap();
-        assert!(fallback.is_server_fallback() && !signer.guard().strict());
+        let err = TxHash::for_tests([0u8; 32]).unwrap_err().to_string();
+        assert!(err.contains("32 non-zero bytes"), "{err}");
+        // A hash built without the constructor is checked again before signing.
+        let err = signer
+            .sign_transaction(&auth, &TxHash([0u8; 32]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("32 non-zero bytes"), "{err}");
+        assert!(!signer.guard().strict());
         assert!(
-            signer.sign_transaction(&auth, &fallback).is_ok(),
-            "allowed while unlinked"
+            signer
+                .sign_transaction(&auth, &TxHash::for_tests([1u8; 32]).unwrap())
+                .is_ok()
         );
     }
 
@@ -2575,16 +2607,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_onboarding_multihash_is_34_bytes() {
+    async fn the_onboarding_multihash_is_34_bytes_of_sha256_multihash() {
         let signer = signer_for([23u8; 32]);
-        for len in [0usize, 32, 33, 35, 64] {
+        for len in [0usize, 2, 32, 33, 35, 64] {
+            let mut bytes = vec![0x12u8; len];
+            if let Some(length) = bytes.get_mut(1) {
+                *length = 0x20;
+            }
             let err = signer
-                .sign_onboarding_multihash(&vec![0x12u8; len])
+                .sign_onboarding_multihash(&bytes)
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("34 bytes"), "{len}: {err}");
+            assert!(err.contains("must be 34 bytes"), "{len}: {err}");
         }
-        assert!(signer.sign_onboarding_multihash(&[0x12u8; 34]).is_ok());
+        // 34 bytes, but not a SHA-256 multihash: a raw 32-byte hash behind two other bytes.
+        for prefix in [[0x12, 0x12], [0x20, 0x12], [0x00, 0x00], [0x1b, 0x20], [0x12, 0x40]] {
+            let mut bytes = multihash(0x33);
+            bytes[..2].copy_from_slice(&prefix);
+            let err = signer
+                .sign_onboarding_multihash(&bytes)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("must start with 0x12 0x20"), "{prefix:?}: {err}");
+        }
+        assert!(signer.sign_onboarding_multihash(&multihash(0x12)).is_ok());
+        assert!(signer.sign_onboarding_multihash(&multihash(0x00)).is_ok());
+        // A topology transaction hash is checked the same way, before the key is looked at.
+        let mut raw = multihash(0x33);
+        raw[..2].copy_from_slice(&[0x12, 0x12]);
+        for (bytes, expected) in [
+            (&raw[..], "must start with 0x12 0x20"),
+            (&raw[2..], "must be 34 bytes, got 32"),
+            (&multihash(0x33)[..], "requires a composite"),
+        ] {
+            let err = signer.sign_topology_tx_hash(bytes, true, true).unwrap_err().to_string();
+            assert!(err.contains(expected), "{expected}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -2609,7 +2667,7 @@ mod tests {
         for bytes in [&b"hello"[..], &[7u8; 31], &[7u8; 33], b"eyJ-no-dot", b"scheme=other"] {
             assert!(signer.sign_raw_cli_with(bytes, &env).is_ok(), "{bytes:?}");
         }
-        let multihash = STANDARD.encode([0x12u8; ONBOARDING_MULTIHASH_LEN]);
+        let multihash = STANDARD.encode(multihash(0x12));
         assert!(crate::sign::sign_multihash(&signer, &multihash).is_ok());
     }
 
@@ -2680,7 +2738,7 @@ mod tests {
         let foreign = unrestricted(&other).await;
         assert!(foreign.is_unrestricted());
         let err = signer
-            .sign_transaction(&foreign, &TxHash::self_computed([1u8; 32]).unwrap())
+            .sign_transaction(&foreign, &TxHash::for_tests([1u8; 32]).unwrap())
             .unwrap_err();
         assert!(err.to_string().contains("another key"), "{err}");
         let consent = FeeConsent::Transaction {
@@ -2831,14 +2889,10 @@ mod tests {
         assert!(guard.is_linked() && guard.strict());
         assert_eq!(guard.head(), chain.state.head());
         let auth = unrestricted(&signer).await;
-        let err = signer
-            .sign_transaction(&auth, &TxHash::server_fallback(&[1u8; 32]).unwrap())
-            .unwrap_err();
-        assert!(err.to_string().contains("not computed locally"), "{err}");
-        assert!(signer.sign_transaction(&auth, &TxHash::self_computed([1u8; 32]).unwrap()).is_ok());
+        assert!(signer.sign_transaction(&auth, &TxHash::for_tests([1u8; 32]).unwrap()).is_ok());
         for err in [
             signer.sign_raw_cli(b"hello").unwrap_err(),
-            signer.sign_onboarding_multihash(&[0x12u8; ONBOARDING_MULTIHASH_LEN]).unwrap_err(),
+            signer.sign_onboarding_multihash(&multihash(0x12)).unwrap_err(),
         ] {
             assert!(err.to_string().contains("not allowed for a linked agent"), "{err}");
         }
@@ -3471,7 +3525,7 @@ mod tests {
         let auth = unrestricted(&signer).await;
         let tx_hash = [0x42u8; 32];
         let tx_sig = signer
-            .sign_transaction(&auth, &TxHash::self_computed(tx_hash).unwrap())
+            .sign_transaction(&auth, &TxHash::for_tests(tx_hash).unwrap())
             .unwrap();
         message_signing::verify_canton_hash_signature(
             &signer.party_public_key(),
@@ -3479,7 +3533,7 @@ mod tests {
             &tx_sig,
         )
         .unwrap();
-        let mh = [0x12u8; ONBOARDING_MULTIHASH_LEN];
+        let mh = multihash(0x12);
         let mh_sig = signer.sign_onboarding_multihash(&mh).unwrap();
         message_signing::verify_canton_hash_signature(
             &signer.party_public_key(),
@@ -3594,11 +3648,11 @@ mod tests {
         let auth = unrestricted(&signer).await;
         let tx_hash = [0x77u8; 32];
         let tx_sig = signer
-            .sign_transaction(&auth, &TxHash::self_computed(tx_hash).unwrap())
+            .sign_transaction(&auth, &TxHash::for_tests(tx_hash).unwrap())
             .unwrap();
         message_signing::verify_canton_hash_signature(&signer.party_public_key(), &tx_hash, &tx_sig)
             .unwrap();
-        let mh = [0x12u8; ONBOARDING_MULTIHASH_LEN];
+        let mh = multihash(0x12);
         let mh_sig = signer.sign_onboarding_multihash(&mh).unwrap();
         message_signing::verify_canton_hash_signature(&signer.party_public_key(), &mh, &mh_sig)
             .unwrap();
@@ -3683,7 +3737,7 @@ mod tests {
             .unwrap();
         let kms = Arc::new(RuntimeMockKms { sk, spki });
         let signer = resolve_remote_p384_with(kms, &ControlEnv::default()).unwrap();
-        let mh = [0x33u8; ONBOARDING_MULTIHASH_LEN];
+        let mh = multihash(0x33);
         let sig = signer.sign_onboarding_multihash(&mh).unwrap();
         message_signing::verify_canton_hash_signature(&signer.party_public_key(), &mh, &sig)
             .unwrap();
@@ -3731,7 +3785,7 @@ mod tests {
             .as_bytes()
             .try_into()
             .unwrap();
-        let mh = [0x44u8; ONBOARDING_MULTIHASH_LEN];
+        let mh = multihash(0x44);
         let precomputed_sig: p384::ecdsa::Signature = sk.sign(&mh);
         let entered = Arc::new(AtomicUsize::new(0));
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
@@ -3894,7 +3948,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(fee_sig.signing_scheme, message_signing::SIGNING_SCHEME);
-        let tx_hash = TxHash::self_computed([0x77u8; 32]).unwrap();
+        let tx_hash = TxHash::for_tests([0x77u8; 32]).unwrap();
         let _tx_sig = signer.sign_transaction(&auth, &tx_hash).unwrap();
         let delta_q1 = signing_audit_snapshot().delta_since(before_q1);
         assert!(delta_q1.party.fee_consent >= 1);

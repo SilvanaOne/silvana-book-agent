@@ -236,14 +236,7 @@ impl Inner {
         let toml = Self::read(&dir.join("agent.toml"), MAX_CONFIG)?;
         let version = version_of(&[&env, toml.as_deref().unwrap_or_default()])?;
         let text = String::from_utf8(env).map_err(|_| StoreError::malformed("config env is not UTF-8"))?;
-        let mut pairs = Vec::new();
-        for line in text.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let (name, value) = line.split_once('=').ok_or_else(|| StoreError::malformed("config env line"))?;
-            pairs.push((name.trim().to_string(), value.to_string()));
-        }
+        let pairs = crate::store::parse_env_text(&text)?;
         let agent_toml = toml
             .map(String::from_utf8)
             .transpose()

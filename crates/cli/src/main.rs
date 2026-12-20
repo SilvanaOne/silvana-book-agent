@@ -70,7 +70,7 @@ struct Cli {
     #[arg(long, global = true)]
     dry_run: bool,
 
-    /// Force: sign and execute even if verification fails
+    /// Force: sign and execute past a field check's refusal; never past a hash or structural refusal
     #[arg(long, global = true)]
     force: bool,
 

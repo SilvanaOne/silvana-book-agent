@@ -445,7 +445,10 @@ fn parts<'a>(
             metadata.synchronizer_id, net.synchronizer_id, net.name
         )
     })?;
-    ensure(metadata.global_key_mapping.is_empty(), || {
+    // Deprecated in the Ledger API protos, and still refused when set.
+    #[allow(deprecated)]
+    let key_mapping_empty = metadata.global_key_mapping.is_empty();
+    ensure(key_mapping_empty, || {
         "the transaction carries a global key mapping".to_string()
     })?;
     let [root_id] = tx.roots.as_slice() else {
@@ -619,16 +622,23 @@ fn signed_by(signatories: &[String], required: &[&str], what: &str) -> Check {
     Ok(())
 }
 
-/// An input contract of the transaction, by contract id.
+/// An input contract of the transaction, by contract id. One listed more than once is
+/// refused: the hash covers only one copy of it, so no copy may be read.
 fn input_contract<'a>(metadata: &'a Metadata, cid: &str, what: &str) -> Check<&'a Create> {
-    metadata
+    let mut found = metadata
         .input_contracts
         .iter()
-        .find_map(|ic| match &ic.contract {
+        .filter_map(|ic| match &ic.contract {
             Some(InputContract::V1(c)) if c.contract_id == cid => Some(c),
             _ => None,
-        })
-        .ok_or_else(|| format!("{what} {cid} is not among the input contracts"))
+        });
+    let first = found
+        .next()
+        .ok_or_else(|| format!("{what} {cid} is not among the input contracts"))?;
+    ensure(found.next().is_none(), || {
+        format!("{what} {cid} is listed more than once among the input contracts")
+    })?;
+    Ok(first)
 }
 
 fn create_record<'a>(c: &'a Create, what: &str) -> Check<&'a Record> {
@@ -740,7 +750,7 @@ fn is_lower_eth_address(s: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::*;
     use crate::usdcx::{self, MAINNET};
@@ -942,7 +952,12 @@ mod tests {
         );
         let att = create_node("1", withdraw_attestation());
         finish(
-            prepared(&["0"], vec![root, att], vec![seed(0, 1)], &[PARTY]),
+            prepared(
+                &["0"],
+                vec![root, att],
+                vec![seed(0, 1), seed(1, 2)],
+                &[PARTY],
+            ),
             &usdcx::burn_command_id(REQUEST),
             vec![
                 agreement(),
@@ -965,6 +980,69 @@ mod tests {
         }
     }
 
+    /// The whole verification of an agent on the pinned synchronizer, which is not linked.
+    fn verify(
+        bytes: &[u8],
+        server: &str,
+        scheme: &str,
+        e: &OperationExpectation,
+        verbose: bool,
+    ) -> anyhow::Result<crate::VerificationResult> {
+        let mode = crate::VerifyMode {
+            synchronizer: crate::Synchronizer::expected(NET.synchronizer_id),
+            ..crate::VerifyMode::default()
+        };
+        crate::verify_and_hash_with(bytes, server, scheme, e, mode, verbose)
+    }
+
+    /// One transaction of each USDCx operation that the inspector accepts, on MainNet.
+    pub(crate) fn honest() -> Vec<(OperationExpectation, PreparedTransaction)> {
+        let update = exercise_node(
+            "0",
+            agreement_exercise(
+                CHOICE_UPDATE_PRE_APPROVAL,
+                record(vec![("preApproval", boolean(true))]),
+                vec![],
+            ),
+        );
+        let chosen = record(vec![("reason", text("done")), ("actor", party(PARTY))]);
+        let terminate = exercise_node("0", agreement_exercise(CHOICE_TERMINATE, chosen, vec![]));
+        let alone = |node: Node, command_id: &str| {
+            let p = prepared(&["0"], vec![node], vec![seed(0, 1)], &[PARTY]);
+            finish(p, command_id, vec![agreement()])
+        };
+        vec![
+            (request_expectation(), request_tx(|_| {})),
+            (mint_expectation(), mint_tx(deposit_attestation(PARTY))),
+            (burn_expectation(), burn_tx()),
+            (
+                OperationExpectation::UsdcxReclaimHolding {
+                    party: PARTY.into(),
+                    network: "mainnet".into(),
+                    revoked_withdraw_attestation_cid: REVOKED.into(),
+                    command_id: usdcx::reclaim_command_id(REVOKED),
+                },
+                reclaim_tx(PARTY),
+            ),
+            (
+                OperationExpectation::UsdcxUpdatePreApproval {
+                    party: PARTY.into(),
+                    network: "mainnet".into(),
+                    pre_approval: true,
+                },
+                alone(update, "usdcx-preapproval-x"),
+            ),
+            (
+                OperationExpectation::UsdcxTerminateAgreement {
+                    party: PARTY.into(),
+                    network: "mainnet".into(),
+                    reason: "done".into(),
+                },
+                alone(terminate, "usdcx-offboard-x"),
+            ),
+        ]
+    }
+
     fn run(p: &PreparedTransaction, e: &OperationExpectation) -> UsdcxInspection {
         inspect(&encode(p), e).unwrap().unwrap()
     }
@@ -972,6 +1050,17 @@ mod tests {
     fn accepted(p: &PreparedTransaction, e: &OperationExpectation) -> UsdcxInspection {
         let i = run(p, e);
         assert!(i.result.accepted, "{:?}", i.result.rejection_reason);
+        // Only the transaction's own hash is signed: any other server hash refuses it
+        let bytes = encode(p);
+        let own = crate::hasher::try_compute_hash(&bytes, "V2").ok();
+        assert!(own.is_some(), "the fixture hashes");
+        for server in [own, Some([7u8; 32])].into_iter().flatten() {
+            let r = verify(&bytes, &BASE64.encode(server), "V2", e, false).unwrap();
+            assert_eq!(r.accepted, own == Some(server), "{:?}", r.rejection_reason);
+            if !r.accepted {
+                assert_eq!(r.refusal, Some(crate::RefusalKind::Hash));
+            }
+        }
         i
     }
 
@@ -1480,7 +1569,7 @@ mod tests {
         let computed = crate::hasher::compute_hash(&bytes, "V2").unwrap();
         assert_ne!(computed, [0u8; 32]);
 
-        let ok = crate::verify_and_hash(
+        let ok = verify(
             &bytes,
             &BASE64.encode(computed),
             "V2",
@@ -1492,7 +1581,7 @@ mod tests {
         assert_eq!(ok.computed_hash, computed);
         assert_eq!(ok.burn_holding_cids, vec![H1.to_string(), H2.to_string()]);
 
-        let mismatch = crate::verify_and_hash(
+        let mismatch = verify(
             &bytes,
             &BASE64.encode([7u8; 32]),
             "V2",
@@ -1512,7 +1601,7 @@ mod tests {
             crate::hasher::compute_hash(&unseeded, "V2").unwrap(),
             [0u8; 32]
         );
-        let failed = crate::verify_and_hash(
+        let failed = verify(
             &unseeded,
             &BASE64.encode(computed),
             "V2",
@@ -1581,6 +1670,21 @@ mod tests {
             deposit_attestation_cid: DEPOSIT.into(),
             command_id: usdcx::mint_command_id(DEPOSIT),
         }
+    }
+
+    #[test]
+    fn an_input_contract_listed_twice_is_read_in_no_copy() {
+        // The party's attestation listed first, another recipient's listed last: the hash
+        // keeps the last one, so neither is read
+        let p = with_input_contract(
+            mint_tx(deposit_attestation(PARTY)),
+            deposit_attestation(OTHER),
+        );
+        rejected(
+            &p,
+            &mint_expectation(),
+            &format!("DepositAttestation {DEPOSIT} is listed more than once"),
+        );
     }
 
     #[test]
@@ -1672,7 +1776,7 @@ mod tests {
             create(bridge(T_AGREEMENT_REQUEST), record(fields), &[PARTY]),
         );
         finish(
-            prepared(&["0"], vec![root], vec![], &[PARTY]),
+            prepared(&["0"], vec![root], vec![seed(0, 1)], &[PARTY]),
             &usdcx::onboard_command_id(PARTY, REQUEST),
             vec![],
         )

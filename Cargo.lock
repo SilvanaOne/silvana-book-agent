@@ -87,6 +87,7 @@ version = "0.8.0"
 dependencies = [
  "aes-gcm",
  "agent-control",
+ "agent-store",
  "anyhow",
  "async-trait",
  "atomic-quote",
@@ -131,6 +132,7 @@ dependencies = [
  "hex",
  "hyper-util",
  "orderbook-proto",
+ "prost",
  "sha2 0.11.3",
  "time",
  "tokio",

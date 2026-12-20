@@ -42,8 +42,6 @@ pub const REFUSAL_LOOKUP_BACKOFF: Duration = Duration::from_secs(60);
 /// The inspector's answer for an operation whose fields it does not check yet.
 const STUB_SUMMARY_PREFIX: &str = "[STUB]";
 const STUB_WARNING: &str = "Transaction fields not yet verified for this operation";
-/// The verifier's own hash comparison, which the hash counters already count.
-const HASH_WARNING_PREFIX: &str = "Hash mismatch:";
 
 /// The process-wide survey that the submit paths record into.
 pub static SURVEY: Survey = Survey::new();
@@ -78,11 +76,12 @@ pub struct Counters {
     pub coverage_unverified: u64,
     /// The inspector answered with its "not yet verified" stub.
     pub stub_hits: u64,
-    /// Inspector warnings, besides the stub's and the hash comparison's.
+    /// Inspector warnings, besides the stub's.
     pub inspector_warnings: u64,
     /// Signed although a field check would refuse it under enforce.
     pub inspector_would_refuse: u64,
-    /// Signed with the server hash although enforce would refuse that hash.
+    /// Always 0: a hash that does not match is refused in every mode, never only observed.
+    /// Kept so the summary line keeps its fields.
     pub hash_would_refuse: u64,
     /// Its package ids could not be read.
     pub packages_error: u64,
@@ -212,18 +211,19 @@ impl Survey {
                 debug!(target: "control_survey", "{kind}: content check would refuse: {}", refusal_text(refusal));
             }
         }
+        // A signature needs a matching hash: the other two are counted should one slip through
         match hash_check {
             HashCheck::Match => seen.hash_match = 1,
             HashCheck::Mismatch { server_hex, computed_hex } => {
                 seen.hash_mismatch = 1;
                 warn!(
                     target: "control_survey",
-                    "{kind}: signed the server hash after a mismatch (server={server_hex}, computed={computed_hex})"
+                    "{kind}: recorded without a matching hash (server={server_hex}, computed={computed_hex})"
                 );
             }
             HashCheck::Uncomputed { reason } => {
                 seen.hash_uncomputed = 1;
-                warn!(target: "control_survey", "{kind}: signed the server hash; none was computed: {reason}");
+                warn!(target: "control_survey", "{kind}: recorded without a computed hash: {reason}");
             }
         }
         match facts {
@@ -281,17 +281,15 @@ impl Survey {
         let warnings = verification
             .warnings
             .iter()
-            .filter(|w| !(stub && w.as_str() == STUB_WARNING) && !w.starts_with(HASH_WARNING_PREFIX))
+            .filter(|w| !(stub && w.as_str() == STUB_WARNING))
             .count();
         let inspector = verification.would_refuse.iter().any(|w| matches!(w, WouldRefuse::Inspector(_)));
-        let hash = verification.would_refuse.iter().any(|w| matches!(w, WouldRefuse::Hash(_)));
         let seen = Counters {
             coverage_fields: u64::from(matches!(verification.coverage, Coverage::Fields)),
             coverage_unverified: u64::from(matches!(verification.coverage, Coverage::Unverified)),
             stub_hits: u64::from(stub),
             inspector_warnings: u64::try_from(warnings).unwrap_or(u64::MAX),
             inspector_would_refuse: u64::from(inspector),
-            hash_would_refuse: u64::from(hash),
             ..Counters::default()
         };
         self.add(kind, &seen);
@@ -756,6 +754,7 @@ mod tests {
             summary: summary.into(),
             warnings: warnings.iter().map(|w| w.to_string()).collect(),
             rejection_reason: None,
+            refusal: None,
             burn_holding_cids: Vec::new(),
             hash_check,
             coverage,
@@ -949,15 +948,9 @@ mod tests {
         let survey = Survey::new();
         // A checked operation that matched: no warnings, nothing refused
         survey.record_verification("transfer_cc", &verification(Coverage::Fields, HashCheck::Match, "ok", &[]));
-        // An observed hash fallback and an observed field check, with one inspector warning
-        let mut observed = verification(
-            Coverage::Fields,
-            mismatch(),
-            "ok",
-            &["Hash mismatch: server=aa, computed=bb", "TransferPreapproval_Send not found"],
-        );
+        // Observed field checks, with one inspector warning
+        let mut observed = verification(Coverage::Fields, HashCheck::Match, "ok", &["TransferPreapproval_Send not found"]);
         observed.would_refuse = vec![
-            WouldRefuse::Hash("mismatch".into()),
             WouldRefuse::Inspector("receiver differs".into()),
             WouldRefuse::Inspector("amount differs".into()),
         ];
@@ -965,9 +958,9 @@ mod tests {
         // The stub: its own warning is a stub hit, not an inspector warning
         let stub = verification(
             Coverage::Unverified,
-            mismatch(),
-            "[STUB] SplitCc — 10 bytes, not yet verified\nHash MISMATCH (debug mode — using server hash).",
-            &["Transaction fields not yet verified for this operation", "Hash mismatch: server=aa, computed=bb"],
+            HashCheck::Match,
+            "[STUB] SplitCc — 10 bytes, not yet verified\nHash verified — MATCH.",
+            &["Transaction fields not yet verified for this operation"],
         );
         survey.record_verification("split_cc", &stub);
 
@@ -976,7 +969,7 @@ mod tests {
             (c.coverage_fields, c.coverage_unverified, c.stub_hits, c.inspector_warnings),
             (2, 0, 0, 1)
         );
-        assert_eq!((c.inspector_would_refuse, c.hash_would_refuse), (1, 1));
+        assert_eq!((c.inspector_would_refuse, c.hash_would_refuse), (1, 0));
         let s = counters(&survey, "split_cc");
         assert_eq!((s.coverage_fields, s.coverage_unverified, s.stub_hits, s.inspector_warnings), (0, 1, 1, 0));
         assert_eq!((s.inspector_would_refuse, s.hash_would_refuse), (0, 0), "nothing observed was listed");

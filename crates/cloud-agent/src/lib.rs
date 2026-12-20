@@ -58,6 +58,7 @@ pub mod payment_queue;
 pub mod prepaid_poller;
 pub mod rfq_handler;
 pub mod rfq_v2;
+mod server_template;
 pub mod split_worker;
 #[cfg(test)]
 mod test_util;
@@ -261,9 +262,12 @@ pub enum TransferCommands {
     },
 }
 
+/// Raw signing, for manual use only: the agent signs the given bytes as they are, without
+/// verifying what they are, and a linked agent refuses it.
 #[derive(Subcommand)]
 pub enum SignCommands {
-    /// Sign a 34-byte multihash (Canton format) using the agent party key (P-384 or Ed25519)
+    /// Sign a 34-byte SHA-256 multihash (Canton format) using the agent party key, unverified:
+    /// sign only a multihash you computed yourself. Refused for a linked agent
     Multihash {
         /// Base64-encoded 34-byte multihash
         #[arg(long)]
@@ -272,7 +276,8 @@ pub enum SignCommands {
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign a text message using the agent party key (P-384 or Ed25519)
+    /// Sign a text message using the agent party key (P-384 or Ed25519), unverified. Refused
+    /// for a linked agent
     Message {
         /// Text message to sign (signed as UTF-8 bytes)
         #[arg(long)]
@@ -281,7 +286,9 @@ pub enum SignCommands {
         #[arg(long)]
         private_key: Option<String>,
     },
-    /// Sign binary data using the agent party key (P-384 or Ed25519)
+    /// Sign binary data using the agent party key (P-384 or Ed25519), unverified: the bytes
+    /// could be a transaction hash, so sign only bytes you produced yourself. Refused for a
+    /// linked agent
     Binary {
         /// Hex-encoded binary data (with or without 0x prefix)
         #[arg(long)]
@@ -3860,29 +3867,58 @@ fn upserted_env(
         }
         Err(e) => return Err(e).context("Failed to read .env file"),
     };
-    Ok(upserted_env_text(&content, key, value))
+    let updated = upserted_env_text(&content, key, value)?;
+    reads_back(&content, &updated, key, value)
+        .with_context(|| format!("{} was not changed", env_file.display()))?;
+    Ok(updated)
+}
+
+/// Refuses `updated`, the env file `content` with `key` set to `value`, unless the loader reads
+/// `value` on every line that sets `key` and the other variables as before, in the same order:
+/// a line written into another variable's quoted value would take it in, or be taken in. A file
+/// the loader cannot read at all is left to the check of the line itself.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn reads_back(content: &str, updated: &str, key: &str, value: &str) -> Result<()> {
+    let Ok(before) = env::FileVars::from_body(content.as_bytes()) else {
+        return Ok(());
+    };
+    let after = env::FileVars::from_body(updated.as_bytes())
+        .with_context(|| format!("setting {key} would leave a file the loader does not read"))?;
+    let others = |vars: &env::FileVars| -> Vec<String> {
+        vars.names().filter(|name| *name != key).map(str::to_string).collect()
+    };
+    anyhow::ensure!(
+        others(&before) == others(&after),
+        "setting {key} would change which other variables the loader reads; a quoted value in the file spans the line"
+    );
+    let mut set = after.all(key).peekable();
+    anyhow::ensure!(
+        set.peek().is_some() && set.all(|v| v == value),
+        "the loader would not read {key} back as written; a quoted value in the file spans its line"
+    );
+    Ok(())
 }
 
 /// `content` with `key` set to `value`: the first line setting it is replaced, later ones dropped.
+/// The line written is one the loader reads back as `key` set to `value` alone
+/// ([`env::assignment`]); a key or value it cannot be is refused and nothing changes.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 pub(crate) fn upserted_env_text(
     content: &str,
     key: &str,
     value: &str,
-) -> agent_logic::secret::Zeroizing<String> {
+) -> Result<agent_logic::secret::Zeroizing<String>> {
+    let assignment = env::assignment(key, value)?;
     let cap = content
         .len()
-        .saturating_add(key.len())
-        .saturating_add(value.len())
-        .saturating_add(4);
+        .saturating_add(assignment.len())
+        .saturating_add(3);
     let mut out = agent_logic::secret::Zeroizing::new(String::with_capacity(cap));
     let mut found = false;
     for line in content.lines() {
         if env_line_value(line, key).is_some() {
             if !found {
-                out.push_str(key);
-                out.push('=');
-                out.push_str(value);
+                out.push_str(&assignment);
                 out.push('\n');
                 found = true;
             }
@@ -3892,12 +3928,10 @@ pub(crate) fn upserted_env_text(
         out.push('\n');
     }
     if !found {
-        out.push_str(key);
-        out.push('=');
-        out.push_str(value);
+        out.push_str(&assignment);
         out.push('\n');
     }
-    out
+    Ok(out)
 }
 
 /// Comments out the lines that set any of `keys`, keeping them in the file, which ends up 0600.
@@ -3956,43 +3990,16 @@ fn write_server_config_with(
 ) -> Result<Vec<(&'static str, control::pins::PinState)>> {
     // Checked before anything is written.
     let pins = control::pins::template_pins(&config_resp.env)?;
-    // Write all KEY=VALUE pairs from the server's .env.agent
-    for line in config_resp.env.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((key, value)) = line.split_once('=') {
-            let key = key.trim();
-            let value = value.trim().trim_matches('"');
-            // Don't overwrite agent-specific keys; control settings are never server data, and the pins are written below.
-            // The Ethereum RPC is the operator's own endpoint (it may carry a key): never server data either.
-            if matches!(
-                key,
-                "PARTY_AGENT"
-                    | "PARTY_AGENT_PRIVATE_KEY"
-                    | "PARTY_AGENT_PUBLIC_KEY"
-                    | "PARTY_AGENT_KEY_SPEC"
-                    | "PARTY_AGENT_ROOT_P384_PRIVATE_KEY"
-                    | "PARTY_AGENT_ROOT_P384_PUBLIC_KEY"
-                    | "PARTY_AGENT_ROOT_MLDSA65_PRIVATE_KEY"
-                    | "PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY"
-                    | "PARTY_AGENT_OP_P384_PRIVATE_KEY"
-                    | "PARTY_AGENT_OP_P384_PUBLIC_KEY"
-                    | "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY"
-                    | "PARTY_AGENT_OP_MLDSA65_PUBLIC_KEY"
-                    | "ORDERBOOK_GRPC_URL"
-                    | "ETHEREUM_RPC_URL"
-                    | agent_logic::control_store::MARKER_ENV
-                    | agent_logic::control_store::CONTROL_DIR_ENV
-                    | "PARTY_FEE"
-                    | "PARTY_PREPAID_TRAFFIC"
-                    | control::pins::TRAFFIC_FEE_KEY
-            ) {
-                continue;
-            }
-            upsert_env_value(env_file, key, value)?;
-        }
+    env::assignment("ORDERBOOK_GRPC_URL", rpc).context("the rpc cannot be written to the env file")?;
+    // Only the variables an agent takes from the rpc (server_template::SERVER_KEYS), each line
+    // read as the env-file loader reads it; whatever else the template sets is named and left
+    // out. The pins are written below, where the env sets none, and the rpc is the operator's.
+    let (writes, skipped) = server_template::plan(&config_resp.env);
+    for skipped in &skipped {
+        println!("Warning: {skipped}");
+    }
+    for (key, value) in &writes {
+        upsert_env_value(env_file, key, value)?;
     }
     // Always set the RPC URL from the --rpc flag
     upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
@@ -4139,14 +4146,12 @@ impl OnboardTarget {
     }
 }
 
-/// The `CANTON_CHAIN` an agent config template names, if it names one.
+/// The `CANTON_CHAIN` an agent config template names, if it names one, read as the env-file
+/// loader reads the line that onboarding writes.
 fn template_chain(config_resp: &GetAgentConfigResponse) -> Option<String> {
-    config_resp.env.lines().find_map(|line| {
-        let (key, value) = line.trim().split_once('=')?;
-        (key.trim() == agent_logic::control_store::CHAIN_ENV)
-            .then(|| value.trim().trim_matches('"').trim().to_string())
-            .filter(|chain| !chain.is_empty())
-    })
+    server_template::value(&config_resp.env, agent_logic::control_store::CHAIN_ENV)
+        .map(|chain| chain.trim().to_string())
+        .filter(|chain| !chain.is_empty())
 }
 
 /// Refuses an agent config template for another network than the chosen one, before
@@ -4579,12 +4584,24 @@ const ONBOARDING_MAX_DECODING_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum retry budget for transient post-onboarding RPCs.
 const LEDGER_ONBOARDING_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Non-Ed25519 keys (P-384, ML-DSA-65) always require verified topology transactions;
-/// Ed25519 tolerates older servers omitting `key_spec`.
+/// The onboarding multihash to sign, once the topology transactions the server sent are
+/// checked against it: they must hash to it and bind the agent's key alone. A server that sends
+/// none gets no signature, whatever the key kind.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
-fn should_refuse_empty_topology(signer_spec: PartyKeySpec, reported_key_spec: i32) -> bool {
-    matches!(signer_spec, PartyKeySpec::EcP384 | PartyKeySpec::MlDsa65)
-        || reported_key_spec != ProtoPartyKeySpec::Unspecified as i32
+fn verified_onboarding_multihash(
+    multihash: &str,
+    topology_transactions: &[Vec<u8>],
+    party_id: Option<&str>,
+    agent_key: &message_signing::PartyPublicKey,
+) -> Result<Vec<u8>> {
+    let multihash_bytes = agent_logic::sign::decode_multihash(multihash)?;
+    agent_logic::topology_verify::verify_onboarding_topology(
+        topology_transactions,
+        &multihash_bytes,
+        agent_key,
+        party_id.filter(|s| !s.is_empty()),
+    )?;
+    Ok(multihash_bytes)
 }
 
 /// One typed-status RPC call eligible for bounded transient retries.
@@ -5257,37 +5274,23 @@ pub async fn run_onboard_with_link(
             })?;
 
         println!("\nSigning multihash...");
-        let multihash_bytes = agent_logic::sign::decode_multihash(&multihash)?;
-        if !status_resp.topology_transactions.is_empty() {
-            agent_logic::topology_verify::verify_onboarding_topology(
-                &status_resp.topology_transactions,
-                &multihash_bytes,
-                &signer.party_public_key(),
-                status_resp.party_id.as_deref().filter(|s| !s.is_empty()),
-            )
-            .map_err(|e| {
-                anyhow!(
-                    "waiting-list id {}: {e:#}\n{}",
-                    entry.waiting_list_id,
-                    start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
-                )
-            })?;
-            println!(
-                "Verified {} topology transaction(s) match multihash and agent key.",
-                status_resp.topology_transactions.len()
-            );
-        } else if should_refuse_empty_topology(signer.key_spec(), status_resp.key_spec) {
-            anyhow::bail!(
-                "waiting-list id {}: refusing to sign: server omitted topology_transactions required for {} onboarding\n{}",
+        let multihash_bytes = verified_onboarding_multihash(
+            &multihash,
+            &status_resp.topology_transactions,
+            status_resp.party_id.as_deref(),
+            &signer.party_public_key(),
+        )
+        .map_err(|e| {
+            anyhow!(
+                "waiting-list id {}: {e:#}\n{}",
                 entry.waiting_list_id,
-                signer.key_spec().as_str(),
                 start_over_hint(entry.env_file, PartyKeySpec::Ed25519)
-            );
-        } else {
-            println!(
-                "Warning: server omitted topology_transactions (older server); proceeding without local topology verification."
-            );
-        }
+            )
+        })?;
+        println!(
+            "Verified {} topology transaction(s) match multihash and agent key.",
+            status_resp.topology_transactions.len()
+        );
         let multihash_signature = signer.sign_onboarding_multihash(&multihash_bytes)?;
 
         let canonical = message_signing::canonical_submit_onboarding_signature(
@@ -5999,6 +6002,14 @@ pub async fn complete_ledger_onboarding(
     // run, apply from the next start.
     let process = |name: &str| std::env::var_os(name);
     let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
+    // Onboarding does not attach: what it signs here and in the USDCx steps runs on the
+    // network the operator chose (AGENT_NETWORK, else that of a known rpc) and the
+    // synchronizer the env file names.
+    crate::control::install_signing_settings_unless_installed(crate::control::onboarding_signing_settings(
+        &file_vars.get_with("SYNCHRONIZER_ID", &process).unwrap_or_default(),
+        file_vars.get_with(agent_logic::control_store::NETWORK_ENV, &process).as_deref(),
+        rpc,
+    ));
     let signer = agent_logic::signer::resolve(&cfg.private_key)?;
     let agent_public_key = signer.public_key();
     if !signer.is_composite() {
@@ -7491,9 +7502,14 @@ pub fn run_info_party_from_env(party_override: Option<&str>, key: Option<&str>) 
     Ok(())
 }
 
+/// What `sign` prints before it signs.
+pub const SIGN_UNVERIFIED_WARNING: &str = "Warning: these bytes are signed as given, unverified: they could be a transaction \
+     hash or an onboarding multihash. Sign only bytes you produced yourself. A linked agent refuses this command.";
+
 /// `sign` with an explicit key: signing needs no party and no agent config.
 pub fn run_sign_standalone(command: SignCommands, private_key: &str) -> Result<()> {
     let signer = agent_logic::sign::resolve_signer::<agent_logic::secret::SealedPartyKey>(None, Some(private_key))?;
+    eprintln!("{SIGN_UNVERIFIED_WARNING}");
     match command {
         SignCommands::Multihash { input, .. } => {
             println!("{}", agent_logic::sign::sign_multihash(&signer, &input)?)
@@ -7509,6 +7525,7 @@ pub fn run_sign_standalone(command: SignCommands, private_key: &str) -> Result<(
 }
 
 pub fn run_sign(config: BaseConfig, command: SignCommands) -> Result<()> {
+    eprintln!("{SIGN_UNVERIFIED_WARNING}");
     match command {
         SignCommands::Multihash { input, private_key } => {
             let signer = agent_logic::sign::resolve_signer(Some(&config.private_key), private_key.as_deref())?;
@@ -7618,6 +7635,29 @@ pub async fn run_faucet(config: BaseConfig, command: FaucetCommands, verbose: bo
 // Lock commands
 // ============================================================================
 
+/// The CC fees a lock command pays, as its verification expects them: each fee party with its
+/// amount, the server's "0" for a party without one.
+fn lock_fees(parties: &[String], amounts: &[String]) -> Vec<tx_verifier::LockFee> {
+    parties
+        .iter()
+        .enumerate()
+        .map(|(i, receiver)| tx_verifier::LockFee {
+            receiver: receiver.clone(),
+            amount: amounts.get(i).cloned().unwrap_or_else(|| "0".to_string()),
+        })
+        .collect()
+}
+
+/// A lock command's voting requests, as its verification expects them.
+fn lock_requests(requests: &[ProtoVotingRequest]) -> Vec<tx_verifier::LockRequest> {
+    let request = |r: &ProtoVotingRequest| tx_verifier::LockRequest {
+        context: r.context.clone(),
+        amount: r.amount.clone(),
+        direction: r.direction.clone(),
+    };
+    requests.iter().map(request).collect()
+}
+
 pub async fn run_lock(
     config: BaseConfig,
     command: LockCommands,
@@ -7701,6 +7741,13 @@ pub async fn run_lock(
                 amount: amount.clone(),
                 instrument_id: instrument_id.clone(),
                 context: context.clone(),
+                lock_service_cid: lock_service_cid.clone(),
+                allocations: allocations
+                    .iter()
+                    .map(|a| tx_verifier::LockAllocation { context: a.context.clone(), amount: a.amount.clone() })
+                    .collect(),
+                fees: lock_fees(&fee_parties, &fee_amounts),
+                fee_amulet_cids: amulet_cids.clone(),
             };
 
             let result = client
@@ -7768,6 +7815,10 @@ pub async fn run_lock(
             let expectation = OperationExpectation::ProcessLockUnlockRequests {
                 party: config.party_id.clone(),
                 request_count: requests.len(),
+                lock_controller_cid: lock_controller_cid.clone(),
+                requests: lock_requests(&requests),
+                fees: lock_fees(&fee_parties, &fee_amounts),
+                fee_amulet_cids: amulet_cids.clone(),
             };
 
             let result = client
@@ -7839,6 +7890,10 @@ pub async fn run_lock(
             let expectation = OperationExpectation::ResizeLock {
                 party: config.party_id.clone(),
                 new_amount: new_amount.clone(),
+                lock_controller_cid: lock_controller_cid.clone(),
+                requests: lock_requests(&requests),
+                fees: lock_fees(&fee_parties, &fee_amounts),
+                fee_amulet_cids: amulet_cids.clone(),
             };
 
             let result = client
@@ -7876,6 +7931,9 @@ pub async fn run_lock(
         } => {
             let expectation = OperationExpectation::TerminateLock {
                 party: config.party_id.clone(),
+                lock_controller_cid: lock_controller_cid.clone(),
+                fees: lock_fees(&fee_parties, &fee_amounts),
+                fee_amulet_cids: amulet_cids.clone(),
             };
 
             let result = client
@@ -11265,15 +11323,76 @@ mod onboarding_resilience_tests {
     use std::collections::VecDeque;
 
     #[test]
-    fn empty_topology_always_refused_for_p384_and_for_explicit_ed25519() {
-        let unspec = ProtoPartyKeySpec::Unspecified as i32;
-        let ed = ProtoPartyKeySpec::Ed25519 as i32;
-        let p384 = ProtoPartyKeySpec::EcP384 as i32;
+    fn a_server_template_never_sets_the_network_the_agent_signs_on() {
+        use agent_logic::control_store::NETWORK_ENV;
+        let path = std::env::temp_dir().join(format!("cloud-agent-signing-network-{}.env", std::process::id()));
+        let served = GetAgentConfigResponse {
+            env: format!("SYNCHRONIZER_ID=s\nCANTON_CHAIN=devnet\n{NETWORK_ENV}=devnet\n"),
+            ..Default::default()
+        };
+        std::fs::write(&path, "PARTY_AGENT=p::1220\n").unwrap();
+        write_server_config_with(&path, "http://127.0.0.1:1", &served, &|_| None).unwrap();
+        assert_eq!(read_env_value(&path, NETWORK_ENV), None);
+        assert_eq!(read_env_value(&path, "SYNCHRONIZER_ID").as_deref(), Some("s"));
+        // The operator's own setting stays
+        std::fs::write(&path, format!("{NETWORK_ENV}=local\n")).unwrap();
+        write_server_config_with(&path, "http://127.0.0.1:1", &served, &|_| None).unwrap();
+        assert_eq!(read_env_value(&path, NETWORK_ENV).as_deref(), Some("local"));
+        let _ = std::fs::remove_file(&path);
+    }
 
-        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, unspec));
-        assert!(should_refuse_empty_topology(PartyKeySpec::EcP384, p384));
-        assert!(!should_refuse_empty_topology(PartyKeySpec::Ed25519, unspec));
-        assert!(should_refuse_empty_topology(PartyKeySpec::Ed25519, ed));
+    #[test]
+    fn the_onboarding_multihash_is_signed_only_with_its_topology_for_every_key_kind() {
+        use agent_logic::topology_verify::{compute_multi_transaction_hash, fixtures};
+        use base64::Engine as _;
+        let b64 = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let key_of = |spec| {
+            let (_, public) = agent_logic::sign::generate_keypair_for_spec(spec).unwrap();
+            message_signing::PartyPublicKey::from_base58(&public).unwrap()
+        };
+        let reported = [
+            ProtoPartyKeySpec::Unspecified,
+            ProtoPartyKeySpec::Ed25519,
+            ProtoPartyKeySpec::EcP384,
+            ProtoPartyKeySpec::MlDsa65,
+        ];
+        // What the server answers: its topology transactions, and the key kind it records
+        let status = |topology: Vec<Vec<u8>>, spec: ProtoPartyKeySpec| GetOnboardingStatusResponse {
+            status: ProtoOnboardingStatus::SignatureRequired as i32,
+            key_spec: spec as i32,
+            topology_transactions: topology,
+            ..Default::default()
+        };
+        let verified = |status: &GetOnboardingStatusResponse, asked: &[u8], key: &message_signing::PartyPublicKey| {
+            verified_onboarding_multihash(&b64(asked), &status.topology_transactions, status.party_id.as_deref(), key)
+        };
+        for spec in [PartyKeySpec::Ed25519, PartyKeySpec::EcP384, PartyKeySpec::MlDsa65] {
+            let key = key_of(spec);
+            let topology = vec![fixtures::root_delegation(&key)];
+            let multihash = compute_multi_transaction_hash(&topology).unwrap();
+            let signed = verified(&status(topology.clone(), reported[0]), &multihash, &key).unwrap();
+            assert_eq!(signed, multihash.to_vec(), "{spec:?}");
+            // No topology: nothing is signed, whatever key kind the server reports, for any multihash
+            for reported in reported {
+                for asked in [multihash, [0x12; 34], {
+                    let mut m = [0x5a; 34];
+                    m[..2].copy_from_slice(&agent_logic::signer::MULTIHASH_SHA256_PREFIX);
+                    m
+                }] {
+                    let err = verified(&status(vec![], reported), &asked, &key).unwrap_err();
+                    let text = format!("{err:#}");
+                    assert!(text.contains("refusing to sign") || text.contains("signing refused"), "{spec:?} {reported:?}: {text}");
+                }
+            }
+            // Another multihash than the transactions', or transactions binding another key
+            let other = key_of(spec);
+            let theirs = vec![fixtures::root_delegation(&other)];
+            let their_multihash = compute_multi_transaction_hash(&theirs).unwrap();
+            for (topology, asked) in [(topology.clone(), their_multihash), (theirs.clone(), their_multihash), (theirs, multihash)] {
+                let err = verified(&status(topology, reported[0]), &asked, &key).unwrap_err();
+                assert!(format!("{err:#}").contains("refusing to sign"), "{spec:?}: {err:#}");
+            }
+        }
     }
 
     #[test]

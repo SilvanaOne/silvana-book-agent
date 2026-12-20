@@ -38,6 +38,19 @@ pub fn check_config(config: &AgentConfig) -> Result<()> {
     Ok(())
 }
 
+/// An env file's `NAME=value` lines, blank lines and `#` comments skipped, as an admin writes it.
+pub fn parse_env_text(text: &str) -> Result<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (name, value) = line.split_once('=').ok_or_else(|| StoreError::malformed("config env line"))?;
+        pairs.push((name.trim().to_string(), value.to_string()));
+    }
+    Ok(pairs)
+}
+
 /// The admin's config for a party; nothing an agent sends can change it.
 pub trait ConfigSource: Send + Sync {
     fn config(&self, scope: &Scope) -> impl Future<Output = Result<AgentConfig>> + Send;

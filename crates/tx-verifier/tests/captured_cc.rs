@@ -9,7 +9,7 @@ use tx_verifier::{BatchPayTarget, OperationExpectation};
 use v2::interactive::daml_transaction::{node::VersionedNode, Node};
 use v2::interactive::metadata::input_contract::Contract as InputContractOneof;
 use v2::interactive::transaction::v1::node::NodeType;
-use v2::interactive::transaction::v1::{Create, Exercise, Node as V1Node};
+use v2::interactive::transaction::v1::{Create, Exercise, Node as V1Node, QueryByKey};
 use v2::interactive::PreparedTransaction;
 use v2::value::Sum;
 use v2::{Identifier, Record, RecordField, Value};
@@ -233,6 +233,17 @@ fn add_copy(p: &mut PreparedTransaction, id: &str, owner: &str) {
         }
     }
     panic!("no parent of {id}");
+}
+/// Adds a lookup-by-key node as the last child of the root exercise.
+fn add_lookup_by_key(p: &mut PreparedTransaction) {
+    let id = "901".to_string();
+    root_mut(p).children.push(id.clone());
+    nodes_mut(p).push(Node {
+        node_id: id,
+        versioned_node: Some(VersionedNode::V1(V1Node {
+            node_type: Some(NodeType::QueryByKey(QueryByKey { lf_version: "2".into(), ..Default::default() })),
+        })),
+    });
 }
 fn set_result_output(e: &mut Exercise, constructor: &str) {
     let result = rec_mut(e.exercise_result.as_mut().expect("result"));
@@ -715,10 +726,64 @@ fn batch_pay_mutations_refuse() {
 }
 
 #[test]
+fn a_lookup_by_key_node_refuses() {
+    for kind in ["transfer_cc", "prepay_traffic", "split_cc"] {
+        for c in common::load(kind) {
+            let reason = refusal(&mutated(&c, add_lookup_by_key), &as_built(&c));
+            let reason = reason.unwrap_or_else(|| panic!("{}: a lookup by key is accepted", c.fixture_id));
+            assert!(reason.contains("lookup by key"), "{}: {reason}", c.fixture_id);
+        }
+    }
+    let (mut p, exp) = batch_pay();
+    add_lookup_by_key(&mut p);
+    let reason = refusal(&common::encode(&p), &exp).expect("a lookup by key in a batch is accepted");
+    assert!(reason.contains("lookup by key"), "{reason}");
+}
+
+#[test]
 fn cc_transfers_and_top_ups_name_their_memo_once() {
     let memos = |kind: &str| -> Vec<Vec<String>> {
         common::load(kind).iter().map(|c| common::facts(c).memos).collect()
     };
     assert_eq!(memos("transfer_cc"), [vec!["test3"], vec!["cc-transfer"]]);
     assert_eq!(memos("prepay_traffic"), [vec!["cc-transfer"], vec!["auto-topup"]]);
+}
+
+#[test]
+fn a_cc_transfer_split_or_top_up_of_another_shape_is_refused_in_every_mode() {
+    for kind in ["transfer_cc", "prepay_traffic"] {
+        for c in common::load(kind) {
+            let p = common::prepared_transaction(&c);
+            let what = |w: &str| format!("{} {w}", c.fixture_id);
+            // An exercise a CC transfer never makes, below the transfer or its preapproval send
+            let moved = common::bare_exercise(("Splice.Amulet", "Amulet"), "Amulet_Transfer", &c.party);
+            let bytes = common::encode(&common::with_exercise_below(&p, "0", "90", moved.clone()));
+            common::assert_structure_refused(&bytes, &c.expectation, "node 90: unexpected Amulet_Transfer", &what("below the root"));
+            let bytes = common::encode(&common::with_exercise_below(&p, "5", "90", moved));
+            common::assert_structure_refused(&bytes, &c.expectation, "node 90: unexpected Amulet_Transfer", &what("below the send"));
+            // A second preapproval send
+            let send = common::bare_exercise(("Splice.AmuletRules", "TransferPreapproval"), "TransferPreapproval_SendV2", &c.party);
+            let bytes = common::encode(&common::with_exercise_below(&p, "0", "91", send.clone()));
+            common::assert_structure_refused(&bytes, &c.expectation, "expected 1 TransferPreapproval_SendV2", &what("two sends"));
+            // or one nested below the first
+            let bytes = common::encode(&common::with_exercise_below(&p, "5", "92", send));
+            common::assert_structure_refused(&bytes, &c.expectation, "the transfer makes 2 preapproval sends, not 1", &what("a nested send"));
+            // Another choice at the root, or the root by another party too
+            let mut other = p.clone();
+            common::exercise_of(&mut other, "0").choice_id = "TransferFactory_PublicFetch".into();
+            common::assert_structure_refused(&common::encode(&other), &c.expectation, "TransferFactory_PublicFetch", &what("root"));
+            let mut both = p.clone();
+            common::exercise_of(&mut both, "0").acting_parties.push(OTHER.into());
+            common::assert_structure_refused(&common::encode(&both), &c.expectation, "exercised by", &what("acting"));
+        }
+    }
+    for c in common::load("split_cc") {
+        let p = common::prepared_transaction(&c);
+        let send = common::bare_exercise(("Splice.AmuletRules", "TransferPreapproval"), "TransferPreapproval_SendV2", &c.party);
+        let bytes = common::encode(&common::with_exercise_below(&p, "0", "90", send));
+        common::assert_structure_refused(&bytes, &c.expectation, "node 90: unexpected TransferPreapproval_SendV2", &c.fixture_id);
+        let mut other = p.clone();
+        common::exercise_of(&mut other, "0").choice_id = "AmuletRules_BuyMemberTraffic".into();
+        common::assert_structure_refused(&common::encode(&other), &c.expectation, "the split is AmuletRules_BuyMemberTraffic", &c.fixture_id);
+    }
 }

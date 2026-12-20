@@ -2,24 +2,31 @@
 //!
 //! Verifies `PreparedTransaction` content and recomputes its hash before signing.
 //!
-//! - The inspector checks the fields of most operations against the expectation;
-//!   [`OperationExpectation::coverage`] names the operations it does not check yet
+//! - [`structure`] checks the shape every transaction must have, whatever the operation: each
+//!   node reached once, only the operation's node kinds and number of roots, the agent alone
+//!   in `act_as`, the agent's synchronizer ([`RefusalKind::Structure`])
+//! - The inspector checks the operation's fields against the expectation; an operation it
+//!   does not check is refused ([`Coverage::Unverified`], [`RefusalKind::Unverified`]): only
+//!   PayFee, which no server builds any more
 //! - Hasher computes the full 3-layer SHA-256 hash, and [`HashCheck`] records how it
 //!   compared with the server hash
-//! - A mismatched or uncomputed hash refuses under `strict_all`, or for checked fields that enforce
-//!   ([`VerifyMode::check_mode`]); else the server hash is signed (`computed_hash` is all zero)
+//! - A mismatched or uncomputed hash refuses every operation in every mode: only the
+//!   self-computed hash, equal to the server's, is ever signed ([`RefusalKind::Hash`])
 //!
-//! USDCx bridge operations and AcceptDvp are always strict: they are inspected fail-closed and
-//! signed only with a matching hash ([`OperationExpectation::requires_hash_match`]).
+//! USDCx bridge operations and AcceptDvp are always strict: they are inspected fail-closed, and
+//! their checks enforce whatever the setting ([`OperationExpectation::is_strict`]).
 //! [`facts`] reads the value flows of a whole transaction.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
+pub mod canton_hashing;
 mod decimal;
 pub mod decode;
 pub mod facts;
 pub mod hasher;
 pub mod inspector;
+pub mod structure;
+pub mod synchronizer;
 #[cfg(test)]
 mod test_support;
 mod text;
@@ -27,30 +34,41 @@ pub mod types;
 pub mod usdcx;
 mod usdcx_inspect;
 
+pub use synchronizer::Synchronizer;
 pub use types::{
     BatchPayTarget, CheckMode, Coverage, ExpectedDvpTerms, ExpectedFee, ExpectedQuantity, HashCheck,
-    InspectionResult, OperationExpectation, VerificationResult, VerifySetting, WouldRefuse,
+    InspectionResult, LockAllocation, LockFee, LockRequest, MulticallCall, OperationExpectation, RefusalKind,
+    VerificationResult, VerifySetting, WouldRefuse,
 };
 
 use anyhow::Result;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use tracing::{debug, error, warn};
 
-/// How strictly the checks are enforced.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How strictly the checks are enforced, and the synchronizer the transaction must run on. The
+/// hash check does not depend on it: a hash that does not match refuses in every mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct VerifyMode {
-    /// Refuse a mismatched or uncomputed hash for every operation, not only strict ones,
-    /// and enforce every check (a linked agent).
+    /// Every operation is strict and enforces every check (a linked agent).
     pub strict_all: bool,
     /// `[verify] mode` of an agent that is not linked.
     pub setting: VerifySetting,
+    /// The agent's synchronizer. The default knows none, so it refuses every transaction.
+    pub synchronizer: Synchronizer,
 }
 
 impl VerifyMode {
-    /// How `expectation`'s newer checks act: `strict_all` and an operation that needs a
-    /// matching hash enforce whatever the setting; otherwise the setting decides.
+    /// The verification `--force` signs after a [`RefusalKind::forceable`] refusal: an agent
+    /// that is not linked, its field checks only observed, on the same synchronizer. The hash
+    /// must still match.
+    pub fn forced(&self) -> VerifyMode {
+        VerifyMode { strict_all: false, setting: VerifySetting::Observe, synchronizer: self.synchronizer.clone() }
+    }
+
+    /// How `expectation`'s newer checks act: `strict_all` and a strict operation enforce
+    /// whatever the setting; otherwise the setting decides.
     pub fn check_mode(&self, expectation: &OperationExpectation) -> CheckMode {
-        if self.strict_all || expectation.requires_hash_match() {
+        if self.strict_all || expectation.is_strict() {
             return CheckMode::Enforce;
         }
         match self.setting {
@@ -61,25 +79,32 @@ impl VerifyMode {
     }
 }
 
-/// Verify a prepared transaction and compute its hash.
+/// Verify a prepared transaction and compute its hash, under [`VerifyMode::default`].
 ///
-/// This is the main entry point called by agents before signing.
+/// That mode knows no synchronizer, so the structural check refuses every transaction: an
+/// agent verifies with [`verify_and_hash_with`] and its own synchronizer.
 ///
 /// # Arguments
 /// - `prepared_transaction_bytes`: Raw `PreparedTransaction` protobuf from server
 /// - `server_hash_base64`: Server-provided hash (for comparison only, NEVER trusted)
-/// - `hashing_scheme_version`: `"V2"` or `"V3"`
+/// - `hashing_scheme_version`: the scheme the server named, `"HASHING_SCHEME_VERSION_V2"` or
+///   `"HASHING_SCHEME_VERSION_V3"` (or short, `"V2"` or `"V3"`); any other name computes no hash
 /// - `expectation`: What the agent expects this transaction to do
 ///
 /// # Returns
-/// `VerificationResult` with the self-computed hash to sign.
+/// `VerificationResult` with the self-computed hash to sign; an error when the bytes do not decode.
 ///
 /// # Behavior
-/// - The inspector checks the transaction against `expectation` and refuses a mismatch
+/// - The structural checks and the inspector check the transaction against `expectation`
+///   and refuse a mismatch
 /// - Hasher computes the full 3-layer SHA-256 hash
 /// - On hash match: returns computed hash (caller signs it — identical to server hash)
-/// - On hash mismatch: returns `[0u8; 32]` sentinel (caller falls back to server hash),
-///   except that an operation with `requires_hash_match` is refused
+/// - On hash mismatch, or when no hash is computed: refuses ([`RefusalKind::Hash`]) for every
+///   operation in every mode; `computed_hash` is then all zero and nothing may be signed
+#[deprecated(
+    note = "it knows no synchronizer, so it refuses every transaction: call `verify_and_hash_with` \
+            with a `VerifyMode` that carries the agent's synchronizer"
+)]
 pub fn verify_and_hash(
     prepared_transaction_bytes: &[u8],
     server_hash_base64: &str,
@@ -97,8 +122,11 @@ pub fn verify_and_hash(
     )
 }
 
-/// [`verify_and_hash`] with an explicit [`VerifyMode`]; under `strict_all` every
-/// mismatched, undecodable or uncomputed hash refuses the transaction.
+/// The rule every hash refusal states.
+const HASH_RULE: &str = "only a self-computed hash equal to the server's is signed";
+
+/// [`verify_and_hash`] with an explicit [`VerifyMode`], which decides how the field checks act;
+/// a mismatched or uncomputed hash refuses in every mode.
 pub fn verify_and_hash_with(
     prepared_transaction_bytes: &[u8],
     server_hash_base64: &str,
@@ -111,8 +139,34 @@ pub fn verify_and_hash_with(
     let check = mode.check_mode(expectation);
     let mut warnings = Vec::new();
     let mut would_refuse = Vec::new();
+    // A refused transaction is not hashed, so a refusal never leaves a hash to sign
+    let refused_unhashed = || HashCheck::Uncomputed {
+        reason: "the inspection refused the transaction".to_string(),
+    };
 
-    // Step 1: Inspect transaction fields against expectation
+    // Step 0: an operation whose fields no inspector checks is refused in every mode
+    if coverage == Coverage::Unverified {
+        return Ok(unverified_refusal(expectation));
+    }
+
+    // Step 1: the structure every transaction must have (a decode failure is an error)
+    let prepared = inspector::decode_prepared(prepared_transaction_bytes)?;
+    if let Err(reason) = structure::check(&prepared, expectation, &mode.synchronizer) {
+        return Ok(VerificationResult {
+            accepted: false,
+            computed_hash: [0u8; 32],
+            summary: format!("{} REJECTED: the transaction's structure is refused", expectation.name()),
+            warnings: Vec::new(),
+            rejection_reason: Some(reason),
+            refusal: Some(RefusalKind::Structure),
+            burn_holding_cids: Vec::new(),
+            hash_check: HashCheck::Uncomputed { reason: "the structural checks refused the transaction".to_string() },
+            coverage,
+            would_refuse,
+        });
+    }
+
+    // Step 2: Inspect transaction fields against expectation
     let (inspection, observed, burn_holding_cids) =
         match usdcx_inspect::inspect(prepared_transaction_bytes, expectation)? {
             Some(usdcx) => {
@@ -127,9 +181,7 @@ pub fn verify_and_hash_with(
                 (result, observed, Vec::new())
             }
         };
-    let refused_unhashed = || HashCheck::Uncomputed {
-        reason: "the inspection refused the transaction".to_string(),
-    };
+    // A check that refuses in every mode
     if !inspection.accepted {
         return Ok(VerificationResult {
             accepted: false,
@@ -137,6 +189,7 @@ pub fn verify_and_hash_with(
             summary: inspection.summary,
             warnings: inspection.warnings,
             rejection_reason: inspection.rejection_reason,
+            refusal: Some(RefusalKind::Structure),
             burn_holding_cids: Vec::new(),
             hash_check: refused_unhashed(),
             coverage,
@@ -144,7 +197,8 @@ pub fn verify_and_hash_with(
         });
     }
     warnings.extend(inspection.warnings);
-    // A failed check that refuses only under enforce
+    // A failed check that refuses only under enforce; `--force` may pass it by verifying
+    // again with the check observed ([`VerifyMode::forced`]), where the hash must still match
     if let Some(first) = observed.first() {
         if check == CheckMode::Enforce {
             return Ok(VerificationResult {
@@ -153,6 +207,7 @@ pub fn verify_and_hash_with(
                 summary: inspection.summary,
                 warnings,
                 rejection_reason: Some(first.clone()),
+                refusal: Some(RefusalKind::Field),
                 burn_holding_cids: Vec::new(),
                 hash_check: refused_unhashed(),
                 coverage,
@@ -164,13 +219,8 @@ pub fn verify_and_hash_with(
             would_refuse.push(WouldRefuse::Inspector(reason));
         }
     }
-    // An operation whose fields are checked binds its signature to them when it enforces
-    let strict = mode.strict_all
-        || expectation.requires_hash_match()
-        || (check == CheckMode::Enforce && coverage == Coverage::Fields);
-    let observed_hash = coverage == Coverage::Fields;
 
-    // Step 2: Compute hash from PreparedTransaction (a decode failure is an error)
+    // Step 3: Compute hash from PreparedTransaction (a decode failure is an error)
     let computed = match hasher::decode_and_hash(prepared_transaction_bytes, hashing_scheme_version)? {
         Ok(hash) if hash != [0u8; 32] => Ok(hash),
         Ok(_) => Err("the computed hash is all zero".to_string()),
@@ -180,121 +230,70 @@ pub fn verify_and_hash_with(
         }
     };
 
-    // Step 3: Compare with the server hash, which must be exactly 32 bytes
-    let computed_hash = match computed {
-        Ok(hash) => hash,
-        Err(reason) => {
-            if strict {
-                return Ok(VerificationResult {
-                    accepted: false,
-                    computed_hash: [0u8; 32],
-                    summary: format!("{}\nHash computation failed.", inspection.summary),
-                    warnings,
-                    rejection_reason: Some(
-                        "The transaction hash could not be computed; this operation is signed only \
-                         with a matching hash"
-                            .to_string(),
-                    ),
-                    burn_holding_cids: Vec::new(),
-                    hash_check: HashCheck::Uncomputed { reason },
-                    coverage,
-                    would_refuse,
-                });
-            }
-            if observed_hash {
-                let observed = format!("no hash was computed ({reason}); the server hash is signed");
-                warn!("TX verification (observe): enforce would refuse: {observed}");
-                would_refuse.push(WouldRefuse::Hash(observed));
-            }
-            // Fall back to the server hash
+    // Step 4: Compare with the server hash, which must be exactly 32 bytes of base64. The one
+    // accepting return is here, with the computed hash equal to the server's.
+    let server_hash_bytes = BASE64.decode(server_hash_base64).ok();
+    let (hash_check, status, reason) = match computed {
+        Ok(hash) if server_hash_bytes.as_deref() == Some(hash.as_slice()) => {
+            debug!("TX HASH MATCH: {}", hex::encode(hash));
             return Ok(VerificationResult {
                 accepted: true,
-                computed_hash: [0u8; 32],
-                summary: format!(
-                    "{}\nHash computation failed — using server hash.",
-                    inspection.summary
-                ),
+                computed_hash: hash,
+                summary: format!("{}\nHash verified — MATCH.", inspection.summary),
                 warnings,
                 rejection_reason: None,
+                refusal: None,
                 burn_holding_cids,
-                hash_check: HashCheck::Uncomputed { reason },
+                hash_check: HashCheck::Match,
                 coverage,
                 would_refuse,
             });
         }
-    };
-    let server_hash_bytes = match BASE64.decode(server_hash_base64) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if !mode.strict_all => {
-            return Err(anyhow::anyhow!("Failed to decode server hash: {}", e));
+        Ok(hash) => {
+            let server_hex = server_hash_bytes.as_deref().map(hex::encode).unwrap_or_default();
+            let computed_hex = hex::encode(hash);
+            let shown = if server_hash_bytes.is_some() { server_hex.as_str() } else { "(not base64)" };
+            let why = format!("Hash mismatch: server={shown}, computed={computed_hex}");
+            (HashCheck::Mismatch { server_hex, computed_hex }, "Hash MISMATCH.", why)
         }
-        Err(_) => None,
+        Err(reason) => {
+            let why = format!("The transaction hash could not be computed: {reason}");
+            (HashCheck::Uncomputed { reason }, "Hash computation failed.", why)
+        }
     };
-    let server_hex = server_hash_bytes.as_deref().map(hex::encode).unwrap_or_default();
-    let computed_hex = hex::encode(computed_hash);
-
-    if server_hash_bytes.as_deref() == Some(computed_hash.as_slice()) {
-        debug!("TX HASH MATCH: {}", computed_hex);
-        return Ok(VerificationResult {
-            accepted: true,
-            computed_hash,
-            summary: format!("{}\nHash verified — MATCH.", inspection.summary),
-            warnings,
-            rejection_reason: None,
-            burn_holding_cids,
-            hash_check: HashCheck::Match,
-            coverage,
-            would_refuse,
-        });
-    }
-    let server_shown = if server_hash_bytes.is_some() { server_hex.as_str() } else { "(not base64)" };
-    let rejection = format!("Hash mismatch: server={}, computed={}", server_shown, computed_hex);
-    if !strict {
-        debug!(
-            "TX HASH MISMATCH: server={}, computed={} — using server hash (debug mode)",
-            server_shown, computed_hex,
-        );
-    }
-    let hash_check = HashCheck::Mismatch {
-        server_hex,
-        computed_hex,
-    };
-    if strict {
-        return Ok(VerificationResult {
-            accepted: false,
-            computed_hash: [0u8; 32],
-            summary: format!("{}\nHash MISMATCH.", inspection.summary),
-            warnings,
-            rejection_reason: Some(format!(
-                "{rejection}; this operation is signed only with a matching hash"
-            )),
-            burn_holding_cids: Vec::new(),
-            hash_check,
-            coverage,
-            would_refuse,
-        });
-    }
-    if observed_hash {
-        let observed = format!("{rejection}; the server hash is signed");
-        warn!("TX verification (observe): enforce would refuse: {observed}");
-        would_refuse.push(WouldRefuse::Hash(observed));
-    }
-    warnings.push(rejection);
-    // Return sentinel so caller falls back to server hash (safe)
     Ok(VerificationResult {
-        accepted: true,
+        accepted: false,
         computed_hash: [0u8; 32],
-        summary: format!(
-            "{}\nHash MISMATCH (debug mode — using server hash).",
-            inspection.summary
-        ),
+        summary: format!("{}\n{status}", inspection.summary),
         warnings,
-        rejection_reason: None,
-        burn_holding_cids,
+        rejection_reason: Some(format!("{reason}; {HASH_RULE}")),
+        refusal: Some(RefusalKind::Hash),
+        burn_holding_cids: Vec::new(),
         hash_check,
         coverage,
         would_refuse,
     })
+}
+
+/// The refusal of an operation whose fields no inspector checks ([`Coverage::Unverified`]): in
+/// every mode, before anything is read or hashed, and never forceable.
+fn unverified_refusal(expectation: &OperationExpectation) -> VerificationResult {
+    let reason = format!(
+        "{} is not verified: no inspector checks its fields, so it is never signed",
+        expectation.name()
+    );
+    VerificationResult {
+        accepted: false,
+        computed_hash: [0u8; 32],
+        summary: format!("{} REJECTED: unverified operation", expectation.name()),
+        warnings: Vec::new(),
+        rejection_reason: Some(reason),
+        refusal: Some(RefusalKind::Unverified),
+        burn_holding_cids: Vec::new(),
+        hash_check: HashCheck::Uncomputed { reason: "the operation is not verified".to_string() },
+        coverage: Coverage::Unverified,
+        would_refuse: Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -306,27 +305,37 @@ mod tests {
 
     const P: &str = "alice::1220aa";
     const Q: &str = "bob::1220bb";
-    const STRICT: VerifyMode = VerifyMode { strict_all: true, setting: VerifySetting::Default };
     const SETTINGS: [VerifySetting; 3] = [VerifySetting::Default, VerifySetting::Observe, VerifySetting::Enforce];
 
     fn unlinked(setting: VerifySetting) -> VerifyMode {
-        VerifyMode { strict_all: false, setting }
+        mode(false, setting)
     }
 
-    /// A captured CLI transfer: an operation whose fields are checked.
+    /// A linked agent.
+    fn strict() -> VerifyMode {
+        mode(true, VerifySetting::Default)
+    }
+
+    /// A captured CLI transfer, moved onto the fixtures' synchronizer: an operation whose
+    /// fields are checked, and observed first.
     fn transfer_cc() -> (PreparedTransaction, OperationExpectation) {
         use prost::Message;
         let line = include_str!("../tests/fixtures/devnet-20261124/transfer_cc.jsonl").lines().nth(1).unwrap();
         let raw: serde_json::Value = serde_json::from_str(line).unwrap();
         let bytes = BASE64.decode(raw["prepared_transaction"].as_str().unwrap()).unwrap();
         let exp = serde_json::from_value(raw["expectation"].clone()).unwrap();
-        (PreparedTransaction::decode(bytes.as_slice()).unwrap(), exp)
+        let mut p = PreparedTransaction::decode(bytes.as_slice()).unwrap();
+        p.metadata.as_mut().unwrap().synchronizer_id = SYNC.into();
+        (p, exp)
     }
 
-    /// An operation whose fields are not checked yet.
-    fn multicall() -> (PreparedTransaction, OperationExpectation) {
-        let p = prepared(&["0"], vec![exercise_node("0", exercise("C", &[P], vec![]))], vec![seed(0, 1)], &[P]);
-        (p, OperationExpectation::ExecuteMulticall { party: P.into(), op_count: 1, terms: None })
+    /// A proposal archive: an operation whose checks all refuse in every mode.
+    fn archive() -> (PreparedTransaction, OperationExpectation) {
+        let mut ex = exercise("DvpProposal_Cancel", &[P], vec![]);
+        ex.template_id = Some(ident("Utility.Settlement.App.V1.Model.Dvp", "DvpProposal"));
+        ex.contract_id = "00cd".into();
+        let p = prepared(&["0"], vec![exercise_node("0", ex)], vec![seed(0, 1)], &[P]);
+        (p, OperationExpectation::CancelDvpProposal { party: P.into(), dvp_proposal_cid: "00cd".into() })
     }
 
     fn unseeded(mut p: PreparedTransaction) -> PreparedTransaction {
@@ -342,100 +351,135 @@ mod tests {
         HashCheck::Mismatch { server_hex: hex::encode(server), computed_hex: hex::encode(computed) }
     }
 
+    /// An agent that is not linked under each setting, and a linked one under each.
+    fn every_mode() -> Vec<VerifyMode> {
+        [false, true].into_iter().flat_map(|strict_all| SETTINGS.map(|setting| mode(strict_all, setting))).collect()
+    }
+
+    /// Refused for its hash, with nothing to sign.
+    #[track_caller]
+    fn assert_hash_refused(r: &VerificationResult, what: &str) {
+        assert!(!r.accepted, "{what}: {r:?}");
+        assert_eq!(r.refusal, Some(RefusalKind::Hash), "{what}: {r:?}");
+        assert_eq!(r.computed_hash, [0u8; 32], "{what}");
+        let reason = r.rejection_reason.as_deref().unwrap_or_default();
+        assert!(reason.ends_with(HASH_RULE), "{what}: {reason}");
+    }
+
     #[test]
-    fn both_modes_sign_a_matching_hash() {
-        for (p, exp) in [transfer_cc(), multicall()] {
+    fn every_mode_signs_a_matching_hash() {
+        for (p, exp) in [transfer_cc(), archive()] {
             let bytes = encode(&p);
             let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-            for mode in [VerifyMode::default(), STRICT] {
-                let r = verify(&bytes, &h, &exp, mode);
-                assert!(r.accepted, "{r:?}");
+            for mode in every_mode() {
+                let r = verify(&bytes, &h, &exp, mode.clone());
+                assert!(r.accepted && r.refusal.is_none(), "{mode:?}: {r:?}");
                 assert_eq!((r.computed_hash, r.hash_check), (h, HashCheck::Match));
+                assert!(r.summary.ends_with("Hash verified — MATCH."), "{}", r.summary);
             }
-            assert_eq!(verify_and_hash(&bytes, &BASE64.encode(h), "V2", &exp, false).unwrap().hash_check, HashCheck::Match);
         }
     }
 
     #[test]
-    fn strict_all_refuses_a_mismatch_for_a_non_strict_operation() {
-        for (p, exp) in [transfer_cc(), multicall()] {
-            assert!(!exp.requires_hash_match());
+    fn the_default_mode_knows_no_synchronizer_and_signs_nothing() {
+        assert_eq!(VerifyMode::default().synchronizer, Synchronizer::Unknown);
+        for (p, exp) in [transfer_cc(), archive()] {
             let bytes = encode(&p);
             let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-            let r = verify(&bytes, &[7u8; 32], &exp, STRICT);
-            assert!(!r.accepted, "{exp:?}");
+            #[allow(deprecated)]
+            let r = verify_and_hash(&bytes, &BASE64.encode(h), "V2", &exp, false).unwrap();
+            assert!(!r.accepted && r.refusal == Some(RefusalKind::Structure), "{r:?}");
             assert_eq!(r.computed_hash, [0u8; 32]);
-            assert_eq!(r.hash_check, mismatch(&[7u8; 32], h));
-            assert!(r.rejection_reason.unwrap().contains("Hash mismatch"));
+            assert!(r.rejection_reason.unwrap().contains("the agent's synchronizer is not known"));
         }
     }
 
     #[test]
-    fn strict_all_refuses_an_uncomputable_hash() {
-        for (p, exp) in [transfer_cc(), multicall()] {
-            let bytes = encode(&unseeded(p));
-            assert!(hasher::try_compute_hash(&bytes, "V2").is_err());
-            let r = verify(&bytes, &[7u8; 32], &exp, STRICT);
-            assert!(!r.accepted, "{exp:?}");
-            assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
-            assert!(r.rejection_reason.unwrap().contains("could not be computed"));
-        }
-    }
-
-    #[test]
-    fn default_mode_keeps_the_explicit_fallback() {
-        for (p, exp) in [transfer_cc(), multicall()] {
+    fn every_mode_refuses_a_mismatched_hash() {
+        for (p, exp) in [transfer_cc(), archive()] {
+            assert!(!exp.is_strict());
             let bytes = encode(&p);
             let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-            for r in [
-                verify(&bytes, &[7u8; 32], &exp, VerifyMode::default()),
-                verify_and_hash(&bytes, &BASE64.encode([7u8; 32]), "V2", &exp, false).unwrap(),
-            ] {
-                assert!(r.accepted, "{r:?}");
-                assert_eq!(r.computed_hash, [0u8; 32]);
+            for mode in every_mode() {
+                let r = verify(&bytes, &[7u8; 32], &exp, mode.clone());
+                assert_hash_refused(&r, &format!("{mode:?} {exp:?}"));
                 assert_eq!(r.hash_check, mismatch(&[7u8; 32], h));
-                assert!(r.warnings.iter().any(|w| w.starts_with("Hash mismatch")), "{:?}", r.warnings);
+                let reason = r.rejection_reason.as_deref().unwrap_or_default();
+                assert!(reason.starts_with(&format!("Hash mismatch: server={}, computed={}", hex::encode([7u8; 32]), hex::encode(h))), "{reason}");
+                assert!(r.summary.ends_with("Hash MISMATCH."), "{}", r.summary);
+                assert!(r.would_refuse.is_empty() && r.burn_holding_cids.is_empty(), "{r:?}");
             }
-
-            let r = verify(&encode(&unseeded(p)), &h, &exp, VerifyMode::default());
-            assert!(r.accepted, "{r:?}");
-            assert_eq!(r.computed_hash, [0u8; 32]);
-            assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
-            assert!(r.summary.ends_with("Hash computation failed — using server hash."), "{}", r.summary);
         }
     }
 
     #[test]
-    fn server_hash_of_wrong_length_is_a_mismatch() {
+    fn every_mode_refuses_an_uncomputed_hash() {
+        for (p, exp) in [transfer_cc(), archive()] {
+            let bytes = encode(&p);
+            let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
+            let unseeded = encode(&unseeded(p));
+            assert!(hasher::try_compute_hash(&unseeded, "V2").is_err());
+            for mode in every_mode() {
+                // The server's hash of the original bytes is no hash of these
+                let r = verify(&unseeded, &h, &exp, mode.clone());
+                assert_hash_refused(&r, &format!("{mode:?} {exp:?}"));
+                assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
+                let reason = r.rejection_reason.unwrap();
+                assert!(reason.starts_with("The transaction hash could not be computed: "), "{reason}");
+                assert!(r.summary.ends_with("Hash computation failed."), "{}", r.summary);
+                // A scheme the verifier does not recompute refuses even the hash the bytes have
+                for scheme in ["HASHING_SCHEME_VERSION_V4", "HASHING_SCHEME_VERSION_UNSPECIFIED", "", "2", "v2", "V1"] {
+                    let r = verify_and_hash_with(&bytes, &BASE64.encode(h), scheme, &exp, mode.clone(), false).unwrap();
+                    assert_hash_refused(&r, scheme);
+                    assert!(
+                        matches!(&r.hash_check, HashCheck::Uncomputed { reason } if reason.contains("is not one the verifier recomputes")),
+                        "{scheme}: {:?}",
+                        r.hash_check
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bytes_without_a_transaction_to_hash_are_never_signed() {
+        let (_, archived) = archive();
+        let (_, transferred) = transfer_cc();
+        for mode in every_mode() {
+            for exp in [&archived, &transferred] {
+                // Not a PreparedTransaction: an error, so nothing is signed
+                let r = verify_and_hash_with(&[0xff, 0xff, 0xff], &BASE64.encode([7u8; 32]), "V2", exp, mode.clone(), false);
+                assert!(r.is_err(), "{mode:?}: {r:?}");
+                // An empty PreparedTransaction decodes, but has no transaction: its structure is refused
+                let r = verify_and_hash_with(&[], &BASE64.encode([7u8; 32]), "V2", exp, mode.clone(), false).unwrap();
+                assert!(!r.accepted && r.refusal == Some(RefusalKind::Structure), "{mode:?}: {r:?}");
+                assert_eq!(r.computed_hash, [0u8; 32]);
+                assert_eq!(r.rejection_reason.as_deref(), Some("the prepared transaction has no transaction"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_hash_that_is_not_32_bytes_of_base64_is_refused_in_every_mode() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let (p, exp) = transfer_cc();
         let bytes = encode(&p);
         let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-        let short = h[..31].to_vec();
-        let long = [h.as_slice(), &[0u8]].concat();
-        for server in [short, long, Vec::new()] {
-            let r = verify(&bytes, &server, &exp, VerifyMode::default());
-            assert!(r.accepted);
-            assert_eq!((r.computed_hash, r.hash_check), ([0u8; 32], mismatch(&server, h)));
-            let r = verify(&bytes, &server, &exp, STRICT);
-            assert!(!r.accepted, "{} bytes", server.len());
-            assert_eq!(r.hash_check, mismatch(&server, h));
+        let short = BASE64.encode(&h[..31]);
+        let long = BASE64.encode([h.as_slice(), &[0u8]].concat());
+        let (as_hex, unpadded) = (hex::encode(h), URL_SAFE_NO_PAD.encode(h));
+        let servers: [&str; 6] = [&short, &long, "", "not base64!", &as_hex, &unpadded];
+        for mode in every_mode() {
+            for server in servers {
+                let r = verify_and_hash_with(&bytes, server, "V2", &exp, mode.clone(), false).unwrap();
+                assert_hash_refused(&r, server);
+                assert!(matches!(r.hash_check, HashCheck::Mismatch { .. }), "{server}: {:?}", r.hash_check);
+            }
+            let r = verify_and_hash_with(&bytes, "not base64!", "V2", &exp, mode.clone(), false).unwrap();
+            assert!(matches!(&r.hash_check, HashCheck::Mismatch { server_hex, .. } if server_hex.is_empty()), "{:?}", r.hash_check);
+            assert!(r.rejection_reason.unwrap().contains("server=(not base64)"));
+            assert_eq!(verify_and_hash_with(&bytes, &short, "V2", &exp, mode, false).unwrap().hash_check, mismatch(&h[..31], h));
         }
-    }
-
-    #[test]
-    fn a_server_hash_that_is_not_base64_is_an_error_by_default_and_a_mismatch_under_strict_all() {
-        let (p, exp) = transfer_cc();
-        let bytes = encode(&p);
-        let err = verify_and_hash_with(&bytes, "not base64!", "V2", &exp, VerifyMode::default(), false)
-            .unwrap_err();
-        assert!(err.to_string().starts_with("Failed to decode server hash"), "{err}");
-        let r = verify_and_hash_with(&bytes, "not base64!", "V2", &exp, STRICT, false).unwrap();
-        assert!(!r.accepted);
-        assert!(
-            matches!(&r.hash_check, HashCheck::Mismatch { server_hex, .. } if server_hex.is_empty()),
-            "{:?}",
-            r.hash_check
-        );
     }
 
     #[test]
@@ -448,8 +492,10 @@ mod tests {
             command_id: "cmd".into(),
             dso_party: None,
         };
-        let r = verify(&encode(&p), &[7u8; 32], &wrong, VerifyMode::default());
+        let r = verify(&encode(&p), &[7u8; 32], &wrong, unlinked(VerifySetting::Default));
         assert!(!r.accepted);
+        assert_eq!(r.refusal, Some(RefusalKind::Structure));
+        assert_eq!(r.computed_hash, [0u8; 32]);
         assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }));
         assert_eq!(r.coverage, Coverage::Fields);
     }
@@ -535,17 +581,40 @@ mod tests {
             },
             AcceptCip56 { receiver_party: P.into(), contract_id: s() },
             SplitCc { party: P.into(), output_amounts: vec!["1".into()], amulet_cids: vec![], dso_party: None },
-            ExecuteMulticall { party: P.into(), op_count: 1, terms: None },
+            ExecuteMulticall { party: P.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] },
             BatchPayCc {
                 party: P.into(),
                 targets: vec![BatchPayTarget { receiver: Q.into(), amount: "1".into() }],
                 holding_cids: vec![],
                 dso_party: None,
             },
-            LockHoldings { party: P.into(), amount: "1".into(), instrument_id: s(), context: s() },
-            ProcessLockUnlockRequests { party: P.into(), request_count: 1 },
-            ResizeLock { party: P.into(), new_amount: "1".into() },
-            TerminateLock { party: P.into() },
+            LockHoldings {
+                party: P.into(),
+                amount: "1".into(),
+                instrument_id: s(),
+                context: s(),
+                lock_service_cid: s(),
+                allocations: vec![],
+                fees: vec![],
+                fee_amulet_cids: vec![],
+            },
+            ProcessLockUnlockRequests {
+                party: P.into(),
+                request_count: 1,
+                lock_controller_cid: s(),
+                requests: vec![],
+                fees: vec![],
+                fee_amulet_cids: vec![],
+            },
+            ResizeLock {
+                party: P.into(),
+                new_amount: "1".into(),
+                lock_controller_cid: s(),
+                requests: vec![],
+                fees: vec![],
+                fee_amulet_cids: vec![],
+            },
+            TerminateLock { party: P.into(), lock_controller_cid: s(), fees: vec![], fee_amulet_cids: vec![] },
             AtomicDvpSettle {
                 user_party: P.into(),
                 venue_cid: s(),
@@ -590,10 +659,10 @@ mod tests {
     }
 
     #[test]
-    fn the_default_table_enforces_only_the_operations_that_need_a_matching_hash() {
+    fn the_default_table_enforces_only_the_strict_operations() {
         use OperationExpectation::*;
         for exp in every_expectation() {
-            let expected = if exp.requires_hash_match() { CheckMode::Enforce } else { CheckMode::Observe };
+            let expected = if exp.is_strict() { CheckMode::Enforce } else { CheckMode::Observe };
             assert_eq!(exp.default_check_mode(), expected, "{exp:?}");
             let strict_today = matches!(exp, AcceptDvp { .. }) || exp.is_usdcx();
             assert_eq!(exp.default_check_mode() == CheckMode::Enforce, strict_today, "{exp:?}");
@@ -605,98 +674,125 @@ mod tests {
     #[test]
     fn the_setting_picks_the_check_mode_and_a_linked_agent_always_enforces() {
         for exp in every_expectation() {
-            let strict = exp.requires_hash_match();
+            let strict = exp.is_strict();
             let pick = |setting| unlinked(setting).check_mode(&exp);
             assert_eq!(pick(VerifySetting::Default), exp.default_check_mode(), "{exp:?}");
             let observe = if strict { CheckMode::Enforce } else { CheckMode::Observe };
             assert_eq!(pick(VerifySetting::Observe), observe, "observe never weakens {exp:?}");
             assert_eq!(pick(VerifySetting::Enforce), CheckMode::Enforce, "{exp:?}");
             for setting in SETTINGS {
-                let linked = VerifyMode { strict_all: true, setting };
-                assert_eq!(linked.check_mode(&exp), CheckMode::Enforce, "{setting:?} {exp:?}");
+                assert_eq!(mode(true, setting).check_mode(&exp), CheckMode::Enforce, "{setting:?} {exp:?}");
             }
         }
-        assert_eq!(VerifyMode::default(), unlinked(VerifySetting::Default));
+        let default = VerifyMode::default();
+        assert!(!default.strict_all && default.setting == VerifySetting::Default, "{default:?}");
+    }
+
+    /// The captured transfer, expected under another command id: a field check that observes first.
+    fn transfer_cc_under_another_command_id() -> (Vec<u8>, OperationExpectation) {
+        let (p, mut exp) = transfer_cc();
+        if let OperationExpectation::TransferCc { command_id, .. } = &mut exp {
+            command_id.push_str("-other");
+        }
+        (encode(&p), exp)
     }
 
     #[test]
-    fn an_enforced_operation_with_field_checks_refuses_an_unmatched_hash() {
-        let (p, exp) = transfer_cc();
+    fn an_enforced_field_check_refuses_unhashed_and_a_forced_verification_still_needs_the_hash() {
+        let (bytes, exp) = transfer_cc_under_another_command_id();
         assert_eq!(exp.coverage(), Coverage::Fields);
-        let bytes = encode(&p);
         let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-        let r = verify(&bytes, &[7u8; 32], &exp, unlinked(VerifySetting::Enforce));
-        assert!(!r.accepted, "{r:?}");
-        assert_eq!((r.computed_hash, r.hash_check), ([0u8; 32], mismatch(&[7u8; 32], h)));
-        assert!(r.rejection_reason.unwrap().contains("Hash mismatch"));
-        assert!(r.would_refuse.is_empty());
-
-        let r = verify(&encode(&unseeded(p)), &h, &exp, unlinked(VerifySetting::Enforce));
-        assert!(!r.accepted, "{r:?}");
-        assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
-        assert!(r.rejection_reason.unwrap().contains("could not be computed"));
-
-        let r = verify(&bytes, &h, &exp, unlinked(VerifySetting::Enforce));
-        assert!(r.accepted && r.would_refuse.is_empty(), "{r:?}");
-        assert_eq!((r.computed_hash, r.hash_check), (h, HashCheck::Match));
-    }
-
-    #[test]
-    fn an_observed_operation_signs_the_server_hash_and_records_that_enforce_would_refuse() {
-        let (p, exp) = transfer_cc();
-        let bytes = encode(&p);
-        let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-        for setting in [VerifySetting::Default, VerifySetting::Observe] {
-            let r = verify(&bytes, &[7u8; 32], &exp, unlinked(setting));
-            assert!(r.accepted && r.rejection_reason.is_none(), "{setting:?}: {r:?}");
-            assert_eq!((r.computed_hash, r.hash_check), ([0u8; 32], mismatch(&[7u8; 32], h)));
-            assert!(r.warnings.iter().any(|w| w.starts_with("Hash mismatch")), "{:?}", r.warnings);
-            assert!(
-                matches!(r.would_refuse.as_slice(), [WouldRefuse::Hash(text)] if text.starts_with("Hash mismatch")),
-                "{setting:?}: {:?}",
-                r.would_refuse
-            );
-
-            let r = verify(&encode(&unseeded(p.clone())), &h, &exp, unlinked(setting));
-            assert!(r.accepted, "{setting:?}: {r:?}");
+        for mode in [unlinked(VerifySetting::Enforce), strict()] {
+            let r = verify(&bytes, &h, &exp, mode.clone());
+            assert!(!r.accepted && r.refusal == Some(RefusalKind::Field), "{mode:?}: {r:?}");
+            assert!(r.rejection_reason.as_deref().is_some_and(|w| w.starts_with("command id ")), "{r:?}");
+            // A refusal leaves nothing to sign
             assert_eq!(r.computed_hash, [0u8; 32]);
-            assert!(
-                matches!(r.would_refuse.as_slice(), [WouldRefuse::Hash(text)] if text.starts_with("no hash was computed")),
-                "{setting:?}: {:?}",
-                r.would_refuse
-            );
-
-            let r = verify(&bytes, &h, &exp, unlinked(setting));
-            assert!(r.accepted && r.would_refuse.is_empty(), "{setting:?}: {r:?}");
+            assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
+            assert!(r.would_refuse.is_empty() && r.burn_holding_cids.is_empty(), "{r:?}");
+        }
+        // What `--force` signs: the transaction verified again with the check observed, its hash matched
+        let forced_mode = unlinked(VerifySetting::Enforce).forced();
+        assert_eq!(forced_mode, VerifyMode { strict_all: false, setting: VerifySetting::Observe, synchronizer: sync() });
+        assert_eq!(forced_mode.check_mode(&exp), CheckMode::Observe);
+        let forced = verify(&bytes, &h, &exp, forced_mode.clone());
+        assert!(forced.accepted && forced.refusal.is_none(), "{forced:?}");
+        assert_eq!((forced.computed_hash, &forced.hash_check), (h, &HashCheck::Match));
+        assert!(
+            matches!(forced.would_refuse.as_slice(), [WouldRefuse::Inspector(text)] if text.starts_with("command id ")),
+            "{:?}",
+            forced.would_refuse
+        );
+        assert_hash_refused(&verify(&bytes, &[7u8; 32], &exp, forced_mode.clone()), "forced, mismatched");
+        assert_hash_refused(&verify(&encode(&unseeded(transfer_cc().0)), &h, &exp, forced_mode.clone()), "forced, unseeded");
+        // A strict operation's checks enforce even then
+        for exp in every_expectation().iter().filter(|e| e.is_strict()) {
+            assert_eq!(forced_mode.check_mode(exp), CheckMode::Enforce, "{exp:?}");
         }
     }
 
     #[test]
-    fn an_operation_without_field_checks_keeps_the_fallback_in_every_setting() {
-        let (p, exp) = multicall();
-        assert_eq!(exp.coverage(), Coverage::Unverified);
+    fn an_observed_field_check_signs_only_a_matching_hash() {
+        let (bytes, exp) = transfer_cc_under_another_command_id();
+        let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
+        for setting in [VerifySetting::Default, VerifySetting::Observe] {
+            let r = verify(&bytes, &h, &exp, unlinked(setting));
+            assert!(r.accepted && r.refusal.is_none() && r.rejection_reason.is_none(), "{setting:?}: {r:?}");
+            assert_eq!((r.computed_hash, r.hash_check), (h, HashCheck::Match));
+            assert!(
+                matches!(r.would_refuse.as_slice(), [WouldRefuse::Inspector(text)] if text.starts_with("command id ")),
+                "{setting:?}: {:?}",
+                r.would_refuse
+            );
+            // Observing a field check never extends to the hash
+            let r = verify(&bytes, &[7u8; 32], &exp, unlinked(setting));
+            assert_hash_refused(&r, &format!("{setting:?}"));
+            assert_eq!(r.hash_check, mismatch(&[7u8; 32], h));
+            assert!(matches!(r.would_refuse.as_slice(), [WouldRefuse::Inspector(_)]), "{:?}", r.would_refuse);
+            let r = verify(&encode(&unseeded(transfer_cc().0)), &h, &exp, unlinked(setting));
+            assert_hash_refused(&r, &format!("{setting:?} unseeded"));
+        }
+    }
+
+    #[test]
+    fn an_unverified_operation_is_refused_in_every_mode_and_never_forced() {
+        // PayFee alone is unverified: no server builds it any more
+        let unverified: Vec<_> = every_expectation().into_iter().filter(|e| e.coverage() == Coverage::Unverified).collect();
+        assert!(matches!(unverified.as_slice(), [OperationExpectation::PayFee { .. }]), "{unverified:?}");
+        // Refused before anything is read, whatever the transaction and its hash
+        let (p, _) = archive();
         let bytes = encode(&p);
         let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-        for setting in SETTINGS {
-            let r = verify(&bytes, &[7u8; 32], &exp, unlinked(setting));
-            assert!(r.accepted, "{setting:?}: {r:?}");
-            assert_eq!((r.computed_hash, r.hash_check), ([0u8; 32], mismatch(&[7u8; 32], h)));
-            assert!(r.would_refuse.is_empty(), "{setting:?}: {:?}", r.would_refuse);
-            let r = verify(&encode(&unseeded(p.clone())), &h, &exp, unlinked(setting));
-            assert!(r.accepted && r.would_refuse.is_empty(), "{setting:?}: {r:?}");
+        for exp in &unverified {
+            for mode in every_mode().into_iter().chain([unlinked(VerifySetting::Default).forced()]) {
+                for (body, server) in [(bytes.as_slice(), h), (&[0xffu8, 0xff][..], [7u8; 32])] {
+                    let r = verify_and_hash_with(body, &BASE64.encode(server), "V2", exp, mode.clone(), false).unwrap();
+                    assert!(!r.accepted && r.computed_hash == [0u8; 32], "{mode:?}: {r:?}");
+                    assert_eq!((r.refusal, r.coverage), (Some(RefusalKind::Unverified), Coverage::Unverified), "{mode:?}");
+                    assert_eq!(r.rejection_reason.as_deref(), Some("PayFee is not verified: no inspector checks its fields, so it is never signed"));
+                }
+            }
+        }
+        for exp in every_expectation() {
+            let r = unverified_refusal(&exp);
+            assert!(!r.accepted && r.computed_hash == [0u8; 32], "{exp:?}");
+            assert_eq!((r.refusal, r.coverage), (Some(RefusalKind::Unverified), Coverage::Unverified));
+            assert!(matches!(r.hash_check, HashCheck::Uncomputed { .. }), "{:?}", r.hash_check);
+            assert!(r.rejection_reason.unwrap().contains("is not verified"));
+            assert!(!RefusalKind::Unverified.forceable(&exp), "{exp:?}");
         }
     }
 
     #[test]
     fn a_linked_agent_refuses_an_unmatched_hash_whatever_the_setting() {
-        for (p, exp) in [transfer_cc(), multicall()] {
+        for (p, exp) in [transfer_cc(), archive()] {
             let bytes = encode(&p);
             for setting in SETTINGS {
-                let linked = VerifyMode { strict_all: true, setting };
-                let r = verify(&bytes, &[7u8; 32], &exp, linked);
-                assert!(!r.accepted && r.would_refuse.is_empty(), "{setting:?} {exp:?}");
-                let r = verify(&encode(&unseeded(p.clone())), &[7u8; 32], &exp, linked);
-                assert!(!r.accepted, "{setting:?} {exp:?}");
+                let r = verify(&bytes, &[7u8; 32], &exp, mode(true, setting));
+                assert_hash_refused(&r, &format!("{setting:?} {exp:?}"));
+                assert!(r.would_refuse.is_empty(), "{setting:?} {exp:?}");
+                let r = verify(&encode(&unseeded(p.clone())), &[7u8; 32], &exp, mode(true, setting));
+                assert_hash_refused(&r, &format!("{setting:?} {exp:?} unseeded"));
             }
         }
     }
@@ -713,37 +809,79 @@ mod tests {
         };
         let bytes = encode(&p);
         let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
-        for setting in SETTINGS {
-            for strict_all in [false, true] {
-                let r = verify(&bytes, &h, &wrong, VerifyMode { strict_all, setting });
-                assert!(!r.accepted && r.rejection_reason.is_some(), "{setting:?} {strict_all}");
-                assert!(r.would_refuse.is_empty());
-            }
+        for mode in every_mode() {
+            let r = verify(&bytes, &h, &wrong, mode.clone());
+            assert!(!r.accepted && r.rejection_reason.is_some(), "{mode:?}");
+            assert_eq!((r.refusal, r.computed_hash), (Some(RefusalKind::Structure), [0u8; 32]), "{mode:?}");
+            assert!(r.would_refuse.is_empty());
         }
     }
 
     #[test]
-    fn coverage_agrees_with_the_inspector() {
+    fn no_operation_signs_a_hash_that_does_not_match_in_any_mode() {
+        let all = every_expectation();
+        assert_eq!(all.len(), VARIANTS);
+        let (p, archived) = archive();
+        let bytes = encode(&p);
+        let h = hasher::try_compute_hash(&bytes, "V2").unwrap();
+        let unseeded = encode(&unseeded(p));
+        let mut hashed = BTreeSet::new();
+        for exp in all.iter().chain([&archived]) {
+            for mode in every_mode().into_iter().chain([unlinked(VerifySetting::Default).forced()]) {
+                // With its own hash, this transaction is accepted, refused by a check, or an error
+                let matched = verify_and_hash_with(&bytes, &BASE64.encode(h), "V2", exp, mode.clone(), false);
+                let accepted = matches!(&matched, Ok(r) if r.accepted);
+                if accepted && mode == unlinked(VerifySetting::Default) {
+                    hashed.insert(variant(exp));
+                }
+                for (body, server, what) in [(&bytes, [7u8; 32], "mismatch"), (&unseeded, h, "uncomputed")] {
+                    let what = format!("{what} {mode:?} {exp:?}");
+                    match verify_and_hash_with(body, &BASE64.encode(server), "V2", exp, mode.clone(), false) {
+                        Err(e) => assert!(!accepted, "{what}: {e:#}"),
+                        Ok(r) if accepted => assert_hash_refused(&r, &what),
+                        Ok(r) => {
+                            assert!(!r.accepted && r.computed_hash == [0u8; 32], "{what}: {r:?}");
+                            assert!(r.refusal.is_some(), "{what}: {r:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Only the archive's own expectation takes this transaction to the hash comparison: every
+        // other one refuses its structure or fields. `structure::tests` takes every kind there
+        // with a transaction of its own.
+        assert_eq!(hashed, BTreeSet::from([variant(&archived)]));
+    }
+
+    #[test]
+    fn only_a_field_refusal_of_an_operation_that_is_not_strict_may_be_forced() {
+        use RefusalKind::*;
+        for exp in every_expectation() {
+            for kind in [Hash, Structure, Unverified] {
+                assert!(!kind.forceable(&exp), "{kind:?} {exp:?}");
+            }
+            assert_eq!(Field.forceable(&exp), !exp.is_strict(), "{exp:?}");
+        }
+        let strict: Vec<_> = every_expectation().into_iter().filter(OperationExpectation::is_strict).collect();
+        assert_eq!(strict.len(), 7, "AcceptDvp and the six USDCx operations: {strict:?}");
+    }
+
+    #[test]
+    fn every_operation_but_the_retired_pay_fee_has_an_inspector() {
         let all = every_expectation();
         let indices: BTreeSet<usize> = all.iter().map(variant).collect();
         assert_eq!((all.len(), indices.len()), (VARIANTS, VARIANTS), "one expectation per variant");
-        let (p, _) = multicall();
+        let (p, _) = archive();
         let bytes = encode(&p);
-        let mut unverified = 0;
-        for exp in &all {
-            let stub = match inspector::inspect(&bytes, exp, false) {
-                Ok(r) => r.summary.starts_with("[STUB]"),
-                Err(_) => false,
-            };
-            assert_eq!(stub, exp.coverage() == Coverage::Unverified, "{exp:?}");
-            if stub {
-                unverified += 1;
+        for exp in all.iter().filter(|e| !matches!(e, OperationExpectation::PayFee { .. })) {
+            assert_eq!(exp.coverage(), Coverage::Fields, "{exp:?}");
+            if let Ok(r) = inspector::inspect(&bytes, exp, false) {
+                assert!(!r.summary.contains("[STUB]") && !r.summary.contains("not verified"), "{exp:?}: {}", r.summary);
             }
-            let r = verify_and_hash_with(&bytes, "", "V2", exp, VerifyMode::default(), false);
+            let r = verify_and_hash_with(&bytes, "", "V2", exp, unlinked(VerifySetting::Default), false);
             if let Ok(r) = r {
-                assert_eq!(r.coverage, exp.coverage(), "{exp:?}");
+                assert_eq!(r.coverage, Coverage::Fields, "{exp:?}");
             }
         }
-        assert_eq!(unverified, 5);
     }
 }
