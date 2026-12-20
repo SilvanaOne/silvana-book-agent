@@ -565,6 +565,7 @@ fn a_kept_request_is_finished_again_only_for_the_order_keys_and_change_of_now() 
         party_state: signing_gate::record::PartyState::Active,
         ceremony_order: Some(order),
         thresholds: Default::default(),
+        hosting: record.hosting.clone(),
     };
     let none = RunFlags::default();
     let threshold = |t: u32| RunFlags {

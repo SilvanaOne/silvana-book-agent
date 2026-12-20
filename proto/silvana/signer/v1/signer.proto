@@ -175,6 +175,16 @@ message GetKeysResponse {
   // Set while the roots rotate.
   bytes root_p384_spki_pending = 17;
   bytes root_mldsa65_spki_pending = 18;
+  // The hosts the record names, and its confirmation threshold.
+  repeated RecordHost hosts = 19;
+  uint32 confirmation_threshold = 20;
+}
+
+// A participant the party record names as a host: permission 2 confirms, 3 observes.
+message RecordHost {
+  string participant_uid = 1;
+  int32 permission = 2;
+  bool onboarding = 3;
 }
 
 // A root rotation link and the signatures of the old and the new roots.

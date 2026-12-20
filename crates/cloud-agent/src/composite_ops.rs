@@ -1038,7 +1038,7 @@ fn extract_already_onboarded_party_id(status: &tonic::Status) -> Option<String> 
         .map(|p| p.as_str().to_string())
 }
 
-enum RegisterCompositeOutcome {
+pub(crate) enum RegisterCompositeOutcome {
     AlreadyAllocated(String),
     NeedsSignatures(Box<orderbook_proto::ledger::RegisterCompositeAgentResponse>),
 }
@@ -1047,7 +1047,7 @@ enum RegisterCompositeOutcome {
 /// server reports the party is already allocated (`TopologyCreated` / `Onboarded` or legacy
 /// `AlreadyExists`), `NeedsSignatures(resp)` when Phase-2 topology signing is still required
 /// (`SignatureRequired`), or `Err` on refusal.
-fn classify_register_composite_outcome(
+pub(crate) fn classify_register_composite_outcome(
     reg_rpc: std::result::Result<
         orderbook_proto::ledger::RegisterCompositeAgentResponse,
         tonic::Status,

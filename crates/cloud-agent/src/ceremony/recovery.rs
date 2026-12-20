@@ -311,13 +311,21 @@ pub async fn run_command(
 ) -> Result<()> {
     match command {
         CeremonyCommands::Status => Ok(()),
+        CeremonyCommands::ServerConfig { .. } => bail!("internal: server-config runs before an agent's config is read"),
         CeremonyCommands::Run {
             remove_host,
             threshold,
             code,
             allow_unlinked_root_rotation,
             wait_hours,
+            invite_code,
+            agent_name,
+            email,
         } => {
+            ensure!(
+                invite_code.is_none() && agent_name.is_none() && email.is_none(),
+                "--invite-code, --agent-name and --email are for an onboarding order"
+            );
             ensure!((1..=MAX_WAIT_HOURS).contains(&wait_hours), "--wait-hours is 1 to {MAX_WAIT_HOURS}");
             let flags = RunFlags {
                 change: HostingChange::from_flags(remove_host, threshold),

@@ -42,6 +42,7 @@ fn served(record: &PartyRecord) -> RemoteKeys {
         party_state: signing_gate::record::PartyState::Active,
         ceremony_order: None,
         thresholds: Default::default(),
+        hosting: record.hosting.clone(),
     }
 }
 

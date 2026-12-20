@@ -190,6 +190,7 @@ pub async fn start_signer(link: &SignerLink) -> Result<SignerStart> {
         .to_ascii_lowercase();
     let party = value("PARTY_AGENT").ok_or_else(|| anyhow!("the store's config must set PARTY_AGENT"))?;
     let scope = Scope::new(&network, &party).map_err(|e| anyhow!("{CHAIN_ENV} and PARTY_AGENT name no scope of the store ({})", e.code()))?;
+    link.check_token_for(&network)?;
     let token = link.token.as_ref().ok_or_else(|| anyhow!("{SIGNER_JWT_ENV} is needed to read the agent's state"))?;
     let wire = Wire::open(link)?;
     let store = SignerStore::new(wire.channel().clone()).with_bearer(token.as_str()).map_err(|e| code(&e))?;

@@ -317,18 +317,49 @@ async fn link_code_descriptor(
     Ok((commitment, descriptor.bytes, decoded))
 }
 
-/// The first entry of an agent whose roots sign offline, built from a link code as `control link`
-/// builds it and shown, with the pins shown beside it; a genesis ceremony signs it.
+/// The descriptor of the invite this agent registered with, `AGT-<invite>-<commitment>`: its
+/// registration evidence names the invite, and the descriptor links it or this agent.
+async fn invite_descriptor(ctx: &ControlContext, rpc: &ControlRpc, code: &str) -> Result<(Commitment, Vec<u8>, LinkDescriptor)> {
+    let (invite, commitment) =
+        agent_control::split_invite_code(code).map_err(|e| anyhow!("not an invite code with a link part: {}", e.code_name()))?;
+    let commitment = commitment.ok_or_else(|| anyhow!("the invite code has no link part: ask the owner for a link code (LNK-…)"))?;
+    let evidence = ctx
+        .store
+        .read_evidence()?
+        .ok_or_else(|| anyhow!("this agent keeps no registration evidence: an invite links only the agent that registered with it"))?;
+    ensure!(
+        evidence.invite_code.eq_ignore_ascii_case(&invite),
+        "refusing to link: this agent registered with another invite"
+    );
+    let (descriptor, decoded) = fetch_descriptor(rpc, &commitment).await?;
+    ensure!(decoded.purpose() == LinkPurpose::Link, "the invite's descriptor is not a link");
+    match decoded.agent_party() {
+        Some(party) => ensure!(party == &ctx.party, "refusing to link: the invite's descriptor names another agent"),
+        None => ensure!(
+            descriptor.invite_code.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&invite)),
+            "refusing to link: the descriptor is not for the invite this agent registered with"
+        ),
+    }
+    Ok((commitment, descriptor.bytes, decoded))
+}
+
+/// The first entry of an agent whose roots sign offline, built from a link code (or the invite the
+/// agent registered with) as `control link` builds it, shown with its pins; a genesis signs it.
 pub async fn genesis_entry(
     ctx: &ControlContext,
     rpc: &ControlRpc,
     out: &mut dyn Write,
     code: &str,
 ) -> Result<(PendingEntry, Vec<(&'static str, Option<String>)>)> {
-    let (commitment, bytes, decoded) = link_code_descriptor(ctx, rpc, code).await?;
+    let invited = code.trim().to_ascii_uppercase().starts_with("AGT-");
+    let (commitment, bytes, decoded) = if invited {
+        invite_descriptor(ctx, rpc, code.trim()).await?
+    } else {
+        link_code_descriptor(ctx, rpc, code).await?
+    };
     let rp = RpPolicy::for_network(ctx.network);
     let pins = super::pins::for_link(ctx.require_env_file()?, &ctx.config.orderbook_grpc_url).await;
-    let planned = Planned { commitment, bytes, purpose: LinkPurpose::Link, allow_invite: false, rp: &rp, pins };
+    let planned = Planned { commitment, bytes, purpose: LinkPurpose::Link, allow_invite: invited, rp: &rp, pins };
     let prepared = sync::prepare_change(ctx, rpc, out).await?;
     ensure!(
         !prepared.state.is_linked(),

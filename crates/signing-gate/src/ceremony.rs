@@ -233,6 +233,31 @@ pub fn recovery_stage(request: &CeremonyRequest) -> Option<RecoveryStage> {
     (request.kind == CeremonyKind::OpRecovery).then_some(stage)
 }
 
+/// How far behind the signer's clock an onboarding request and its op-cert may be dated: a day,
+/// as root-signed entries; and how far ahead.
+const FRESH_BEHIND_SECS: i64 = 86_400;
+const FRESH_AHEAD_SECS: i64 = 300;
+
+/// An onboarding request and its op-cert dated near the signer's clock; other kinds pass.
+pub fn check_fresh(request: &CeremonyRequest, now_secs: i64) -> Result<()> {
+    if request.kind != CeremonyKind::Onboarding {
+        return Ok(());
+    }
+    let canonical = request
+        .op_cert_canonical_b64
+        .as_deref()
+        .ok_or_else(|| anyhow!("an onboarding carries an op-cert"))?;
+    let issued = OperationalKeyCert::parse_canonical(&decode("op_cert_canonical_b64", canonical)?)?.issued_at;
+    let issued = i64::try_from(issued).map_err(|_| anyhow!("the op-cert's issued_at is out of range"))?;
+    for (what, at) in [("the request", request.created_at_unix), ("its op-cert", issued)] {
+        ensure!(
+            at <= now_secs.saturating_add(FRESH_AHEAD_SECS) && now_secs.saturating_sub(at) <= FRESH_BEHIND_SECS,
+            "{what} is dated {at}, too far from the signer's clock ({now_secs})"
+        );
+    }
+    Ok(())
+}
+
 /// Checks what a request asks the roots to sign: the transactions, certificates and entry must be
 /// the ones its kind produces for the request's party, keys, hosts and serials.
 pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
@@ -272,6 +297,12 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
     match (request.kind, new_ops, new_roots) {
         (K::Onboarding, _, _) => {
             topology::verify_composite_onboarding_txs(&hashed, None, &request.party_id, &roots, &ops, &hosts, threshold)?;
+            ensure!(
+                (request.dnd_serial, request.ptp_serial) == (1, 1),
+                "an onboarding is at serials 1/1, not {}/{}",
+                request.dnd_serial,
+                request.ptp_serial
+            );
             check_serials(request, None, None)?;
             check_op_cert(request, &roots, &ops, 1, 1)?;
             ensure!(!carries_link && entry.is_none(), "onboarding carries no root link or entry");

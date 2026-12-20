@@ -5,6 +5,8 @@ pub mod airgap;
 pub mod daemon;
 pub mod entry;
 pub mod flow;
+pub mod onboarding;
 pub mod recovery;
+pub mod server_config;
 #[cfg(test)]
 mod test_support;

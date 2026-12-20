@@ -503,6 +503,34 @@ fn fingerprints(keys: &[PartyPublicKey; 2]) -> String {
     fps.join(",")
 }
 
+/// The registration asks only for hosts the record names, as it names them, for all but at most
+/// one of them (the hosting participant's), and the record's threshold, or 1 while it names none.
+fn registration_hosting(text: &str, hosting: &crate::record::Hosting) -> Result<(), Refusal> {
+    let threshold = if hosting.hosts.is_empty() { 1 } else { hosting.confirmation_threshold };
+    if line_value(text, "confirmation_threshold") != Some(threshold.to_string().as_str()) {
+        return Err(content("the registration's confirmation_threshold is not the record's"));
+    }
+    let extras: Vec<&str> = line_value(text, "extra_hosts").map(|v| v.split(',').collect()).unwrap_or_default();
+    let mut named = 0usize;
+    for host in &hosting.hosts {
+        let permission = match host.permission {
+            2 => "confirmation",
+            3 => "observation",
+            _ => continue,
+        };
+        if extras.contains(&format!("{}:{permission}", host.participant_uid).as_str()) {
+            named = named.saturating_add(1);
+        }
+    }
+    if named != extras.len() {
+        return Err(content("the registration asks for a host the record does not name so"));
+    }
+    if hosting.hosts.len().saturating_sub(named) > 1 {
+        return Err(content("the registration leaves out hosts the record names"));
+    }
+    Ok(())
+}
+
 fn onboarding_request(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Refusal> {
     let kind = RequestKind::of(canonical)
         .filter(|kind| kind.is_onboarding())
@@ -523,6 +551,11 @@ fn onboarding_request(env: &Env<'_>, canonical: &[u8]) -> Result<Recomputed, Ref
                     return Err(content(format!("the registration's {key} are not the record's")));
                 }
             }
+            let hint = env.record.party_id.split_once("::").map_or(env.record.party_id.as_str(), |(hint, _)| hint);
+            if line_value(text, "party_hint") != Some(hint) {
+                return Err(content("the registration's party_hint is not the record's"));
+            }
+            registration_hosting(text, &env.record.hosting)?;
         }
         RequestKind::SubmitCompositeOnboardingSignatures => {
             if line_value(text, "party_id") != Some(env.party.as_str()) {
@@ -1027,6 +1060,40 @@ mod tests {
         assert!(recompute(&env, &parsed(&record, Intent::OnboardingRequest(single))).is_err());
         let not_onboarding = message_signing::canonical_get_party_topology_state(party.as_str());
         assert!(recompute(&env, &parsed(&record, Intent::OnboardingRequest(not_onboarding))).is_err());
+    }
+
+    #[test]
+    fn a_registration_names_the_records_hint_hosts_and_threshold() {
+        use crate::record::{Host, Hosting};
+        let mut record = quote_record();
+        record.state = crate::record::PartyState::Provisioning;
+        let party = record.party().unwrap();
+        let hint = record.party_id.split_once("::").unwrap().0.to_owned();
+        let roots = record.root_keys.current.public_keys().unwrap();
+        let ops = record.op_keys.current.public_keys().unwrap();
+        let fp = |keys: &[PartyPublicKey; 2]| keys.iter().map(PartyPublicKey::canton_fingerprint).collect::<Vec<_>>();
+        let register = |record: &PartyRecord, hint: &str, extras: &[(String, String)], threshold: u32| {
+            let canonical = message_signing::canonical_register_composite_agent(
+                hint, Some("INVITE1"), None, Some("lp"), &fp(&roots), 2, &fp(&ops), 2, extras, threshold,
+            );
+            recompute(&env_for(record, &party), &parsed(record, Intent::OnboardingRequest(canonical)))
+        };
+        assert!(register(&record, &hint, &[], 1).is_ok(), "no hosts named yet: the hosting participant alone");
+        assert!(register(&record, "other", &[], 1).is_err(), "another hint");
+        assert!(register(&record, &hint, &[], 2).is_err(), "another threshold");
+        let extra = ("PAR::extra::1220bbbb".to_string(), "confirmation".to_string());
+        assert!(register(&record, &hint, std::slice::from_ref(&extra), 1).is_err(), "a host the record does not name");
+        record.hosting = Hosting {
+            hosts: vec![
+                Host { participant_uid: "PAR::silvana::1220aaaa".into(), permission: 2, onboarding: false },
+                Host { participant_uid: extra.0.clone(), permission: 2, onboarding: false },
+            ],
+            confirmation_threshold: 2,
+        };
+        assert!(register(&record, &hint, std::slice::from_ref(&extra), 2).is_ok());
+        assert!(register(&record, &hint, &[], 2).is_err(), "leaves out a host the record names");
+        let observing = (extra.0.clone(), "observation".to_string());
+        assert!(register(&record, &hint, &[observing], 2).is_err(), "names the host with another permission");
     }
 
     #[test]

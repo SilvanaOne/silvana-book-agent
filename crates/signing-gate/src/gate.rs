@@ -930,6 +930,7 @@ where
         }
         crate::ceremony::verify_request(&document)
             .and_then(|()| crate::ceremony::check_against_record(&document, &record))
+            .and_then(|()| crate::ceremony::check_fresh(&document, now.div_euclid(1_000_000)))
             .map_err(|e| Refusal::new(RefusalCode::Ceremony, format!("{e:#}")))?;
         let sha256 = document_sha256(&request.request_json);
         before(
@@ -1030,5 +1031,16 @@ pub fn keys_response(record: &PartyRecord, thresholds: &TicketThresholds) -> Res
         op_mldsa65_spki_pending,
         root_p384_spki_pending,
         root_mldsa65_spki_pending,
+        hosts: record
+            .hosting
+            .hosts
+            .iter()
+            .map(|host| proto::RecordHost {
+                participant_uid: host.participant_uid.clone(),
+                permission: host.permission,
+                onboarding: host.onboarding,
+            })
+            .collect(),
+        confirmation_threshold: record.hosting.confirmation_threshold,
     })
 }

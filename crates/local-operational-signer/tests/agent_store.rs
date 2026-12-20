@@ -4,16 +4,20 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::LazyLock;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
 use agent_store::client::SignerStore;
 use agent_store::dir::party_folder;
 use agent_store::testing::{Caps, Ground, conformance};
+use agent_store::token::{self, Revocations, Ring};
 use agent_store::{ConfigSource, Holder, LeaseName, LeaseStore, Scope, StateStore, StoreCode};
 use hyper_util::rt::TokioIo;
 use local_operational_signer::keys::{self, KeyKind};
+use local_operational_signer::tokens::{TokenRules, read_ring};
 use local_operational_signer::{Config, serve};
-use sha2::{Digest as _, Sha256};
+use signing_gate::Network;
 use signing_gate::local::sample;
 use signing_gate::policy::tickets::TicketThresholds;
 use signing_gate::record::PartyRecord;
@@ -22,7 +26,8 @@ use tokio::sync::oneshot;
 use tonic::transport::{Endpoint, Uri};
 use tower::service_fn;
 
-const TOKEN: &str = "eyJhbGciOiJNTC1EU0EtNjUifQ.lp-01.token";
+/// The test agent's token: LP lp-01, which the record names, on devnet.
+static TOKEN: LazyLock<String> = LazyLock::new(|| test_signer_token("lp-01", "devnet").unwrap());
 
 struct Fixture {
     dir: PathBuf,
@@ -31,6 +36,24 @@ struct Fixture {
 
 fn set_mode(path: &Path, mode: u32) {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A devnet token from `seed` for `lp`, presented by `host_role`.
+fn mint(seed: &[u8; 32], lp: &str, host_role: &str) -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    token::mint(
+        seed,
+        &token::Mint {
+            ring_id: TEST_TOKEN_RING,
+            token_id: lp,
+            lp,
+            host_role,
+            network: "devnet",
+            issued_at: now,
+            ttl_secs: 3_600,
+        },
+    )
+    .unwrap()
 }
 
 impl Fixture {
@@ -46,7 +69,6 @@ impl Fixture {
         record.op_keys.current.mldsa65_spki = keys::generate(&keys, "op-mldsa65", KeyKind::Mldsa65).unwrap();
         record.quote_key.current.spki = keys::generate(&keys, "quote", KeyKind::Secp256k1).unwrap();
         record.op_cert = Some(sample::op_cert(&record).unwrap());
-        record.caller = "local".into();
         let file = dir.join("records").join("lp-01.json");
         fs::write(&file, serde_json::to_string_pretty(&record).unwrap()).unwrap();
         set_mode(&file, 0o600);
@@ -65,22 +87,23 @@ impl Fixture {
         Scope::new("devnet", &self.record.party_id).unwrap()
     }
 
-    /// What the admin writes: the token's hash, in a file only the signer may read.
-    fn allow_token(&self, token: &str, mode: u32) -> PathBuf {
-        let dir = self.records().join("store-tokens/devnet");
-        fs::create_dir_all(&dir).unwrap();
-        let file = dir.join(party_folder(&self.record.party_id).unwrap());
-        fs::write(&file, format!("# agent lp-01\n{}\n", hex::encode(Sha256::digest(token.as_bytes())))).unwrap();
-        set_mode(&file, mode);
-        file
+    /// A store client on the signer's socket that presents `token`.
+    fn client(&self, token: &str) -> SignerStore {
+        let socket = self.socket();
+        let channel = Endpoint::try_from("http://[::]:50051").unwrap().connect_with_connector_lazy(service_fn(move |_: Uri| {
+            let socket = socket.clone();
+            async move { UnixStream::connect(socket).await.map(TokioIo::new) }
+        }));
+        SignerStore::new(channel).with_bearer(token).unwrap()
     }
 
     async fn start(&self) -> (oneshot::Sender<()>, SignerStore) {
+        let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
         let config = Config {
             socket: self.socket(),
             records: self.records(),
             keys: self.dir.join("keys"),
-            caller: "local".into(),
+            tokens: TokenRules::new(ring, Revocations::default(), Network::Devnet, TEST_HOST_ROLE).unwrap(),
             allow_uids: Vec::new(),
             allow_own_uid: true,
             thresholds: TicketThresholds::parse("USDCx=50").unwrap(),
@@ -99,12 +122,7 @@ impl Fixture {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        let socket = self.socket();
-        let channel = Endpoint::try_from("http://[::]:50051").unwrap().connect_with_connector_lazy(service_fn(move |_: Uri| {
-            let socket = socket.clone();
-            async move { UnixStream::connect(socket).await.map(TokioIo::new) }
-        }));
-        (stop, SignerStore::new(channel).with_bearer(TOKEN).unwrap())
+        (stop, self.client(&TOKEN))
     }
 }
 
@@ -117,7 +135,6 @@ impl Drop for Fixture {
 #[tokio::test]
 async fn a_party_with_a_record_gets_a_store_that_passes_the_suite() {
     let f = Fixture::new("suite");
-    f.allow_token(TOKEN, 0o600);
     let (stop, store) = f.start().await;
     let ground = Ground::with(f.scope(), None, "t1").unwrap();
     let failures = conformance(|| store.clone(), Caps { lease_expiry: false, bulk: false }, &ground).await;
@@ -132,27 +149,30 @@ async fn a_party_with_a_record_gets_a_store_that_passes_the_suite() {
 }
 
 #[tokio::test]
-async fn other_parties_are_refused_and_the_config_is_the_admins_file() {
+async fn other_tokens_parties_and_networks_are_refused_and_the_config_is_the_admins_file() {
     let f = Fixture::new("refusals");
     let (stop, store) = f.start().await;
-    let key0 = agent_store::StateKey::new("agent-state.json").unwrap();
-    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "no token listed yet");
-    assert_eq!(store.own_config().await.unwrap_err().code(), StoreCode::Unauthenticated, "no party lists the token yet");
-    let file = f.allow_token(TOKEN, 0o640);
-    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "a token file others may read");
-    set_mode(&file, 0o600);
-    assert_eq!(store.get(&f.scope(), &key0).await.unwrap(), None);
-    f.allow_token("another-token", 0o600);
-    assert_eq!(store.get(&f.scope(), &key0).await.unwrap_err().code(), StoreCode::Unauthenticated, "a token no longer listed");
-    f.allow_token(TOKEN, 0o600);
-    let stranger = Scope::new("devnet", &format!("stranger::1220{}", "a".repeat(64))).unwrap();
     let key = agent_store::StateKey::new("agent-state.json").unwrap();
+    assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None, "the record's own LP");
+    for (token, why) in [
+        ("0123456789abcdef".repeat(4), "a random string"),
+        (mint(&[8; 32], "lp-01", TEST_HOST_ROLE), "another seed"),
+        (mint(&TEST_TOKEN_SEED, "lp-01", "lp-host-02"), "another host role"),
+    ] {
+        let other = f.client(&token);
+        assert_eq!(other.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "{why}");
+        assert_eq!(other.own_config().await.unwrap_err().code(), StoreCode::Unauthenticated, "{why}");
+    }
+    let other_lp = f.client(&mint(&TEST_TOKEN_SEED, "lp-02", TEST_HOST_ROLE));
+    assert_eq!(other_lp.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Denied, "another LP's party");
+    assert_eq!(other_lp.own_config().await.unwrap_err().code(), StoreCode::Denied, "no record names lp-02");
+    let stranger = Scope::new("devnet", &format!("stranger::1220{}", "a".repeat(64))).unwrap();
     assert_eq!(store.get(&stranger, &key).await.unwrap_err().code(), StoreCode::Denied);
     let holder = Holder::new("i-1", "boot-1").unwrap();
     let agent = LeaseName::new("agent").unwrap();
     assert_eq!(store.acquire(&stranger, &agent, &holder, 0, 60_000).await.unwrap_err().code(), StoreCode::Denied);
     let mainnet = Scope::new("mainnet", &f.record.party_id).unwrap();
-    assert_eq!(store.get(&mainnet, &key).await.unwrap_err().code(), StoreCode::Denied, "the record is a devnet one");
+    assert_eq!(store.get(&mainnet, &key).await.unwrap_err().code(), StoreCode::Denied, "the signer serves devnet");
     let not_a_party = Scope::new("devnet", "lp-01").unwrap();
     assert_eq!(store.get(&not_a_party, &key).await.unwrap_err().code(), StoreCode::Denied);
 
@@ -167,23 +187,26 @@ async fn other_parties_are_refused_and_the_config_is_the_admins_file() {
     let _ = stop.send(());
 }
 
-#[tokio::test]
-async fn a_token_file_behind_a_link_or_in_an_open_folder_is_not_read() {
-    let f = Fixture::new("links");
-    let real = f.allow_token(TOKEN, 0o600);
-    let (stop, store) = f.start().await;
-    let key = agent_store::StateKey::new("agent-state.json").unwrap();
-    assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
-    let elsewhere = f.dir.join("tokens-elsewhere");
-    fs::rename(&real, &elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &real).unwrap();
-    assert_eq!(store.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "a link");
-    fs::remove_file(&real).unwrap();
-    fs::rename(&elsewhere, &real).unwrap();
-    let folder = real.parent().unwrap().to_path_buf();
-    set_mode(&folder, 0o777);
-    assert_eq!(store.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "a folder others may write");
-    set_mode(&folder, 0o700);
-    assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None);
-    let _ = stop.send(());
+#[test]
+fn the_ring_file_is_read_only_while_the_signer_alone_may_write_it() {
+    let dir = std::env::temp_dir().join(format!("los-ring-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ring");
+    fs::write(&file, format!("# the test ring\n\n{}\n", token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap())).unwrap();
+    set_mode(&file, 0o644);
+    let owner = fs::metadata(&file).unwrap().uid();
+    assert_eq!(read_ring(&file, owner).unwrap().ids().collect::<Vec<_>>(), [TEST_TOKEN_RING]);
+    set_mode(&file, 0o664);
+    assert!(read_ring(&file, owner).is_err(), "a ring file others may write");
+    set_mode(&file, 0o600);
+    assert!(read_ring(&file, owner.wrapping_add(1)).is_err(), "another user's ring file");
+    let link = dir.join("ring-link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(read_ring(&link, owner).is_err(), "a link");
+    let empty = dir.join("empty");
+    fs::write(&empty, "# no ring\n").unwrap();
+    set_mode(&empty, 0o600);
+    assert!(read_ring(&empty, owner).is_err(), "a ring file that holds no ring");
+    let _ = fs::remove_dir_all(&dir);
 }

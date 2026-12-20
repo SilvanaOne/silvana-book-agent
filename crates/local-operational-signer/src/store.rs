@@ -16,18 +16,21 @@ const MAX_RECORD_FILES: usize = 64;
 const MAX_RECORD_BYTES: u64 = 1024 * 1024;
 const CEREMONY_FOLDER: &str = "ceremonies";
 
-/// The reference signer's store; `owner`, the signer's uid, must own the records.
+/// The reference signer's store; `owner`, the signer's uid, must own the records. Records of
+/// other networks than the one it serves count as absent.
 pub struct FileStore {
     records: PathBuf,
     owner: u32,
+    network: Network,
     memory: MemoryStore,
 }
 
 impl FileStore {
-    pub fn new(records: PathBuf, owner: u32) -> Self {
+    pub fn new(records: PathBuf, owner: u32, network: Network) -> Self {
         Self {
             records,
             owner,
+            network,
             memory: MemoryStore::default(),
         }
     }
@@ -57,6 +60,20 @@ pub fn ensure_records(dir: &Path, owner: u32) -> Result<()> {
 /// The one record in `dir` for the party on the network; the folder and the records must be
 /// `owner`'s alone.
 pub async fn find_record(dir: &Path, owner: u32, network: Network, party: &PartyId) -> Result<Option<PartyRecord>> {
+    find_record_where(dir, owner, network, |record| record.party_id == party.as_str()).await
+}
+
+/// The one record in `dir` on the network whose `lp_id` is `lp`.
+pub async fn find_record_for_lp(dir: &Path, owner: u32, network: Network, lp: &str) -> Result<Option<PartyRecord>> {
+    find_record_where(dir, owner, network, |record| record.lp_id == lp).await
+}
+
+async fn find_record_where(
+    dir: &Path,
+    owner: u32,
+    network: Network,
+    wanted: impl Fn(&PartyRecord) -> bool,
+) -> Result<Option<PartyRecord>> {
     let meta = tokio::fs::symlink_metadata(dir)
         .await
         .with_context(|| format!("record folder {}", dir.display()))?;
@@ -84,8 +101,8 @@ pub async fn find_record(dir: &Path, owner: u32, network: Network, party: &Party
             .await
             .with_context(|| format!("record {}", path.display()))?;
         let record = PartyRecord::from_json(&text).with_context(|| format!("record {}", path.display()))?;
-        if record.party_id == party.as_str() && record.network().ok() == Some(network) {
-            ensure!(found.is_none(), "two records in {} for one party", dir.display());
+        if wanted(&record) && record.network().ok() == Some(network) {
+            ensure!(found.is_none(), "two records in {} for one party or LP", dir.display());
             found = Some(record);
         }
     }
@@ -98,7 +115,9 @@ impl GateStore for FileStore {
         network: Network,
         party: &PartyId,
     ) -> impl Future<Output = Result<Option<PartyRecord>>> + Send {
-        find_record(&self.records, self.owner, network, party)
+        let served = network == self.network;
+        let found = find_record(&self.records, self.owner, network, party);
+        async move { if served { found.await } else { Ok(None) } }
     }
 
     fn claim(

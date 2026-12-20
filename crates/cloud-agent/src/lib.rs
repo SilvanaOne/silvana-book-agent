@@ -5405,7 +5405,7 @@ pub async fn run_onboard_with_link(
 
 /// The code RegisterAgent gets and the link commitment of `AGT-<invite>-<commitment>`.
 /// Any other code is sent as given, as before.
-fn split_onboarding_invite(code: &str) -> Result<(String, Option<agent_control::Commitment>)> {
+pub(crate) fn split_onboarding_invite(code: &str) -> Result<(String, Option<agent_control::Commitment>)> {
     let code = code.trim();
     match agent_control::split_invite_code(code) {
         Ok((bare, Some(commitment))) => Ok((bare, Some(commitment))),
@@ -5627,7 +5627,7 @@ fn onboarding_control_env(
 }
 
 /// Writes the registration evidence into the agent's control store, which it creates.
-fn keep_evidence(
+pub(crate) fn keep_evidence(
     env: &agent_logic::control_store::ControlEnv,
     network: agent_control::Network,
     party: &agent_control::PartyId,
@@ -5971,6 +5971,16 @@ fn onboard_env(
     Ok((cfg, file_vars))
 }
 
+/// Where the ledger steps of onboarding read their settings.
+pub(crate) struct LedgerEnv<'a> {
+    /// A variable as the agent's start set it: the process env, else the env file.
+    pub setting: &'a dyn Fn(&str) -> Option<String>,
+    /// A variable onboarding may have written during this run: the env file as written.
+    pub written: &'a dyn Fn(&str) -> Option<String>,
+    /// The op-cert file a local composite party's session needs; none with the remote signer.
+    pub op_cert: Option<std::path::PathBuf>,
+}
+
 /// Complete ledger onboarding (preapproval + user-service).
 /// Called after PARTY_AGENT is set in .env. Does not require `agent.toml`.
 pub async fn complete_ledger_onboarding(
@@ -5983,12 +5993,39 @@ pub async fn complete_ledger_onboarding(
     // run, apply from the next start.
     let process = |name: &str| std::env::var_os(name);
     let (cfg, file_vars) = onboard_env(env_file, &process, party_override, key_override)?;
+    let setting = |name: &str| file_vars.get_with(name, &process);
+    let written = |name: &str| read_env_value(env_file, name);
+    let op_cert = agent_logic::agent_dir::of_env_file(Some(env_file))
+        .and_then(|dir| crate::composite_ops::process_op_cert_path(&dir))
+        .ok();
+    complete_ledger_onboarding_with(cfg, rpc, LedgerEnv { setting: &setting, written: &written, op_cert }).await
+}
+
+/// The ledger steps of onboarding for an agent whose operational keys the remote signer holds,
+/// with the settings its start applied.
+pub async fn complete_ledger_onboarding_remote(config: &BaseConfig) -> Result<()> {
+    let cfg = OnboardConfig {
+        party_id: config.party_id.clone(),
+        role: std::env::var("AGENT_ROLE").ok().filter(|r| !r.trim().is_empty()).unwrap_or_else(|| "agent".to_string()),
+        private_key: config.private_key.clone(),
+        node_name: config.node_name.clone(),
+        ledger_service_public_key: config.ledger_service_public_key,
+        token_ttl_secs: 3600,
+        connection_timeout_secs: 30,
+        request_timeout_secs: 120,
+    };
+    let process = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+    complete_ledger_onboarding_with(cfg, &config.orderbook_grpc_url, LedgerEnv { setting: &process, written: &process, op_cert: None })
+        .await
+}
+
+pub(crate) async fn complete_ledger_onboarding_with(cfg: OnboardConfig, rpc: &str, env: LedgerEnv<'_>) -> Result<()> {
     // Onboarding does not attach: what it signs here and in the USDCx steps runs on the
     // network the operator chose (AGENT_NETWORK, else that of a known rpc) and the
     // synchronizer the env file names.
     crate::control::install_signing_settings_unless_installed(crate::control::onboarding_signing_settings(
-        &file_vars.get_with("SYNCHRONIZER_ID", &process).unwrap_or_default(),
-        file_vars.get_with(agent_logic::control_store::NETWORK_ENV, &process).as_deref(),
+        &(env.setting)("SYNCHRONIZER_ID").unwrap_or_default(),
+        (env.setting)(agent_logic::control_store::NETWORK_ENV).as_deref(),
         rpc,
     ));
     let signer = agent_logic::signer::resolve(&cfg.private_key)?;
@@ -5997,16 +6034,11 @@ pub async fn complete_ledger_onboarding(
         agent_logic::config::require_party_matches_key(&cfg.party_id, agent_public_key.as_bytes())
             .context("refusing to complete onboarding")?;
     } else {
-        if let Ok(op_cert) = agent_logic::agent_dir::of_env_file(Some(env_file))
-            .and_then(|dir| crate::composite_ops::process_op_cert_path(&dir))
-        {
-            let _ = crate::composite_ops::try_load_op_cert_into_session_manager(&op_cert, &signer);
+        if let Some(op_cert) = &env.op_cert {
+            let _ = crate::composite_ops::try_load_op_cert_into_session_manager(op_cert, &signer);
         }
-        let sync_id = file_vars
-            .get_with("SYNCHRONIZER_ID", &process)
-            .unwrap_or_default();
-        let network = file_vars
-            .get_with(agent_logic::control_store::CHAIN_ENV, &process)
+        let sync_id = (env.setting)("SYNCHRONIZER_ID").unwrap_or_default();
+        let network = (env.setting)(agent_logic::control_store::CHAIN_ENV)
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 agent_logic::config::infer_session_network(None, &sync_id, rpc).to_string()
@@ -6284,7 +6316,7 @@ pub async fn complete_ledger_onboarding(
     }
 
     // Devnet: auto-faucet CC and USDC to bootstrap agent balance
-    let canton_chain = read_env_value(env_file, "CANTON_CHAIN").unwrap_or_default();
+    let canton_chain = (env.written)("CANTON_CHAIN").unwrap_or_default();
     if canton_chain == "devnet" {
         let balances = client.get_balances().await.unwrap_or_default();
         // Anything in faucet_instruments that's neither already funded nor Amulet runs first;
@@ -6392,8 +6424,8 @@ pub async fn complete_ledger_onboarding(
     // transaction hits a `Deny` at the canton-agent's preflight. The
     // per-tx auto-topup hook only fires AFTER a successful submit, so it
     // can't seed the initial balance — onboarding has to.
-    let min_env = file_vars.get_with("MIN_PREPAID_TRAFFIC_BALANCE_CC", &process);
-    let topup_env = file_vars.get_with("PREPAID_TRAFFIC_TOPUP_CC", &process);
+    let min_env = (env.setting)("MIN_PREPAID_TRAFFIC_BALANCE_CC");
+    let topup_env = (env.setting)("PREPAID_TRAFFIC_TOPUP_CC");
     match (min_env, topup_env) {
         (Some(min_str), Some(topup_str)) => {
             let min_cc: rust_decimal::Decimal = min_str.parse().with_context(|| {
@@ -6443,8 +6475,8 @@ pub async fn complete_ledger_onboarding(
                 anyhow!("auto-topup: MIN_PREPAID_TRAFFIC_BALANCE_CC / PREPAID_TRAFFIC_TOPUP_CC rejected")
             })?
             .with_pins(
-                read_env_value(env_file, "PARTY_PREPAID_TRAFFIC").as_deref().and_then(named_party),
-                read_env_value(env_file, "DSO").as_deref().and_then(named_party),
+                (env.written)("PARTY_PREPAID_TRAFFIC").as_deref().and_then(named_party),
+                (env.written)("DSO").as_deref().and_then(named_party),
             );
 
             if canton_chain == "devnet" {

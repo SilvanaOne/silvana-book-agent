@@ -38,6 +38,7 @@ fn recovering() -> (PartyRecord, RemoteKeys) {
         party_state: signing_gate::record::PartyState::RotatingOp,
         ceremony_order: Some(CeremonyKind::OpRecovery),
         thresholds: Default::default(),
+        hosting: record.hosting.clone(),
     };
     (record, keys)
 }
