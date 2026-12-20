@@ -336,6 +336,28 @@ async fn a_validly_signed_divergent_row_past_a_broken_one_stops_startup() {
     assert!(err.contains("up to seq 5") && err.contains("did not sign"), "{err}");
 }
 
+// In signer mode the marker is a key of the store, raised by the same rules under the control lease
+#[tokio::test]
+async fn the_marker_in_the_store_is_only_raised() {
+    use agent_logic::store::{MemoryStore, Scope, StateKey, StoreHandle, lease};
+    let a = agent([0x93; 32], 3, 3, "raise-only-store").await;
+    let handle = StoreHandle::in_memory(Scope::new("devnet", "party::1").unwrap(), &MemoryStore::new()).unwrap();
+    assert!(record_marker_in(&handle, Network::Devnet, a.head(2)).is_err(), "not without the control lease");
+    let control = handle.lease_blocking(lease::CONTROL, std::time::Duration::ZERO).unwrap();
+    let key = StateKey::new(agent_logic::control_store::MARKER_KEY).unwrap();
+    let read = || ControlMarker::parse(&String::from_utf8(handle.get_blocking(&key).unwrap().unwrap().value).unwrap()).unwrap();
+    record_marker_in(&handle, Network::Devnet, a.head(2)).unwrap();
+    assert_eq!(read().head, a.head(2));
+    record_marker_in(&handle, Network::Devnet, a.head(3)).unwrap();
+    record_marker_in(&handle, Network::Devnet, a.head(1)).unwrap();
+    assert_eq!(read().head, a.head(3), "a lower seq keeps the higher marker");
+    let forged = HeadRef { seq: 3, hash: a.head(1).hash };
+    assert!(record_marker_in(&handle, Network::Devnet, forged).unwrap_err().to_string().contains("another entry at seq 3"));
+    assert!(record_marker_in(&handle, Network::Mainnet, a.head(3)).unwrap_err().to_string().contains("another network"));
+    drop(control);
+    handle.shutdown(std::time::Duration::from_secs(10)).unwrap();
+}
+
 #[tokio::test]
 async fn the_marker_is_only_raised() {
     let a = agent([0x92; 32], 3, 3, "raise-only").await;

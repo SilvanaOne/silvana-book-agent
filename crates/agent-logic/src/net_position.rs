@@ -1,6 +1,7 @@
 //! Trailing signed net flow per (counterparty, token) and per token, decayed
 //! over a window and checkpointed to JSON. Reads are pure; file IO is lock-free.
 
+use agent_store::{Expect, StateKey, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -16,6 +17,29 @@ const EPSILON_BASE: f64 = 1e-9;
 
 /// State-file format version.
 const NET_STATE_VERSION: u32 = 1;
+
+/// The checkpoint's key in the agent's store.
+const STORE_KEY: &str = "net-positions.json";
+
+/// Where the checkpoint lives: today's file, or the agent's store.
+#[derive(Clone, Debug)]
+pub enum NetPositionsAt {
+    File(PathBuf),
+    Store(crate::store::StoreHandle),
+}
+
+impl std::fmt::Display for NetPositionsAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::File(path) => path.display().fmt(f),
+            Self::Store(_) => write!(f, "the store's {STORE_KEY}"),
+        }
+    }
+}
+
+fn store_io(e: &StoreError) -> std::io::Error {
+    std::io::Error::other(format!("the store refused ({})", e.code()))
+}
 
 #[derive(Debug, Clone)]
 struct DecayedNet {
@@ -50,7 +74,7 @@ struct Inner {
 /// [`NetPositionTracker::load_or_new`] and shared as an `Arc`.
 pub struct NetPositionTracker {
     inner: Mutex<Inner>,
-    path: PathBuf,
+    at: NetPositionsAt,
     /// Serialises file writes: rename is last-writer-wins, so an in-flight
     /// checkpoint must not land after the shutdown save.
     write_lock: Mutex<()>,
@@ -129,6 +153,36 @@ impl NetPositionTracker {
         window_hours: f64,
         stale_pending_after: Duration,
     ) -> std::sync::Arc<Self> {
+        let text = std::fs::read_to_string(&path).ok();
+        Self::from_saved(NetPositionsAt::File(path), text, window_hours, stale_pending_after)
+    }
+
+    /// [`NetPositionTracker::load_or_new`] from either place; a store that cannot be read stops
+    /// the start rather than starting empty.
+    pub fn load_or_new_at(
+        at: NetPositionsAt,
+        window_hours: f64,
+        stale_pending_after: Duration,
+    ) -> anyhow::Result<std::sync::Arc<Self>> {
+        let handle = match at {
+            NetPositionsAt::File(path) => return Ok(Self::load_or_new(path, window_hours, stale_pending_after)),
+            NetPositionsAt::Store(handle) => handle,
+        };
+        let key = StateKey::new(STORE_KEY).map_err(|e| anyhow::anyhow!("{STORE_KEY}: {}", e.code()))?;
+        let item = handle
+            .get_blocking(&key)
+            .map_err(|e| anyhow::anyhow!("net positions could not be read from the store ({})", e.code()))?;
+        // Text that is not UTF-8 reads as a corrupt file does.
+        let text = item.map(|item| String::from_utf8(item.value).unwrap_or_default());
+        Ok(Self::from_saved(NetPositionsAt::Store(handle), text, window_hours, stale_pending_after))
+    }
+
+    fn from_saved(
+        at: NetPositionsAt,
+        text: Option<String>,
+        window_hours: f64,
+        stale_pending_after: Duration,
+    ) -> std::sync::Arc<Self> {
         let window_hours = if window_hours.is_finite() && window_hours > 0.0 {
             window_hours
         } else {
@@ -142,25 +196,25 @@ impl NetPositionTracker {
                 dirty: false,
                 last_checkpoint: Instant::now(),
             }),
-            path,
+            at,
             write_lock: Mutex::new(()),
             saved_final: std::sync::atomic::AtomicBool::new(false),
             window_hours,
             stale_pending_after,
         };
 
-        match std::fs::read_to_string(&tracker.path) {
-            Err(_) => {
+        match text {
+            None => {
                 debug!(
                     "Net-position state {} not found — starting empty",
-                    tracker.path.display()
+                    tracker.at
                 );
             }
-            Ok(data) => match serde_json::from_str::<SavedNetPositions>(&data) {
+            Some(data) => match serde_json::from_str::<SavedNetPositions>(&data) {
                 Err(e) => {
                     warn!(
                         "Net-position state {} is corrupt ({}) — starting empty",
-                        tracker.path.display(),
+                        tracker.at,
                         e
                     );
                 }
@@ -231,7 +285,7 @@ impl NetPositionTracker {
                     }
                     info!(
                         "Net-position state loaded from {}: {} party entries, {} pending kept, {} stale pending reversed",
-                        tracker.path.display(),
+                        tracker.at,
                         n,
                         pn,
                         d
@@ -506,9 +560,16 @@ impl NetPositionTracker {
         // every 60s, and pretty-printing is a ~40% size tax on every write.
         let json = serde_json::to_string(snap)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let tmp = self.path.with_extension("json.tmp");
+        let path = match &self.at {
+            NetPositionsAt::File(path) => path,
+            NetPositionsAt::Store(handle) => {
+                let key = StateKey::new(STORE_KEY).map_err(|e| store_io(&e))?;
+                return handle.put_blocking(&key, json.as_bytes(), &Expect::Any).map(|_| ()).map_err(|e| store_io(&e));
+            }
+        };
+        let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, json)?;
-        std::fs::rename(&tmp, &self.path)
+        std::fs::rename(&tmp, path)
     }
 
     /// Write the state file when dirty and at least 60 s since the last write.
@@ -539,7 +600,7 @@ impl NetPositionTracker {
                 return;
             }
             if let Err(e) = me.write_snapshot(&snap) {
-                warn!("Net-position checkpoint to {} failed: {}", me.path.display(), e);
+                warn!("Net-position checkpoint to {} failed: {}", me.at, e);
                 // Keep the data eligible for the next attempt.
                 me.inner.lock().unwrap_or_else(PoisonError::into_inner).dirty = true;
             }
@@ -568,11 +629,11 @@ impl NetPositionTracker {
         match self.write_snapshot(&snap) {
             Ok(()) => info!(
                 "Net-position state saved to {} ({} entries, {} pending)",
-                self.path.display(),
+                self.at,
                 snap.entries.len(),
                 snap.pending.len()
             ),
-            Err(e) => warn!("Net-position save to {} failed: {}", self.path.display(), e),
+            Err(e) => warn!("Net-position save to {} failed: {}", self.at, e),
         }
     }
 }
@@ -884,6 +945,42 @@ mod tests {
         let t = NetPositionTracker::load_or_new(path.clone(), 24.0, TEST_STALE_AFTER);
         assert_eq!(t.net("alice", "TOKEN"), 0.0);
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// The same round trip through the agent's store, under its `agent` lease; a store that
+    /// cannot be read stops the start.
+    #[test]
+    fn persistence_round_trip_through_the_store() {
+        let store = agent_store::memory::MemoryStore::new();
+        let scope = agent_store::Scope::new("devnet", "lp-01::1220ab").unwrap();
+        let handle = crate::store::StoreHandle::start(scope, move || Ok(store)).unwrap();
+        let at = NetPositionsAt::Store(handle.clone());
+        let key = StateKey::new(STORE_KEY).unwrap();
+        {
+            let t = NetPositionTracker::load_or_new_at(at.clone(), 24.0, TEST_STALE_AFTER).unwrap();
+            t.record_confirm("q1", Some("alice"), "TOKEN", 42_000.0);
+            t.save();
+        }
+        assert!(handle.get_blocking(&key).unwrap().is_none(), "a save without the agent lease is refused");
+
+        let lease = handle.lease_blocking(crate::store::lease::AGENT, Duration::ZERO).unwrap();
+        {
+            let t = NetPositionTracker::load_or_new_at(at.clone(), 24.0, TEST_STALE_AFTER).unwrap();
+            t.record_confirm("q1", Some("alice"), "TOKEN", 42_000.0);
+            t.settle("q1");
+            t.record_confirm("q2", Some("bob"), "TOKEN", 7_000.0);
+            t.save();
+        }
+        {
+            let t = NetPositionTracker::load_or_new_at(at.clone(), 24.0, TEST_STALE_AFTER).unwrap();
+            assert!((t.net("alice", "TOKEN") - 42_000.0).abs() < 10.0);
+            assert!((t.desk_net("TOKEN") - 49_000.0).abs() < 10.0);
+            t.release("q2");
+            assert!(t.net("bob", "TOKEN").abs() < 1.0, "the pending entry came back too");
+        }
+        drop(lease);
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        assert!(NetPositionTracker::load_or_new_at(at, 24.0, TEST_STALE_AFTER).is_err(), "an unreachable store stops the start");
     }
 
     /// Entries older than the window are dropped at load; stale pending is

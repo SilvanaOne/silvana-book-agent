@@ -10,6 +10,7 @@ use agent_control::AgentKey;
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::ControlEnv;
 use agent_logic::signer::{RemoteComposite, RemoteKeys, SignerRefusal};
+use agent_logic::store::{Expect, StateKey, StoreCode, StoreHandle, lease};
 use anyhow::{Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -45,6 +46,8 @@ const RESPONSE_POLL: Duration = Duration::from_secs(30);
 pub(crate) const MAX_WAIT_HOURS: u64 = 24 * 7;
 /// Where requests are kept, under the agent folder.
 const CEREMONY_FOLDER: &str = "ceremonies";
+/// How long keeping a ceremony file waits while another command keeps one.
+const KEEP_LEASE_WAIT: Duration = Duration::from_secs(10);
 
 pub(crate) type Pair = ([u8; P384_SPKI_LEN], [u8; ML_DSA_65_SPKI_LEN]);
 
@@ -525,8 +528,87 @@ pub(crate) fn read_document(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|e| anyhow!("{}: {e}", path.display()))
 }
 
+/// The store's key for a file of the ceremony folder, in signer mode.
+fn kept_key(path: &Path) -> Result<StateKey> {
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| anyhow!("{} names no file", path.display()))?;
+    StateKey::new(&format!("{CEREMONY_FOLDER}/{name}")).map_err(|e| anyhow!("{CEREMONY_FOLDER}/{name}: {}", e.code()))
+}
+
+fn with_kept_lease<T>(store: &StoreHandle, write: impl FnOnce() -> Result<T>) -> Result<T> {
+    let guard = store.lease_blocking(lease::CEREMONIES, KEEP_LEASE_WAIT)?;
+    let written = write();
+    drop(guard);
+    written
+}
+
+/// A file of the ceremony folder, if kept: in the agent folder, or in signer mode in the store.
+pub(crate) fn kept_read(path: &Path) -> Result<Option<Vec<u8>>> {
+    kept_read_in(agent_logic::store::installed().as_ref(), path)
+}
+
+pub(crate) fn kept_read_in(store: Option<&StoreHandle>, path: &Path) -> Result<Option<Vec<u8>>> {
+    let Some(store) = store else {
+        if std::fs::symlink_metadata(path).is_err() {
+            return Ok(None);
+        }
+        return read_document(path).map(Some);
+    };
+    let key = kept_key(path)?;
+    let item = store.get_blocking(&key).map_err(|e| anyhow!("the store's {} ({})", key.as_str(), e.code()))?;
+    match item {
+        Some(item) => {
+            ensure!(item.value.len() <= MAX_CEREMONY_JSON_BYTES, "the store's {} is larger than a ceremony document may be", key.as_str());
+            Ok(Some(item.value))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Whether a file of the ceremony folder is kept; one that cannot be read counts as not.
+pub(crate) fn kept_exists(path: &Path) -> bool {
+    kept_read(path).ok().flatten().is_some()
+}
+
+/// Removes a file of the ceremony folder; one missing, or that cannot go, is left as it is.
+pub(crate) fn kept_forget(path: &Path) {
+    match agent_logic::store::installed() {
+        None => {
+            let _ = std::fs::remove_file(path);
+        }
+        Some(store) => {
+            if let Ok(key) = kept_key(path) {
+                let _ = with_kept_lease(&store, || store.delete_blocking(&key, &Expect::Any).map_err(|e| anyhow!("{}", e.code())));
+            }
+        }
+    }
+}
+
 /// The requests kept in `folder` under their SHA-256, with their bytes; other files are skipped.
 pub(crate) fn kept_requests(folder: &Path) -> Vec<(PathBuf, Vec<u8>, CeremonyRequest)> {
+    kept_requests_in(agent_logic::store::installed().as_ref(), folder)
+}
+
+pub(crate) fn kept_requests_in(store: Option<&StoreHandle>, folder: &Path) -> Vec<(PathBuf, Vec<u8>, CeremonyRequest)> {
+    let request_name = |name: &str| {
+        name.strip_suffix(".json").is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+    };
+    if let Some(store) = store {
+        let Ok(keys) = store.list_blocking(&format!("{CEREMONY_FOLDER}/")) else {
+            return Vec::new();
+        };
+        return keys
+            .iter()
+            .filter_map(|key| {
+                let name = key.as_str().strip_prefix(CEREMONY_FOLDER)?.strip_prefix('/')?;
+                if !request_name(name) {
+                    return None;
+                }
+                let json = kept_read_in(Some(store), &folder.join(name)).ok()??;
+                let request = CeremonyRequest::from_json(&json).ok()?;
+                Some((folder.join(name), json, request))
+            })
+            .collect();
+    }
     let Ok(entries) = std::fs::read_dir(folder) else {
         return Vec::new();
     };
@@ -610,6 +692,22 @@ pub(crate) fn ordered_now(
 
 /// Writes `json` to `path` unless it already holds exactly that.
 pub(crate) fn keep(path: &Path, json: &[u8]) -> Result<()> {
+    keep_in(agent_logic::store::installed().as_ref(), path, json)
+}
+
+pub(crate) fn keep_in(store: Option<&StoreHandle>, path: &Path, json: &[u8]) -> Result<()> {
+    if let Some(store) = store {
+        let key = kept_key(path)?;
+        return with_kept_lease(store, || match store.put_blocking(&key, json, &Expect::Absent) {
+            Ok(_) => Ok(()),
+            Err(e) if e.code() == StoreCode::Conflict => {
+                let held = store.get_blocking(&key).map_err(|e| anyhow!("the store's {} ({})", key.as_str(), e.code()))?;
+                ensure!(held.is_some_and(|item| item.value == json), "the store's {} holds another document", key.as_str());
+                Ok(())
+            }
+            Err(e) => bail!("the store refused {} ({})", key.as_str(), e.code()),
+        });
+    }
     if std::fs::symlink_metadata(path).is_ok() {
         ensure!(read_document(path)? == json, "{} holds another document", path.display());
         return Ok(());
@@ -627,7 +725,7 @@ pub struct Online {
     /// The op-cert a recovery's first stage certified, which its second stage carries.
     pub recovery_op_cert: Option<String>,
     /// The agent folder's run lock, once a step that changes the keys holds it.
-    pub step_lock: Option<std::fs::File>,
+    pub step_lock: Option<super::daemon::StepLock>,
     /// The pins a genesis's preparation showed, kept beside its request.
     pub shown_pins: Option<super::entry::ShownPins>,
 }
@@ -933,7 +1031,7 @@ impl Online {
         mark_submitted(&marker)?;
         let outcome = self.submit_change(change).await;
         if matches!(&outcome, Err(e) if refused_before_submission(e)) {
-            let _ = std::fs::remove_file(&marker);
+            kept_forget(&marker);
         }
         self.settle(&request, outcome, carries_entry, &again).await?;
         Ok(request)
@@ -1090,16 +1188,25 @@ pub(crate) fn pins_file(kept: &Path) -> PathBuf {
 /// The pins kept beside a genesis request; `None` when no file holds them.
 pub(crate) fn shown_pins(kept: &Path) -> Result<Option<super::entry::ShownPins>> {
     let path = pins_file(kept);
-    if std::fs::symlink_metadata(&path).is_err() {
+    let Some(json) = kept_read(&path)? else {
         return Ok(None);
-    }
-    let json = read_document(&path)?;
+    };
     serde_json::from_slice(&json)
         .map(Some)
         .map_err(|_| anyhow!("{} does not hold the pins of a genesis", path.display()))
 }
 
 fn mark_submitted(marker: &Path) -> Result<()> {
+    if let Some(store) = agent_logic::store::installed() {
+        let now = u64::try_from(now_unix()?).map_err(|_| anyhow!("the clock is before 1970"))?;
+        let key = kept_key(marker)?;
+        let text = format!("{}\n", ceremony::utc_text(now));
+        return with_kept_lease(&store, || match store.put_blocking(&key, text.as_bytes(), &Expect::Absent) {
+            Ok(_) => Ok(()),
+            Err(e) if e.code() == StoreCode::Conflict => Ok(()),
+            Err(e) => bail!("the store refused {} ({})", key.as_str(), e.code()),
+        });
+    }
     if std::fs::symlink_metadata(marker).is_ok() {
         return Ok(());
     }
@@ -1230,7 +1337,7 @@ pub(crate) fn moved_past(e: anyhow::Error, kept: Option<&Path>) -> anyhow::Error
     if !format!("{e:#}").contains("retired topology serial") {
         return e;
     }
-    match kept.map(submitted_marker).filter(|marker| marker.is_file()) {
+    match kept.map(submitted_marker).filter(|marker| kept_exists(marker)) {
         Some(marker) => anyhow!(
             "the change of this request was submitted ({}), and the rpc no longer opens sessions at its starting \
              serials: the ledger has moved past them. Close the ceremony in the signer's record, then start the agent",

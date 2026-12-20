@@ -24,7 +24,7 @@ use crate::ledger_client::SubmitOptions;
 
 const ONBOARD_POLL: Duration = Duration::from_secs(5);
 /// The onboarding request id of the party, kept so that a re-run reuses it.
-const ONBOARD_FILE: &str = "onboard.json";
+const ONBOARD_FILE: &str = state::ONBOARD_FILE;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct OnboardRecord {
@@ -208,7 +208,7 @@ pub(crate) async fn wait_onboard_confirmation(
             a.verify(ctx.eth, &ctx.party)?;
             agent_logic::out!("✓ Onboarded: DA accepted the request");
             print_onboarded(&a, pre_approval);
-            let _ = std::fs::remove_file(ctx.dir.join(ONBOARD_FILE));
+            let _ = state::remove(&ctx.dir.join(ONBOARD_FILE));
             return Ok(());
         }
         if let Some((cid, reason)) = ctx
@@ -218,7 +218,7 @@ pub(crate) async fn wait_onboard_confirmation(
             .into_iter()
             .find(|(cid, _)| !rejected_before.iter().any(|prev| prev == cid))
         {
-            let _ = std::fs::remove_file(ctx.dir.join(ONBOARD_FILE));
+            let _ = state::remove(&ctx.dir.join(ONBOARD_FILE));
             bail!("DA rejected the onboarding request ({reason}; {cid})");
         }
         if tokio::time::Instant::now() >= deadline {

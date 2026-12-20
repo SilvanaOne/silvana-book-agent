@@ -1,0 +1,26 @@
+# The transaction replay: captured prepared transactions run through the agent's verifier
+# (tx-verifier) with every check enforced and in the default mode, and tallied per operation
+# type. `make replay CAPTURE=<dir or files>` at the repository root runs it.
+#
+# A workspace of its own, with its own Cargo.lock, so the agent's workspace does not build it.
+# Its lock holds only crate versions the repository's Cargo.lock pins. Build it with --locked.
+[workspace]
+
+[package]
+name = "tx-replay"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Replays captured prepared transactions through the agent's transaction verifier"
+
+[dependencies]
+tx-verifier = { path = "../../crates/tx-verifier" }
+orderbook-proto = { path = "../../crates/orderbook-proto" }
+anyhow = "1"
+base64 = "0.23"
+hex = "0.4"
+prost = "0.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+time = { version = "0.3", features = ["formatting", "parsing"] }

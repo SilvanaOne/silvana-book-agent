@@ -32,6 +32,8 @@ use agent_logic::config::BaseConfig;
 use agent_logic::confirm::Unanswered;
 use agent_logic::rpc_client::OrderbookRpcClient;
 use agent_logic::state::{SavedFillState, UnresolvedKind, UnresolvedRound};
+use agent_logic::store::{Expect, StateKey, StoreHandle};
+use serde::{Deserialize, Serialize};
 use agent_logic::clock;
 use agent_logic::num::Px;
 use orderbook_proto::orderbook::{AcceptQuoteResponse, RequestQuotesResponse};
@@ -397,22 +399,27 @@ fn rpc_token(config: &BaseConfig) -> Result<String> {
     config.jwt()
 }
 
-/// Where the fill state is saved between runs.
+/// Where the fill state is saved between runs: the state file, or its own key in the agent's store.
 #[derive(Clone, Copy)]
 struct FillStateSink<'a> {
     path: Option<&'a Path>,
     party_id: &'a str,
+    store: Option<&'a StoreHandle>,
 }
 
 impl FillStateSink<'_> {
     /// Save `state`; false, after a warning, when it could not be written.
     #[must_use]
     fn save(&self, state: SavedFillState) -> bool {
-        let Some(path) = self.path else { return true };
-        match save_fill_state_only(path, self.party_id, state) {
+        let saved = match (self.store, self.path) {
+            (Some(handle), _) => save_fill_state_to(handle, self.party_id, state).map_err(|e| (format!("the store's {FILL_KEY}"), e)),
+            (None, Some(path)) => save_fill_state_only(path, self.party_id, state).map_err(|e| (path.display().to_string(), e)),
+            (None, None) => return true,
+        };
+        match saved {
             Ok(()) => true,
-            Err(e) => {
-                warn!("Could not save the fill state to {}: {:#}", path.display(), e);
+            Err((place, e)) => {
+                warn!("Could not save the fill state to {}: {:#}", place, e);
                 false
             }
         }
@@ -773,6 +780,20 @@ pub async fn run_fill_loop(
     saved_fill_state: Option<SavedFillState>,
     state_file: Option<PathBuf>,
 ) -> Result<()> {
+    // Boxed: the loop's future is large, and nesting it inline would double its stack.
+    Box::pin(run_fill_loop_in(config, settler, params, atomic_swapper, saved_fill_state, state_file, None)).await
+}
+
+/// [`run_fill_loop`] keeping its progress in `state_store`, the agent's store, when given.
+pub async fn run_fill_loop_in(
+    config: BaseConfig,
+    settler: Arc<MulticallSettler>,
+    params: FillParams,
+    atomic_swapper: Option<Arc<crate::atomic_swap::AtomicSwapper>>,
+    saved_fill_state: Option<SavedFillState>,
+    state_file: Option<PathBuf>,
+    state_store: Option<StoreHandle>,
+) -> Result<()> {
     validate_params(&params)?;
     let plan = restore_plan(saved_fill_state.as_ref(), &params);
     if let RestorePlan::Refuse(why) = &plan {
@@ -783,11 +804,15 @@ pub async fn run_fill_loop(
     let dir_str = direction_name(params.direction);
     // A dry run saves nothing, so a later run never takes its order for one in progress
     let state_file = state_file.filter(|_| !params.dry_run);
-    let sink = FillStateSink { path: state_file.as_deref(), party_id: &config.party_id };
+    let state_store = state_store.filter(|_| !params.dry_run);
+    let sink = FillStateSink { path: state_file.as_deref(), party_id: &config.party_id, store: state_store.as_ref() };
     // Written before any quote, keeping what an earlier run saved
     let probe = saved_fill_state.clone().unwrap_or_else(|| fill_snapshot(&params, 0.0, params.total_amount, 0, None));
     if !sink.save(probe) {
-        let path = state_file.as_deref().map_or_else(String::new, |p| p.display().to_string());
+        let path = match state_store {
+            Some(_) => format!("the store's {FILL_KEY}"),
+            None => state_file.as_deref().map_or_else(String::new, |p| p.display().to_string()),
+        };
         anyhow::bail!("cannot save the fill state to {path}; refusing to fill without restart protection");
     }
 
@@ -1744,6 +1769,42 @@ fn save_fill_state_only(
     Ok(())
 }
 
+/// The fill state's own key in the agent's store.
+const FILL_KEY: &str = "fill-state.json";
+
+/// What the store keeps for a fill: its party, when it was saved, and its progress.
+#[derive(Serialize, Deserialize)]
+struct StoredFill {
+    party_id: String,
+    saved_at: String,
+    fill_state: SavedFillState,
+}
+
+fn fill_key() -> Result<StateKey> {
+    StateKey::new(FILL_KEY).map_err(|e| anyhow::anyhow!("{FILL_KEY}: {}", e.code()))
+}
+
+/// [`load_fill_state`] from the agent's store; a record that cannot be read, or another
+/// party's, stops the start rather than being replaced.
+pub(crate) fn load_fill_state_from(handle: &StoreHandle, party_id: &str) -> Result<Option<SavedFillState>> {
+    let item = handle
+        .get_blocking(&fill_key()?)
+        .map_err(|e| anyhow::anyhow!("the fill state could not be read from the store ({})", e.code()))?;
+    let Some(item) = item else { return Ok(None) };
+    let stored: StoredFill = serde_json::from_slice(&item.value)
+        .map_err(|e| anyhow::anyhow!("the store's {FILL_KEY} does not parse ({e}); remove it before filling"))?;
+    anyhow::ensure!(stored.party_id == party_id, "the store's {FILL_KEY} belongs to another party");
+    Ok(Some(stored.fill_state))
+}
+
+fn save_fill_state_to(handle: &StoreHandle, party_id: &str, fill_state: SavedFillState) -> Result<()> {
+    let stored = StoredFill { party_id: party_id.to_string(), saved_at: clock::format_rfc3339(clock::now_utc()), fill_state };
+    handle
+        .put_blocking(&fill_key()?, &serde_json::to_vec(&stored)?, &Expect::Any)
+        .map(|_| ())
+        .map_err(|e| anyhow::anyhow!("the store refused the fill state ({})", e.code()))
+}
+
 /// Split a market id like "CC-USDC" into `(base, quote)` = `("CC", "USDC")`.
 /// If the id has no `-`, returns it as base and empty string as quote.
 fn split_market(market_id: &str) -> (String, String) {
@@ -2654,6 +2715,26 @@ mod tests {
     }
 
     /// A state file path in a fresh directory that lives as long as the guard.
+    // In signer mode the fill state has its own key in the store, under the fill lease
+    #[test]
+    fn the_fill_state_has_its_own_key_in_the_store() {
+        use agent_logic::store::{LeaseBusy, MemoryStore, Scope, StoreHandle, lease};
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "party::1").unwrap(), &MemoryStore::new()).unwrap();
+        let sink = FillStateSink { path: None, party_id: "party::1", store: Some(&handle) };
+        let state = fill_snapshot(&params(), 4.0, 6.0, 3, None);
+        assert!(!sink.save(state.clone()), "not without the fill lease");
+        let fill = handle.lease_blocking(lease::FILL, Duration::ZERO).unwrap();
+        assert!(sink.save(state));
+        let loaded = load_fill_state_from(&handle, "party::1").unwrap().expect("the fill state is in the store");
+        assert_eq!((loaded.round, loaded.remaining), (3, 6.0));
+        assert!(load_fill_state_from(&handle, "party::2").is_err(), "another party's fill state stops the start");
+        let busy = handle.lease_blocking(lease::FILL, Duration::from_millis(200)).unwrap_err();
+        assert!(busy.downcast_ref::<LeaseBusy>().is_some(), "a second fill waits, then is refused");
+        drop(fill);
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        assert!(load_fill_state_from(&handle, "party::1").is_err(), "an unreachable store stops the start");
+    }
+
     fn scratch_state_file(name: &str) -> (ScratchDir, PathBuf) {
         let unique = clock::uuid_v7().unwrap();
         let dir = std::env::temp_dir().join(format!("cloud-agent-fill-{}-{name}-{unique}", std::process::id()));
@@ -2675,7 +2756,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unproven_settle_saves_its_round_before_the_abort() {
         let (_abort, path) = scratch_state_file("abort");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let settler = MulticallSettler::for_tests(&crate::test_util::refused_url());
         let unknown = SettleOutcomeUnknown("lost".to_string());
         let reads = (0..SETTLE_RECONCILE_POLLS).map(|_| at(SettlementStage::DvpProposalCreated)).collect();
@@ -2691,7 +2772,7 @@ mod tests {
 
         // A proven commit is a fill; the loop saves it without a marker
         let (_commit, path) = scratch_state_file("commit");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let mut s = Script::new(vec![at(SettlementStage::DvpAccepted)]);
         let marked = saved_fill(Some(round_of(UnresolvedKind::V1, "p-4")));
         assert!(settle_unknown(&mut s, &settler, "p-4", &unknown, &sink, marked).await.is_ok());
@@ -2706,7 +2787,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_round_stays_marked_while_its_settle_runs() {
         let (_dir, path) = scratch_state_file("marked");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let v1 = round_of(UnresolvedKind::V1, "p-3");
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, v1.clone());
 
@@ -2731,7 +2812,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_atomic_round_is_cleared_only_without_a_commit() {
         let (_dir, path) = scratch_state_file("atomic");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let atomic = round_of(UnresolvedKind::Atomic, "q-3");
         let outcomes = [
             (Ok(SwapOutcome::Requote { reason: "rejected".into() }), true),
@@ -2754,7 +2835,7 @@ mod tests {
 
         // A re-quote before the submit leaves the state file as it was
         let (_untouched, path) = scratch_state_file("untouched");
-        let mark = RoundMark::new(FillStateSink { path: Some(&path), party_id: "party::1" }, &params(), (4.0, 6.0), 3, atomic);
+        let mark = RoundMark::new(FillStateSink { path: Some(&path), party_id: "party::1", store: None }, &params(), (4.0, 6.0), 3, atomic);
         let early = async { Ok(SwapOutcome::Requote { reason: "pre-check".into() }) };
         let _ = cleared_unless_committed(&mark, early, atomic_nothing_committed).await;
         assert!(!path.exists());
@@ -2764,7 +2845,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_v1_step_marks_its_round_before_the_settle() {
         let (_dir, path) = scratch_state_file("v1-step");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let v1 = round_of(UnresolvedKind::V1, "p-3");
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, v1.clone());
         let step = v1_settle(&mark, std::future::pending::<Result<StepResult>>);
@@ -2952,6 +3033,7 @@ mod tests {
         let sink = FillStateSink {
             path: Some(&path),
             party_id: "party::1",
+            store: None,
         };
         let quotes = || vec![atomic_quote_at("q-1", "0.15")];
         let dry = FillParams {
@@ -3073,7 +3155,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_atomic_step_marks_its_round_at_the_submit() {
         let (_dir, path) = scratch_state_file("atomic-step");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let atomic = round_of(UnresolvedKind::Atomic, "q-3");
         let (envelope, best) = (AtomicQuoteEnvelope::default(), AtomicQuoteInfo::default());
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, atomic.clone());
@@ -3083,7 +3165,7 @@ mod tests {
         assert_eq!(unresolved_in(&path), Some(atomic.clone()));
 
         let (_untouched, path) = scratch_state_file("atomic-step-early");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, atomic);
         let early = atomic_settle(&FakeSwap::default(), &mark, &envelope, &best, FillDirection::Buy, 10).await;
         assert!(matches!(early, Ok(SwapOutcome::Requote { .. })));
@@ -3108,7 +3190,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_restart_reads_the_saved_round_until_it_is_proven() {
         let (_dir, path) = scratch_state_file("resume");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         assert!(sink.save(saved_fill(Some(round_of(UnresolvedKind::V1, "p-3")))));
         let settler = MulticallSettler::for_tests(&crate::test_util::refused_url());
         let reads = vec![at(SettlementStage::DvpProposalCreated), Err(anyhow!("down")), at(SettlementStage::DvpAccepted)];
@@ -3122,7 +3204,7 @@ mod tests {
 
         // Unproven after every read: no start, and the marker stays for the next run
         let (_dir, path) = scratch_state_file("resume-unproven");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         assert!(sink.save(saved_fill(Some(round_of(UnresolvedKind::V1, "p-3")))));
         let before = std::fs::read(&path).unwrap();
         let reads = (0..SETTLE_RECONCILE_POLLS).map(|_| at(SettlementStage::DvpProposalCreated)).collect();
@@ -3137,7 +3219,7 @@ mod tests {
     /// A state file whose next save fails, also for root: the save's temporary path is a directory.
     fn blocked_state_file(name: &str) -> (ScratchDir, PathBuf, Vec<u8>) {
         let (dir, path) = scratch_state_file(name);
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         assert!(sink.save(saved_fill(None)));
         let before = std::fs::read(&path).unwrap();
         std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
@@ -3148,7 +3230,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsaved_v1_marker_never_starts_the_settle() {
         let (_dir, path, before) = blocked_state_file("v1-unsaved");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, round_of(UnresolvedKind::V1, "p-3"));
         let (called, polled) = (AtomicBool::new(false), Arc::new(AtomicBool::new(false)));
         let p = Arc::clone(&polled);
@@ -3186,7 +3268,7 @@ mod tests {
         let settler = MulticallSettler::for_tests(&crate::test_util::refused_url());
         let marked = || saved_fill(Some(round_of(UnresolvedKind::V1, "p-3")));
         let (_dir, path) = scratch_state_file("v1-end");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         assert!(sink.save(saved_fill(None)));
         let before = std::fs::read(&path).unwrap();
         let mut s = Script::new(vec![at(SettlementStage::DvpAccepted)]);
@@ -3225,7 +3307,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn an_unsaved_atomic_marker_ends_the_round_in_an_abort_without_a_submit() {
         let (_dir, path, before) = blocked_state_file("atomic-unsaved");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let mark = RoundMark::new(sink, &params(), (4.0, 6.0), 3, round_of(UnresolvedKind::Atomic, "q-3"));
         let swap = FakeSwap { submits: true, ..Default::default() };
         let (envelope, best) = (AtomicQuoteEnvelope::default(), AtomicQuoteInfo::default());
@@ -3260,7 +3342,7 @@ mod tests {
     #[test]
     fn an_unreadable_or_foreign_state_file_is_never_replaced() {
         let (_dir, path) = scratch_state_file("strict");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         assert!(sink.save(saved_fill(Some(round_of(UnresolvedKind::Atomic, "q-3")))));
         let saved = std::fs::read_to_string(&path).unwrap();
 
@@ -3277,7 +3359,7 @@ mod tests {
         std::fs::write(&path, &saved).unwrap();
         let err = format!("{:#}", load_fill_state(&path, "party::2").err().unwrap());
         assert!(err.contains("belongs to another party"), "{err}");
-        let other = FillStateSink { path: Some(&path), party_id: "party::2" };
+        let other = FillStateSink { path: Some(&path), party_id: "party::2", store: None };
         assert!(!other.save(saved_fill(None)), "another party's file is not replaced");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
     }
@@ -3286,7 +3368,7 @@ mod tests {
     #[test]
     fn a_marker_set_to_null_resumes_the_order() {
         let (_dir, path) = scratch_state_file("null");
-        let sink = FillStateSink { path: Some(&path), party_id: "party::1" };
+        let sink = FillStateSink { path: Some(&path), party_id: "party::1", store: None };
         let atomic = saved_fill(Some(round_of(UnresolvedKind::Atomic, "q-3")));
         assert!(sink.save(atomic.clone()));
         let RestorePlan::Refuse(why) = restore_plan(Some(&atomic), &params()) else {

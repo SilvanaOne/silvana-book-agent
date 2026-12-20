@@ -48,5 +48,5 @@ agent-store = { path = "../agent-store", features = ["testing", "grpc-server"] }
 tokio-stream = { workspace = true, features = ["net"] }
 
 [features]
-# Deterministic control logs for tests of dependent crates.
-testkit = []
+# Deterministic control logs, and a store in memory, for tests of dependent crates.
+testkit = ["agent-store/testing"]

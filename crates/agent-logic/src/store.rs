@@ -5,9 +5,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use agent_store::client::{CALL_TIMEOUT, SignerStore};
-use agent_store::{
-    Expect, Holder, Item, Lease, LeaseName, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version,
-};
+use agent_store::{Holder, Lease, LeaseName, LeaseStore, StateStore};
 use anyhow::{Result, anyhow, bail, ensure};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -19,6 +17,12 @@ use crate::signer::remote_composite::PRIVATE_KEY_ENV_VARS;
 use crate::signer::{SIGNER_ENDPOINT_ENV, SIGNER_JWT_ENV, SignerLink, SignerMode, Wire};
 
 pub mod disk;
+pub mod handle;
+
+pub use agent_store::{Expect, Item, MAX_VALUE, Scope, StateKey, StoreCode, StoreError, Version};
+#[cfg(any(test, feature = "testkit"))]
+pub use agent_store::memory::MemoryStore;
+pub use handle::{IMPORT_INCOMPLETE, LeaseGuard, StoreHandle, lease_for};
 
 /// `disk` or `signer`; unset, `signer` when the signer link has a token.
 pub const AGENT_STORE_ENV: &str = "AGENT_STORE";
@@ -35,6 +39,28 @@ pub mod lease {
     pub const USDCX_BURNS: &str = "usdcx-burns";
     /// The USDCx deposit log (deposits.json.lock).
     pub const USDCX_DEPOSITS: &str = "usdcx-deposits";
+    /// A fill command's progress; no lock file today.
+    pub const FILL: &str = "fill";
+    /// Session records, written once each; no lock file today.
+    pub const SESSIONS: &str = "sessions";
+    /// Ceremony files, written once each; no lock file today.
+    pub const CEREMONIES: &str = "ceremonies";
+    /// The USDCx onboarding request; no lock file today.
+    pub const USDCX_ONBOARD: &str = "usdcx-onboard";
+}
+
+/// In signer mode, the agent's store, installed once at start; the modules that keep files in
+/// disk mode keep them there instead.
+static INSTALLED: std::sync::RwLock<Option<StoreHandle>> = std::sync::RwLock::new(None);
+
+/// Signer mode: from now on the agent's state lives in `handle`'s store, not in its folders.
+pub fn install(handle: StoreHandle) {
+    *crate::sync::write(&INSTALLED) = Some(handle);
+}
+
+/// The installed store, in signer mode; `None` in disk mode.
+pub fn installed() -> Option<StoreHandle> {
+    crate::sync::read(&INSTALLED).clone()
 }
 
 /// How long a lease runs without renewal.
@@ -134,6 +160,46 @@ pub async fn start_config(link: &SignerLink) -> Result<StartConfig> {
         agent_toml: config.agent_toml.map(|t| EnvValue(Zeroizing::new(t))),
         version: config.version.as_str().to_string(),
     })
+}
+
+/// What an agent in signer mode starts from: its config, its place in the store, and the control
+/// marker the store keeps for it.
+pub struct SignerStart {
+    pub config: StartConfig,
+    pub scope: Scope,
+    pub marker: Option<String>,
+}
+
+impl std::fmt::Debug for SignerStart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SignerStart").field("config", &self.config).field("scope", &self.scope).finish_non_exhaustive()
+    }
+}
+
+/// The token's own config, and by the network and party it names, the agent's scope and stored
+/// marker; the config may not set the marker, which the store keeps. Needs a runtime.
+pub async fn start_signer(link: &SignerLink) -> Result<SignerStart> {
+    use crate::control_store::{CHAIN_ENV, MARKER_ENV, MARKER_KEY};
+    let config = start_config(link).await?;
+    let value = |name: &str| {
+        config.env.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str().trim().to_string()).filter(|v| !v.is_empty())
+    };
+    ensure!(value(MARKER_ENV).is_none(), "the store's config may not set {MARKER_ENV}: in signer mode the store keeps it");
+    let network = value(CHAIN_ENV)
+        .ok_or_else(|| anyhow!("the store's config must set {CHAIN_ENV}, the agent's network"))?
+        .to_ascii_lowercase();
+    let party = value("PARTY_AGENT").ok_or_else(|| anyhow!("the store's config must set PARTY_AGENT"))?;
+    let scope = Scope::new(&network, &party).map_err(|e| anyhow!("{CHAIN_ENV} and PARTY_AGENT name no scope of the store ({})", e.code()))?;
+    let token = link.token.as_ref().ok_or_else(|| anyhow!("{SIGNER_JWT_ENV} is needed to read the agent's state"))?;
+    let wire = Wire::open(link)?;
+    let store = SignerStore::new(wire.channel().clone()).with_bearer(token.as_str()).map_err(|e| code(&e))?;
+    let key = StateKey::new(MARKER_KEY).map_err(|e| code(&e))?;
+    let item = store.get(&scope, &key).await.map_err(|e| anyhow!("the store gave no control marker ({})", e.code()))?;
+    let marker = match item {
+        Some(item) => Some(String::from_utf8(item.value).map_err(|_| anyhow!("the store's control marker is not text"))?),
+        None => None,
+    };
+    Ok(SignerStart { config, scope, marker: marker.map(|m| m.trim().to_string()).filter(|m| !m.is_empty()) })
 }
 
 /// A new lease holder: the host's name and a fresh id. Take one per lease, so two tasks of one

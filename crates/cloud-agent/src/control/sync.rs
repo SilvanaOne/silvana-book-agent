@@ -794,7 +794,7 @@ pub async fn run_restore(
     }
     let local = match ctx.store.load(&lock) {
         Ok(local) => local,
-        Err(e) if high_water.is_some() && !ctx.store.dir().join(LOG_FILE).exists() => {
+        Err(e) if high_water.is_some() && !ctx.store.holds(LOG_FILE) => {
             tracing::warn!("agent control: restoring over {}: {e:#}", HEAD_FILE);
             None
         }
@@ -845,10 +845,17 @@ pub async fn run_restore(
 /// head.json's head, read directly when log.json is missing.
 fn read_high_water(ctx: &ControlContext) -> Result<Option<HeadRef>> {
     let path = ctx.store.dir().join(HEAD_FILE);
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    let text = if ctx.store.is_in_store() {
+        let Some(bytes) = ctx.store.read_raw(HEAD_FILE)? else {
+            return Ok(None);
+        };
+        String::from_utf8(bytes).map_err(|_| anyhow!("{} is not text", path.display()))?
+    } else {
+        match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
     };
     let value: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("{} is not JSON", path.display()))?;
     let seq = value.get("seq").and_then(serde_json::Value::as_u64);
@@ -861,6 +868,9 @@ fn read_high_water(ctx: &ControlContext) -> Result<Option<HeadRef>> {
 
 /// Renames a store file to `<name>.<unix secs>.bak`, keeping it.
 fn set_aside(ctx: &ControlContext, name: &str) -> Result<()> {
+    if ctx.store.is_in_store() {
+        return ctx.store.set_aside_in_store(name, agent_logic::clock::now_secs());
+    }
     let from = ctx.store.dir().join(name);
     let to = ctx.store.dir().join(format!("{name}.{}.bak", agent_logic::clock::now_secs()));
     std::fs::rename(&from, &to).with_context(|| format!("move {} aside", from.display()))
@@ -938,13 +948,19 @@ pub async fn run_discard_pending(
         "status": status,
         "discarded_at": agent_logic::clock::now_secs_i64(),
     });
-    let path = ctx.store.dir().join(EVIDENCE_DIR).join(format!("discarded-{seq}-{hash8}.json"));
-    write_new_private(&path, serde_json::to_string_pretty(&evidence)?.as_bytes())?;
-    let file = ctx.store.dir().join(PENDING_FILE);
-    std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
-    if let Ok(dir) = std::fs::File::open(ctx.store.dir()) {
-        let _ = dir.sync_all();
-    }
+    let name = format!("discarded-{seq}-{hash8}.json");
+    let path = if ctx.store.is_in_store() {
+        ctx.store.discard_pending_in_store(&lock, &name, serde_json::to_string_pretty(&evidence)?.as_bytes())?
+    } else {
+        let path = ctx.store.dir().join(EVIDENCE_DIR).join(&name);
+        write_new_private(&path, serde_json::to_string_pretty(&evidence)?.as_bytes())?;
+        let file = ctx.store.dir().join(PENDING_FILE);
+        std::fs::remove_file(&file).with_context(|| format!("remove {}", file.display()))?;
+        if let Ok(dir) = std::fs::File::open(ctx.store.dir()) {
+            let _ = dir.sync_all();
+        }
+        path
+    };
     drop(lock);
     let _ = writeln!(out, "Discarded; the copy is in {}.", path.display());
     Ok(())

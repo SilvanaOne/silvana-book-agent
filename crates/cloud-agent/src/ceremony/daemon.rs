@@ -45,10 +45,29 @@ fn agent_lock_in(dir: &Path) -> Result<File> {
         .ok_or_else(|| anyhow!("refusing to start: another agent runs from {}", dir.display()))
 }
 
+/// The run lock a ceremony's finish step holds: agent.lock, or in signer mode the agent lease.
+pub enum StepLock {
+    File { _file: File },
+    Lease { _guard: agent_logic::store::LeaseGuard },
+}
+
 /// The run lock for the finish step of a `kind` ceremony, which changes the agent's keys or serials
 /// unless it is a genesis; `then` says how to go on once the agent is stopped.
-pub(crate) fn step_lock(kind: CeremonyKind, then: &str) -> Result<Option<File>> {
-    step_lock_in(&agent_folder()?, kind, then)
+pub(crate) fn step_lock(kind: CeremonyKind, then: &str) -> Result<Option<StepLock>> {
+    if kind == CeremonyKind::Genesis {
+        return Ok(None);
+    }
+    if let Some(store) = agent_logic::store::installed() {
+        return match store.lease_blocking(agent_logic::store::lease::AGENT, Duration::ZERO) {
+            Ok(guard) => Ok(Some(StepLock::Lease { _guard: guard })),
+            Err(e) if e.downcast_ref::<agent_logic::store::LeaseBusy>().is_some() => bail!(
+                "the agent runs: stop it first, since until the signer's record is closed the signer signs with the old \
+                 keys and serials; then {then}"
+            ),
+            Err(e) => Err(e),
+        };
+    }
+    Ok(step_lock_in(&agent_folder()?, kind, then)?.map(|file| StepLock::File { _file: file }))
 }
 
 fn step_lock_in(dir: &Path, kind: CeremonyKind, then: &str) -> Result<Option<File>> {

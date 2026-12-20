@@ -177,20 +177,66 @@ pub fn load_payment(path: &Path) -> Result<Option<PaymentRecord>> {
     file.take(MAX_PAYMENT_FILE_BYTES.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| anyhow!("cannot read {}: {e}", path.display()))?;
-    ensure!(u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_PAYMENT_FILE_BYTES), "{} is too large", path.display());
-    let value: Value = serde_json::from_slice(&bytes).map_err(|e| anyhow!("{} is not JSON: {e}", path.display()))?;
-    PaymentRecord::from_json(&value)
-        .map(Some)
-        .map_err(|e| anyhow!("{} is not a top-up payment record: {e:#}", path.display()))
+    parse_payment(&bytes, &path.display().to_string()).map(Some)
+}
+
+/// A payment record's bytes, as read from `source`.
+fn parse_payment(bytes: &[u8], source: &str) -> Result<PaymentRecord> {
+    ensure!(u64::try_from(bytes.len()).is_ok_and(|n| n <= MAX_PAYMENT_FILE_BYTES), "{source} is too large");
+    let value: Value = serde_json::from_slice(bytes).map_err(|e| anyhow!("{source} is not JSON: {e}"))?;
+    PaymentRecord::from_json(&value).map_err(|e| anyhow!("{source} is not a top-up payment record: {e:#}"))
+}
+
+/// What a record is written as; what could not be read back is never written.
+fn payment_bytes(record: &PaymentRecord) -> Result<Vec<u8>> {
+    let value = record.to_json();
+    PaymentRecord::from_json(&value).map_err(|e| anyhow!("the payment record would not read back: {e:#}"))?;
+    Ok(serde_json::to_vec_pretty(&value)?)
 }
 
 /// Replaces the payment file with `record`, atomically and durably.
 pub fn save_payment(path: &Path, record: &PaymentRecord) -> Result<()> {
-    let value = record.to_json();
-    // What could not be read back is never written.
-    PaymentRecord::from_json(&value).map_err(|e| anyhow!("the payment record would not read back: {e:#}"))?;
-    let bytes = serde_json::to_vec_pretty(&value)?;
-    agent_logic::control_store::write_atomic(path, &bytes, 0o600)
+    agent_logic::control_store::write_atomic(path, &payment_bytes(record)?, 0o600)
+}
+
+/// Where the payment in flight is kept: today's file, or the agent's store.
+#[derive(Clone, Debug)]
+pub enum PaymentAt {
+    File(PathBuf),
+    Store(agent_logic::store::StoreHandle),
+}
+
+fn payment_key() -> Result<agent_logic::store::StateKey> {
+    agent_logic::store::StateKey::new(PAYMENT_FILE).map_err(|e| anyhow!("{PAYMENT_FILE}: {}", e.code()))
+}
+
+impl PaymentAt {
+    fn save(&self, record: &PaymentRecord) -> Result<()> {
+        match self {
+            Self::File(path) => save_payment(path, record),
+            Self::Store(handle) => {
+                let bytes = payment_bytes(record)?;
+                handle
+                    .put_blocking(&payment_key()?, &bytes, &agent_logic::store::Expect::Any)
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("the store refused the top-up payment record ({})", e.code()))
+            }
+        }
+    }
+
+    fn remove(&self) {
+        match self {
+            Self::File(path) => remove_payment_file(path),
+            Self::Store(handle) => {
+                let removed = payment_key().and_then(|key| {
+                    handle.delete_blocking(&key, &agent_logic::store::Expect::Any).map_err(|e| anyhow!("the store refused ({})", e.code()))
+                });
+                if let Err(e) = removed {
+                    warn!(error = %format!("{e:#}"), "The top-up payment record was not removed from the store");
+                }
+            }
+        }
+    }
 }
 
 /// Removes the payment file; a missing one is fine.
@@ -589,7 +635,7 @@ struct BalanceRead {
 }
 
 /// Forgets `open`, its memo and, while it is the one in flight, its file.
-fn finish_payment(paying: &Paying, file: Option<&Path>, open: &OpenPayment) {
+fn finish_payment(paying: &Paying, file: Option<&PaymentAt>, open: &OpenPayment) {
     let current = {
         let mut slot = sync::lock(paying);
         let current = slot.as_ref().is_some_and(|p| p.record.purchase_id == open.record.purchase_id);
@@ -600,12 +646,12 @@ fn finish_payment(paying: &Paying, file: Option<&Path>, open: &OpenPayment) {
     };
     crate::control::intent::remove_open_traffic_purchase(&open.record.memo);
     if let Some(file) = file.filter(|_| current) {
-        remove_payment_file(file);
+        file.remove();
     }
 }
 
 /// Records that the payment of `purchase_id` committed in `update_id`; it is never paid again.
-fn mark_committed(paying: &Paying, file: Option<&Path>, purchase_id: &str, update_id: &str) {
+fn mark_committed(paying: &Paying, file: Option<&PaymentAt>, purchase_id: &str, update_id: &str) {
     if update_id.trim().is_empty() {
         warn!(purchase_id = %log_safe(purchase_id), "Top-up payment submitted without an update id; its outcome stays unknown");
         return;
@@ -618,7 +664,7 @@ fn mark_committed(paying: &Paying, file: Option<&Path>, purchase_id: &str, updat
         open.record.update_id = Some(update_id.to_string());
         open.record.clone()
     };
-    if let Some(Err(e)) = file.map(|file| save_payment(file, &record)) {
+    if let Some(Err(e)) = file.map(|file| file.save(&record)) {
         warn!(error = %format!("{e:#}"), "The committed top-up payment is not on file; after a restart its outcome counts as unknown");
     }
 }
@@ -666,7 +712,7 @@ pub struct TopupRunner {
     skipped: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
     paying: Paying,
     /// Where the payment in flight is kept across restarts.
-    payment_file: Option<PathBuf>,
+    payment_file: Option<PaymentAt>,
 }
 
 impl TopupRunner {
@@ -717,8 +763,27 @@ impl TopupRunner {
     }
 
     /// Keeps the payment in flight in `file`; one found there is waited for, never paid again.
-    pub fn with_payment_file(mut self, file: PathBuf) -> Self {
-        match load_payment(&file) {
+    pub fn with_payment_file(self, file: PathBuf) -> Self {
+        let loaded = load_payment(&file);
+        self.resume(loaded, PaymentAt::File(file))
+    }
+
+    /// [`Self::with_payment_file`] from either place; a store that cannot be read stops the start,
+    /// since it may hold a payment still in flight.
+    pub fn with_payment_at(self, at: PaymentAt) -> Result<Self> {
+        let handle = match at {
+            PaymentAt::File(file) => return Ok(self.with_payment_file(file)),
+            PaymentAt::Store(handle) => handle,
+        };
+        let item = handle
+            .get_blocking(&payment_key()?)
+            .map_err(|e| anyhow!("the top-up payment record could not be read from the store ({})", e.code()))?;
+        let loaded = item.map(|item| parse_payment(&item.value, &format!("the store's {PAYMENT_FILE}"))).transpose();
+        Ok(self.resume(loaded, PaymentAt::Store(handle)))
+    }
+
+    fn resume(mut self, loaded: Result<Option<PaymentRecord>>, at: PaymentAt) -> Self {
+        match loaded {
             Ok(Some(record)) => {
                 info!(
                     purchase_id = %log_safe(&record.purchase_id),
@@ -732,7 +797,7 @@ impl TopupRunner {
             Ok(None) => {}
             Err(e) => error!(error = %format!("{e:#}"), "The top-up payment file cannot be read; it is ignored and replaced by the next payment"),
         }
-        self.payment_file = Some(file);
+        self.payment_file = Some(at);
         self
     }
 
@@ -1033,7 +1098,7 @@ impl TopupRunner {
             update_id: None,
             started_at_ms: clock::now_millis(),
         };
-        if let Some(Err(e)) = self.payment_file.as_deref().map(|file| save_payment(file, &record)) {
+        if let Some(Err(e)) = self.payment_file.as_ref().map(|file| file.save(&record)) {
             release_funds(&funds).await;
             crate::control::intent::remove_open_traffic_purchase(&order.memo);
             cancel_intent(stable.purchases.as_ref(), &order.purchase_id, deadline).await;
@@ -1064,7 +1129,7 @@ impl TopupRunner {
             (guard, paid)
         }) else {
             release_funds(&funds).await;
-            finish_payment(&self.paying, file.as_deref(), &open);
+            finish_payment(&self.paying, file.as_ref(), &open);
             warn!("no tokio runtime for the top-up payment");
             return Tried::Done;
         };
@@ -1073,7 +1138,7 @@ impl TopupRunner {
         match outcome {
             Ok(Ok((_guard, Ok(update_id)))) => {
                 info!(update_id = %update_id, purchase_id = %log_safe(&purchase_id), "Top-up payment submitted; waiting for the credit");
-                mark_committed(&self.paying, file.as_deref(), &purchase_id, &update_id);
+                mark_committed(&self.paying, file.as_ref(), &purchase_id, &update_id);
                 Tried::Done
             }
             Ok(Ok((back, Err(e)))) => {
@@ -1081,7 +1146,7 @@ impl TopupRunner {
                     warn!(error = %format!("{e:#}"), purchase_id = %log_safe(&purchase_id), "Top-up payment outcome unknown; waiting for the credit");
                     return Tried::Done;
                 }
-                finish_payment(&self.paying, file.as_deref(), &open);
+                finish_payment(&self.paying, file.as_ref(), &open);
                 cancel_intent(stable.purchases.as_ref(), &purchase_id, deadline).await;
                 self.skip(name, SHORT_SKIP);
                 warn!(error = %format!("{e:#}"), token = %name, "Top-up payment not made; trying the next token");
@@ -1102,13 +1167,13 @@ impl TopupRunner {
                     match task.await {
                         Ok((_guard, Err(e))) if !crate::ledger_client::is_ambiguous_execute_error(&e) => {
                             warn!(error = %format!("{e:#}"), "Top-up payment failed");
-                            finish_payment(&paying, file.as_deref(), &open);
+                            finish_payment(&paying, file.as_ref(), &open);
                             let cancel_by = clock::deadline_after(crate::traffic_purchase::PURCHASE_CALL_TIMEOUT);
                             cancel_intent(api.as_ref(), &purchase_id, cancel_by).await;
                         }
                         Ok((_guard, Ok(update_id))) => {
                             info!(update_id = %update_id, "Top-up payment submitted late");
-                            mark_committed(&paying, file.as_deref(), &purchase_id, &update_id);
+                            mark_committed(&paying, file.as_ref(), &purchase_id, &update_id);
                         }
                         Ok((_guard, Err(e))) => warn!(error = %format!("{e:#}"), "Top-up payment outcome unknown"),
                         Err(e) => warn!("Top-up payment task ended: {e}"),
@@ -1131,7 +1196,7 @@ impl TopupRunner {
         }
         self.touch(&open, |p| p.checked = Some(now));
         let purchase_id = log_safe(&open.record.purchase_id);
-        let file = self.payment_file.as_deref();
+        let file = self.payment_file.as_ref();
         let purchase = match self.stable.as_ref() {
             Some(stable) => match tokio::time::timeout_at(deadline, stable.purchases.get(&open.record.purchase_id)).await {
                 Ok(Ok(purchase)) => Some(purchase),
@@ -2218,6 +2283,59 @@ mod tests {
             assert!(load_payment(&file).is_err(), "{bad}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_payment_record_in_the_store_reads_back_and_needs_the_agent_lease() {
+        use agent_logic::store::{MemoryStore, Scope, StoreHandle, lease};
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "agent::1220ee").unwrap(), &MemoryStore::new()).unwrap();
+        let at = PaymentAt::Store(handle.clone());
+        let record = PaymentRecord {
+            purchase_id: "p-1".into(),
+            memo: "agent-traffic:p-1".into(),
+            token: "TUSDT".into(),
+            token_amount: d("13.125"),
+            update_id: None,
+            started_at_ms: 1_764_100_000_000,
+        };
+        assert!(at.save(&record).is_err(), "not without the agent lease");
+        let agent = handle.lease_blocking(lease::AGENT, Duration::ZERO).unwrap();
+        at.save(&record).unwrap();
+        let key = payment_key().unwrap();
+        let stored = handle.get_blocking(&key).unwrap().unwrap().value;
+        assert_eq!(parse_payment(&stored, "the store").unwrap(), record);
+        assert_eq!(stored, payment_bytes(&record).unwrap(), "the bytes the file holds");
+        at.remove();
+        assert!(handle.get_blocking(&key).unwrap().is_none());
+        drop(agent);
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+    }
+
+    // The same restart through the agent's store, under the agent lease
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_resumes_the_wait_from_the_store() {
+        use agent_logic::store::{MemoryStore, Scope, StoreHandle, lease};
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "agent::1220ee").unwrap(), &MemoryStore::new()).unwrap();
+        let agent = handle.lease_blocking(lease::AGENT, Duration::ZERO).unwrap();
+        let at = PaymentAt::Store(handle.clone());
+        let book = Arc::new(book("100", "0"));
+        let api = Arc::new(FakePurchases::new(Decimal::from(175)));
+        token_runner(&book, &api).await.with_payment_at(at.clone()).unwrap().maybe_topup().await;
+        assert_eq!(sync::lock(&api.created).len(), 1);
+        let stored = handle.get_blocking(&payment_key().unwrap()).unwrap().expect("the payment is in the store");
+        let saved = parse_payment(&stored.value, "the store").unwrap();
+        assert_eq!((saved.token.as_str(), saved.update_id.as_deref()), ("TUSDT", Some("u-tusdt-wire")));
+        // The process restarts: the new runner waits for the same purchase
+        let runner = token_runner(&book, &api).await.with_payment_at(at.clone()).unwrap();
+        runner.maybe_topup().await;
+        poll(&runner, 3, Duration::from_secs(30 * 60)).await;
+        assert_eq!(sync::lock(&api.created).len(), 1, "nothing is paid again after the restart");
+        drop(runner);
+        drop(agent);
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        // A store that cannot be read stops the start, since it may hold a payment in flight
+        assert!(token_runner(&book, &api).await.with_payment_at(at).is_err());
+        forget_memos(&book);
     }
 
     #[test]

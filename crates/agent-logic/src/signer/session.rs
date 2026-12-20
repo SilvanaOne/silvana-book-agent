@@ -34,6 +34,7 @@ use zeroize::Zeroizing;
 
 use super::{AgentSigner, OrderToSign, SignedOrder, token_cache};
 use crate::shutdown::{Shutdown, ShutdownWatcher};
+use crate::store::{Expect, StoreCode, StoreHandle, lease};
 use crate::transport::{self, ChannelOpts};
 
 /// Env var selecting agent session authentication mode (`auto` | `legacy` | `session`).
@@ -62,6 +63,13 @@ fn fresh_mint_cooldown(signer: &AgentSigner) -> Duration {
 }
 /// Upper bound on in-memory historical public certs per key (older ones reload lazily from disk).
 const MAX_KNOWN_PUBLIC_CERTS: usize = 256;
+
+/// The store's index of its session records' expiry times, for pruning without reading each.
+const SESSION_INDEX: &str = "sessions/expiry.json";
+/// How long a session record's write waits while another process writes one.
+const SESSION_LEASE_WAIT: Duration = Duration::from_secs(5);
+/// The most records one prune removes from the store; the rest go at the next.
+const MAX_STORE_PRUNE: usize = 200;
 
 /// Session authentication mode for `silvana-book-agent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -406,7 +414,7 @@ struct KeySessionSlot {
     /// whose local stub servers do not serve `AgentSessionService`.
     test_minimal_legacy: AtomicBool,
     known_public_certs: RwLock<HashMap<String, VerifiedSessionCert>>,
-    archive_dir: RwLock<Option<PathBuf>>,
+    archive: RwLock<Option<Archive>>,
     composite_op_cert: RwLock<Option<OpCertBundle>>,
     composite_op_cert_path: RwLock<Option<PathBuf>>,
     /// Scopes a composite key's sessions carry instead of all of them.
@@ -429,7 +437,7 @@ impl KeySessionSlot {
             auth_mode: RwLock::new(None),
             test_minimal_legacy: AtomicBool::new(false),
             known_public_certs: RwLock::new(HashMap::new()),
-            archive_dir: RwLock::new(None),
+            archive: RwLock::new(None),
             composite_op_cert: RwLock::new(None),
             composite_op_cert_path: RwLock::new(None),
             scopes: RwLock::new(None),
@@ -480,9 +488,8 @@ pub fn prune_slot_archived_certs(
     if let Some(sid) = active_sid {
         keep.insert(sid);
     }
-    let disk_removed = crate::sync::read(&slot.archive_dir)
-        .as_ref()
-        .map_or(0, |dir| prune_archived_certs(dir, now_secs, &keep));
+    let archive = crate::sync::read(&slot.archive).clone();
+    let disk_removed = archive.map_or(0, |archive| archive.prune(now_secs, &keep));
     let mut mem = crate::sync::write(&slot.known_public_certs);
     mem.retain(|sid, cert| {
         keep.contains(sid)
@@ -560,8 +567,8 @@ pub(crate) fn find_public_cert_for(
     {
         return Some(found);
     }
-    let dir = crate::sync::read(&slot.archive_dir).clone()?;
-    let cert = load_single_archived_cert(&dir, agent_key, session_id)?;
+    let archive = crate::sync::read(&slot.archive).clone()?;
+    let cert = archive.find(agent_key, session_id)?;
     crate::sync::write(&slot.known_public_certs).insert(session_id.to_string(), cert.clone());
     Some(cert)
 }
@@ -624,9 +631,61 @@ pub fn sessions_archive_dir(state_file: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn save_public_cert(dir: &Path, active: &ActiveSession) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create sessions archive dir {}", dir.display()))?;
+/// Where a key's public session records go: the folder beside the state file, or the agent's store.
+#[derive(Clone)]
+enum Archive {
+    Dir(PathBuf),
+    Store(StoreHandle),
+}
+
+impl std::fmt::Display for Archive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dir(dir) => dir.display().fmt(f),
+            Self::Store(_) => f.write_str("the store's sessions/"),
+        }
+    }
+}
+
+impl Archive {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Dir(a), Self::Dir(b)) => a == b,
+            (Self::Store(_), Self::Store(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn save(&self, active: &ActiveSession) -> Result<()> {
+        match self {
+            Self::Dir(dir) => save_public_cert(dir, active),
+            Self::Store(handle) => save_public_cert_to(handle, active),
+        }
+    }
+
+    fn find(&self, agent_key: &AgentKey, session_id: &str) -> Option<VerifiedSessionCert> {
+        match self {
+            Self::Dir(dir) => load_single_archived_cert(dir, agent_key, session_id),
+            Self::Store(handle) => {
+                let key = crate::store::disk::session_key(session_id).ok()?;
+                let item = handle.get_blocking(&key).ok()??;
+                verify_archived_cert(&item.value, agent_key, session_id)
+            }
+        }
+    }
+
+    fn prune(&self, now_secs: u64, keep: &HashSet<String>) -> usize {
+        match self {
+            Self::Dir(dir) => prune_archived_certs(dir, now_secs, keep),
+            Self::Store(handle) => prune_store_certs(handle, now_secs, keep).unwrap_or_else(|e| {
+                warn!(error = %format!("{e:#}"), "Archived session records in the store were not pruned");
+                0
+            }),
+        }
+    }
+}
+
+fn persisted_cert_json(active: &ActiveSession) -> Result<Vec<u8>> {
     let persisted = PersistedPublicCert {
         session_id: active.session_id().to_string(),
         cert_canonical_b64: URL_SAFE_NO_PAD.encode(&active.cert_canonical),
@@ -634,7 +693,132 @@ fn save_public_cert(dir: &Path, active: &ActiveSession) -> Result<()> {
         signing_scheme: active.signing_scheme.clone(),
         expires_at: active.expires_at(),
     };
-    let json = serde_json::to_vec_pretty(&persisted)?;
+    Ok(serde_json::to_vec_pretty(&persisted)?)
+}
+
+fn session_index_key() -> Result<crate::store::StateKey> {
+    crate::store::StateKey::new(SESSION_INDEX).map_err(|e| anyhow!("{SESSION_INDEX}: {}", e.code()))
+}
+
+/// The record, written once under the sessions lease, and its expiry in the store's index.
+fn save_public_cert_to(handle: &StoreHandle, active: &ActiveSession) -> Result<()> {
+    let key = crate::store::disk::session_key(active.session_id()).map_err(|e| anyhow!("a session record's key ({})", e.code()))?;
+    let json = persisted_cert_json(active)?;
+    let held = handle.lease_blocking(lease::SESSIONS, SESSION_LEASE_WAIT)?;
+    let saved = record_session(handle, &key, &json, active.session_id(), active.expires_at());
+    if let Err(e) = held.release_blocking() {
+        debug!(error = %format!("{e:#}"), "The sessions lease was not released; it runs out by itself");
+    }
+    saved
+}
+
+fn record_session(handle: &StoreHandle, key: &crate::store::StateKey, json: &[u8], session_id: &str, expires_at: u64) -> Result<()> {
+    match handle.put_blocking(key, json, &Expect::Absent) {
+        Ok(_) => {}
+        // The id names the certificate, so a record already there is this one.
+        Err(e) if e.code() == StoreCode::Conflict => {}
+        Err(e) => bail!("the store refused the session record ({})", e.code()),
+    }
+    let index_key = session_index_key()?;
+    let current = handle.get_blocking(&index_key).map_err(|e| anyhow!("the store's session index ({})", e.code()))?;
+    let mut index: BTreeMap<String, u64> = match current.as_ref().map(|item| serde_json::from_slice(&item.value)) {
+        Some(Ok(index)) => index,
+        Some(Err(e)) => {
+            warn!("The store's session index does not parse ({e}); starting a new one");
+            BTreeMap::new()
+        }
+        None => BTreeMap::new(),
+    };
+    index.insert(session_id.to_string(), expires_at);
+    let expect = current.map_or(Expect::Absent, |item| Expect::Version(item.version));
+    handle
+        .put_blocking(&index_key, &serde_json::to_vec(&index)?, &expect)
+        .map(|_| ())
+        .map_err(|e| anyhow!("the store refused the session index ({})", e.code()))
+}
+
+/// Copies the public session records in `dir` into the store, with their index; the caller holds
+/// the sessions lease. Files that do not parse as a record of their name are skipped, as at load.
+pub fn import_session_records(handle: &StoreHandle, dir: &Path) -> Result<usize> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    let mut index: BTreeMap<String, u64> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()).filter(|_| path.extension().and_then(|s| s.to_str()) == Some("json")) else {
+            continue;
+        };
+        let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let Ok(persisted) = serde_json::from_slice::<PersistedPublicCert>(&raw) else {
+            continue;
+        };
+        let Ok(key) = crate::store::disk::session_key(stem) else {
+            continue;
+        };
+        if persisted.session_id != stem {
+            continue;
+        }
+        handle.put_blocking(&key, &raw, &Expect::Any).map_err(|e| anyhow!("the store refused {} ({})", path.display(), e.code()))?;
+        index.insert(stem.to_string(), persisted.expires_at);
+    }
+    if !index.is_empty() {
+        handle
+            .put_blocking(&session_index_key()?, &serde_json::to_vec(&index)?, &Expect::Any)
+            .map_err(|e| anyhow!("the store refused the session index ({})", e.code()))?;
+    }
+    Ok(index.len())
+}
+
+/// Removes records more than 7 days past expiry that `keep` does not name, by the index.
+fn prune_store_certs(handle: &StoreHandle, now_secs: u64, keep: &HashSet<String>) -> Result<usize> {
+    let held = handle.lease_blocking(lease::SESSIONS, SESSION_LEASE_WAIT)?;
+    let pruned = prune_by_index(handle, now_secs, keep);
+    if let Err(e) = held.release_blocking() {
+        debug!(error = %format!("{e:#}"), "The sessions lease was not released; it runs out by itself");
+    }
+    pruned
+}
+
+fn prune_by_index(handle: &StoreHandle, now_secs: u64, keep: &HashSet<String>) -> Result<usize> {
+    let index_key = session_index_key()?;
+    let Some(current) = handle.get_blocking(&index_key).map_err(|e| anyhow!("the store's session index ({})", e.code()))? else {
+        return Ok(0);
+    };
+    let mut index: BTreeMap<String, u64> =
+        serde_json::from_slice(&current.value).map_err(|e| anyhow!("the store's session index does not parse ({e})"))?;
+    let expired: Vec<String> = index
+        .iter()
+        .filter(|(sid, expires_at)| !keep.contains(*sid) && now_secs > expires_at.saturating_add(ARCHIVE_RETENTION_SECS))
+        .map(|(sid, _)| sid.clone())
+        .take(MAX_STORE_PRUNE)
+        .collect();
+    if expired.is_empty() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for sid in expired {
+        let Ok(key) = crate::store::disk::session_key(&sid) else {
+            index.remove(&sid);
+            continue;
+        };
+        if let Err(e) = handle.delete_blocking(&key, &Expect::Any) {
+            warn!(code = %e.code(), "An archived session record was not removed; the next prune tries again");
+            break;
+        }
+        index.remove(&sid);
+        removed = removed.saturating_add(1);
+    }
+    handle
+        .put_blocking(&index_key, &serde_json::to_vec(&index)?, &Expect::Version(current.version))
+        .map_err(|e| anyhow!("the store refused the session index ({})", e.code()))?;
+    Ok(removed)
+}
+
+fn save_public_cert(dir: &Path, active: &ActiveSession) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("failed to create sessions archive dir {}", dir.display()))?;
+    let json = persisted_cert_json(active)?;
     let path = dir.join(format!("{}.json", active.session_id()));
     std::fs::write(&path, json)
         .with_context(|| format!("failed to write public session cert {}", path.display()))?;
@@ -654,7 +838,15 @@ fn load_single_archived_cert(
     }
     let path = dir.join(format!("{session_id}.json"));
     let raw = std::fs::read(&path).ok()?;
-    let persisted: PersistedPublicCert = serde_json::from_slice(&raw).ok()?;
+    verify_archived_cert(&raw, expected_agent_key, session_id)
+}
+
+/// A public session record's bytes, verified against `expected_agent_key` and `session_id`.
+fn verify_archived_cert(raw: &[u8], expected_agent_key: &AgentKey, session_id: &str) -> Option<VerifiedSessionCert> {
+    if !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        return None;
+    }
+    let persisted: PersistedPublicCert = serde_json::from_slice(raw).ok()?;
     if persisted.session_id != session_id {
         return None;
     }
@@ -810,38 +1002,47 @@ impl SessionManager {
         crate::sync::read(&slot.composite_op_cert).clone()
     }
 
+    /// The signer's op-cert, for commands that skip session setup.
+    /// In signer mode ([`crate::store::installed`]) it stays in memory.
+    pub fn load_op_cert(signer: &AgentSigner) -> Result<()> {
+        Self::maybe_autoload_composite_op_cert(signer, &signer.public_key())
+    }
+
     fn attach_state_archive(
         slot: &KeySessionSlot,
         signer: &AgentSigner,
         state_file: Option<&Path>,
     ) {
-        let Some(sf) = state_file else {
-            return;
+        let archive = match crate::store::installed() {
+            Some(handle) => Archive::Store(handle),
+            None => match state_file {
+                Some(sf) => Archive::Dir(sessions_archive_dir(sf)),
+                None => return,
+            },
         };
-        let dir = sessions_archive_dir(sf);
-        let already_same = crate::sync::read(&slot.archive_dir)
+        let already_same = crate::sync::read(&slot.archive)
             .as_ref()
-            .is_some_and(|existing| existing == &dir);
+            .is_some_and(|existing| existing.same(&archive));
         if already_same {
             return;
         }
-        let loaded = load_all_archived_certs(&dir, &signer.public_key());
-        if !loaded.is_empty() {
-            debug!(
-                count = loaded.len(),
-                dir = %dir.display(),
-                "Loaded archived public session certificates for order verification"
-            );
-            crate::sync::write(&slot.known_public_certs).extend(loaded);
+        // The store's records are read when needed, not all at once.
+        if let Archive::Dir(dir) = &archive {
+            let loaded = load_all_archived_certs(dir, &signer.public_key());
+            if !loaded.is_empty() {
+                debug!(
+                    count = loaded.len(),
+                    dir = %dir.display(),
+                    "Loaded archived public session certificates for order verification"
+                );
+                crate::sync::write(&slot.known_public_certs).extend(loaded);
+            }
         }
-        *crate::sync::write(&slot.archive_dir) = Some(dir.clone());
+        *crate::sync::write(&slot.archive) = Some(archive.clone());
         if let Some(active) = crate::sync::read(&slot.active).clone()
-            && let Err(e) = save_public_cert(&dir, &active)
+            && let Err(e) = archive.save(&active)
         {
-            warn!(
-                "Failed to archive active public session cert to {}: {e}",
-                dir.display()
-            );
+            warn!("Failed to archive active public session cert to {archive}: {e}");
         }
     }
 
@@ -900,7 +1101,9 @@ impl SessionManager {
             remote.keys().op_cert.clone().ok_or_else(|| {
                 anyhow!("the operational signer serves no op-cert for this party")
             })?;
-        if let Ok(op_cert_file) = env.op_cert_file() {
+        if crate::store::installed().is_none()
+            && let Ok(op_cert_file) = env.op_cert_file()
+        {
             save_op_cert_bundle(&op_cert_file, &bundle)?;
             Self::set_composite_op_cert_path(agent_key, op_cert_file);
         }
@@ -1652,13 +1855,11 @@ enum ReopenOutcome {
 }
 
 fn activate_slot(agent_key: &AgentKey, slot: &KeySessionSlot, active: Arc<ActiveSession>) {
-    if let Some(dir) = crate::sync::read(&slot.archive_dir).as_ref()
-        && let Err(e) = save_public_cert(dir, &active)
+    let archive = crate::sync::read(&slot.archive).clone();
+    if let Some(archive) = archive
+        && let Err(e) = archive.save(&active)
     {
-        warn!(
-            "Failed to archive public session cert to {}: {e}",
-            dir.display()
-        );
+        warn!("Failed to archive public session cert to {archive}: {e}");
     }
     {
         let mut known = crate::sync::write(&slot.known_public_certs);
@@ -2665,5 +2866,36 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         SessionManager::clear_for_tests(&key);
+    }
+
+    // In signer mode a record goes to the store once, under the sessions lease, is found by its
+    // id, and is pruned by the store's index once 7 days past expiry unless an order names it.
+    #[test]
+    fn session_records_in_the_store_are_written_once_found_and_pruned() {
+        use crate::store::{MemoryStore, Scope, StoreHandle};
+        let mut seed = [0x84u8; 32];
+        let party_id = crate::control_store::testing::party_for(seed, "store-archive").unwrap().to_string();
+        let sealed = Secret::seal(&mut seed).unwrap();
+        let signer = crate::signer::resolve(&sealed).unwrap();
+        let key = signer.public_key();
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "lp-01::1220ab").unwrap(), &MemoryStore::new()).unwrap();
+        let archive = Archive::Store(handle.clone());
+        let first = ActiveSession::mint(&signer, "devnet", &party_id, crate::clock::now_secs()).unwrap();
+        archive.save(&first).unwrap();
+        archive.save(&first).unwrap();
+        let found = archive.find(&key, first.session_id()).expect("found by its id");
+        assert_eq!(found.session_id, first.session_id());
+        assert!(archive.find(&key, "unknown-session").is_none());
+        let index_item = handle.get_blocking(&session_index_key().unwrap()).unwrap().unwrap();
+        let index: BTreeMap<String, u64> = serde_json::from_slice(&index_item.value).unwrap();
+        assert_eq!(index.get(first.session_id()), Some(&first.expires_at()));
+
+        let late = first.expires_at() + ARCHIVE_RETENTION_SECS + 1;
+        let named: HashSet<String> = [first.session_id().to_string()].into();
+        assert_eq!(archive.prune(late, &named), 0, "an order still names it");
+        assert_eq!(archive.prune(first.expires_at(), &HashSet::new()), 0, "not yet 7 days past expiry");
+        assert_eq!(archive.prune(late, &HashSet::new()), 1);
+        assert!(archive.find(&key, first.session_id()).is_none());
+        handle.shutdown(Duration::from_secs(10)).unwrap();
     }
 }

@@ -677,12 +677,28 @@ impl BaseConfig {
     ) -> Result<Self> {
         let agent_toml_str = fs::read_to_string(agent_toml_path.as_ref())
             .with_context(|| format!("Failed to read {}", agent_toml_path.as_ref().display()))?;
-        let agent: AgentToml = toml::from_str(&agent_toml_str)
-            .with_context(|| format!("Failed to parse {}", agent_toml_path.as_ref().display()))?;
-        let strategies = crate::strategy::config::parse_strategies(&agent_toml_str)
-            .with_context(|| format!("Failed to parse {}", agent_toml_path.as_ref().display()))?;
-        let sections = parse_control_sections(&agent_toml_str)
-            .with_context(|| format!("Failed to parse {}", agent_toml_path.as_ref().display()))?;
+        Self::load_with_text(&agent_toml_str, &agent_toml_path.as_ref().display().to_string(), overrides)
+    }
+
+    /// [`BaseConfig::load_or_defaults_with`] from agent.toml's text, when there is one.
+    pub fn load_or_defaults_with_text(agent_toml: Option<&str>, source: &str, overrides: ConfigOverrides) -> Result<Self> {
+        match agent_toml {
+            Some(text) => Self::load_with_text(text, source, overrides),
+            None => Self::assemble_with(
+                toml::from_str("").context("AgentToml serde defaults must parse")?,
+                BTreeMap::new(),
+                ControlSections::default(),
+                overrides,
+            ),
+        }
+    }
+
+    /// [`BaseConfig::load_with`] from agent.toml's text; `source` names it in errors.
+    pub fn load_with_text(agent_toml_str: &str, source: &str, overrides: ConfigOverrides) -> Result<Self> {
+        let agent: AgentToml = toml::from_str(agent_toml_str).with_context(|| format!("Failed to parse {source}"))?;
+        let strategies = crate::strategy::config::parse_strategies(agent_toml_str)
+            .with_context(|| format!("Failed to parse {source}"))?;
+        let sections = parse_control_sections(agent_toml_str).with_context(|| format!("Failed to parse {source}"))?;
         Self::assemble_with(agent, strategies, sections, overrides)
     }
 
@@ -5360,6 +5376,12 @@ mod control_section_tests {
             let text = format!("{err:#}");
             assert!(text.contains("auto_execute_commands belongs under [control]"), "{text}");
         }
+        // So does the loader of agent.toml's text, naming where the text came from.
+        let source = "the store's agent.toml";
+        let text = "auto_settle = true\nauto_execute_commands = true\n";
+        let from_text = BaseConfig::load_with_text(text, source, ConfigOverrides::default()).map(|_| ()).unwrap_err();
+        let shown = format!("{from_text:#}");
+        assert!(shown.contains("auto_execute_commands belongs under [control]") && shown.contains(source), "{shown}");
     }
 
     #[test]

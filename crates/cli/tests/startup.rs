@@ -320,6 +320,77 @@ fn the_default_env_file_expands_the_value_it_kept() {
     assert!(err.contains("127.0.0.1:1") && !err.contains("127.0.0.1:2"), "{err}");
 }
 
+/// The `.env` of `dir`: `url` as the rpc, a party, a sample key, and `last` as line 4.
+fn server_value_env(dir: &Path, url: &str, last: &str) {
+    let body = format!(
+        "ORDERBOOK_GRPC_URL={url}\nPARTY_AGENT=probe::1220aa\nPARTY_AGENT_PRIVATE_KEY=probe-private-key-0123456789\n{last}\n"
+    );
+    std::fs::write(dir.join(".env"), body).unwrap();
+}
+
+// An env file line written by a settings template, `NODE_NAME=${PARTY_AGENT_PRIVATE_KEY}`, used to
+// send the key to the server in every token
+#[test]
+fn a_server_value_with_a_dollar_stops_every_command_before_any_connection() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let url = format!("http://{addr}");
+    let dir = scratch_dir("server-dollar");
+    server_value_env(&dir, &url, "NODE_NAME=${PARTY_AGENT_PRIVATE_KEY}");
+    let commands: [&[&str]; 5] = [
+        &["info", "network"],
+        &["agent"],
+        &["generate-private-key"],
+        &["control", "show", "--offline"],
+        &["--config-dir", ".", "info", "network"],
+    ];
+    for args in commands {
+        let (out, took) = run_in(&dir, &[], args);
+        assert_clean_failure(&out, "refusing to start: ");
+        let err = stderr(&out);
+        assert!(err.contains("NODE_NAME on line 4") && err.contains(".env"), "{args:?}: {err}");
+        assert!(!err.contains("probe-private-key") && out.stdout.is_empty(), "{args:?}: {err}");
+        assert!(took < Duration::from_secs(30), "{args:?}: {took:?}");
+    }
+    // Nothing reached the rpc
+    listener.set_nonblocking(true).unwrap();
+    let accepted = listener.accept();
+    assert!(matches!(accepted, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock), "a connection was made: {accepted:?}");
+    // Help and the version still print
+    let shown: [&[&str]; 3] = [&["--help"], &["--version"], &["agent", "--help"]];
+    for args in shown {
+        let (out, _) = run_in(&dir, &[], args);
+        assert!(out.status.success() && !out.stdout.is_empty(), "{args:?}: {}", stderr(&out));
+    }
+    // Without the `$` the check passes, and the next error is the rpc's
+    drop(listener);
+    server_value_env(&dir, &url, "NODE_NAME=probe-node");
+    let (out, _) = run_in(&dir, &[], &["info", "network"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    let err = stderr(&out);
+    assert!(!out.status.success() && !err.contains("refusing to start"), "{err}");
+    assert!(err.contains(&addr), "{err}");
+}
+
+// The same key written out in NODE_NAME, or already expanded, would go out the same way
+#[test]
+fn a_server_value_holding_a_private_key_stops_startup() {
+    let dir = scratch_dir("server-key-copy");
+    server_value_env(&dir, &refused_url(), "export NODE_NAME=\"probe-private-key-0123456789\"");
+    let (out, _) = run_in(&dir, &[], &["info", "network"]);
+    assert_clean_failure(&out, "NODE_NAME holds the value of PARTY_AGENT_PRIVATE_KEY (set by line 4 of ");
+    assert!(!stderr(&out).contains("probe-private-key"), "{}", stderr(&out));
+    // A copy in the environment the agent started in
+    server_value_env(&dir, &refused_url(), "LOG_DESTINATION=console");
+    let (out, _) = run_in(&dir, &[("NODE_NAME", "node-probe-private-key-0123456789")], &["info", "network"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_clean_failure(
+        &out,
+        "NODE_NAME holds the value of PARTY_AGENT_PRIVATE_KEY (set by the environment the agent started in, not ",
+    );
+    assert!(!stderr(&out).contains("probe-private-key"), "{}", stderr(&out));
+}
+
 /// A new empty folder under the temp dir.
 fn scratch_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cli-startup-{}-{name}", std::process::id()));

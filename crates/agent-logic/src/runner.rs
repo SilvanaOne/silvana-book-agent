@@ -33,8 +33,7 @@ use crate::settlement::{
 };
 use crate::shutdown::{Shutdown, StopWindow};
 use crate::state::{
-    SavedAcceptedRfqTrade, SavedFillState, SavedQuotedTrade, SavedState, delete_state, load_state,
-    prune_state, save_backup, save_state,
+    SavedAcceptedRfqTrade, SavedFillState, SavedQuotedTrade, SavedState, Snapshot, prune_state, save_backup,
 };
 
 /// Bound on joining the grid task, or the order sweep after it exits, at
@@ -747,6 +746,8 @@ pub struct AgentOptions {
     pub lp_shutdown: Option<Shutdown>,
     /// Path to state file for save/restore on shutdown/restart
     pub state_file: Option<PathBuf>,
+    /// The agent's store, which keeps the snapshot in place of `state_file` when set.
+    pub state_store: Option<crate::store::StoreHandle>,
     /// Optional state already loaded and pruned by the caller (e.g. `run_cloud_agent`
     /// restoring RFQ V2 state before calling `run_agent`), so `agent-state.json` is
     /// parsed once at startup instead of twice.
@@ -1110,13 +1111,15 @@ async fn snapshot_state<B: SettlementBackend + 'static>(
     saved
 }
 
-/// Write the state file and its backup on a blocking thread, within `limit`.
-async fn write_state(path: PathBuf, saved: SavedState, limit: Duration) -> Result<()> {
+/// Write the snapshot, and a file's backup, on a blocking thread, within `limit`.
+async fn write_state(at: Snapshot, saved: SavedState, limit: Duration) -> Result<()> {
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow!("no tokio runtime to write the state file"))?;
     let write = rt.spawn_blocking(move || {
-        save_state(&path, &saved)?;
-        save_backup(&path, &saved);
+        at.save(&saved)?;
+        if let Snapshot::File(path) = &at {
+            save_backup(path, &saved);
+        }
         Ok::<(), anyhow::Error>(())
     });
     match tokio::time::timeout(limit, write).await {
@@ -1157,18 +1160,27 @@ where
     info!("Connected to orderbook service");
 
     // Try to restore state from previous session (consuming preloaded state when provided)
+    let state_at = options
+        .state_store
+        .clone()
+        .map(Snapshot::Store)
+        .or_else(|| options.state_file.clone().map(Snapshot::File));
     let mut restored_state = if options.no_restore {
-        if let Some(ref state_file) = options.state_file {
+        if let Some(ref at) = state_at {
             info!("State restoration disabled (--no-restore)");
-            delete_state(state_file);
+            at.delete();
         }
         let _ = options.preloaded_state.take();
         None
     } else {
-        let loaded = options
-            .preloaded_state
-            .take()
-            .or_else(|| options.state_file.as_ref().and_then(|p| load_state(p)));
+        // A store that cannot be read stops the start; it never counts as no state.
+        let loaded = match options.preloaded_state.take() {
+            Some(saved) => Some(saved),
+            None => match state_at.as_ref() {
+                Some(at) => at.load()?,
+                None => None,
+            },
+        };
         match loaded {
             Some(mut saved) if saved.party_id == config.party_id => {
                 prune_state(&mut saved);
@@ -1347,9 +1359,9 @@ where
 
     // The restored state file is removed only once startup has succeeded
     if had_restored_state
-        && let Some(ref state_file) = options.state_file
+        && let Some(ref at) = state_at
     {
-        delete_state(state_file);
+        at.delete();
     }
 
     // Setup timers — use Skip so accumulated ticks don't starve ctrl_c
@@ -1915,7 +1927,7 @@ where
     }
 
     // Save state to disk for restoration on next restart
-    if let Some(ref state_file) = options.state_file {
+    if let Some(ref at) = state_at {
         let active_count = settlement_executor.active_settlements().len();
         let saved = snapshot_state(
             &config,
@@ -1927,7 +1939,7 @@ where
         )
         .await;
         let (completed, rejected) = (saved.completed_proposals.len(), saved.rejected_proposals.len());
-        match write_state(state_file.clone(), saved, STATE_SAVE_TIMEOUT).await {
+        match write_state(at.clone(), saved, STATE_SAVE_TIMEOUT).await {
             Ok(()) => {
                 info!(
                     "State saved ({} active settlements, {} completed, {} rejected). Restart to resume.",
@@ -3553,6 +3565,7 @@ mod loop_tests {
             quoted_rfq_trades: None,
             lp_shutdown: None,
             state_file: None,
+            state_store: None,
             preloaded_state: None,
             no_restore: false,
             fill_state: None,
@@ -3621,11 +3634,11 @@ mod loop_tests {
     async fn state_write_saves_the_file_and_reports_failures() {
         let (_scratch, path) = scratch_state_file("write");
         let saved = SavedState::new("test-party".to_string(), 9);
-        write_state(path.clone(), saved, WAIT).await.unwrap();
+        write_state(Snapshot::File(path.clone()), saved, WAIT).await.unwrap();
         assert_eq!(crate::state::load_state(&path).unwrap().start_time_ms, 9);
         let missing = path.with_file_name("missing-dir").join("agent-state.json");
         let saved = SavedState::new("test-party".to_string(), 9);
-        assert!(write_state(missing, saved, WAIT).await.is_err());
+        assert!(write_state(Snapshot::File(missing), saved, WAIT).await.is_err());
     }
 
     // The startup sweep and the grid-exit sweep give up on cancels that never answer
@@ -3696,6 +3709,43 @@ mod loop_tests {
         assert_eq!(crate::state::load_state(&path).unwrap().start_time_ms, 11, "the state file is kept");
         let flows = lm.save_flows().await;
         assert_eq!(flows.first().map(|f| (f.token.as_str(), f.net_outflow_per_hour)), Some(("AAA", 2.5)));
+    }
+
+    // The same through the agent's store; a store that cannot be read stops the start.
+    #[tokio::test]
+    async fn a_failed_startup_keeps_the_restored_snapshot_in_the_store() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(NoMethods)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let scope = crate::store::Scope::new("devnet", "lp-01::1220ab").unwrap();
+        let handle = crate::store::StoreHandle::in_memory(scope, &crate::store::MemoryStore::new()).unwrap();
+        let agent = handle.lease_blocking(crate::store::lease::AGENT, Duration::ZERO).unwrap();
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.orderbook_grpc_url = url.clone();
+        Snapshot::Store(handle.clone()).save(&SavedState::new(config.party_id.clone(), 11)).unwrap();
+        let mut options = bare_options();
+        options.state_store = Some(handle.clone());
+        let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
+
+        let run = run_agent(config, NoBackend(Some(Arc::clone(&lm))), FailingProvider, options);
+        let err = tokio::time::timeout(Duration::from_secs(30), run).await.expect("startup must fail fast").unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to subscribe to settlements"), "{err:#}");
+        let kept = Snapshot::Store(handle.clone()).load().unwrap().expect("the snapshot is kept");
+        assert_eq!(kept.start_time_ms, 11);
+
+        drop(agent);
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.orderbook_grpc_url = url;
+        let mut options = bare_options();
+        options.state_store = Some(handle);
+        let run = run_agent(config, NoBackend(Some(lm)), FailingProvider, options);
+        let err = tokio::time::timeout(Duration::from_secs(30), run).await.expect("the start stops at once").unwrap_err();
+        assert!(format!("{err:#}").contains("the store refused"), "{err:#}");
     }
 
     // A settlement that finished while the agent was stopped leaves nothing open after the restore

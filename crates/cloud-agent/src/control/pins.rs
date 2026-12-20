@@ -118,6 +118,9 @@ pub fn pin_missing(
                 let offered = offered.filter(|v| *v != local);
                 PinState::Kept { local, offered }
             }
+            (None, Some(_)) if agent_logic::store::installed().is_some() => anyhow::bail!(
+                "{key} is not set: in signer mode the agent writes no pins, so an admin sets it in the agent's config"
+            ),
             (None, Some(party)) => {
                 crate::upsert_env_value(env_file, key, &party)?;
                 PinState::Pinned(party)

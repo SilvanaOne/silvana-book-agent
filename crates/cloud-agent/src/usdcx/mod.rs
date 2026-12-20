@@ -350,6 +350,10 @@ pub async fn run_usdcx(
     }
     let net = network(&options, &config)?;
     let eth = EthNetwork::by_name(net.name)?;
+    anyhow::ensure!(
+        options.state_dir.is_none() || agent_logic::store::installed().is_none(),
+        "--state-dir does not apply in signer mode: the agent's store keeps the USDCx logs"
+    );
     let dir = match options.state_dir.clone() {
         Some(base) => state::party_dir(&base, net.name, &config.party_id),
         None => {

@@ -2073,6 +2073,14 @@ fn refuse_with_control_store(public_key: &[u8], env: &ControlEnv) -> Result<()> 
             dir.display()
         )
     };
+    if let Some(handle) = crate::store::installed() {
+        let scope = handle.scope().clone();
+        let (Ok(network), Ok(party)) = (agent_control::Network::parse(scope.network()), PartyId::parse(scope.party())) else {
+            return Ok(());
+        };
+        let store = ControlStore::in_store(handle, network, &party);
+        return if store.exists() { Err(refuse(store.dir())) } else { Ok(()) };
+    }
     let is_composite = public_key.len() == agent_control::COMPOSITE_P384_MLDSA65_KEY_LEN;
     if let Ok(base) = env.base() {
         let party = ControlStore::stored_party_in(&base)
