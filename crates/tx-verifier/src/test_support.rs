@@ -247,7 +247,7 @@ pub(crate) fn encode(p: &PreparedTransaction) -> Vec<u8> {
 pub(crate) const AGENT: &str = "agent::1220a1";
 /// Another party: a counterparty, a fee receiver, an operator.
 pub(crate) const OTHER: &str = "other::1220b2";
-/// A registry or lock registry.
+/// A registry.
 pub(crate) const REGISTRY: &str = "registry::1220c3";
 
 pub(crate) fn variant(constructor: &str, value: Value) -> Value {
@@ -256,19 +256,6 @@ pub(crate) fn variant(constructor: &str, value: Value) -> Value {
         constructor: constructor.into(),
         value: Some(Box::new(value)),
     })))
-}
-
-pub(crate) fn enumerated(constructor: &str) -> Value {
-    val(Sum::Enum(v2::Enum { enum_id: None, constructor: constructor.into() }))
-}
-
-/// A Daml `Set Party` value.
-pub(crate) fn party_set(parties: &[&str]) -> Value {
-    let entries = parties
-        .iter()
-        .map(|p| v2::gen_map::Entry { key: Some(party(p)), value: Some(record(vec![])) })
-        .collect();
-    record(vec![("map", val(Sum::GenMap(v2::GenMap { entries })))])
 }
 
 /// An exercise of `choice` on `template` and contract `cid` by `acting`.
@@ -361,146 +348,6 @@ pub(crate) fn multicall_expectation() -> crate::OperationExpectation {
         calls: vec![crate::MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "00dd".into() }],
         holding_cids: vec!["00a1".into()],
     }
-}
-
-const HOLDING_T: (&str, &str) = ("Utility.Registry.Holding.V0.Holding", "Holding");
-const LOCK_SERVICE_T: (&str, &str) = ("Lock", "LockService");
-const LOCK_CONTROLLER_T: (&str, &str) = ("Lock", "LockController");
-
-/// A registry holding of `amount` TOK of the agent, locked by the registry under `context` when given.
-pub(crate) fn holding_of(cid: &str, amount: &str, context: Option<&str>) -> Create {
-    let lock = context.map(|c| {
-        record(vec![("lockers", party_set(&[REGISTRY])), ("context", text(c)), ("observers", optional(None))])
-    });
-    create_of(
-        HOLDING_T,
-        cid,
-        record(vec![
-            ("operator", party(OTHER)),
-            ("provider", party(REGISTRY)),
-            ("registrar", party(REGISTRY)),
-            ("owner", party(AGENT)),
-            ("instrument", record(vec![("source", party(REGISTRY)), ("id", text("TOK")), ("scheme", text("RegistrarInternalScheme"))])),
-            ("label", text("")),
-            ("amount", numeric(amount)),
-            ("lock", optional(lock)),
-        ]),
-        &[REGISTRY, AGENT],
-    )
-}
-
-fn lock_service() -> Create {
-    create_of(LOCK_SERVICE_T, "00f5", record(vec![("registry", party(REGISTRY)), ("operator", party(OTHER))]), &[REGISTRY])
-}
-
-fn lock_controller(locked: &str) -> Create {
-    create_of(
-        LOCK_CONTROLLER_T,
-        "00fc",
-        record(vec![
-            ("registry", party(REGISTRY)),
-            ("owner", party(AGENT)),
-            ("lockedHoldingCid", contract_id(locked)),
-            ("allocations", list(vec![])),
-        ]),
-        &[REGISTRY, AGENT],
-    )
-}
-
-/// The agent locks 10 of its 25 TOK of holding `00b1` under context `ctx` through lock service `00f5`.
-pub(crate) fn lock_holdings_tx() -> PreparedTransaction {
-    let mut root = exercise_on(LOCK_SERVICE_T, "LockHoldings", "00f5", &[AGENT], &["1", "2", "3", "4", "5"]);
-    root.consuming = false;
-    root.chosen_value = Some(record(vec![
-        ("owner", party(AGENT)),
-        ("holdingCids", list(vec![contract_id("00b1")])),
-        ("amount", numeric("10.0000000000")),
-        ("instrumentId", record(vec![("source", party(REGISTRY)), ("id", text("TOK")), ("scheme", text("RegistrarInternalScheme"))])),
-        ("context", text("ctx")),
-        ("allocations", list(vec![record(vec![("context", text("vote-1")), ("amount", numeric("4.0000000000"))])])),
-        ("fees", optional(None)),
-    ]));
-    let p = tx_of(vec![
-        exercise_node("0", root),
-        fetch_node("1", fetch(ident(HOLDING_T.0, HOLDING_T.1), "00b1", &[AGENT])),
-        exercise_node("2", exercise_on(HOLDING_T, "Archive", "00b1", &[AGENT, REGISTRY], &[])),
-        create_node("3", holding_of("00b3", "10.0000000000", Some("ctx"))),
-        create_node("4", holding_of("00b4", "15.0000000000", None)),
-        create_node("5", lock_controller("00b3")),
-    ]);
-    with_input_contract(with_input_contract(p, lock_service()), holding_of("00b1", "25.0000000000", None))
-}
-
-/// The expectation of [`lock_holdings_tx`].
-pub(crate) fn lock_holdings_expectation() -> crate::OperationExpectation {
-    crate::OperationExpectation::LockHoldings {
-        party: AGENT.into(),
-        amount: "10".into(),
-        instrument_id: "TOK".into(),
-        context: "ctx".into(),
-        lock_service_cid: "00f5".into(),
-        allocations: vec![crate::LockAllocation { context: "vote-1".into(), amount: "4".into() }],
-        fees: vec![],
-        fee_amulet_cids: vec![],
-    }
-}
-
-/// The lock requests the built lock transactions apply: lock 2 more for `vote-1`.
-pub(crate) fn lock_requests() -> Vec<crate::LockRequest> {
-    vec![crate::LockRequest { context: "vote-1".into(), amount: "2".into(), direction: "VoteLock".into() }]
-}
-
-fn requests_value() -> Value {
-    list(vec![record(vec![("context", text("vote-1")), ("amount", numeric("2.0000000000")), ("direction", enumerated("VoteLock"))])])
-}
-
-/// The agent applies [`lock_requests`] to lock controller `00fc` of holding `00b3`.
-pub(crate) fn process_requests_tx() -> PreparedTransaction {
-    let mut root = exercise_on(LOCK_CONTROLLER_T, "ProcessLockUnlockRequests", "00fc", &[AGENT], &["1", "2"]);
-    root.chosen_value = Some(record(vec![("requests", requests_value()), ("fees", optional(None))]));
-    let p = tx_of(vec![
-        exercise_node("0", root),
-        fetch_node("1", fetch(ident(HOLDING_T.0, HOLDING_T.1), "00b3", &[AGENT])),
-        create_node("2", Create { contract_id: "00fd".into(), ..lock_controller("00b3") }),
-    ]);
-    with_input_contract(p, lock_controller("00b3"))
-}
-
-/// The agent resizes the lock of controller `00fc` to 12, applying [`lock_requests`].
-pub(crate) fn resize_lock_tx() -> PreparedTransaction {
-    let mut root = exercise_on(LOCK_CONTROLLER_T, "ResizeLock", "00fc", &[AGENT], &["1", "2", "4", "5", "6", "7"]);
-    root.chosen_value = Some(record(vec![
-        ("newAmount", numeric("12.0000000000")),
-        ("additionalHoldingCids", list(vec![contract_id("00b4")])),
-        ("requests", requests_value()),
-        ("fees", optional(None)),
-    ]));
-    let p = tx_of(vec![
-        exercise_node("0", root),
-        fetch_node("1", fetch(ident(HOLDING_T.0, HOLDING_T.1), "00b3", &[AGENT])),
-        exercise_node("2", exercise_on(HOLDING_T, "Holding_Unlock", "00b3", &[REGISTRY], &["3"])),
-        create_node("3", holding_of("00c3", "10.0000000000", None)),
-        exercise_node("4", exercise_on(HOLDING_T, "Archive", "00c3", &[AGENT, REGISTRY], &[])),
-        exercise_node("5", exercise_on(HOLDING_T, "Archive", "00b4", &[AGENT, REGISTRY], &[])),
-        create_node("6", holding_of("00c6", "12.0000000000", Some("ctx"))),
-        create_node("7", Create { contract_id: "00fd".into(), ..lock_controller("00c6") }),
-    ]);
-    let p = with_input_contract(p, lock_controller("00b3"));
-    let p = with_input_contract(p, holding_of("00b3", "10.0000000000", Some("ctx")));
-    with_input_contract(p, holding_of("00b4", "15.0000000000", None))
-}
-
-/// The agent ends the lock of controller `00fc`, unlocking holding `00b3`.
-pub(crate) fn terminate_lock_tx() -> PreparedTransaction {
-    let mut root = exercise_on(LOCK_CONTROLLER_T, "Terminate", "00fc", &[AGENT], &["1"]);
-    root.chosen_value = Some(record(vec![("fees", optional(None))]));
-    let p = tx_of(vec![
-        exercise_node("0", root),
-        exercise_node("1", exercise_on(HOLDING_T, "Holding_Unlock", "00b3", &[REGISTRY], &["2"])),
-        create_node("2", holding_of("00c3", "10.0000000000", None)),
-    ]);
-    let p = with_input_contract(p, lock_controller("00b3"));
-    with_input_contract(p, holding_of("00b3", "10.0000000000", Some("ctx")))
 }
 
 /// The agent's batch payment of 1 CC to [`OTHER`] from coin `00a2`: one `Execute_MultiCall`

@@ -452,7 +452,6 @@ mod tests {
     /// the root its SDK command builder submits.
     fn one_root_operations() -> Vec<(OperationExpectation, &'static str, &'static str, &'static str)> {
         const SERVICE: &str = "AtomicDVP:AtomicDVPService";
-        const CONTROLLER: &str = "Lock:LockController";
         let me = || ME.to_string();
         vec![
             (
@@ -487,53 +486,6 @@ mod tests {
                 "MultiCall:MultiCall",
                 "Execute_MultiCall",
                 "mc1",
-            ),
-            (
-                OperationExpectation::LockHoldings {
-                    party: me(),
-                    amount: "5".into(),
-                    instrument_id: "TOK".into(),
-                    context: "c".into(),
-                    lock_service_cid: String::new(),
-                    allocations: vec![],
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                "Lock:LockService",
-                "LockHoldings",
-                "ls1",
-            ),
-            (
-                OperationExpectation::ProcessLockUnlockRequests {
-                    party: me(),
-                    request_count: 1,
-                    lock_controller_cid: String::new(),
-                    requests: vec![],
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                CONTROLLER,
-                "ProcessLockUnlockRequests",
-                "lc1",
-            ),
-            (
-                OperationExpectation::ResizeLock {
-                    party: me(),
-                    new_amount: "5".into(),
-                    lock_controller_cid: String::new(),
-                    requests: vec![],
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                CONTROLLER,
-                "ResizeLock",
-                "lc1",
-            ),
-            (
-                OperationExpectation::TerminateLock { party: me(), lock_controller_cid: String::new(), fees: vec![], fee_amulet_cids: vec![] },
-                CONTROLLER,
-                "Terminate",
-                "lc1",
             ),
         ]
     }

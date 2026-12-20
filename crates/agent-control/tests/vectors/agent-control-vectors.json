@@ -5385,10 +5385,10 @@
         "usage": []
       },
       "intent": {
-        "kind": "terminate_lock",
+        "kind": "retire_venue",
         "outgoing": []
       },
-      "name": "class_disabled: a lock unwind passes",
+      "name": "class_disabled: a venue unwind passes",
       "now": "2026-11-22T12:00:00Z",
       "platform": "pinned",
       "rules": "rules.locks_off"
@@ -12118,19 +12118,19 @@
         "value": 14
       },
       {
-        "kind": "lock_holdings",
+        "kind": null,
         "value": 15
       },
       {
-        "kind": "process_lock_unlock_requests",
+        "kind": null,
         "value": 16
       },
       {
-        "kind": "resize_lock",
+        "kind": null,
         "value": 17
       },
       {
-        "kind": "terminate_lock",
+        "kind": null,
         "value": 18
       },
       {
@@ -12300,42 +12300,6 @@
         "selfTransferable": false,
         "transactionOperation": 14,
         "unwind": false
-      },
-      {
-        "class": "locks",
-        "lp": false,
-        "multicallSub": false,
-        "name": "lock_holdings",
-        "selfTransferable": false,
-        "transactionOperation": 15,
-        "unwind": false
-      },
-      {
-        "class": "locks",
-        "lp": false,
-        "multicallSub": false,
-        "name": "process_lock_unlock_requests",
-        "selfTransferable": false,
-        "transactionOperation": 16,
-        "unwind": false
-      },
-      {
-        "class": "locks",
-        "lp": false,
-        "multicallSub": false,
-        "name": "resize_lock",
-        "selfTransferable": false,
-        "transactionOperation": 17,
-        "unwind": false
-      },
-      {
-        "class": "locks",
-        "lp": false,
-        "multicallSub": false,
-        "name": "terminate_lock",
-        "selfTransferable": false,
-        "transactionOperation": 18,
-        "unwind": true
       },
       {
         "class": "maintenance",

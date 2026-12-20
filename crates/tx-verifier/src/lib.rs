@@ -37,7 +37,7 @@ mod usdcx_inspect;
 pub use synchronizer::Synchronizer;
 pub use types::{
     BatchPayTarget, CheckMode, Coverage, ExpectedDvpTerms, ExpectedFee, ExpectedQuantity, HashCheck,
-    InspectionResult, LockAllocation, LockFee, LockRequest, MulticallCall, OperationExpectation, RefusalKind,
+    InspectionResult, MulticallCall, OperationExpectation, RefusalKind,
     VerificationResult, VerifySetting, WouldRefuse,
 };
 
@@ -520,27 +520,23 @@ mod tests {
             AcceptCip56 { .. } => 13,
             SplitCc { .. } => 14,
             ExecuteMulticall { .. } => 15,
-            LockHoldings { .. } => 16,
-            ProcessLockUnlockRequests { .. } => 17,
-            ResizeLock { .. } => 18,
-            TerminateLock { .. } => 19,
-            AtomicDvpSettle { .. } => 20,
-            IssueTickets { .. } => 21,
-            SplitHoldings { .. } => 22,
-            CreateAtomicDvpVenue { .. } => 23,
-            UpdateVenueKey { .. } => 24,
-            RetireVenue { .. } => 25,
-            CancelTickets { .. } => 26,
-            UsdcxRequestAgreement { .. } => 27,
-            UsdcxMint { .. } => 28,
-            UsdcxBurn { .. } => 29,
-            UsdcxReclaimHolding { .. } => 30,
-            UsdcxUpdatePreApproval { .. } => 31,
-            UsdcxTerminateAgreement { .. } => 32,
-            BatchPayCc { .. } => 33,
+            AtomicDvpSettle { .. } => 16,
+            IssueTickets { .. } => 17,
+            SplitHoldings { .. } => 18,
+            CreateAtomicDvpVenue { .. } => 19,
+            UpdateVenueKey { .. } => 20,
+            RetireVenue { .. } => 21,
+            CancelTickets { .. } => 22,
+            UsdcxRequestAgreement { .. } => 23,
+            UsdcxMint { .. } => 24,
+            UsdcxBurn { .. } => 25,
+            UsdcxReclaimHolding { .. } => 26,
+            UsdcxUpdatePreApproval { .. } => 27,
+            UsdcxTerminateAgreement { .. } => 28,
+            BatchPayCc { .. } => 29,
         }
     }
-    const VARIANTS: usize = 34;
+    const VARIANTS: usize = 30;
 
     fn every_expectation() -> Vec<OperationExpectation> {
         use OperationExpectation::*;
@@ -588,33 +584,6 @@ mod tests {
                 holding_cids: vec![],
                 dso_party: None,
             },
-            LockHoldings {
-                party: P.into(),
-                amount: "1".into(),
-                instrument_id: s(),
-                context: s(),
-                lock_service_cid: s(),
-                allocations: vec![],
-                fees: vec![],
-                fee_amulet_cids: vec![],
-            },
-            ProcessLockUnlockRequests {
-                party: P.into(),
-                request_count: 1,
-                lock_controller_cid: s(),
-                requests: vec![],
-                fees: vec![],
-                fee_amulet_cids: vec![],
-            },
-            ResizeLock {
-                party: P.into(),
-                new_amount: "1".into(),
-                lock_controller_cid: s(),
-                requests: vec![],
-                fees: vec![],
-                fee_amulet_cids: vec![],
-            },
-            TerminateLock { party: P.into(), lock_controller_cid: s(), fees: vec![], fee_amulet_cids: vec![] },
             AtomicDvpSettle {
                 user_party: P.into(),
                 venue_cid: s(),

@@ -12,12 +12,12 @@ use agent_logic::config::{BaseConfig, ConfigOverrides};
 use agent_logic::secret::Zeroizing;
 use cloud_agent::{
     AgentKeyMode, AtomicCommands, AtomicVenueCommands, CompositeOnboardOptions, FaucetCommands,
-    HostingCommands, InfoCommands, KeyCommands, LockCommands, OnboardPolling, OnboardTarget,
+    HostingCommands, InfoCommands, KeyCommands, OnboardPolling, OnboardTarget,
     PartyKeySpec, PreapprovalCommands, SignCommands, SubscriptionCommands, TransferCommands,
     UsdcxOnboarding, UserServiceCommands, EMAIL_IGNORED, config, fill_loop, populate_instruments,
     read_env_secret, read_env_value, run_atomic, run_atomic_keygen, run_cloud_agent, run_faucet,
     run_fill, run_generate_composite_key, run_generate_private_key, run_hosting_command, run_info,
-    run_info_network_anonymous, run_key_command, run_lock, run_onboard_composite,
+    run_info_network_anonymous, run_key_command, run_onboard_composite,
     run_onboard_with_link, run_preapproval, run_sign, run_sign_standalone, run_subscription,
     run_transfer, run_user_service,
     usdcx::{UsdcxCommands, UsdcxOptions},
@@ -137,11 +137,6 @@ enum Commands {
     Faucet {
         #[command(subcommand)]
         command: FaucetCommands,
-    },
-    /// Lock operations (LockService / LockController)
-    Lock {
-        #[command(subcommand)]
-        command: LockCommands,
     },
     /// Atomic DVP (RFQ V2) operations: quote key, ticket service, venues, tickets, splits
     Atomic {
@@ -1216,7 +1211,6 @@ fn registry_need(command: &Commands) -> RegistryNeed {
         | Commands::Sign { .. }
         | Commands::UserService { .. }
         | Commands::Faucet { .. }
-        | Commands::Lock { .. }
         | Commands::Usdcx { .. }
         | Commands::Controller { .. }
         | Commands::Key { .. }
@@ -1365,7 +1359,6 @@ async fn dispatch(
         Commands::Sign { command } => run_sign(base_config, command),
         Commands::UserService { command } => Box::pin(run_user_service(base_config, command, verbose, dry_run, force, confirm)).await,
         Commands::Faucet { command } => Box::pin(run_faucet(base_config, command, verbose)).await,
-        Commands::Lock { command } => Box::pin(run_lock(base_config, command, verbose, dry_run, force, confirm)).await,
         Commands::Atomic { command } => Box::pin(run_atomic(base_config, command, verbose, dry_run, force, confirm, quote_for_atomic)).await,
         Commands::Usdcx { network, state_dir, yes, command } => {
             let options = UsdcxOptions { network, state_dir, yes };

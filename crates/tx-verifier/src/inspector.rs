@@ -27,7 +27,6 @@ mod atomic;
 mod cc;
 mod cip56;
 mod dvp;
-mod lock;
 mod multicall;
 mod tree;
 
@@ -1161,10 +1160,6 @@ pub fn inspect_observing(
         OperationExpectation::ExecuteMulticall { .. } => {
             dvp::inspect_execute_multicall(bytes, expectation, &mut would_refuse)
         }
-        OperationExpectation::LockHoldings { .. }
-        | OperationExpectation::ProcessLockUnlockRequests { .. }
-        | OperationExpectation::ResizeLock { .. }
-        | OperationExpectation::TerminateLock { .. } => lock::inspect_lock(bytes, expectation, &mut would_refuse),
         OperationExpectation::RequestRecurringPayasyougo {
             party,
             app_party,
@@ -1231,16 +1226,6 @@ fn op_name(expectation: &OperationExpectation) -> String {
     OperationExpectation::ExecuteMulticall { op_count, .. } => {
         format!("ExecuteMulticall({} ops)", op_count)
     }
-    OperationExpectation::LockHoldings { amount, instrument_id, .. } => {
-        format!("LockHoldings({} {})", amount, instrument_id)
-    }
-    OperationExpectation::ProcessLockUnlockRequests { request_count, .. } => {
-        format!("ProcessLockUnlockRequests({} reqs)", request_count)
-    }
-    OperationExpectation::ResizeLock { new_amount, .. } => {
-        format!("ResizeLock({})", new_amount)
-    }
-    OperationExpectation::TerminateLock { .. } => "TerminateLock".to_string(),
     OperationExpectation::AtomicDvpSettle { quote_id, ticket_id, .. } => {
         let mode = if ticket_id.is_empty() { "ticketless" } else { "ticketed" };
         format!("AtomicDvpSettle({}, {})", quote_id, mode)

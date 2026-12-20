@@ -10327,10 +10327,10 @@ fn decision_cases(pool: &mut Pool) -> Vec<Value> {
             intent("cancel_dvp_proposal", vec![]),
         ),
         case(
-            "class_disabled: a lock unwind passes",
+            "class_disabled: a venue unwind passes",
             "rules.locks_off",
             "pinned",
-            intent("terminate_lock", vec![]),
+            intent("retire_venue", vec![]),
         ),
         case(
             "lp_disabled",

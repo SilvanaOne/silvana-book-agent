@@ -39,10 +39,6 @@ pub fn operation_kind(expectation: &OperationExpectation) -> Option<OperationKin
         E::AcceptCip56 { .. } => K::AcceptCip56,
         E::SplitCc { .. } => K::SplitCc,
         E::ExecuteMulticall { .. } | E::BatchPayCc { .. } => K::ExecuteMultiCall,
-        E::LockHoldings { .. } => K::LockHoldings,
-        E::ProcessLockUnlockRequests { .. } => K::ProcessLockUnlockRequests,
-        E::ResizeLock { .. } => K::ResizeLock,
-        E::TerminateLock { .. } => K::TerminateLock,
         E::AtomicDvpSettle { .. } => K::AtomicDvpSettle,
         E::IssueTickets { .. } => K::IssueTickets,
         E::SplitHoldings { .. } => K::SplitHoldings,
@@ -365,11 +361,11 @@ pub(crate) mod tests {
         );
         assert_eq!(operation_kind(&odd), None);
         for kind in [
-            OperationKind::LockHoldings,
+            OperationKind::RequestRecurringPrepaid,
             OperationKind::ExecuteMultiCall,
             OperationKind::AtomicDvpSettle,
             OperationKind::UsdcxBurn,
-            OperationKind::TerminateLock,
+            OperationKind::UsdcxReclaimHolding,
         ] {
             assert!(!is_lp_kind(kind), "{kind:?}");
         }
@@ -509,9 +505,9 @@ pub(crate) mod tests {
             intent_of(&issue(1_001), &facts, tx_verifier::Coverage::Fields, &record),
             Err(MapError::TooManyTickets(1_001))
         );
-        let lock = expectation(r#"{"TerminateLock":{"party":"a"}}"#);
+        let user = expectation(r#"{"RequestUserService":{"party":"a"}}"#);
         assert!(matches!(
-            intent_of(&lock, &facts, tx_verifier::Coverage::Unverified, &record),
+            intent_of(&user, &facts, tx_verifier::Coverage::Unverified, &record),
             Err(MapError::NotLpKind(_))
         ));
     }

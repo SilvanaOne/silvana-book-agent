@@ -464,7 +464,7 @@ cargo run -p buy-cc-example -- --amount 10.0 --max-price 0.16 --poll-period 600
 - **Taker / one-shot trades** — use `fill_loop::run_fill_loop` with `CloudSettlementBackend` + `MulticallSettler` (like the example above).
 - **Long-running LP / market-maker** — implement or configure `cloud_agent::run_cloud_agent(...)` directly, or mirror its setup: build a `CloudSettlementBackend`, a `CloudBalanceProvider`, and call `agent_logic::runner::run_agent()` with your own `AgentOptions`.
 - **Custom backend** — implement the `SettlementBackend` trait on your own type (e.g. for a local Canton ledger or a different proxy) and reuse the entire settlement state machine from `agent-logic`.
-- **One-off operations** — use `DAppProviderClient` directly for preapprovals, transfers, faucet requests, CIP-56 settlements, locks, etc.
+- **One-off operations** — use `DAppProviderClient` directly for preapprovals, transfers, faucet requests, CIP-56 settlements, etc.
 
 ## Reference
 
@@ -807,10 +807,6 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `subscription request-prepaid`                                                                | Request a prepaid recurring payment                     |
 | `subscription request-payasyougo`                                                             | Request a pay-as-you-go subscription                    |
 | `user-service request`                                                                        | Request a `UserService` contract (one-time onboarding)  |
-| `lock holdings …`                                                                             | Lock holdings via `LockService.LockHoldings`            |
-| `lock vote …`                                                                                 | Process voting lock/unlock requests on `LockController` |
-| `lock resize …`                                                                               | Resize lock amount on `LockController`                  |
-| `lock terminate …`                                                                            | Terminate lock on `LockController`                      |
 | `sign multihash --input <B64>`                                                                | Sign a Canton 34-byte multihash, unverified: manual use only, and refused for a linked agent |
 | `sign message --input <TEXT>`                                                                 | Sign a UTF-8 text message, unverified: manual use only, and refused for a linked agent |
 | `sign binary --input <HEX>`                                                                   | Sign hex-encoded binary data, unverified: the bytes could be a transaction hash, so sign only bytes you produced; refused for a linked agent |
@@ -877,7 +873,7 @@ All ledger-mutating operations use a two-phase signing protocol:
 5. Agent calls `ExecuteTransaction` with the signature.
 6. Server submits the signed transaction to the Canton ledger.
 
-Supported operation types include: `TRANSFER_CC`, `TRANSFER_CIP56`, `ACCEPT_CIP56`, `PAY_DVP_FEE`, `PROPOSE_DVP`, `ACCEPT_DVP`, `PAY_ALLOC_FEE`, `ALLOCATE`, `EXECUTE_MULTICALL`, `SPLIT_CC`, `REQUEST_PREAPPROVAL`, `REQUEST_RECURRING_PREPAID`, `REQUEST_RECURRING_PAYASYOUGO`, `REQUEST_USER_SERVICE`, `LOCK_HOLDINGS`, `PROCESS_LOCK_UNLOCK_REQUESTS`, `RESIZE_LOCK`, `TERMINATE_LOCK`.
+Supported operation types include: `TRANSFER_CC`, `TRANSFER_CIP56`, `ACCEPT_CIP56`, `PAY_DVP_FEE`, `PROPOSE_DVP`, `ACCEPT_DVP`, `PAY_ALLOC_FEE`, `ALLOCATE`, `EXECUTE_MULTICALL`, `SPLIT_CC`, `REQUEST_PREAPPROVAL`, `REQUEST_RECURRING_PREPAID`, `REQUEST_RECURRING_PAYASYOUGO`, `REQUEST_USER_SERVICE`.
 
 #### Settlement Stream (Bidirectional)
 
@@ -902,9 +898,9 @@ The agent opens this stream when `[liquidity_provider]` is configured in `agent.
 - **Transaction verification** — Before signing, `tx-verifier` checks the prepared transaction against the requested operation. In every mode and for every agent, and past any `--force`, it refuses a transaction that fails:
   - the hash rule above;
   - the shape every transaction must have: each node reached from the roots once, only the node kinds and the number of roots the operation's transactions have, no lookup by key and no contract key, each input contract listed once, the agent alone in `act_as` and as the root's controller, and the agent's synchronizer (the network's own on MainNet and TestNet, else `SYNCHRONIZER_ID`; the network is `AGENT_NETWORK`, else that of a known rpc endpoint, never the server's configuration);
-  - the operation's own structure, the templates and choices it runs: a multicall must make exactly the calls the agent asked for, a lock operation must exercise the contract the agent named and make as many fee payments as it asked for, and a token transfer is read as a transfer to oneself or to another party from the transfer the transaction records, and keeps every coin it creates;
+  - the operation's own structure, the templates and choices it runs: a multicall must make exactly the calls the agent asked for, and a token transfer is read as a transfer to oneself or to another party from the transfer the transaction records, and keeps every coin it creates;
   - the checks that refused before, such as a CC transfer's receiver and amount.
 
-  These checks name templates and choices by module and entity, not by package id, so they assume the packages are genuine: a package that reuses those names would pass them. Only a `[vetted_packages]` selection in agent.toml (see [`[control]` and `[vetted_packages]`](#agenttoml--agent-settings)) or, for a linked agent, a policy whose packages rule lists the vetted packages enforces that ([docs/control.md](docs/control.md)). PayFee, which no server builds any more, is never signed. The other checks are field checks, and some are routing fields: the receiver and amount of a traffic top-up and of a token transfer, the outputs of a CC split, the receivers and amounts of a batch payment and of a lock's fees, and the legs and outflows of a multicall or an atomic settlement. While the agent is not linked and `[verify]` is `default`, a field check only logs and counts what it finds, and the transaction is still signed. Field checks refuse under `[verify] mode = "enforce"`, always for a linked agent, and always for a DvP acceptance and the six USDCx operations. A later release makes them refuse by default, operation by operation.
+  These checks name templates and choices by module and entity, not by package id, so they assume the packages are genuine: a package that reuses those names would pass them. Only a `[vetted_packages]` selection in agent.toml (see [`[control]` and `[vetted_packages]`](#agenttoml--agent-settings)) or, for a linked agent, a policy whose packages rule lists the vetted packages enforces that ([docs/control.md](docs/control.md)). PayFee, which no server builds any more, is never signed. The other checks are field checks, and some are routing fields: the receiver and amount of a traffic top-up and of a token transfer, the outputs of a CC split, the receivers and amounts of a batch payment, and the legs and outflows of a multicall or an atomic settlement. While the agent is not linked and `[verify]` is `default`, a field check only logs and counts what it finds, and the transaction is still signed. Field checks refuse under `[verify] mode = "enforce"`, always for a linked agent, and always for a DvP acceptance and the six USDCx operations. A later release makes them refuse by default, operation by operation.
 - **JWT authentication** — Self-describing JWTs embed the agent's public key (EdDSA per RFC 8037, ES384 per RFC 7518); the server verifies the public key fingerprint matches the party ID.
 - **Private key isolation** — The agent private key is only used locally for signing transaction hashes and JWTs. It is never transmitted to the server.

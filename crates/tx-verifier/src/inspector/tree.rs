@@ -41,8 +41,6 @@ pub(super) const USER_SERVICE: Template = ("Utility.Settlement.App.V1.Service.Us
 pub(super) const DVP_PROPOSAL: Template = ("Utility.Settlement.App.V1.Model.Dvp", "DvpProposal");
 pub(super) const DVP: Template = ("Utility.Settlement.App.V1.Model.Dvp", "Dvp");
 pub(super) const MULTICALL: Template = ("MultiCall", "MultiCall");
-pub(super) const LOCK_SERVICE: Template = ("Lock", "LockService");
-pub(super) const LOCK_CONTROLLER: Template = ("Lock", "LockController");
 pub(super) const AMULET_TRANSFER_INSTRUCTION: Template = (
     "Splice.AmuletTransferInstruction",
     "AmuletTransferInstruction",
@@ -262,25 +260,6 @@ pub(super) const ALLOCATION: Below = Below {
         AMULET_ALLOCATION,
         AMULET_EVENT_LOG,
     ],
-    reward_records: true,
-    fetches: true,
-    keeps_creates: false,
-};
-
-/// Below a lock operation: the holdings merged, split, locked and unlocked, the lock
-/// controller recreated, and CC fees paid through preapprovals.
-pub(super) const LOCK: Below = Below {
-    choices: &[
-        on("Holding_Unlock", HOLDING, true),
-        on("Archive", HOLDING, true),
-        any_consuming("TransferPreapproval_SendV2", CC_PREAPPROVAL),
-        any_consuming("TransferPreapproval_Send", CC_PREAPPROVAL),
-        on("AmuletRules_Transfer", AMULET_RULES, false),
-        on("Archive", AMULET, true),
-        on("Archive", AMULET_EVENT_LOG, true),
-        any_template("EventLog_HoldingsChange", false),
-    ],
-    creates: &[HOLDING, LOCK_CONTROLLER, AMULET, AMULET_EVENT_LOG],
     reward_records: true,
     fetches: true,
     keeps_creates: false,

@@ -106,10 +106,6 @@ pub fn shape(expectation: &OperationExpectation) -> Shape {
         | E::SplitCc { .. }
         | E::ExecuteMulticall { .. }
         | E::BatchPayCc { .. }
-        | E::LockHoldings { .. }
-        | E::ProcessLockUnlockRequests { .. }
-        | E::ResizeLock { .. }
-        | E::TerminateLock { .. }
         | E::AtomicDvpSettle { .. }
         | E::SplitHoldings { .. }
         | E::UsdcxMint { .. }
@@ -800,7 +796,6 @@ mod tests {
         let rule = exercise_on(("M", "T"), "TransferRule_Transfer", "00", &[AGENT], &[]);
         let lone = |e: Exercise| tx_of(vec![exercise_node("0", e)]);
         let created = |c: Create| tx_of(vec![create_node("0", c)]);
-        let requests = lock_requests;
         let mut all = captured();
         all.extend([
             built(
@@ -895,38 +890,6 @@ mod tests {
             ),
             built(batch_pay_expectation(), batch_pay_tx()),
             built(multicall_expectation(), multicall_tx()),
-            built(lock_holdings_expectation(), lock_holdings_tx()),
-            built(
-                E::ProcessLockUnlockRequests {
-                    party: AGENT.into(),
-                    request_count: 1,
-                    lock_controller_cid: "00fc".into(),
-                    requests: requests(),
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                process_requests_tx(),
-            ),
-            built(
-                E::ResizeLock {
-                    party: AGENT.into(),
-                    new_amount: "12".into(),
-                    lock_controller_cid: "00fc".into(),
-                    requests: requests(),
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                resize_lock_tx(),
-            ),
-            built(
-                E::TerminateLock {
-                    party: AGENT.into(),
-                    lock_controller_cid: "00fc".into(),
-                    fees: vec![],
-                    fee_amulet_cids: vec![],
-                },
-                terminate_lock_tx(),
-            ),
         ]);
         let mainnet = Synchronizer::expected(crate::synchronizer::MAINNET_SYNCHRONIZER);
         all.extend(
@@ -988,7 +951,7 @@ mod tests {
     fn every_operation_signs_its_honest_shape_only_with_its_own_hash() {
         let all = honest();
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
-        assert_eq!((all.len(), names.len()), (33, 33), "{names:?}");
+        assert_eq!((all.len(), names.len()), (29, 29), "{names:?}");
         // PayFee is not verified, so even its own hash of its old shape is never signed
         let retired = pay_fee();
         assert!(check(&retired.tx, &retired.expectation, &retired.synchronizer).is_ok());
@@ -1088,7 +1051,7 @@ mod tests {
             .collect();
         all.extend([composed_batch_pay(), composed_multicall(), pay_fee()]);
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
-        assert_eq!((all.len(), names.len()), (34, 34), "{names:?}");
+        assert_eq!((all.len(), names.len()), (30, 30), "{names:?}");
         let mut checked = 0;
         for h in &all {
             let name = h.expectation.name();
@@ -1184,7 +1147,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 34 * 4);
+        assert_eq!(checked, 30 * 4);
     }
 
     /// The root exercise of `p`, when its root is one.
@@ -1400,7 +1363,7 @@ mod tests {
             );
             refused.insert(name);
         }
-        assert_eq!(refused.len(), 33);
+        assert_eq!(refused.len(), 29);
     }
 
     #[test]
@@ -1548,18 +1511,16 @@ mod tests {
             } => deposit_attestation_cid.clone(),
             other => panic!("{other:?}"),
         };
-        let lock = honest_of("LockHoldings");
         let enforce = |h: &Honest, strict_all| VerifyMode {
             strict_all,
             setting: VerifySetting::Enforce,
             ..unlinked(h)
         };
-        // The copy the hash keeps names another receiver, recipient or registry than the copy
-        // listed first; alone, each is refused
+        // The copy the hash keeps names another receiver or recipient than the copy listed
+        // first; alone, each is refused
         let cases = [
             (transfer, receiver_preapproval, "receiver"),
             (mint, attestation, "recipient"),
-            (lock, "00f5".to_string(), "registry"),
         ];
         for (h, cid, label) in cases {
             let name = h.expectation.name();
@@ -1731,20 +1692,29 @@ mod tests {
 
     #[test]
     fn the_package_ids_are_listed_per_template_and_interface() {
-        let p = lock_holdings_tx();
-        let checked = check(&p, &lock_holdings_expectation(), &sync()).unwrap();
+        const HOLDING: &str = "Utility.Registry.Holding.V0.Holding:Holding";
+        const DVP: &str = "Utility.Settlement.App.V1.Model.Dvp:Dvp";
+        let holding = create_of(
+            ("Utility.Registry.Holding.V0.Holding", "Holding"),
+            "00a1",
+            record(vec![("owner", party(AGENT))]),
+            &[REGISTRY, AGENT],
+        );
+        let p = with_input_contract(multicall_tx(), holding);
+        let checked = check(&p, &multicall_expectation(), &sync()).unwrap();
         let pkg = BTreeSet::from(["pkg".to_string()]);
         for name in [
-            "Lock:LockService",
-            "Lock:LockController",
-            "Utility.Registry.Holding.V0.Holding:Holding",
+            "MultiCall:MultiCall",
+            DVP,
+            HOLDING,
+            "Splice.Api.Token.AllocationInstructionV1:AllocationFactory",
         ] {
             assert_eq!(checked.packages.nodes.get(name), Some(&pkg), "{name}");
         }
-        assert_eq!(checked.packages.inputs.get("Lock:LockService"), Some(&pkg));
+        assert_eq!(checked.packages.inputs.get(HOLDING), Some(&pkg));
         assert_eq!(template_packages(&encode(&p)).unwrap(), checked.packages);
         let mut other = p.clone();
-        if let Some(VersionedNode::V1(v1)) = other.transaction.as_mut().unwrap().nodes[5]
+        if let Some(VersionedNode::V1(v1)) = other.transaction.as_mut().unwrap().nodes[4]
             .versioned_node
             .as_mut()
             && let Some(NodeType::Create(c)) = v1.node_type.as_mut()
@@ -1752,9 +1722,6 @@ mod tests {
             c.template_id.as_mut().unwrap().package_id = "other".into();
         }
         let packages = template_packages(&encode(&other)).unwrap();
-        assert_eq!(
-            packages.nodes["Lock:LockController"],
-            BTreeSet::from(["other".to_string()])
-        );
+        assert_eq!(packages.nodes[DVP], BTreeSet::from(["other".to_string()]));
     }
 }

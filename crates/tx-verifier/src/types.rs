@@ -45,32 +45,6 @@ pub enum MulticallCall {
     AcceptDvpAndAllocate { proposal_id: String, dvp_proposal_cid: String },
 }
 
-/// A voting allocation of a lock: `amount` allocated to `context`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LockAllocation {
-    pub context: String,
-    /// Decimal text, compared exactly.
-    pub amount: String,
-}
-
-/// A request to change a lock's voting allocation of `context` by `amount`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LockRequest {
-    pub context: String,
-    /// Decimal text, compared exactly.
-    pub amount: String,
-    /// `VoteLock` or `VoteUnlock`.
-    pub direction: String,
-}
-
-/// A CC fee a lock operation pays: `amount` to `receiver`, through the receiver's preapproval.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct LockFee {
-    pub receiver: String,
-    /// Decimal text, compared exactly.
-    pub amount: String,
-}
-
 /// What the agent expects the prepared transaction to do.
 /// Built from the `PrepareTransactionRequest` params + local config.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -209,60 +183,6 @@ pub enum OperationExpectation {
         holding_cids: Vec<String>,
         #[serde(default)]
         dso_party: Option<String>,
-    },
-    /// Lock `amount` of the party's `instrument_id` holdings through the LockService
-    /// `lock_service_cid`, under `context`.
-    LockHoldings {
-        party: String,
-        amount: String,
-        instrument_id: String,
-        context: String,
-        #[serde(default)]
-        lock_service_cid: String,
-        /// The voting allocations the lock starts with.
-        #[serde(default)]
-        allocations: Vec<LockAllocation>,
-        /// The CC fees paid with the lock, and the coins they are paid from.
-        #[serde(default)]
-        fees: Vec<LockFee>,
-        #[serde(default)]
-        fee_amulet_cids: Vec<String>,
-    },
-    /// Apply `requests` to the voting allocations of the LockController `lock_controller_cid`.
-    ProcessLockUnlockRequests {
-        party: String,
-        request_count: usize,
-        #[serde(default)]
-        lock_controller_cid: String,
-        #[serde(default)]
-        requests: Vec<LockRequest>,
-        #[serde(default)]
-        fees: Vec<LockFee>,
-        #[serde(default)]
-        fee_amulet_cids: Vec<String>,
-    },
-    /// Lock `new_amount` instead, through the LockController `lock_controller_cid`.
-    ResizeLock {
-        party: String,
-        new_amount: String,
-        #[serde(default)]
-        lock_controller_cid: String,
-        #[serde(default)]
-        requests: Vec<LockRequest>,
-        #[serde(default)]
-        fees: Vec<LockFee>,
-        #[serde(default)]
-        fee_amulet_cids: Vec<String>,
-    },
-    /// End the lock of the LockController `lock_controller_cid`, unlocking its holding.
-    TerminateLock {
-        party: String,
-        #[serde(default)]
-        lock_controller_cid: String,
-        #[serde(default)]
-        fees: Vec<LockFee>,
-        #[serde(default)]
-        fee_amulet_cids: Vec<String>,
     },
     /// RFQ V2 (AtomicDVP) single-transaction settle — the user's own funds are
     /// at risk, so `user_input_holding_cids` must match the prepared exercise
@@ -407,10 +327,6 @@ impl OperationExpectation {
             Self::SplitCc { .. } => "SplitCc",
             Self::ExecuteMulticall { .. } => "ExecuteMulticall",
             Self::BatchPayCc { .. } => "BatchPayCc",
-            Self::LockHoldings { .. } => "LockHoldings",
-            Self::ProcessLockUnlockRequests { .. } => "ProcessLockUnlockRequests",
-            Self::ResizeLock { .. } => "ResizeLock",
-            Self::TerminateLock { .. } => "TerminateLock",
             Self::AtomicDvpSettle { .. } => "AtomicDvpSettle",
             Self::IssueTickets { .. } => "IssueTickets",
             Self::SplitHoldings { .. } => "SplitHoldings",
@@ -454,10 +370,6 @@ impl OperationExpectation {
             | Self::SplitCc { party, .. }
             | Self::ExecuteMulticall { party, .. }
             | Self::BatchPayCc { party, .. }
-            | Self::LockHoldings { party, .. }
-            | Self::ProcessLockUnlockRequests { party, .. }
-            | Self::ResizeLock { party, .. }
-            | Self::TerminateLock { party, .. }
             | Self::UsdcxRequestAgreement { party, .. }
             | Self::UsdcxMint { party, .. }
             | Self::UsdcxBurn { party, .. }
@@ -501,10 +413,6 @@ impl OperationExpectation {
             | Self::SplitCc { .. }
             | Self::ExecuteMulticall { .. }
             | Self::BatchPayCc { .. }
-            | Self::LockHoldings { .. }
-            | Self::ProcessLockUnlockRequests { .. }
-            | Self::ResizeLock { .. }
-            | Self::TerminateLock { .. }
             | Self::AtomicDvpSettle { .. }
             | Self::IssueTickets { .. }
             | Self::SplitHoldings { .. }
@@ -549,11 +457,7 @@ impl OperationExpectation {
             | Self::UpdateVenueKey { .. }
             | Self::RetireVenue { .. }
             | Self::CancelTickets { .. }
-            | Self::ExecuteMulticall { .. }
-            | Self::LockHoldings { .. }
-            | Self::ProcessLockUnlockRequests { .. }
-            | Self::ResizeLock { .. }
-            | Self::TerminateLock { .. } => Coverage::Fields,
+            | Self::ExecuteMulticall { .. } => Coverage::Fields,
         }
     }
 }
@@ -731,26 +635,29 @@ mod tests {
     }
 
     #[test]
-    fn multicall_and_lock_expectations_written_without_their_calls_still_load() {
+    fn multicall_expectations_written_without_their_calls_still_load() {
         let multicall = load(r#"{"ExecuteMulticall":{"party":"a","op_count":1}}"#);
         assert!(
             matches!(&multicall, OperationExpectation::ExecuteMulticall { terms: None, calls, holding_cids, .. }
                 if calls.is_empty() && holding_cids.is_empty()),
             "{multicall:?}"
         );
-        let lock = load(r#"{"LockHoldings":{"party":"a","amount":"10","instrument_id":"TOK","context":"c"}}"#);
-        assert!(
-            matches!(&lock, OperationExpectation::LockHoldings { lock_service_cid, allocations, fees, fee_amulet_cids, .. }
-                if lock_service_cid.is_empty() && allocations.is_empty() && fees.is_empty() && fee_amulet_cids.is_empty()),
-            "{lock:?}"
-        );
+    }
+
+    /// An older agent's expectation of a retired lock operation is not an operation: it does
+    /// not parse, so nothing is verified or signed for it.
+    #[test]
+    fn retired_lock_expectations_do_not_parse() {
         for json in [
+            r#"{"LockHoldings":{"party":"a","amount":"10","instrument_id":"TOK","context":"c"}}"#,
             r#"{"ProcessLockUnlockRequests":{"party":"a","request_count":1}}"#,
             r#"{"ResizeLock":{"party":"a","new_amount":"5"}}"#,
             r#"{"TerminateLock":{"party":"a"}}"#,
         ] {
-            let e = load(json);
-            assert_eq!(e.party(), "a", "{e:?}");
+            assert!(
+                serde_json::from_str::<OperationExpectation>(json).is_err(),
+                "{json}"
+            );
         }
     }
 
@@ -792,24 +699,6 @@ mod tests {
                 terms: Some(terms.clone()),
                 calls: vec![MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "c".into() }],
                 holding_cids: vec!["h".into()],
-            },
-            OperationExpectation::LockHoldings {
-                party: "a".into(),
-                amount: "10".into(),
-                instrument_id: "TOK".into(),
-                context: "c".into(),
-                lock_service_cid: "ls".into(),
-                allocations: vec![LockAllocation { context: "v".into(), amount: "4".into() }],
-                fees: vec![LockFee { receiver: "f".into(), amount: "1".into() }],
-                fee_amulet_cids: vec!["a1".into()],
-            },
-            OperationExpectation::ResizeLock {
-                party: "a".into(),
-                new_amount: "12".into(),
-                lock_controller_cid: "lc".into(),
-                requests: vec![LockRequest { context: "v".into(), amount: "2".into(), direction: "VoteLock".into() }],
-                fees: vec![],
-                fee_amulet_cids: vec![],
             },
         ] {
             let back = load(&serde_json::to_string(&e).unwrap());

@@ -668,14 +668,6 @@ fn expected_legs(
         E::RequestRecurringPayasyougo { app_party, amount: a, .. } => {
             vec![Leg::exact(app_party, None, None, amount(a, "the payment amount")?, TRANSFER_KINDS)]
         }
-        E::LockHoldings { amount: a, instrument_id, .. } => vec![Leg {
-            to: Recipient::LockHolders,
-            ..Leg::exact("", None, Some(instrument_id), amount(a, "the lock amount")?, LOCK_KINDS)
-        }],
-        E::ResizeLock { new_amount, .. } => vec![Leg {
-            to: Recipient::LockHolders,
-            ..Leg::exact("", None, None, amount(new_amount, "the lock amount")?, LOCK_KINDS)
-        }],
         E::UsdcxBurn { amount: a, destination_recipient, .. } => {
             vec![Leg::exact(destination_recipient, None, None, amount(a, "the burn amount")?, BURN_KINDS)]
         }
@@ -687,8 +679,6 @@ fn expected_legs(
         | E::RequestUserService { .. }
         | E::AcceptCip56 { .. }
         | E::SplitCc { .. }
-        | E::ProcessLockUnlockRequests { .. }
-        | E::TerminateLock { .. }
         | E::IssueTickets { .. }
         | E::SplitHoldings { .. }
         | E::CreateAtomicDvpVenue { .. }
@@ -704,10 +694,8 @@ fn expected_legs(
     Ok((legs, missing))
 }
 
-/// The multicall and lock templates, as `module:entity`.
+/// The multicall template, as `module:entity`.
 const MULTICALL_TEMPLATE: &str = "MultiCall:MultiCall";
-const LOCK_SERVICE_TEMPLATE: &str = "Lock:LockService";
-const LOCK_CONTROLLER_TEMPLATE: &str = "Lock:LockController";
 /// The most roots a root refusal names.
 const MAX_NAMED_ROOTS: usize = 3;
 
@@ -723,10 +711,6 @@ fn expected_root(expectation: &OperationExpectation) -> Option<(&'static str, &'
         E::UpdateVenueKey { venue_cid, .. } => (VENUE_TEMPLATE, "AtomicDVP_UpdateKey", Some(venue_cid.as_str())),
         E::RetireVenue { venue_cid, .. } => (VENUE_TEMPLATE, "AtomicDVP_Retire", Some(venue_cid.as_str())),
         E::ExecuteMulticall { .. } => (MULTICALL_TEMPLATE, "Execute_MultiCall", None),
-        E::LockHoldings { .. } => (LOCK_SERVICE_TEMPLATE, "LockHoldings", None),
-        E::ProcessLockUnlockRequests { .. } => (LOCK_CONTROLLER_TEMPLATE, "ProcessLockUnlockRequests", None),
-        E::ResizeLock { .. } => (LOCK_CONTROLLER_TEMPLATE, "ResizeLock", None),
-        E::TerminateLock { .. } => (LOCK_CONTROLLER_TEMPLATE, "Terminate", None),
         E::PayFee { .. }
         | E::ProposeDvp { .. }
         | E::AcceptDvp { .. }

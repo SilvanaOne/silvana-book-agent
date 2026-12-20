@@ -1593,8 +1593,8 @@ mod tests {
             (K::ProposeDvp, R::ClassDisabled),
             (K::CancelDvpProposal, R::Allowed),
             (K::McWithdrawAllocation, R::Allowed),
-            (K::LockHoldings, R::ClassDisabled),
-            (K::TerminateLock, R::Allowed),
+            (K::CreateAtomicDvpVenue, R::ClassDisabled),
+            (K::RetireVenue, R::Allowed),
             (K::UpdateVenueKey, R::Allowed),
             (K::UsdcxMint, R::ClassDisabled),
             (K::UsdcxReclaimHolding, R::Allowed),
@@ -2954,7 +2954,7 @@ mod tests {
         let mut fees = DEFAULT_LINKED_RULES;
         fees.fees.cc_per_day = Some(amount("1"));
         assert_eq!(
-            verdict(&fees, &ctx, &unverified(K::LockHoldings)),
+            verdict(&fees, &ctx, &unverified(K::CreateAtomicDvpVenue)),
             R::ContentUnverifiable
         );
         assert_eq!(verdict(&fees, &ctx, &unverified(K::SplitCc)), R::Allowed);

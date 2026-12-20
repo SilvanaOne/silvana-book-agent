@@ -297,8 +297,8 @@ server's, the only bytes it signs. `all` checks nothing.
 each operation's own setting (the newer checks of most operations observe for now), `observe` logs
 and counts what enforcing would refuse and signs as before, and `enforce` refuses. These field
 checks include routing fields of several operations: the receiver and amount of a traffic top-up
-and of a token transfer, a CC split's outputs, the receivers and amounts of a batch payment and of
-a lock's fees, and the legs and outflows of a multicall or an atomic settlement. So under `default`
+and of a token transfer, a CC split's outputs, the receivers and amounts of a batch payment, and
+the legs and outflows of a multicall or an atomic settlement. So under `default`
 an agent that is not linked signs such a transaction even when one of these differs from what it
 asked for, and only logs and counts the finding; a later release makes them refuse by default,
 operation by operation. `--force` signs past such a refusal: the agent verifies the transaction
@@ -311,9 +311,8 @@ the roots once, only the operation's node kinds and number of roots, no lookup b
 contract key, each input contract listed once, the agent alone in `act_as` and as the root's
 controller, and the agent's synchronizer (the network's own on MainNet and TestNet, else
 `SYNCHRONIZER_ID`; the network is `AGENT_NETWORK`, else that of a known rpc endpoint, never the
-server's configuration); a multicall must make exactly the calls the agent asked for, and a lock
-operation must exercise the contract it named and make as many fee payments as it asked for (their
-receivers and amounts are field checks). Every operation has an inspector but PayFee, which no
+server's configuration); and a multicall must make exactly the calls the agent asked for. Every
+operation has an inspector but PayFee, which no
 server builds any more: it is refused in every mode and never forced. The checks of the USDCx
 operations and of accepting a DvP enforce in every mode and are never forced; and a linked agent
 enforces everything whatever the setting and refuses `--force`.
