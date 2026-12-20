@@ -88,4 +88,7 @@ agent-logic = { path = "../agent-logic", features = ["testkit"] }
 agent-controller = { path = "../agent-controller", features = ["testkit"] }
 # Sample keys, records and ceremonies.
 signing-gate = { path = "../signing-gate", features = ["local"] }
+# The reference signer, run in a test, and its tokens.
+local-operational-signer = { path = "../local-operational-signer" }
+agent-store = { path = "../agent-store", features = ["token"] }
 p384 = { workspace = true }

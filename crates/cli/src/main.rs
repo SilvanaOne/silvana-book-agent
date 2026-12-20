@@ -435,6 +435,24 @@ fn main() -> Result<()> {
         }
         return run_on_runtime(cloud_agent::ceremony::airgap::run(command), SHUTDOWN_GRACE);
     }
+    if let Commands::Ceremony { command: cloud_agent::ceremony::flow::CeremonyCommands::ServerConfig { network, out } } = &cli.command {
+        // The rpc's public agent config, for a signer's operator: no env file, config or keys.
+        let given = [
+            ("--party", cli.party.is_some()),
+            ("--private-key", cli.private_key.is_some()),
+            ("--quote-private-key", cli.quote_private_key.is_some()),
+            ("--env-file", cli.env_file.is_some()),
+            ("--config-dir", cli.config_dir.is_some()),
+            ("--dry-run", cli.dry_run),
+            ("--force", cli.force),
+            ("--confirm", cli.confirm),
+        ];
+        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+            bail!("{flag} does not apply to ceremony server-config");
+        }
+        let (network, out) = (network.clone(), out.clone());
+        return run_on_runtime(async move { cloud_agent::ceremony::server_config::run(&network, &out).await }, SHUTDOWN_GRACE);
+    }
     // Env and directory changes happen here, while the process is still single-threaded.
     let config_dir = match cli.config_dir.take() {
         Some(raw) => {
@@ -599,7 +617,7 @@ fn held_by_signer(command: &Commands, get: &dyn Fn(&str) -> Option<String>) -> R
         Commands::Onboard { .. } => ("onboard", "its onboarding runs as a ceremony of the signer's record"),
         _ => return Ok(()),
     };
-    if matches!(agent_logic::signer::SignerMode::from_lookup(get)?, agent_logic::signer::SignerMode::Remote { .. }) {
+    if agent_logic::signer::SignerMode::names_remote(get) {
         bail!("`cloud-agent {name}` does not run here: the operational signer holds this agent's keys; {instead}");
     }
     Ok(())
@@ -1610,7 +1628,7 @@ fn resolve_key_overrides_with(
     let env_has = |name: &str| get(name).is_some_and(|v| !v.trim().is_empty());
     let is_composite_env = is_composite_env_from_lookup(get);
     // The operational signer holds the keys: there is none to ask for.
-    let remote = agent_logic::signer::SignerMode::from_lookup(get).is_ok_and(|mode| mode.is_remote());
+    let remote = agent_logic::signer::SignerMode::names_remote(get);
     let mut private_key = private_key;
     if private_key.is_none()
         && !is_composite_env

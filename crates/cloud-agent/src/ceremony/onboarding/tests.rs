@@ -1,0 +1,238 @@
+use std::fs;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+
+use agent_logic::control_store::ControlEnv;
+use agent_logic::secret::SealedPartyKey;
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_logic::signer::{SignerEndpoint, SignerLink, SignerToken};
+use agent_store::token::{Revocations, Ring};
+use local_operational_signer::tokens::TokenRules;
+use local_operational_signer::{Config, admin, serve};
+use orderbook_proto::ledger::{OnboardingStatus, PreparedTopologyTx};
+use signing_gate::local::sample;
+use signing_gate::policy::tickets::TicketThresholds;
+use signing_gate::record::{PartyRecord, document_sha256};
+use tokio::sync::oneshot;
+
+use super::*;
+
+/// The hosting participant as the server names it, and as its transactions carry it.
+const HOST: &str = "PAR::silvana::1220aaaa";
+const PARTICIPANT: &str = "silvana::1220aaaa";
+
+/// A reference signer on a thread of its own, holding the sample keys and `record`.
+struct Signer {
+    dir: PathBuf,
+    record: PathBuf,
+    stop: Option<oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+fn private_dir(path: &Path) {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn write_key(dir: &Path, key_ref: &str, kind: &str, secret: &[u8]) {
+    let body = serde_json::json!({ "kind": kind, "secret_hex": hex::encode(secret) });
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(dir.join(key_ref)).unwrap();
+    file.write_all(body.to_string().as_bytes()).unwrap();
+}
+
+impl Signer {
+    fn start(name: &str, record: &PartyRecord) -> Self {
+        let dir = std::env::temp_dir().join(format!("ca-onboarding-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        for folder in [dir.clone(), dir.join("records"), dir.join("records/ceremonies"), dir.join("keys"), dir.join("ceremonies")] {
+            private_dir(&folder);
+        }
+        write_key(&dir.join("keys"), "op-p384", "p384", &[sample::OP_P384_SEED; 48]);
+        write_key(&dir.join("keys"), "op-mldsa65", "mldsa65", &[sample::OP_MLDSA65_SEED; 32]);
+        write_key(&dir.join("keys"), "quote", "secp256k1", &[sample::QUOTE_SEED; 32]);
+        let path = admin::write_new_record(&dir.join("records"), record).unwrap();
+        let ring = Ring::parse(&agent_store::token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+        let config = Config {
+            socket: dir.join("s.sock"),
+            records: dir.join("records"),
+            keys: dir.join("keys"),
+            tokens: TokenRules::new(ring, Revocations::default(), signing_gate::Network::Devnet, TEST_HOST_ROLE).unwrap(),
+            allow_uids: Vec::new(),
+            allow_own_uid: true,
+            thresholds: TicketThresholds::parse("").unwrap(),
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name(format!("signer-{name}"))
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+                rt.block_on(serve(config, async {
+                    let _ = stopped.await;
+                }))
+                .unwrap();
+            })
+            .unwrap();
+        for _ in 0..300 {
+            if std::os::unix::net::UnixStream::connect(dir.join("s.sock")).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Self { dir, record: path, stop: Some(stop), thread: Some(thread) }
+    }
+
+    fn remote(&self, record: &PartyRecord) -> Arc<RemoteComposite> {
+        let link = SignerLink {
+            endpoint: SignerEndpoint::Unix(self.dir.join("s.sock")),
+            token: Some(SignerToken::new(&test_signer_token("lp-01", "devnet").unwrap()).unwrap()),
+        };
+        let [p384, mldsa65] = record.root_keys.current.public_keys().unwrap();
+        let (PartyPublicKey::EcP384(p384), PartyPublicKey::MlDsa65(mldsa65)) = (p384, mldsa65) else {
+            panic!("not a composite root pair");
+        };
+        RemoteComposite::connect(&link, agent_control::Network::Devnet, &record.party_id, p384, mldsa65).unwrap()
+    }
+}
+
+impl Drop for Signer {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// The ledger service as far as onboarding uses it: it answers with the four transactions and
+/// keeps what is submitted.
+struct Fake {
+    party_id: String,
+    transactions: Vec<Vec<u8>>,
+    registered: usize,
+    submitted: Vec<SubmitCompositeOnboardingSignaturesRequest>,
+}
+
+impl Ledger for Fake {
+    async fn register(&mut self, request: RegisterCompositeAgentRequest) -> Result<RegisterCompositeAgentResponse, tonic::Status> {
+        assert_eq!(request.registration_signatures.len(), 2, "the operational pair signs the registration");
+        assert!(request.extra_hosts.is_empty() && request.confirmation_threshold == 1);
+        self.registered = self.registered.saturating_add(1);
+        Ok(RegisterCompositeAgentResponse {
+            success: true,
+            message: String::new(),
+            waiting_list_id: 7,
+            status: OnboardingStatus::SignatureRequired as i32,
+            party_id: self.party_id.clone(),
+            synchronizer_id: "global-domain::1220".into(),
+            silvana_participant_uid: HOST.into(),
+            topology_transactions: self
+                .transactions
+                .iter()
+                .map(|tx| PreparedTopologyTx {
+                    tx_kind: String::new(),
+                    serial: 1,
+                    serialized_tx: tx.clone(),
+                    tx_hash: topology::topology_transaction_hash(tx).to_vec(),
+                    required_signer_fingerprints: Vec::new(),
+                })
+                .collect(),
+            multi_hash: None,
+        })
+    }
+
+    async fn submit(
+        &mut self,
+        request: SubmitCompositeOnboardingSignaturesRequest,
+    ) -> Result<SubmitCompositeOnboardingSignaturesResponse, tonic::Status> {
+        let party_id = request.party_id.clone();
+        self.submitted.push(request);
+        Ok(SubmitCompositeOnboardingSignaturesResponse { success: true, party_id, ptp_serial: 1, ..Default::default() })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_closed() {
+    let (mut record, _) = sample::verified_onboarding("lp-1").unwrap();
+    record.hosting.hosts.clear();
+    let hosting = Hosting {
+        hosts: vec![signing_gate::record::Host { participant_uid: PARTICIPANT.into(), permission: 2, onboarding: false }],
+        confirmation_threshold: 1,
+    };
+    let signer = Signer::start("flow", &record);
+    let remote = signer.remote(&record);
+    let agent = agent_logic::signer::resolve_with(SealedPartyKey::RemoteCompositeP384MlDsa65(Arc::clone(&remote)), &ControlEnv::default())
+        .unwrap();
+    let roots = record.root_keys.current.public_keys().unwrap();
+    let ops = record.op_keys.current.public_keys().unwrap();
+    let transactions = topology::fixtures::onboarding(&record.party_id, &roots, &ops, &[(PARTICIPANT.into(), 2, 4)], 1);
+    let mut ledger = Fake { party_id: record.party_id.clone(), transactions, registered: 0, submitted: Vec::new() };
+    let flags = OnboardFlags { invite_code: Some("AGT-TESTINVITE1".into()), agent_name: Some("lp-1".into()), email: None };
+    let folder = signer.dir.join("ceremonies");
+    let mut out = Vec::new();
+
+    let keys = remote.refresh().unwrap();
+    assert!(applies(&keys, &folder, &record.party_id), "the record orders the onboarding");
+    let registered = register(&record.party_id, &agent, &remote, &keys, &flags, &mut ledger).await.unwrap();
+    assert_eq!(registered.registration.hosting_participant, PARTICIPANT);
+    assert_eq!(registered.invite_with_commitment, None, "this invite has no link part");
+    let stop = request_for(&remote, &keys, &registered).unwrap_err().to_string();
+    assert!(stop.contains("record hosting") && stop.contains(&format!("--host {PARTICIPANT}=confirmation")), "{stop}");
+
+    admin::set_hosting(&signer.record, &[format!("{PARTICIPANT}=confirmation")], 1).unwrap();
+    let keys = remote.refresh().unwrap();
+    assert_eq!(keys.hosting, hosting);
+    let registered = register(&record.party_id, &agent, &remote, &keys, &flags, &mut ledger).await.unwrap();
+    assert_eq!(ledger.registered, 2, "a run again registers again, as the server allows");
+    let request = request_for(&remote, &keys, &registered).unwrap();
+    let json = flow::request_bytes(&request).unwrap();
+    let path = folder.join(format!("{}.json", document_sha256(&json)));
+    flow::keep(&path, &json).unwrap();
+    remote.submit_ceremony(&json).unwrap();
+    let mut kept = serde_json::to_vec_pretty(&registered.registration).unwrap();
+    kept.push(b'\n');
+    flow::keep_replacing(&registration_path(&folder), &kept).unwrap();
+    assert_eq!(kept_request(&folder, &remote, &keys).map(|(p, _, _)| p), Some(path.clone()), "a run again finds the kept request");
+    assert!(flow::held_response(&remote, &json).unwrap().is_none(), "the roots have not answered");
+
+    let (_, mut response) = sample::ceremony_response(&request).unwrap();
+    response.request_sha256 = document_sha256(&json);
+    let answer = signer.dir.join("response.json");
+    fs::write(&answer, serde_json::to_vec(&response).unwrap()).unwrap();
+    admin::import_response(&signer.record, &answer).unwrap();
+    let held = flow::held_response(&remote, &json).unwrap().unwrap();
+    assert_eq!(held, response);
+
+    let registration = kept_registration(&folder).unwrap().unwrap();
+    let answered = Answered { request: &request, json: &json, response: &held };
+    submit(&agent, &remote, answered, &registration, &mut ledger, &mut out).await.unwrap();
+    let [submitted] = ledger.submitted.as_slice() else {
+        panic!("one submission");
+    };
+    assert_eq!(submitted.waiting_list_id, 7);
+    let counts: Vec<usize> = submitted.signed_transactions.iter().map(|tx| tx.signatures.len()).collect();
+    assert_eq!(counts, vec![1, 1, 2, 4], "a delegation its own root; the namespace both; the hosting both roots and the pair");
+    assert_eq!(submitted.request_signatures.len(), 2);
+
+    admin::close_ceremony(&signer.record).unwrap();
+    wait_for_close(&remote, Duration::from_secs(5), &mut out).await.unwrap();
+    let keys = remote.refresh().unwrap();
+    assert_eq!((keys.party_state, keys.dnd_serial, keys.ptp_serial), (PartyState::Active, 1, 1));
+    assert!(keys.op_cert.is_some());
+    assert!(applies(&keys, &folder, &record.party_id), "closed, with its ledger steps still to run");
+    flow::keep(&folder.join(DONE_FILE), b"done\n").unwrap();
+    assert!(!applies(&keys, &folder, &record.party_id), "nothing left once they ran");
+}
+
+#[test]
+fn hostings_are_the_same_in_any_order() {
+    let host = |uid: &str, permission: i32| signing_gate::record::Host { participant_uid: uid.into(), permission, onboarding: false };
+    let a = Hosting { hosts: vec![host("PAR::a", 2), host("PAR::b", 3)], confirmation_threshold: 1 };
+    let b = Hosting { hosts: vec![host("PAR::b", 3), host("PAR::a", 2)], confirmation_threshold: 1 };
+    assert!(same_hosting(&a, &b));
+    assert!(!same_hosting(&a, &Hosting { confirmation_threshold: 2, ..b.clone() }));
+    assert!(!same_hosting(&a, &Hosting { hosts: vec![host("PAR::a", 2)], confirmation_threshold: 1 }));
+    assert_eq!(hosts_text(&Hosting { hosts: Vec::new(), confirmation_threshold: 1 }), "no hosts");
+}

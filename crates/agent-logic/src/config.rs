@@ -2451,6 +2451,7 @@ fn remote_party_key(
             crate::control_store::CHAIN_ENV
         ),
     };
+    link.check_token_for(network.as_str())?;
     let root = |name: &str| {
         non_blank_env(get, name)
             .ok_or_else(|| anyhow!("{name} is required when the operational signer holds the keys"))

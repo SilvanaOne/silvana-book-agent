@@ -299,6 +299,11 @@ pub fn ceremony_request(record: &PartyRecord, kind: CeremonyKind) -> CeremonyReq
 
 /// The first control entry of `record`'s party, linking one controller, made at `made`.
 pub fn genesis_entry(record: &PartyRecord, made: i64) -> Result<Vec<u8>> {
+    genesis_entry_for(record, made, false)
+}
+
+/// [`genesis_entry`], from an invite's descriptor, which names no agent, when `invited`.
+pub fn genesis_entry_for(record: &PartyRecord, made: i64, invited: bool) -> Result<Vec<u8>> {
     use agent_control::{
         Capability, CapabilitySet, ControlState, ControllerDescriptor, ControllerKey, EntryBuilder, Label,
         LinkDescriptor, LinkPurpose, Network, Nonce16, OwnerAccount, PartyId, RpPolicy, UtcTime,
@@ -324,7 +329,7 @@ pub fn genesis_entry(record: &PartyRecord, made: i64) -> Result<Vec<u8>> {
         network,
         LinkPurpose::Link,
         OwnerAccount::new(42).map_err(|_| failed("the owner"))?,
-        Some(party.clone()),
+        (!invited).then(|| party.clone()),
         Nonce16([0x31; 16]),
         at(expires)?,
         vec![controller],
@@ -336,7 +341,7 @@ pub fn genesis_entry(record: &PartyRecord, made: i64) -> Result<Vec<u8>> {
             &descriptor.encode().map_err(|_| failed("the descriptor"))?,
             &descriptor.commitment().map_err(|_| failed("the commitment"))?,
             &RpPolicy::for_network(network),
-            false,
+            invited,
             at(made)?,
         )
         .map_err(|e| failed(e.code_name()))?;
@@ -350,6 +355,16 @@ pub fn genesis(hint: &str, made: i64) -> Result<(PartyRecord, CeremonyRequest)> 
     let mut request = ceremony_request(&record, CeremonyKind::Genesis);
     request.topology_transactions_b64.clear();
     request.control_entry_b64 = Some(STANDARD.encode(genesis_entry(&record, made)?));
+    Ok((record, request))
+}
+
+/// [`genesis`] from the invite the agent registered with: its descriptor names no agent.
+pub fn genesis_by_invite(hint: &str, made: i64) -> Result<(PartyRecord, CeremonyRequest)> {
+    let mut record = composite_record(hint)?;
+    record.ceremony_order = Some(CeremonyKind::Genesis);
+    let mut request = ceremony_request(&record, CeremonyKind::Genesis);
+    request.topology_transactions_b64.clear();
+    request.control_entry_b64 = Some(STANDARD.encode(genesis_entry_for(&record, made, true)?));
     Ok((record, request))
 }
 

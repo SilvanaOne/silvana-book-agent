@@ -104,9 +104,13 @@ impl fmt::Display for SignerEndpoint {
     }
 }
 
-/// The agent's token for its signer; it is never printed.
+/// The agent's ML-DSA-65 token for its signer, whose signature the signer checks; it is never
+/// printed.
 #[derive(Clone, PartialEq, Eq)]
-pub struct SignerToken(String);
+pub struct SignerToken {
+    raw: String,
+    claims: agent_store::token::Claims,
+}
 
 impl SignerToken {
     pub fn new(token: &str) -> Result<Self> {
@@ -114,12 +118,49 @@ impl SignerToken {
             !token.is_empty() && token.len() <= MAX_SIGNER_TOKEN && token.bytes().all(|b| b.is_ascii_graphic()),
             "{SIGNER_JWT_ENV} is not a token a header can carry"
         );
-        Ok(Self(token.to_owned()))
+        let claims = agent_store::token::shape(token).map_err(|e| anyhow!("{SIGNER_JWT_ENV} is not an ML-DSA-65 signer token: {e}"))?;
+        Ok(Self { raw: token.to_owned(), claims })
     }
 
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.raw
     }
+
+    /// Refuses the token for another network's signer or once expired; the seconds it has left
+    /// when it is due for renewal.
+    pub fn check_for(&self, network: &str, now_secs: u64) -> Result<Option<u64>> {
+        let wanted = agent_store::token::audience(network);
+        ensure!(self.claims.aud == wanted, "{SIGNER_JWT_ENV} is for {}, not {wanted}", self.claims.aud);
+        ensure!(self.claims.exp > now_secs, "{SIGNER_JWT_ENV} has expired: mint a new one");
+        let left = self.claims.exp.saturating_sub(now_secs);
+        Ok((left <= agent_store::token::RENEW_WITHIN_SECS).then_some(left))
+    }
+}
+
+/// The seed the test tokens are minted from; a test signer's ring is made from it.
+#[cfg(any(test, feature = "testkit"))]
+pub const TEST_TOKEN_SEED: [u8; 32] = [7; 32];
+/// The ring and host role of the test tokens.
+#[cfg(any(test, feature = "testkit"))]
+pub const TEST_TOKEN_RING: &str = "test-ring";
+#[cfg(any(test, feature = "testkit"))]
+pub const TEST_HOST_ROLE: &str = "lp-host-01";
+
+/// A day's token for `lp` on `network`, from [`TEST_TOKEN_SEED`].
+#[cfg(any(test, feature = "testkit"))]
+pub fn test_signer_token(lp: &str, network: &str) -> Result<String> {
+    agent_store::token::mint(
+        &TEST_TOKEN_SEED,
+        &agent_store::token::Mint {
+            ring_id: TEST_TOKEN_RING,
+            token_id: lp,
+            lp,
+            host_role: TEST_HOST_ROLE,
+            network,
+            issued_at: crate::clock::now_secs(),
+            ttl_secs: 86_400,
+        },
+    )
 }
 
 impl fmt::Debug for SignerToken {
@@ -138,6 +179,17 @@ pub struct SignerLink {
 impl fmt::Display for SignerLink {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.endpoint.fmt(f)
+    }
+}
+
+impl SignerLink {
+    /// The token checked against the agent's network, with a warning while it is due for renewal.
+    pub fn check_token_for(&self, network: &str) -> Result<()> {
+        let token = self.token.as_ref().ok_or_else(|| anyhow!("{SIGNER_JWT_ENV} is not set"))?;
+        if let Some(left) = token.check_for(network, crate::clock::now_secs())? {
+            tracing::warn!(days_left = left.checked_div(86_400).unwrap_or(0), "{SIGNER_JWT_ENV} expires soon: mint a new one");
+        }
+        Ok(())
     }
 }
 
@@ -168,8 +220,10 @@ impl SignerMode {
                         SignerEndpoint::Unix(socket)
                     }
                 };
-                let token = value(SIGNER_JWT_ENV).map(|t| SignerToken::new(&t)).transpose()?;
-                Ok(Self::Remote { link: SignerLink { endpoint, token } })
+                let token = value(SIGNER_JWT_ENV).ok_or_else(|| {
+                    anyhow!("{SIGNER_MODE_ENV}={SIGNER_MODE_REMOTE} needs {SIGNER_JWT_ENV}, the agent's ML-DSA-65 token for its signer")
+                })?;
+                Ok(Self::Remote { link: SignerLink { endpoint, token: Some(SignerToken::new(&token)?) } })
             }
             Some(other) => bail!("{SIGNER_MODE_ENV} must be local or {SIGNER_MODE_REMOTE}, not {other:?}"),
         }
@@ -177,6 +231,11 @@ impl SignerMode {
 
     pub fn from_env() -> Result<Self> {
         Self::from_lookup(&|name| std::env::var(name).ok())
+    }
+
+    /// Whether the env names the remote signer, even when the rest of its settings are wrong.
+    pub fn names_remote(get: &dyn Fn(&str) -> Option<String>) -> bool {
+        get(SIGNER_MODE_ENV).is_some_and(|v| v.trim().eq_ignore_ascii_case(SIGNER_MODE_REMOTE))
     }
 
     pub fn is_remote(&self) -> bool {
@@ -256,6 +315,8 @@ pub struct RemoteKeys {
     pub party_state: PartyState,
     pub ceremony_order: Option<CeremonyKind>,
     pub thresholds: TicketThresholds,
+    /// The hosts the signer's record names, and its threshold.
+    pub hosting: signing_gate::record::Hosting,
 }
 
 impl RemoteKeys {
@@ -732,6 +793,18 @@ impl Scope {
             ceremony_order,
             thresholds: TicketThresholds::from_map(&response.ticket_threshold_amounts)
                 .map_err(|e| anyhow!("the operational signer serves malformed ticket thresholds: {e:#}"))?,
+            hosting: signing_gate::record::Hosting {
+                hosts: response
+                    .hosts
+                    .iter()
+                    .map(|host| signing_gate::record::Host {
+                        participant_uid: host.participant_uid.clone(),
+                        permission: host.permission,
+                        onboarding: host.onboarding,
+                    })
+                    .collect(),
+                confirmation_threshold: response.confirmation_threshold,
+            },
         })
     }
 
@@ -1463,12 +1536,21 @@ mod tests {
         let mode = |pairs: &[(&str, &str)]| SignerMode::from_lookup(&lookup(pairs));
         assert_eq!(mode(&[]).unwrap(), SignerMode::Local);
         assert_eq!(mode(&[(SIGNER_MODE_ENV, " Local ")]).unwrap(), SignerMode::Local);
+        let token = test_signer_token("lp-01", "devnet").unwrap();
         let unix = |path: &str| SignerMode::Remote {
-            link: SignerLink { endpoint: SignerEndpoint::Unix(PathBuf::from(path)), token: None },
+            link: SignerLink {
+                endpoint: SignerEndpoint::Unix(PathBuf::from(path)),
+                token: Some(SignerToken::new(&token).unwrap()),
+            },
         };
-        assert_eq!(mode(&[(SIGNER_MODE_ENV, "remote")]).unwrap(), unix(DEFAULT_SIGNER_SOCKET));
-        assert_eq!(mode(&[(SIGNER_MODE_ENV, "REMOTE"), (SIGNER_SOCKET_ENV, "/tmp/s.sock")]).unwrap(), unix("/tmp/s.sock"));
-        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_SOCKET_ENV, "s.sock")]).is_err());
+        assert_eq!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_JWT_ENV, &token)]).unwrap(), unix(DEFAULT_SIGNER_SOCKET));
+        assert_eq!(
+            mode(&[(SIGNER_MODE_ENV, "REMOTE"), (SIGNER_SOCKET_ENV, "/tmp/s.sock"), (SIGNER_JWT_ENV, &token)]).unwrap(),
+            unix("/tmp/s.sock")
+        );
+        let missing = mode(&[(SIGNER_MODE_ENV, "remote")]).unwrap_err().to_string();
+        assert!(missing.contains("needs SIGNER_JWT"), "remote mode needs a token: {missing}");
+        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_SOCKET_ENV, "s.sock"), (SIGNER_JWT_ENV, &token)]).is_err());
         assert!(mode(&[(SIGNER_SOCKET_ENV, "/tmp/s.sock")]).is_err());
         assert!(mode(&[(SIGNER_MODE_ENV, "kms")]).is_err());
     }
@@ -1480,29 +1562,61 @@ mod tests {
             SignerMode::Remote { link } => link,
             SignerMode::Local => panic!("local"),
         };
+        let token = test_signer_token("lp-01", "devnet").unwrap();
         let link = remote(&[
             (SIGNER_MODE_ENV, "remote"),
             (SIGNER_ENDPOINT_ENV, "unix:/run/lp-signer/signer.sock"),
-            (SIGNER_JWT_ENV, "eyJ.a.b"),
+            (SIGNER_JWT_ENV, &token),
         ]);
         assert_eq!(link.endpoint, SignerEndpoint::Unix(PathBuf::from("/run/lp-signer/signer.sock")));
-        assert_eq!(link.token.as_ref().map(SignerToken::as_str), Some("eyJ.a.b"));
-        assert!(!format!("{link:?}").contains("eyJ.a.b"), "the token is never printed");
+        assert_eq!(link.token.as_ref().map(SignerToken::as_str), Some(token.as_str()));
+        let (_, signature) = token.rsplit_once('.').unwrap();
+        assert!(!format!("{link:?}").contains(signature), "the token is never printed");
         assert_eq!(
-            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "https://signer.example:7443")]).endpoint,
+            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "https://signer.example:7443"), (SIGNER_JWT_ENV, &token)]).endpoint,
             SignerEndpoint::Url("https://signer.example:7443".into())
         );
         assert!(matches!(
-            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "http://[::1]:7443")]).endpoint,
+            remote(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "http://[::1]:7443"), (SIGNER_JWT_ENV, &token)]).endpoint,
             SignerEndpoint::Url(_)
         ));
         for bad in ["http://signer.example:7443", "unix:relative.sock", "ftp://x", "https://x/path", "signer.sock"] {
-            assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, bad)]).is_err(), "{bad}");
+            assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, bad), (SIGNER_JWT_ENV, &token)]).is_err(), "{bad}");
         }
-        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "unix:/a"), (SIGNER_SOCKET_ENV, "/b")]).is_err());
-        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_JWT_ENV, "two words")]).is_err());
+        assert!(mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_ENDPOINT_ENV, "unix:/a"), (SIGNER_SOCKET_ENV, "/b"), (SIGNER_JWT_ENV, &token)]).is_err());
+        let random = "0123456789abcdef".repeat(4);
+        for bad in ["two words", "eyJ.a.b", random.as_str()] {
+            let refused = mode(&[(SIGNER_MODE_ENV, "remote"), (SIGNER_JWT_ENV, bad)]).unwrap_err().to_string();
+            assert!(refused.contains("SIGNER_JWT"), "{refused}");
+        }
         assert!(mode(&[(SIGNER_ENDPOINT_ENV, "unix:/a")]).is_err(), "local mode takes no endpoint");
         assert!(mode(&[(SIGNER_JWT_ENV, "t")]).is_err(), "local mode takes no token");
+    }
+
+    #[test]
+    fn the_token_must_be_for_the_agents_network_and_unexpired() {
+        const DAY: u64 = 86_400;
+        let now = crate::clock::now_secs();
+        let year = agent_store::token::Mint {
+            ring_id: TEST_TOKEN_RING,
+            token_id: "y1",
+            lp: "lp-01",
+            host_role: TEST_HOST_ROLE,
+            network: "devnet",
+            issued_at: now,
+            ttl_secs: 365 * DAY,
+        };
+        let token = SignerToken::new(&agent_store::token::mint(&TEST_TOKEN_SEED, &year).unwrap()).unwrap();
+        assert_eq!(token.check_for("devnet", now).unwrap(), None);
+        assert_eq!(token.check_for("devnet", now + 340 * DAY).unwrap(), Some(25 * DAY), "due for renewal within 30 days");
+        assert!(token.check_for("devnet", now + 365 * DAY).unwrap_err().to_string().contains("expired"));
+        assert!(token.check_for("mainnet", now).unwrap_err().to_string().contains("signing-service.devnet"));
+        let token = SignerToken::new(&test_signer_token("lp-01", "devnet").unwrap()).unwrap();
+        assert!(token.check_for("devnet", now).unwrap().is_some_and(|left| left <= DAY), "a day's token is always due");
+        let link = SignerLink { endpoint: SignerEndpoint::Unix(PathBuf::from("/a")), token: Some(token) };
+        assert!(link.check_token_for("devnet").is_ok());
+        assert!(link.check_token_for("mainnet").is_err());
+        assert!(SignerLink { token: None, ..link }.check_token_for("devnet").is_err());
     }
 
     #[test]

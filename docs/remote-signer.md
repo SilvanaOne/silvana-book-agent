@@ -17,12 +17,15 @@ Set these in the agent's `.env`:
 | --- | --- |
 | `SIGNER_MODE` | `remote` (the default is `local`) |
 | `SIGNER_SOCKET` | Absolute path of the signer's socket (default `/run/silvana-signer/signer.sock`) |
+| `SIGNER_JWT` | The agent's token for its signer: an ML-DSA-65 JWT that names its LP (`lp-NN`), the host role that presents it (`lp-host-NN`), and `signing-service.<network>` as its audience. It is sent with every call, and the signer checks its signature |
 | `PARTY_AGENT_ROOT_P384_PUBLIC_KEY`, `PARTY_AGENT_ROOT_MLDSA65_PUBLIC_KEY` | The party's root public keys. The agent accepts the signer's keys only when these roots certify them |
 | `CANTON_CHAIN` | `devnet` or `mainnet` |
 | `PARTY_FEE`, `PARTY_PREPAID_TRAFFIC`, `PARTY_TRAFFIC_FEE` | The platform parties. With a remote signer every fee is checked against them, so the agent refuses to start while any is unset |
 
 The agent refuses to start while any private key is set in `.env`. On the command line,
-`--private-key` and `--quote-private-key` are refused too.
+`--private-key` and `--quote-private-key` are refused too. It also refuses a `SIGNER_JWT` that is
+not such a token, one for another network, and an expired one, and warns when it expires within
+30 days.
 
 ## Running commands as the agent
 
@@ -34,30 +37,76 @@ and its parents.
   signer. The signer applies the party's rules and counts its caps across the agent and the CLI
   together.
 - `key`, `hosting` and `onboard` need the keys in `.env`, so they are refused in remote mode. Use
-  `ceremony` instead.
+  `ceremony` instead: a new agent onboards by ceremony, as below.
 - Each command that reaches the rpc opens a session, and the signer limits how many sessions it
   certifies an hour. `ceremony status` opens none.
 
 ## Ceremonies
 
-The signer's record names the ceremony that is due: an operational key rotation, a recovery of
-lost operational keys, a root rotation, a hosting change, or the genesis of the agent's control
-log.
+The signer's record names the ceremony that is due: the onboarding of a new agent, an operational
+key rotation, a recovery of lost operational keys, a root rotation, a hosting change, or the
+genesis of the agent's control log.
 
 | Command | What it does |
 | --- | --- |
 | `cloud-agent ceremony status` | Shows the record's state, the ceremony it orders, the serials and any pending keys |
 | `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder. It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
 | `cloud-agent ceremony finish --request <file>` | Finishes a kept request once the roots have answered. Without `--response`, the answer is taken from the signer |
+| `cloud-agent ceremony server-config --network <net> --out <new folder>` | Writes the rpc's agent config into a new folder: `server.env` and `agent.toml`, for the signer's operator. It needs no agent, key or login |
 
-`run` takes `--remove-host <UID>` and `--threshold <N>` for hosting changes, and `--code <LNK-…>`
-for a genesis. If the roots have already answered a kept request for the ceremony that is due,
+`run` takes `--invite-code <AGT-…>`, `--agent-name <name>` and `--email` for an onboarding,
+`--remove-host <UID>` and `--threshold <N>` for hosting changes, and `--code` for a genesis: a link
+code (`LNK-…`), or the invite code the agent registered with, whose link part names its owner. If the roots have already answered a kept request for the ceremony that is due,
 `run` finishes that request instead of preparing a new one. A dropped terminal session loses
 nothing: the request is kept before the wait, and `ceremony finish --request <file>` finishes it
 later.
 
 After the finish step, close the ceremony in the signer's record. Then start the agent, which
 signs with the new keys and serials.
+
+## Onboarding a new agent
+
+A new agent's roots are made on the offline machine and never leave it; its operational keys are
+made in the signer. Its party id is the agent's hint and the namespace of its two roots.
+
+1. **Offline:** `cloud-agent airgap init-root --dir <folder>` writes the root seed and
+   `root-pub.json`, its public half.
+2. **The signer's operator:**
+   - `local-operational-signer keygen` makes the operational pair (`op-p384`, `op-mldsa65`) and
+     the quote key (`quote`).
+   - `cloud-agent ceremony server-config --network devnet --out <new folder>` fetches the rpc's
+     agent config.
+   - `local-operational-signer record new --records <folder> --root-pub root-pub.json --hint <name>
+     --lp lp-NN --network devnet --keys <folder> --server-env <server.env>` writes the record:
+     `PROVISIONING`, with the onboarding ordered. It prints the party id.
+   - `local-operational-signer config put --record <record> --server-env <server.env>
+     --agent-toml <agent.toml>` writes the agent's config into the store, and `token mint` makes
+     its `SIGNER_JWT`.
+3. **The agent's host:** `cloud-agent ceremony run --invite-code <AGT-…> --agent-name <name>`.
+   - The operational keys sign the registration.
+   - While the record names no hosts, `run` stops and prints the host the server named. The
+     operator sets it with `local-operational-signer record hosting --record <record> --host
+     <participant>=confirmation --threshold 1`, and `run` is started again.
+   - `run` then keeps the request and hands it to the signer.
+4. **Offline:** `cloud-agent airgap sign` signs the four topology transactions and the op-cert, once
+   `sign serial 1` is typed.
+5. **The signer's operator:** `local-operational-signer ceremony import --record <record>
+   --response <file>` checks the answer against the request the signer kept.
+6. **The host:** the waiting `run` adds the operational signatures, submits the topology, and
+   waits for the close.
+7. **The signer's operator:** `local-operational-signer ceremony close --record <record>`: the
+   record becomes `ACTIVE`, with the op-cert.
+8. **The host:** `run` opens the agent's first session and does the ledger steps: preapprovals,
+   the user service, the faucet on devnet, the first top-up, and USDCx where its bridge runs. A
+   `run` started again picks up where the last one stopped.
+
+**Linking the agent to its owner.**
+1. The operator orders a genesis: `local-operational-signer record order --record <record> --order genesis`.
+2. The host runs `cloud-agent ceremony run --code <the same AGT-… invite>`.
+3. On the offline machine, `airgap sign` asks for `sign owner <account>`.
+4. The operator imports the answer, `run` uploads the first control entry, and the operator closes the ceremony.
+
+Then start the agent.
 
 ## The offline machine
 
@@ -102,7 +151,7 @@ keeps the folder.
 | Variable | Value |
 | --- | --- |
 | `SIGNER_ENDPOINT` | In place of `SIGNER_SOCKET`: `unix:<path>`, `https://host[:port]`, or `http://` to `127.0.0.1` or `[::1]` only |
-| `SIGNER_JWT` | The agent's token, sent with every call to the signer and its store |
+| `SIGNER_JWT` | The agent's token, as above: sent with every call to the signer and its store |
 | `AGENT_STORE` | `signer`, the default when `SIGNER_JWT` is set, or `disk` |
 
 - **The start.** The agent reads its env values and `agent.toml` from the store, and they replace
@@ -126,16 +175,33 @@ keeps the folder.
   network the USDCx logs belong to.
 
 The reference signer serves the store from `--records`, for the parties it holds records for, to
-callers whose token it lists under `store-tokens/`.
+a caller whose token names the LP of the party's record (its `lp_id`).
 
 ## Running the reference signer
 
-`local-operational-signer serve --socket <path> --records <folder> --keys <folder>` runs the
-reference signer. Run it as a user of its own, not as the agent's user: a caller with the
-signer's uid could rewrite the records and read the keys.
+`local-operational-signer serve --socket <path> --records <folder> --keys <folder> --network devnet
+--token-ring <file> --host-role lp-host-01` runs the reference signer. Run it as a user of its own,
+not as the agent's user: a caller with the signer's uid could rewrite the records and read the keys.
 
-- **Records.** The record folder, its `ceremonies/` folder and each record must belong to the
-  signer's user, and group and others must not be able to write them. Otherwise the signer
+- **Tokens.** Every call needs a token from the ring that names the signer's network and host role.
+  Its LP calls as `lp-NN-signer`, the `caller` its record names, and the record's `lp_id` is
+  `lp-NN`. `--revoked-kids` and `--revoked-subs` refuse tokens by key id or by LP.
+  - `local-operational-signer token keygen --seed-file <new file> --ring <id>` makes a ring's seed
+    in a new private file and prints its entry for the `--token-ring` file: one
+    `<ring>=<base64url SHA-256>` line per ring. The seed mints tokens for every LP: keep it off the
+    host.
+  - `local-operational-signer token mint --seed-file <file> --ring <id> --token-id <id> --lp lp-NN
+    --host-role lp-host-NN --network devnet --out <new file>` writes a token into a new private
+    file, for the agent's `SIGNER_JWT`. It lives 365 days unless `--ttl-days` says less.
+- **Its operator's commands.** `record new`, `record hosting` and `record order` write records;
+  `ceremony import` and `ceremony close` take a ceremony's answer into a record and close it;
+  `config put` writes an agent's config. They replace a file only through a private temporary
+  file beside it, and print what changed.
+- **One network.** The signer serves the network `--network` names; it does not read records of
+  another.
+
+- **Records.** The record folder, its `ceremonies/` folder, each record and the ring file must
+  belong to the signer's user, and group and others must not be able to write them. Otherwise the signer
   refuses to start, or refuses the calls that need that record. Ceremony requests are written to
   `ceremonies/` with mode 0600.
 - **Keys.** The key folder has mode 0700 and its files 0600. `local-operational-signer keygen`

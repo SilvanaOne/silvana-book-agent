@@ -179,6 +179,29 @@ fn onboarding_certifies_the_first_serials() {
 }
 
 #[test]
+fn onboarding_is_at_the_first_serials_and_dated_near_the_signers_clock() {
+    let (_, request) = sample::verified_onboarding("lp-1").unwrap();
+    let mut early = request.clone();
+    early.dnd_serial = 0;
+    early.ptp_serial = 0;
+    assert!(verify_request(&early).unwrap_err().to_string().contains("serials 1/1"));
+    check_fresh(&request, 1_800_000_200).unwrap();
+    assert!(check_fresh(&request, 1_800_000_000 + 86_401).is_err(), "an op-cert issued over a day ago");
+    assert!(check_fresh(&request, 1_800_000_100 - 301).is_err(), "a request dated ahead of the clock");
+    let (_, rotation) = sample::verified_op_rotation("lp-1").unwrap();
+    check_fresh(&rotation, 0).unwrap();
+}
+
+#[test]
+fn a_genesis_from_the_agents_invite_is_checked_as_one_from_a_link_code() {
+    let (record, request) = sample::genesis_by_invite("lp-1", 1_800_000_000).unwrap();
+    verify_request(&request).unwrap();
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    let closed = close(&record, &json, &response).unwrap();
+    assert_eq!((closed.state, closed.ceremony_order), (PartyState::Active, None));
+}
+
+#[test]
 fn genesis_closes_its_order_and_keeps_the_op_cert() {
     let (record, request) = sample::genesis("lp-1", 1_800_000_000).unwrap();
     let (json, response) = sample::ceremony_response(&request).unwrap();

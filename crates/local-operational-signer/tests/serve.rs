@@ -4,21 +4,43 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_store::token::{self, Revocations, Ring};
 use hyper_util::rt::TokioIo;
 use local_operational_signer::keys::{self, KeyKind};
+use local_operational_signer::tokens::TokenRules;
 use local_operational_signer::{Config, serve};
 use orderbook_proto::signer::operational_signer_client::OperationalSignerClient;
 use orderbook_proto::signer::{self as proto, sign_request, sign_response, submit_ceremony_response};
+use signing_gate::Network;
 use signing_gate::local::sample;
 use signing_gate::policy::tickets::TicketThresholds;
 use signing_gate::record::{PartyRecord, document_sha256};
 use tokio::io::AsyncReadExt as _;
 use tokio::net::UnixStream;
 use tokio::sync::oneshot;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
+
+/// The test agent's token: LP lp-01 on devnet, from the test ring.
+static TOKEN: LazyLock<String> = LazyLock::new(|| test_signer_token("lp-01", "devnet").unwrap());
+
+type Bearer = fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
+
+fn bearer(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status> {
+    request.metadata_mut().insert("authorization", format!("Bearer {}", *TOKEN).parse().unwrap());
+    Ok(request)
+}
+
+/// The test ring, devnet and the test host role.
+fn token_rules() -> TokenRules {
+    let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+    TokenRules::new(ring, Revocations::default(), Network::Devnet, TEST_HOST_ROLE).unwrap()
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -38,7 +60,6 @@ impl Fixture {
         record.op_keys.current.mldsa65_spki = keys::generate(&keys, "op-mldsa65", KeyKind::Mldsa65).unwrap();
         record.quote_key.current.spki = keys::generate(&keys, "quote", KeyKind::Secp256k1).unwrap();
         record.op_cert = Some(sample::op_cert(&record).unwrap());
-        record.caller = "local".into();
         let fixture = Self { dir, record };
         fixture.write_record();
         fixture
@@ -63,7 +84,7 @@ impl Fixture {
             socket: self.socket(),
             records: self.dir.join("records"),
             keys: self.dir.join("keys"),
-            caller: "local".into(),
+            tokens: token_rules(),
             allow_uids,
             allow_own_uid: true,
             thresholds: TicketThresholds::parse("USDCx=50").unwrap(),
@@ -106,20 +127,25 @@ impl Drop for Fixture {
     }
 }
 
-async fn try_client(socket: &Path) -> Result<OperationalSignerClient<Channel>, tonic::transport::Error> {
+async fn channel(socket: &Path) -> Result<Channel, tonic::transport::Error> {
     let socket = socket.to_path_buf();
-    let channel = Endpoint::try_from("http://[::]:50051")
+    Endpoint::try_from("http://[::]:50051")
         .unwrap()
         .connect_with_connector(service_fn(move |_: Uri| {
             let socket = socket.clone();
             async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(socket).await?)) }
         }))
-        .await?;
-    Ok(OperationalSignerClient::new(channel))
+        .await
 }
 
-async fn client(socket: &Path) -> OperationalSignerClient<Channel> {
-    try_client(socket).await.unwrap()
+/// A client that sends no token.
+async fn try_client(socket: &Path) -> Result<OperationalSignerClient<Channel>, tonic::transport::Error> {
+    Ok(OperationalSignerClient::new(channel(socket).await?))
+}
+
+/// A client that sends the test agent's token on every call.
+async fn client(socket: &Path) -> OperationalSignerClient<InterceptedService<Channel, Bearer>> {
+    OperationalSignerClient::with_interceptor(channel(socket).await.unwrap(), bearer as Bearer)
 }
 
 /// What a peer reads first, before it sends anything: the server's settings, or nothing.
@@ -375,5 +401,38 @@ async fn the_socket_path_is_guarded() {
     let stop = f.start(Vec::new()).await;
     let err = serve(f.config(Vec::new()), async {}).await.unwrap_err();
     assert!(err.to_string().contains("another signer answers"), "{err:#}");
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn every_call_needs_a_token_from_the_ring_for_this_host_and_the_records_lp() {
+    let f = Fixture::new("tokens");
+    let mut config = f.config(Vec::new());
+    config.tokens.revoked = Revocations::parse("test-ring.lp-09", "").unwrap();
+    let stop = f.start_with(config).await;
+    let mut plain = try_client(&f.socket()).await.unwrap();
+    let with = |token: &str| {
+        let mut request = tonic::Request::new(f.keys_request());
+        request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        request
+    };
+    let mint = |seed: &[u8; 32], lp: &str, host_role: &str, network: &str| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        token::mint(seed, &token::Mint { ring_id: TEST_TOKEN_RING, token_id: lp, lp, host_role, network, issued_at: now, ttl_secs: 3_600 })
+            .unwrap()
+    };
+    assert_eq!(plain.get_keys(f.keys_request()).await.unwrap_err().code(), tonic::Code::Unauthenticated, "no token");
+    for (token, why) in [
+        ("0123456789abcdef".repeat(4), "a random string"),
+        (mint(&[8; 32], "lp-01", TEST_HOST_ROLE, "devnet"), "another seed"),
+        (mint(&TEST_TOKEN_SEED, "lp-01", "lp-host-02", "devnet"), "another host role"),
+        (mint(&TEST_TOKEN_SEED, "lp-01", TEST_HOST_ROLE, "mainnet"), "another network"),
+        (mint(&TEST_TOKEN_SEED, "lp-09", TEST_HOST_ROLE, "devnet"), "a revoked token"),
+    ] {
+        assert_eq!(plain.get_keys(with(&token)).await.unwrap_err().code(), tonic::Code::Unauthenticated, "{why}");
+    }
+    let other_lp = mint(&TEST_TOKEN_SEED, "lp-02", TEST_HOST_ROLE, "devnet");
+    assert_eq!(plain.get_keys(with(&other_lp)).await.unwrap_err().code(), tonic::Code::PermissionDenied, "another LP's record");
+    assert!(plain.get_keys(with(&TOKEN)).await.is_ok(), "the record's own LP");
     let _ = stop.send(());
 }

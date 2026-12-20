@@ -248,6 +248,7 @@ mod tests {
             party_state: PartyState::Active,
             ceremony_order: None,
             thresholds: Default::default(),
+            hosting: signing_gate::record::Hosting { hosts: Vec::new(), confirmation_threshold: 1 },
         };
         assert_eq!(target_key(&keys), Some("30aa"));
         keys.quote_spki_pending_hex = Some("30bb".into());

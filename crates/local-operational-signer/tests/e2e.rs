@@ -994,7 +994,7 @@ fn an_onboarding_request_signs_only_while_provisioning() {
     let ops = fingerprints(op_keys(&record));
     let registration = |op_keys: &str| {
         format!(
-            "msg_type=RegisterCompositeAgentRequest\nparty_hint=onboarding\nroot_threshold=2\nroot_keys={roots}\nop_threshold=2\nop_keys={op_keys}\n"
+            "msg_type=RegisterCompositeAgentRequest\nparty_hint=onboarding\nroot_threshold=2\nroot_keys={roots}\nop_threshold=2\nop_keys={op_keys}\nconfirmation_threshold=1\n"
         )
         .into_bytes()
     };

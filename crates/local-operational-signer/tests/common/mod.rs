@@ -16,10 +16,13 @@ use agent_control::{
 };
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
 use agent_logic::signer::{AgentSigner, Authorization, LedgerSignatures, OwnRequestBytes, RemoteComposite, TxContext};
+use agent_store::token::{self, Revocations, Ring};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hyper_util::rt::TokioIo;
+use local_operational_signer::tokens::TokenRules;
 use local_operational_signer::{Config, serve};
 use message_signing::PartyPublicKey;
 use message_signing::agent_session::{CompositeSessionCert, SessionScopes};
@@ -35,8 +38,19 @@ use tokio::sync::oneshot;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
 
-/// The principal every peer of the test signers calls as.
+/// The principal the test agent's token calls as: LP lp-01.
 pub const CALLER: &str = "lp-01-signer";
+
+/// The rules the test signers hold: the test ring, devnet and the test host role.
+pub fn token_rules() -> TokenRules {
+    let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+    TokenRules::new(ring, Revocations::default(), Network::Devnet, TEST_HOST_ROLE).unwrap()
+}
+
+/// The test agent's token: LP lp-01 on devnet.
+pub fn agent_token() -> String {
+    test_signer_token("lp-01", "devnet").unwrap()
+}
 /// Seeds of the next operational pair and quote key, which the signers also hold.
 pub const NEXT_OP_P384_SEED: u8 = 31;
 pub const NEXT_OP_MLDSA65_SEED: u8 = 32;
@@ -124,7 +138,7 @@ impl Signer {
             socket: signer.socket(),
             records: signer.dir.join("records"),
             keys,
-            caller: CALLER.into(),
+            tokens: token_rules(),
             allow_uids: Vec::new(),
             allow_own_uid: true,
             thresholds: TicketThresholds::parse(thresholds).unwrap(),
@@ -189,14 +203,20 @@ impl Drop for Signer {
     }
 }
 
-/// A client that sends whatever it is given, as a compromised agent could.
+/// A client that sends whatever it is given with the agent's token, as a compromised agent could.
 pub struct Raw {
     rt: tokio::runtime::Runtime,
     client: OperationalSignerClient<Channel>,
+    token: Option<String>,
 }
 
 impl Raw {
     pub fn connect(socket: &Path) -> Self {
+        Self::connect_with(socket, Some(agent_token()))
+    }
+
+    /// A client that sends `token`, or none.
+    pub fn connect_with(socket: &Path, token: Option<String>) -> Self {
         let rt = runtime();
         let socket = socket.to_path_buf();
         let channel = rt
@@ -212,12 +232,24 @@ impl Raw {
         let client = OperationalSignerClient::new(channel)
             .max_decoding_message_size(8 * 1024 * 1024)
             .max_encoding_message_size(8 * 1024 * 1024);
-        Self { rt, client }
+        Self { rt, client, token }
+    }
+
+    fn request<T>(&self, message: T) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(message);
+        if let Some(token) = &self.token {
+            request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        request
     }
 
     pub fn sign(&self, request: proto::SignRequest) -> proto::SignResponse {
+        self.try_sign(request).unwrap()
+    }
+
+    pub fn try_sign(&self, request: proto::SignRequest) -> Result<proto::SignResponse, tonic::Status> {
         let mut client = self.client.clone();
-        self.rt.block_on(client.sign(request)).unwrap().into_inner()
+        self.rt.block_on(client.sign(self.request(request))).map(tonic::Response::into_inner)
     }
 
     pub fn get_keys(&self, network: &str, party_id: &str) -> Result<proto::GetKeysResponse, tonic::Status> {
@@ -226,7 +258,7 @@ impl Raw {
             network: network.into(),
             party_id: party_id.into(),
         };
-        self.rt.block_on(client.get_keys(request)).map(tonic::Response::into_inner)
+        self.rt.block_on(client.get_keys(self.request(request))).map(tonic::Response::into_inner)
     }
 }
 
@@ -269,9 +301,12 @@ pub struct Agent {
     rt: tokio::runtime::Runtime,
 }
 
-/// The agent's link to a signer on a Unix socket, with no token.
+/// The agent's link to a signer on a Unix socket, with the test agent's token.
 pub fn unix_link(socket: &Path) -> agent_logic::signer::SignerLink {
-    agent_logic::signer::SignerLink { endpoint: agent_logic::signer::SignerEndpoint::Unix(socket.to_path_buf()), token: None }
+    agent_logic::signer::SignerLink {
+        endpoint: agent_logic::signer::SignerEndpoint::Unix(socket.to_path_buf()),
+        token: Some(agent_logic::signer::SignerToken::new(&agent_token()).unwrap()),
+    }
 }
 
 impl Agent {

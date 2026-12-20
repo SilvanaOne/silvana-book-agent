@@ -10,6 +10,7 @@ use tokio::net::UnixListener;
 use tokio_stream::wrappers::UnixListenerStream;
 
 use super::*;
+use crate::signer::remote_composite::test_signer_token;
 use crate::signer::{SignerEndpoint, SignerToken};
 
 fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -31,9 +32,10 @@ fn the_store_follows_the_token_unless_told_otherwise() {
     let mode = |pairs: &[(&str, &str)], signer: &SignerMode| StoreMode::from_lookup(&lookup(pairs), signer);
     assert_eq!(mode(&[], &SignerMode::Local).unwrap(), StoreMode::Disk);
     assert_eq!(mode(&[], &remote(None)).unwrap(), StoreMode::Disk);
-    assert_eq!(mode(&[], &remote(Some("eyJ.a.b"))).unwrap(), StoreMode::Signer);
-    assert_eq!(mode(&[(AGENT_STORE_ENV, " Disk ")], &remote(Some("eyJ.a.b"))).unwrap(), StoreMode::Disk);
-    assert_eq!(mode(&[(AGENT_STORE_ENV, "signer")], &remote(Some("eyJ.a.b"))).unwrap(), StoreMode::Signer);
+    let token = test_signer_token("lp-01", "devnet").unwrap();
+    assert_eq!(mode(&[], &remote(Some(&token))).unwrap(), StoreMode::Signer);
+    assert_eq!(mode(&[(AGENT_STORE_ENV, " Disk ")], &remote(Some(&token))).unwrap(), StoreMode::Disk);
+    assert_eq!(mode(&[(AGENT_STORE_ENV, "signer")], &remote(Some(&token))).unwrap(), StoreMode::Signer);
     assert!(mode(&[(AGENT_STORE_ENV, "signer")], &remote(None)).is_err(), "the signer's store needs a token");
     assert!(mode(&[(AGENT_STORE_ENV, "signer")], &SignerMode::Local).is_err());
     assert!(mode(&[(AGENT_STORE_ENV, "dynamo")], &SignerMode::Local).is_err());
@@ -129,15 +131,15 @@ async fn a_dropped_lease_is_let_go_and_a_busy_one_is_its_own_error() {
 
 struct OneToken;
 
-const TOKEN: &str = "eyJ.lp-01.token";
+static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| test_signer_token("lp-01", "devnet").unwrap());
 
 impl Authorize for OneToken {
     async fn authorize(&self, bearer: Option<&str>, s: &Scope) -> Result<(), StoreError> {
-        if bearer == Some(TOKEN) && *s == scope() { Ok(()) } else { Err(StoreError::new(StoreCode::Unauthenticated, "token")) }
+        if bearer == Some(TOKEN.as_str()) && *s == scope() { Ok(()) } else { Err(StoreError::new(StoreCode::Unauthenticated, "token")) }
     }
 
     async fn own_scope(&self, bearer: Option<&str>) -> Result<Scope, StoreError> {
-        if bearer == Some(TOKEN) { Ok(scope()) } else { Err(StoreError::new(StoreCode::Unauthenticated, "token")) }
+        if bearer == Some(TOKEN.as_str()) { Ok(scope()) } else { Err(StoreError::new(StoreCode::Unauthenticated, "token")) }
     }
 }
 
@@ -158,7 +160,7 @@ async fn signer_with(env: &[(&str, &str)]) -> (PathBuf, SignerLink) {
     let service = AgentStoreServer::new(StoreService::new(backend, OneToken));
     #[allow(clippy::disallowed_methods)]
     tokio::spawn(tonic::transport::Server::builder().add_service(service).serve_with_incoming(UnixListenerStream::new(listener)));
-    let link = SignerLink { endpoint: SignerEndpoint::Unix(socket), token: Some(SignerToken::new(TOKEN).unwrap()) };
+    let link = SignerLink { endpoint: SignerEndpoint::Unix(socket), token: Some(SignerToken::new(&TOKEN).unwrap()) };
     (dir, link)
 }
 
@@ -172,7 +174,7 @@ async fn an_agent_with_only_its_token_reads_its_config() {
     assert!(!format!("{config:?}").contains("devnet"), "values are not printed");
     let anonymous = SignerLink { token: None, ..link.clone() };
     assert!(start_config(&anonymous).await.is_err());
-    let wrong = SignerLink { token: Some(SignerToken::new("eyJ.other").unwrap()), ..link };
+    let wrong = SignerLink { token: Some(SignerToken::new(&test_signer_token("lp-02", "devnet").unwrap()).unwrap()), ..link };
     assert!(start_config(&wrong).await.unwrap_err().to_string().contains("unauthenticated"));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -183,7 +185,7 @@ async fn signer_mode_starts_from_its_config_its_scope_and_its_marker() {
     let start = start_signer(&link).await.unwrap();
     assert_eq!((&start.scope, start.marker.as_deref()), (&scope(), None));
     let wire = Wire::open(&link).unwrap();
-    let client = SignerStore::new(wire.channel().clone()).with_bearer(TOKEN).unwrap();
+    let client = SignerStore::new(wire.channel().clone()).with_bearer(&TOKEN).unwrap();
     let held = client.acquire(&scope(), &LeaseName::new(lease::CONTROL).unwrap(), &holder().unwrap(), now_ms().unwrap(), 60_000).await.unwrap();
     let key = StateKey::new(crate::control_store::MARKER_KEY).unwrap();
     client.put(&scope(), &held, &key, b"devnet:3:abcd\n", &Expect::Absent).await.unwrap();

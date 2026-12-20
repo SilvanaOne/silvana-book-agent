@@ -16,6 +16,8 @@ pub mod client;
 pub mod dir;
 #[cfg(feature = "grpc-server")]
 pub mod server;
+#[cfg(feature = "token")]
+pub mod token;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod memory;

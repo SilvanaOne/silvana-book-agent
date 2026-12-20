@@ -1,12 +1,14 @@
 //! A reference operational signer: the signing gate with keys from files, serving
-//! `OperationalSigner` on a Unix socket to the uids it allows. No attestation.
+//! `OperationalSigner` on a Unix socket to the uids it allows, each call with its token.
 
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 #![forbid(unsafe_code)]
 
+pub mod admin;
 pub mod keys;
 pub mod store;
 pub mod store_admit;
+pub mod tokens;
 
 use std::fs;
 use std::future::Future;
@@ -36,6 +38,7 @@ use tonic::{Request, Response, Status};
 use tracing::{info, warn};
 
 use crate::store::FileStore;
+use crate::tokens::TokenRules;
 use agent_store::server::{AgentStoreServer, StoreService};
 
 /// The gate the reference signer runs.
@@ -55,8 +58,8 @@ pub struct Config {
     pub socket: PathBuf,
     pub records: PathBuf,
     pub keys: PathBuf,
-    /// The principal every allowed peer calls as; records name it as their `caller`.
-    pub caller: String,
+    /// What every call's token must be; its LP is the caller its record names.
+    pub tokens: TokenRules,
     /// Peers allowed in; empty allows only the signer's own uid.
     pub allow_uids: Vec<u32>,
     /// Lets the signer's own uid call it. A caller of that uid could rewrite the records and
@@ -68,15 +71,15 @@ pub struct Config {
 /// The gRPC service over one gate.
 pub struct Service {
     gate: Arc<LocalGate>,
-    caller: String,
+    tokens: TokenRules,
     uids: Vec<u32>,
 }
 
 impl Service {
-    pub fn new(gate: LocalGate, caller: String, uids: Vec<u32>) -> Self {
+    pub fn new(gate: LocalGate, tokens: TokenRules, uids: Vec<u32>) -> Self {
         Self {
             gate: Arc::new(gate),
-            caller,
+            tokens,
             uids,
         }
     }
@@ -88,13 +91,25 @@ impl Service {
             .and_then(|info| info.peer_cred)
             .map(|cred| cred.uid());
         match uid {
-            Some(uid) if self.uids.contains(&uid) => Ok(Caller {
-                principal: self.caller.clone(),
-                instance: None,
-            }),
+            Some(uid) if self.uids.contains(&uid) => {}
             _ => {
                 warn!(?uid, "a peer outside the allowed uids called");
-                Err(status(&Refusal::new(RefusalCode::Caller, "peer uid not allowed")))
+                return Err(status(&Refusal::new(RefusalCode::Caller, "peer uid not allowed")));
+            }
+        }
+        let bearer = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "));
+        match self.tokens.check(bearer) {
+            Ok(verified) => Ok(Caller {
+                principal: crate::tokens::principal(&verified.lp),
+                instance: None,
+            }),
+            Err(reason) => {
+                warn!(%reason, "a call whose token the signer does not accept");
+                Err(Status::unauthenticated("a token the signer does not accept"))
             }
         }
     }
@@ -346,7 +361,7 @@ fn slots(n: usize) -> Result<Arc<Semaphore>> {
 pub fn gate(config: &Config, owner: u32) -> Result<LocalGate> {
     Ok(Gate {
         keys: keys::load(&config.keys)?,
-        store: FileStore::new(config.records.clone(), owner),
+        store: FileStore::new(config.records.clone(), owner, config.tokens.network),
         auth: RecordCaller,
         approvals: NoApprovals,
         clock: SystemClock,
@@ -372,12 +387,19 @@ pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) ->
     let gate = gate(&config, own)?;
     let shared = uids.iter().any(|uid| *uid != own);
     let listener = bind(&config.socket, own, shared).await?;
-    info!(socket = %config.socket.display(), ?uids, caller = ?config.caller, "operational signer listening");
-    let service = OperationalSignerServer::new(Service::new(gate, config.caller.clone(), uids.clone()))
+    info!(
+        socket = %config.socket.display(),
+        ?uids,
+        network = config.tokens.network.as_str(),
+        host_role = %config.tokens.host_role,
+        rings = ?config.tokens.ring,
+        "operational signer listening"
+    );
+    let service = OperationalSignerServer::new(Service::new(gate, config.tokens.clone(), uids.clone()))
         .max_decoding_message_size(MAX_SIGN_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
     let backend = agent_store::dir::DirStore::open(config.records.clone()).map_err(|e| anyhow!("agent store: {e}"))?;
-    let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::TokenAuthorize::new(config.records.clone(), own)))
+    let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::TokenAuthorize::new(config.records.clone(), own, config.tokens.clone())))
         .max_decoding_message_size(agent_store::client::MAX_MESSAGE)
         .max_encoding_message_size(agent_store::client::MAX_MESSAGE);
     let slots = slots(MAX_CONNECTIONS)?;

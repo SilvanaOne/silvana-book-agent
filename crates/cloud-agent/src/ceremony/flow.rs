@@ -65,8 +65,9 @@ pub enum CeremonyCommands {
         /// For a hosting_threshold order, or with --remove-host: the confirmation threshold after it
         #[arg(long, value_name = "N")]
         threshold: Option<u32>,
-        /// For a genesis order: the link code (LNK-…) the owner created for this agent
-        #[arg(long, value_name = "LNK-CODE")]
+        /// For a genesis order: the link code (LNK-…) the owner created for this agent, or the invite
+        /// code (AGT-…) this agent registered with, whose link part names the owner
+        #[arg(long, value_name = "CODE")]
         code: Option<String>,
         /// For a root_rotation order of an agent not linked in agent control: rotate anyway; it can
         /// never be linked afterwards
@@ -75,6 +76,24 @@ pub enum CeremonyCommands {
         /// Hours to wait for the roots' response (1-168); a control entry's day ends the wait sooner
         #[arg(long, default_value_t = 24)]
         wait_hours: u64,
+        /// For an onboarding order: the invite code (AGT-…) the owner created for this agent
+        #[arg(long, value_name = "AGT-CODE")]
+        invite_code: Option<String>,
+        /// For an onboarding order: the agent's display name
+        #[arg(long)]
+        agent_name: Option<String>,
+        /// For an onboarding order: an email for the registration, if wanted
+        #[arg(long)]
+        email: Option<String>,
+    },
+    /// Fetch an rpc's agent config for the signer's operator, into a new folder: server.env and
+    /// agent.toml (no agent, keys or login needed)
+    ServerConfig {
+        #[arg(long, value_parser = ["devnet", "mainnet"])]
+        network: String,
+        /// The new folder to write into
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
     },
     /// Finish a ceremony handed over earlier, from the request `run` kept.
     /// Stop the agent first (but for a genesis): until the record is closed, the signer signs with the old keys.
@@ -321,6 +340,18 @@ pub fn root_rotation_request(
     Ok(request)
 }
 
+/// An onboarding over the server's four transactions, with the op-cert of the pair at serials 1/1;
+/// checked as the roots check it.
+pub fn onboarding_request(start: &Start<'_>, transactions: &[Vec<u8>]) -> Result<CeremonyRequest> {
+    let mut request = base_request(start, CeremonyKind::Onboarding);
+    request.dnd_serial = 1;
+    request.ptp_serial = 1;
+    request.topology_transactions_b64 = encoded(transactions);
+    request.op_cert_canonical_b64 = Some(op_cert_b64(start, start.roots.public_keys()?, &start.ops, 1, 1)?);
+    ceremony::verify_request(&request)?;
+    Ok(request)
+}
+
 /// The agent's first control entry, for the roots to co-sign; checked as the roots check it.
 pub fn genesis_request(start: &Start<'_>, entry: &[u8]) -> Result<CeremonyRequest> {
     let mut request = base_request(start, CeremonyKind::Genesis);
@@ -414,7 +445,7 @@ pub fn gate_root_signature(response: &CeremonyResponse, hash: &[u8]) -> Result<R
     })
 }
 
-fn op_canton_signatures(pair: &Pair, p384_der: &[u8], mldsa65: &[u8]) -> [CantonSignature; 2] {
+pub(crate) fn op_canton_signatures(pair: &Pair, p384_der: &[u8], mldsa65: &[u8]) -> [CantonSignature; 2] {
     let [p384_key, mldsa65_key] = keys_of(pair);
     [
         CantonSignature {
@@ -688,6 +719,26 @@ pub(crate) fn ordered_now(
         }),
         _ => false,
     }
+}
+
+/// Writes `json` to `path`, replacing what it holds: for a file a later step may rewrite.
+pub(crate) fn keep_replacing(path: &Path, json: &[u8]) -> Result<()> {
+    if let Some(store) = agent_logic::store::installed() {
+        let key = kept_key(path)?;
+        return with_kept_lease(&store, || {
+            store
+                .put_blocking(&key, json, &Expect::Any)
+                .map(|_| ())
+                .map_err(|e| anyhow!("the store refused {} ({})", key.as_str(), e.code()))
+        });
+    }
+    if std::fs::symlink_metadata(path).is_ok() {
+        if read_document(path)? == json {
+            return Ok(());
+        }
+        std::fs::remove_file(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
+    }
+    crate::control::sync::write_new_private(path, json)
 }
 
 /// Writes `json` to `path` unless it already holds exactly that.
@@ -1370,9 +1421,12 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     if matches!(command, CeremonyCommands::Status) {
         return status(&remote, &mut out);
     }
-    let recovering = remote.refresh()?.ceremony_order == Some(CeremonyKind::OpRecovery);
-    if recovering {
+    let keys = remote.refresh()?;
+    if keys.ceremony_order == Some(CeremonyKind::OpRecovery) {
         return super::recovery::run_command(config, env_file, remote, command, &mut out).await;
+    }
+    if super::onboarding::applies(&keys, &ceremony_folder(), &config.party_id) {
+        return super::onboarding::run_command(&config, &signer, &remote, command, &mut out).await;
     }
     let control = Control {
         config: config.clone(),
@@ -1409,13 +1463,21 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     };
     match command {
         CeremonyCommands::Status => Ok(()),
+        CeremonyCommands::ServerConfig { .. } => bail!("internal: server-config runs before an agent's config is read"),
         CeremonyCommands::Run {
             remove_host,
             threshold,
             code,
             allow_unlinked_root_rotation,
             wait_hours,
+            invite_code,
+            agent_name,
+            email,
         } => {
+            ensure!(
+                invite_code.is_none() && agent_name.is_none() && email.is_none(),
+                "--invite-code, --agent-name and --email are for an onboarding order"
+            );
             ensure!((1..=MAX_WAIT_HOURS).contains(&wait_hours), "--wait-hours is 1 to {MAX_WAIT_HOURS}");
             let flags = RunFlags {
                 change: HostingChange::from_flags(remove_host, threshold),
