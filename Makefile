@@ -1,4 +1,4 @@
-.PHONY: help lint oracle build-arm build-x86 build-mac build-all update allow bump release-check release delete
+.PHONY: help lint oracle replay build-arm build-x86 build-mac build-all update allow bump release-check release delete
 
 .DEFAULT_GOAL := help
 
@@ -27,6 +27,12 @@ lint: ## Run clippy with the no-panic gates (deny attributes plus clippy.toml) a
 # from crates.io never enters this workspace's lockfile.
 oracle: ## Compare the agent's transaction hasher with canton-ledger's on Canton's vectors, the captured fixtures and generated transactions
 	cargo test --locked --manifest-path tools/hash-oracle/Cargo.toml
+
+# The transaction replay is a workspace of its own as well (tools/tx-replay, with its own Cargo.lock). CAPTURE names
+# capture files or directories; ARGS passes its other options (--format, --network, --json FILE, --summary FILE).
+replay: ## Replay captured transactions through the agent's verifier, all checks enforced and in the default mode, and print a table per operation type: make replay CAPTURE=<dir or files> [ARGS="--network mainnet --json out.jsonl"]
+	@test -n "$(CAPTURE)" || { echo 'Usage: make replay CAPTURE=<capture dir or files> [ARGS="--format ... --network ... --json FILE --summary FILE"]' >&2; exit 2; }
+	cargo run --locked --release --manifest-path tools/tx-replay/Cargo.toml -- $(ARGS) $(CAPTURE)
 
 # Each build prints the crate versions allowed although fresh or vulnerable; without python3 3.11 it only says so.
 ALLOWED_CRATES := scripts/ci/allowed-crates.toml

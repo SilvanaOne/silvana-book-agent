@@ -449,14 +449,18 @@ fn main() -> Result<()> {
     let onboarding = matches!(cli.command, Commands::Onboard { .. });
     // What the shell exported, before an explicit env file may replace it.
     let _ = SHELL_ETHEREUM_RPC.set(std::env::var("ETHEREUM_RPC_URL").ok());
-    load_env_file(cli.env_file.as_deref(), onboarding)?;
+    let loaded = load_env_file(cli.env_file.as_deref(), onboarding)?;
+    // Every command that loads an env file, before anything connects (the signer included):
+    // no variable the server's template may set holds a `$` or a private key.
+    cloud_agent::env::check_server_values(loaded.as_ref().map(|(file, body)| (file.as_path(), body.as_slice())))?;
     start_signer_mode()?;
     agent_logic::agent_dir::set(agent_folder(cli.env_file.as_deref(), onboarding)?)?;
 
-    // Initialize logging (LOG_DESTINATION=console|file)
+    // Initialize logging (LOG_DESTINATION=console|file). `control_survey` is the target of the
+    // survey's lines, which observe mode relies on: its summary of what enforcing would refuse.
     agent_logic::logging::init_logging(
         cli.verbose,
-        &["cloud_agent", "agent_logic", "tx_verifier"],
+        &["cloud_agent", "agent_logic", "tx_verifier", "control_survey"],
         "cloud-agent",
     )?;
     agent_logic::panic_hook::install();
@@ -685,22 +689,23 @@ fn onboard_agent_toml(config: &Path, env_file: &Path, in_config_dir: bool) -> Pa
 }
 
 /// An explicit `--env-file` overrides variables already set in the environment;
-/// the default `.env` search only fills in unset ones.
-fn load_env_file(path: Option<&Path>, onboarding: bool) -> Result<()> {
+/// the default `.env` search only fills in unset ones. Returns the file loaded and its body.
+fn load_env_file(path: Option<&Path>, onboarding: bool) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>> {
     let (file, overwrite) = match path {
         Some(path) if path.exists() => (path.to_path_buf(), true),
         // onboard creates the env file itself — a missing target is expected
-        Some(_) if onboarding => return Ok(()),
+        Some(_) if onboarding => return Ok(None),
         Some(path) => bail!("env file not found: {}", path.display()),
         None => match cloud_agent::env::find_dotenv()? {
             Some(found) => (found, false),
-            None => return Ok(()),
+            None => return Ok(None),
         },
     };
     let body = cloud_agent::env::read_env_file(&file)?;
     // SAFETY: first thing in main; no runtime or other thread has started yet
     let applied = unsafe { cloud_agent::env::apply_env_file(&body, overwrite) };
-    applied.with_context(|| format!("Failed to load env file {}", file.display()))
+    applied.with_context(|| format!("Failed to load env file {}", file.display()))?;
+    Ok(Some((file, body)))
 }
 
 /// The agent folder: the directory of the env file in use (`--env-file`, onboard's `.env`,
