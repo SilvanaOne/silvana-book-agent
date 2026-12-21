@@ -97,6 +97,9 @@ pub struct TxFacts {
     /// Every read of a mining round through its fetch choice outside rolled-back nodes, in
     /// node order.
     pub round_reads: Vec<RoundRead>,
+    /// Every request for the settlement app's user service created outside rolled-back nodes,
+    /// in node order.
+    pub service_requests: Vec<ServiceRequestFact>,
 }
 
 impl TxFacts {
@@ -155,6 +158,14 @@ pub struct RoundRead {
     /// The round's `amuletPrice`, in USD per CC, from its input contract; `None` when the
     /// transaction does not carry it.
     pub amulet_price: Option<Decimal>,
+}
+
+/// A request for the settlement app's user service, as created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRequestFact {
+    /// The operator asked to create the service.
+    pub operator: String,
+    pub user: String,
 }
 
 /// One root exercise.
@@ -588,6 +599,13 @@ pub fn extract_facts(
                     .push(recurring_request(&c.contract_id, arg)?);
                 None
             }
+            Model::ServiceRequest => {
+                facts.service_requests.push(ServiceRequestFact {
+                    operator: party_field(arg, "operator")?.to_string(),
+                    user: party_field(arg, "user")?.to_string(),
+                });
+                None
+            }
             _ => None,
         };
         facts.outflows.extend(flow);
@@ -760,6 +778,8 @@ enum Model {
     RecurringService,
     /// A mining round: only read, through its fetch choice.
     MiningRound,
+    /// A request for the settlement app's user service, which moves no value.
+    ServiceRequest,
     /// Moves value only through the contracts it creates.
     Neutral,
     /// Activity markers and reward coupons.
@@ -819,7 +839,7 @@ const MODELS: &[(&str, &str, Model)] = &[
     (
         "Utility.Settlement.App.V1.Service.User",
         "UserServiceRequest",
-        Model::Neutral,
+        Model::ServiceRequest,
     ),
     ("AtomicDVP", "SettlementTicket", Model::Ticket),
     ("AtomicDVP", "AtomicDVPService", Model::Neutral),
@@ -4428,6 +4448,30 @@ mod tests {
             }
         }
         assert!(malformed_reason(&swapped).contains("is a Splice.Round:OpenMiningRound"));
+    }
+
+    #[test]
+    fn a_user_service_request_names_its_operator_and_a_rolled_back_one_is_not_read() {
+        let request = |cid: &str, operator: &str| {
+            with_cid(
+                create(
+                    ident("Utility.Settlement.App.V1.Service.User", "UserServiceRequest"),
+                    record(vec![("operator", party(operator)), ("user", party(P))]),
+                    &[P],
+                ),
+                cid,
+            )
+        };
+        let mut p = prepared(&["0"], vec![create_node("0", request("us1", Q))], vec![], &[P]);
+        add_root(
+            &mut p,
+            "r",
+            root(RULES, "C", &["rb"]),
+            vec![rollback_node("rb", ids(&["x"])), create_node("x", request("us2", X))],
+        );
+        let f = facts(&p);
+        assert_eq!(f.service_requests, vec![ServiceRequestFact { operator: Q.into(), user: P.into() }]);
+        assert!(f.outflows.is_empty());
     }
 
     #[test]

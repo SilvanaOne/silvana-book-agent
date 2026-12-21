@@ -11,6 +11,7 @@ use agent_store::client::{CALL_TIMEOUT, SignerStore};
 use agent_store::{Expect, Item, Lease, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version};
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 use super::{HeldLease, RELEASE_LIMIT, RENEW_EVERY, code, holder, lease, timed_out};
@@ -394,15 +395,31 @@ where
 {
     let held: HeldMap<S> = Arc::new(Mutex::new(HashMap::new()));
     let next = Arc::new(AtomicU64::new(1));
+    let mut releasing: Vec<JoinHandle<()>> = Vec::new();
     while let Some((op, reply)) = rx.recv().await {
         if matches!(op, Op::Shutdown) {
+            finish_releases(releasing).await;
             release_all(&held).await;
             let _ = reply.send(Ok(Answer::Done));
             return;
         }
-        dispatch(op, reply, &store, &scope, &held, &next);
+        if let Some(task) = dispatch(op, reply, &store, &scope, &held, &next) {
+            releasing.retain(|task| !task.is_finished());
+            releasing.push(task);
+        }
     }
+    finish_releases(releasing).await;
     release_all(&held).await;
+}
+
+/// Waits, up to the release limit, for the releases still in flight, so a stop cuts none off.
+async fn finish_releases(releasing: Vec<JoinHandle<()>>) {
+    let all = async {
+        for task in releasing {
+            let _ = task.await;
+        }
+    };
+    let _ = tokio::time::timeout(RELEASE_LIMIT.saturating_add(MARGIN), all).await;
 }
 
 async fn release_all<S: LeaseStore + Clone + 'static>(held: &HeldMap<S>) {
@@ -467,7 +484,8 @@ where
     }
 }
 
-fn dispatch<S>(op: Op, reply: Responder, store: &S, scope: &Scope, held: &HeldMap<S>, next: &Arc<AtomicU64>)
+/// Starts `op`; a release's task is returned, for a stop to wait for.
+fn dispatch<S>(op: Op, reply: Responder, store: &S, scope: &Scope, held: &HeldMap<S>, next: &Arc<AtomicU64>) -> Option<JoinHandle<()>>
 where
     S: StateStore + LeaseStore + Clone + 'static,
 {
@@ -493,23 +511,28 @@ where
             let task = take_for(reply, store, scope, name, wait, Arc::clone(held), Arc::clone(next));
             let _ = crate::supervise::try_spawn("store lease", task);
         }
-        Op::Release { id } => {
-            let found = {
-                let mut map = locked(held);
-                let name = map.iter().find(|(_, h)| h.id == id).map(|(name, _)| *name);
-                name.and_then(|name| map.remove(name))
-            };
-            answer_later(reply, async move {
-                match found {
-                    Some(h) => h.lease.release().await.map(|()| Answer::Done),
-                    None => Ok(Answer::Done),
-                }
-            });
-        }
+        Op::Release { id } => return release_later(reply, held, id),
         Op::Shutdown => {
             let _ = reply.send(Ok(Answer::Done));
         }
     }
+    None
+}
+
+/// Releases lease `id` from a task of its own, and answers once it is released.
+fn release_later<S: LeaseStore + Clone + 'static>(reply: Responder, held: &HeldMap<S>, id: u64) -> Option<JoinHandle<()>> {
+    let found = {
+        let mut map = locked(held);
+        let name = map.iter().find(|(_, h)| h.id == id).map(|(name, _)| *name);
+        name.and_then(|name| map.remove(name))
+    };
+    crate::supervise::try_spawn("store release", async move {
+        let answer = match found {
+            Some(h) => h.lease.release().await.map(|()| Answer::Done),
+            None => Ok(Answer::Done),
+        };
+        let _ = reply.send(answer);
+    })
 }
 
 #[cfg(test)]

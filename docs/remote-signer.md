@@ -50,7 +50,7 @@ genesis of the agent's control log.
 | Command | What it does |
 | --- | --- |
 | `cloud-agent ceremony status` | Shows the record's state, the ceremony it orders, the serials and any pending keys |
-| `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder. It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
+| `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder (in signer mode, in its store). It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
 | `cloud-agent ceremony finish --request <file>` | Finishes a kept request once the roots have answered. Without `--response`, the answer is taken from the signer |
 | `cloud-agent ceremony server-config --network <net> --out <new folder>` | Writes the rpc's agent config into a new folder: `server.env` and `agent.toml`, for the signer's operator. It needs no agent, key or login |
 
@@ -97,8 +97,9 @@ made in the signer. Its party id is the agent's hint and the namespace of its tw
 7. **The signer's operator:** `local-operational-signer ceremony close --record <record>`: the
    record becomes `ACTIVE`, with the op-cert.
 8. **The host:** `run` opens the agent's first session and does the ledger steps: preapprovals,
-   the user service, the faucet on devnet, the first top-up, and USDCx where its bridge runs. A
-   `run` started again picks up where the last one stopped.
+   the user service, the faucet on devnet, the first top-up, and USDCx where its bridge runs. The
+   signer signs the user-service request only to the record's venue provider, the settlement
+   operator. A `run` started again picks up where the last one stopped, with no flags.
 
 **Linking the agent to its owner.**
 1. The operator orders a genesis: `local-operational-signer record order --record <record> --order genesis`.

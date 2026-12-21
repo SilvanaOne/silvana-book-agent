@@ -149,3 +149,19 @@ fn a_client_that_cannot_be_built_stops_the_start() {
     let refused = StoreHandle::start::<MemoryStore, _>(scope(), || anyhow::bail!("no endpoint"));
     assert!(format!("{:#}", refused.unwrap_err()).contains("no endpoint"));
 }
+
+#[test]
+fn a_guard_dropped_just_before_shutdown_is_released() {
+    let store = MemoryStore::new();
+    for round in 0..20 {
+        let handle = start(&store);
+        let guard = handle.lease_blocking(lease::CEREMONIES, Duration::ZERO).unwrap();
+        drop(guard);
+        handle.shutdown(STOP).unwrap();
+        let next = start(&store);
+        let taken = next.lease_blocking(lease::CEREMONIES, Duration::ZERO);
+        assert!(taken.is_ok(), "round {round}: the release was cut off by the stop");
+        drop(taken);
+        next.shutdown(STOP).unwrap();
+    }
+}

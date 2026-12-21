@@ -565,6 +565,18 @@ fn kept_key(path: &Path) -> Result<StateKey> {
     StateKey::new(&format!("{CEREMONY_FOLDER}/{name}")).map_err(|e| anyhow!("{CEREMONY_FOLDER}/{name}: {}", e.code()))
 }
 
+/// A ceremony file as messages name it: in signer mode by its key in the agent's store.
+pub(crate) fn kept_place(path: &Path) -> String {
+    kept_place_in(agent_logic::store::installed().is_some(), path)
+}
+
+fn kept_place_in(in_store: bool, path: &Path) -> String {
+    match kept_key(path) {
+        Ok(key) if in_store => format!("{} in the agent's store", key.as_str()),
+        _ => path.display().to_string(),
+    }
+}
+
 fn with_kept_lease<T>(store: &StoreHandle, write: impl FnOnce() -> Result<T>) -> Result<T> {
     let guard = store.lease_blocking(lease::CEREMONIES, KEEP_LEASE_WAIT)?;
     let written = write();
@@ -1010,7 +1022,7 @@ impl Online {
         let Some((path, json, response)) = self.answered_kept(&keys, flags)? else {
             return Ok(false);
         };
-        writeln!(out, "The roots answered the request kept as {}; finishing it.", path.display())?;
+        writeln!(out, "The roots answered the request kept as {}; finishing it.", kept_place(&path))?;
         let finished_request = self.finish(&json, &response, &path, out).await?;
         finished(&finished_request, out)?;
         Ok(true)
@@ -1314,7 +1326,7 @@ pub(crate) async fn hand_over_and_finish(
 ) -> Result<()> {
     let json = request_bytes(request)?;
     let path = online.submit(&json)?;
-    writeln!(out, "Handed the {} request to the signer; kept as {}", request.kind.as_str(), path.display())?;
+    writeln!(out, "Handed the {} request to the signer; kept as {}", request.kind.as_str(), kept_place(&path))?;
     writeln!(out, "Request SHA-256: {}", document_sha256(&json))?;
     let now = u64::try_from(now_unix()?).map_err(|_| anyhow!("the clock is before 1970"))?;
     let (secs, entry_ends_wait) = wait_secs(request, wait_hours, now)?;

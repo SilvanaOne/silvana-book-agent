@@ -470,13 +470,12 @@ fn inspect_accept_cip56(
 
 /// Verify a RequestUserService transaction.
 ///
-/// Expected structure: single Create node for UserServiceRequest with
-/// operator = settlement_operator and user = party.
+/// Expected structure: one Create node, a UserServiceRequest with user = party.
 fn inspect_request_user_service(
     prepared: &PreparedTransaction,
     party: &str,
 ) -> Result<InspectionResult> {
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     let tx = prepared
         .transaction
@@ -515,7 +514,12 @@ fn inspect_request_user_service(
     };
 
     if tx.nodes.len() != 1 {
-        warnings.push(format!("Expected 1 node, got {}", tx.nodes.len()));
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: format!("RequestUserService: expected 1 node, got {}", tx.nodes.len()),
+            warnings,
+            rejection_reason: Some(format!("Expected 1 node, got {}", tx.nodes.len())),
+        });
     }
 
     let root_node = tx
@@ -1464,6 +1468,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_user_service_request_with_a_node_beyond_its_create_is_refused() {
+        let request = create(
+            ident("Utility.Settlement.App.V1.Service.User", "UserServiceRequest"),
+            record(vec![("user", party(P)), ("operator", party(Q))]),
+            &[P],
+        );
+        let other = create(ident("M", "T"), record(vec![]), &[P]);
+        let p = prepared(&["0"], vec![create_node("0", request), create_node("1", other)], vec![], &[P]);
+        let r = run(&p, OperationExpectation::RequestUserService { party: P.into() });
+        assert!(!r.accepted);
+        assert_eq!(r.rejection_reason.as_deref(), Some("Expected 1 node, got 2"));
     }
 
     #[test]

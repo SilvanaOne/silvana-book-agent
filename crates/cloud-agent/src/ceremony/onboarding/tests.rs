@@ -180,11 +180,16 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     assert_eq!(registered.invite_with_commitment, None, "this invite has no link part");
     let stop = request_for(&remote, &keys, &registered).unwrap_err().to_string();
     assert!(stop.contains("record hosting") && stop.contains(&format!("--host {PARTICIPANT}=confirmation")), "{stop}");
+    let mut first = serde_json::to_vec_pretty(&registered.registration).unwrap();
+    first.push(b'\n');
+    flow::keep_replacing(&registration_path(&folder), &first).unwrap();
 
     admin::set_hosting(&signer.record, &[format!("{PARTICIPANT}=confirmation")], 1).unwrap();
     let keys = remote.refresh().unwrap();
     assert_eq!(keys.hosting, hosting);
-    let registered = register(&record.party_id, &agent, &remote, &keys, &flags, &mut ledger).await.unwrap();
+    let again = OnboardFlags::default().or_kept(kept_registration(&folder).unwrap().as_ref(), &record.party_id);
+    assert_eq!(again, flags, "a run again needs no flags");
+    let registered = register(&record.party_id, &agent, &remote, &keys, &again, &mut ledger).await.unwrap();
     assert_eq!(ledger.registered, 2, "a run again registers again, as the server allows");
     let request = request_for(&remote, &keys, &registered).unwrap();
     let json = flow::request_bytes(&request).unwrap();
@@ -256,4 +261,16 @@ async fn the_evidence_is_kept_under_the_control_lease_in_the_agents_store() {
     assert_eq!(store.read_evidence().unwrap(), Some(evidence));
     let invite = PendingInviteLink { invite_with_commitment: "AGT-x-y".into() };
     assert_eq!(store.read_pending_invite_link().unwrap(), Some(invite));
+}
+
+#[test]
+fn a_kept_registration_fills_the_flags_left_out_and_an_older_one_still_reads() {
+    let older = br#"{"party_id":"p::1220aa","waiting_list_id":7,"hosting_participant":"h::1220bb","invite_code":"AGT-X"}"#;
+    let kept: Registration = serde_json::from_slice(older).unwrap();
+    assert_eq!((kept.agent_name.as_deref(), kept.email.as_deref()), (None, None));
+    let filled = OnboardFlags::default().or_kept(Some(&kept), "p::1220aa");
+    assert_eq!(filled, OnboardFlags { invite_code: Some("AGT-X".into()), agent_name: None, email: None });
+    let given = OnboardFlags { invite_code: Some("AGT-Y".into()), agent_name: Some("a".into()), email: None };
+    assert_eq!(given.clone().or_kept(Some(&kept), "p::1220aa"), given, "flags given win");
+    assert_eq!(OnboardFlags::default().or_kept(Some(&kept), "q::1220cc"), OnboardFlags::default(), "another party's");
 }

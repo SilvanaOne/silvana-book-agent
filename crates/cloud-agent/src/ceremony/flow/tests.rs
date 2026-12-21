@@ -630,3 +630,10 @@ fn a_kept_request_is_finished_again_only_for_the_order_keys_and_change_of_now() 
     assert!(!ordered_now(&removal, &party, &keys, &remove(A, None), None), "another host");
     assert!(!ordered_now(&removal, &party, &keys, &remove(B, Some(2)), None), "another threshold");
 }
+
+#[test]
+fn a_kept_file_is_named_by_its_key_in_the_agents_store() {
+    let path = Path::new("/agent/ceremonies/ab.json");
+    assert_eq!(kept_place_in(true, path), "ceremonies/ab.json in the agent's store");
+    assert_eq!(kept_place_in(false, path), "/agent/ceremonies/ab.json");
+}

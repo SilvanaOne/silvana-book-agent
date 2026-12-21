@@ -271,7 +271,7 @@ async fn answered_first_stage(
         }
         Some(Kept { path, json, request, .. }) => {
             remote.submit_ceremony(&json)?;
-            writeln!(out, "Handed the recovery's first stage to the signer again; kept as {}", path.display())?;
+            writeln!(out, "Handed the recovery's first stage to the signer again; kept as {}", super::flow::kept_place(&path))?;
             (path, json, request)
         }
         None => {
@@ -285,7 +285,7 @@ async fn answered_first_stage(
                 "Handed the recovery's first stage to the signer: the op-cert of the new pair at hosting serial {}, \
                  which the roots sign alone; kept as {}",
                 request.new_ptp_serial.unwrap_or_default(),
-                path.display()
+                super::flow::kept_place(&path)
             )?;
             (path, json, request)
         }

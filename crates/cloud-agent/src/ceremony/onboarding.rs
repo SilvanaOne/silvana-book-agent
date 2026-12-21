@@ -75,6 +75,11 @@ pub(crate) struct Registration {
     pub hosting_participant: String,
     /// The invite code the agent registered with, without its link part.
     pub invite_code: String,
+    /// The name and email it registered with, so a run again needs no flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// A registration, with what onboarding keeps of it and the transactions the roots are to sign.
@@ -94,6 +99,20 @@ pub struct OnboardFlags {
     pub invite_code: Option<String>,
     pub agent_name: Option<String>,
     pub email: Option<String>,
+}
+
+impl OnboardFlags {
+    /// The flags given, with a kept registration of `party_id` filling those left out.
+    pub(crate) fn or_kept(self, kept: Option<&Registration>, party_id: &str) -> Self {
+        let Some(kept) = kept.filter(|kept| kept.party_id == party_id) else {
+            return self;
+        };
+        Self {
+            invite_code: self.invite_code.or_else(|| Some(kept.invite_code.clone())),
+            agent_name: self.agent_name.or_else(|| kept.agent_name.clone()),
+            email: self.email.or_else(|| kept.email.clone()),
+        }
+    }
 }
 
 fn registration_path(folder: &Path) -> PathBuf {
@@ -248,6 +267,8 @@ pub(crate) async fn register(
             waiting_list_id: response.waiting_list_id,
             hosting_participant: host,
             invite_code: register_code,
+            agent_name: Some(agent_name.to_owned()),
+            email: flags.email.clone(),
         },
         evidence,
         invite_with_commitment: link_commitment.is_some().then(|| invite.trim().to_owned()),
@@ -517,6 +538,7 @@ pub(crate) async fn run_command(
             None => match kept_request(&folder, remote, &keys) {
                 Some(kept) => kept,
                 None => {
+                    let flags = flags.or_kept(kept_registration(&folder)?.as_ref(), &config.party_id);
                     let registered = register(&config.party_id, signer, remote, &keys, &flags, &mut grpc(config).await?).await?;
                     let mut kept = serde_json::to_vec_pretty(&registered.registration)?;
                     kept.push(b'\n');
@@ -532,7 +554,7 @@ pub(crate) async fn run_command(
                     let path = folder.join(format!("{}.json", signing_gate::record::document_sha256(&json)));
                     flow::keep(&path, &json)?;
                     remote.submit_ceremony(&json)?;
-                    writeln!(out, "Handed the onboarding request to the signer; kept as {}", path.display())?;
+                    writeln!(out, "Handed the onboarding request to the signer; kept as {}", flow::kept_place(&path))?;
                     writeln!(out, "Request SHA-256: {}", signing_gate::record::document_sha256(&json))?;
                     (path, json, request)
                 }
