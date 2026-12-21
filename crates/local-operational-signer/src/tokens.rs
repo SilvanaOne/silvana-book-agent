@@ -1,13 +1,11 @@
 //! The token every caller presents: an ML-DSA-65 JWT under the signer's ring, for its network and
 //! host role. It names an LP, which calls as `<lp>-signer`, the `caller` its record names.
 
-use std::fs;
-use std::io::Read as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_store::token::{self, Revocations, Ring, Verified};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use signing_gate::Network;
 
 /// The largest ring file read.
@@ -56,16 +54,7 @@ pub fn principal(lp: &str) -> String {
 /// The ring file: `<ring>=<base64url SHA-256>` lines and `#` comments, written by the signer's
 /// user alone.
 pub fn read_ring(path: &Path, owner: u32) -> Result<Ring> {
-    let meta = fs::symlink_metadata(path).with_context(|| format!("ring file {}", path.display()))?;
-    ensure!(meta.is_file(), "ring file {} is not a file", path.display());
-    crate::ensure_owned(path, &meta, owner, "ring file")?;
-    ensure!(meta.len() <= MAX_RING_FILE, "ring file {} is too large", path.display());
-    let mut text = String::new();
-    fs::File::open(path)
-        .with_context(|| format!("ring file {}", path.display()))?
-        .take(MAX_RING_FILE)
-        .read_to_string(&mut text)
-        .with_context(|| format!("ring file {}", path.display()))?;
+    let text = crate::read_private(path, owner, "ring file", MAX_RING_FILE, false)?;
     let entries: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect();
     Ring::parse(&entries.join(","))
 }

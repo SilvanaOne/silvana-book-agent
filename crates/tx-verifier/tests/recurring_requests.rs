@@ -126,7 +126,9 @@ fn a_prepaid_request_locks_the_users_cc_for_the_app_alone() {
         round,
         &RoundRead {
             contract_id: round.contract_id.clone(),
-            amulet_price: Some(dec("0.005"))
+            amulet_price: Some(dec("0.005")),
+            dso: Some(DSO.into()),
+            signatories: vec![DSO.into()],
         }
     );
     // 10 USD at 0.005 USD per CC, held by the app alone until 30 days after the
@@ -225,4 +227,56 @@ fn a_payasyougo_request_is_one_create_that_moves_nothing() {
         ),
         (None, None, None)
     );
+}
+
+// A wrong app, amount or lock passed with a warning before; it is refused in every mode now
+#[test]
+fn a_request_other_than_the_one_asked_for_is_refused_in_every_mode() {
+    let prepaid = record("recurring_prepaid");
+    let payg = record("recurring_payasyougo");
+    let asked = |limit: &str, locked: &str, days: u32, app: &str| OperationExpectation::RequestRecurringPrepaid {
+        party: USER.into(),
+        app_party: app.into(),
+        amount: "1.5".into(),
+        limit: Some(limit.into()),
+        locked_amount: Some(locked.into()),
+        lock_days: Some(days),
+    };
+    let no_terms = OperationExpectation::RequestRecurringPrepaid {
+        party: USER.into(),
+        app_party: APP.into(),
+        amount: "1.5".into(),
+        limit: None,
+        locked_amount: None,
+        lock_days: None,
+    };
+    let other_amount = OperationExpectation::RequestRecurringPayasyougo {
+        party: USER.into(),
+        app_party: APP.into(),
+        amount: "3".into(),
+    };
+    let cases = [
+        (&prepaid, asked("31", "10", 30, APP), "the limit"),
+        (&prepaid, asked("30", "11", 30, APP), "the locked amount"),
+        (&prepaid, asked("30", "10", 29, APP), "fewer lock days"),
+        (&prepaid, asked("30", "10", 30, DSO), "another app"),
+        (&prepaid, no_terms, "no terms"),
+        (&payg, other_amount, "the amount per day"),
+    ];
+    for (r, expectation, what) in &cases {
+        for linked in [false, true] {
+            for setting in [VerifySetting::Default, VerifySetting::Observe, VerifySetting::Enforce] {
+                let v = tx_verifier::verify_and_hash_with(
+                    &r.prepared,
+                    &r.hash,
+                    &r.scheme,
+                    expectation,
+                    common::mode(linked, setting),
+                    false,
+                )
+                .expect("verification");
+                assert!(!v.accepted, "{what} {linked} {setting:?}: {}", v.summary);
+            }
+        }
+    }
 }

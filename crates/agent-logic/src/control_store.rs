@@ -1301,16 +1301,28 @@ impl ControlStore {
         self.dir.join(name)
     }
 
-    /// True when a log, a head or a pending entry is stored.
-    pub fn exists(&self) -> bool {
-        [LOG_FILE, HEAD_FILE, PENDING_FILE].iter().any(|name| self.holds(name))
+    /// True when a log, a head or a pending entry is stored; a store that cannot answer is an error.
+    pub fn exists(&self) -> Result<bool> {
+        for name in [LOG_FILE, HEAD_FILE, PENDING_FILE] {
+            if self.holds(name)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    /// Whether the store file `name` is there; one the store cannot answer for counts as not.
-    pub fn holds(&self, name: &str) -> bool {
+    /// Whether the store file `name` is there; a store that cannot answer is an error.
+    pub fn holds(&self, name: &str) -> Result<bool> {
         match &self.store {
-            None => self.path(name).exists(),
-            Some(store) => self.key_of(&self.path(name)).is_ok_and(|key| matches!(store.get_blocking(&key), Ok(Some(_)))),
+            None => Ok(self.path(name).exists()),
+            Some(store) => {
+                let path = self.path(name);
+                let key = self.key_of(&path)?;
+                store
+                    .get_blocking(&key)
+                    .map(|item| item.is_some())
+                    .map_err(|e| anyhow!("{} could not be read from the store ({})", path.display(), e.code()))
+            }
         }
     }
 
@@ -1879,7 +1891,12 @@ impl ControlStore {
         };
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|e| anyhow!("the counters need a tokio runtime: {e}"))?;
-        let bound = COUNTERS_LOCK_WAIT.saturating_add(Duration::from_secs(5));
+        // The lease, the read and the write each wait up to a store call's limit in signer mode
+        let calls = match &self.store {
+            None => Duration::ZERO,
+            Some(_) => agent_store::client::CALL_TIMEOUT.saturating_add(Duration::from_secs(1)).saturating_mul(3),
+        };
+        let bound = COUNTERS_LOCK_WAIT.saturating_add(Duration::from_secs(5)).saturating_add(calls);
         match tokio::time::timeout(bound, runtime.spawn_blocking(work)).await {
             Ok(Ok(result)) => result,
             Ok(Err(join)) => Err(anyhow!("updating the counters failed: {join}")),
@@ -2411,6 +2428,18 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    // A store that does not answer is neither linked nor unlinked: asking is an error
+    #[test]
+    fn a_control_store_the_agent_store_cannot_read_is_an_error_not_absent() {
+        use crate::store::{MemoryStore, Scope, StoreHandle};
+        let party = party_for(SEED, "agent-1").unwrap();
+        let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &MemoryStore::new()).unwrap();
+        let store = ControlStore::in_store(handle.clone(), Network::Devnet, &party);
+        assert!(!store.exists().unwrap() && !store.holds(LOG_FILE).unwrap());
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        assert!(store.exists().is_err() && store.holds(LOG_FILE).is_err());
+    }
+
     // In signer mode the files are the agent store's control/ keys and the locks its leases: the
     // log round-trips, a locked load repairs a missing head, and commands and counters keep.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2421,7 +2450,7 @@ mod tests {
         let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
         let other = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
         let store = ControlStore::in_store(handle.clone(), Network::Devnet, &party);
-        assert!(store.is_in_store() && !store.exists());
+        assert!(store.is_in_store() && !store.exists().unwrap());
         let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
 
         let lock = store.lock().await.unwrap();
@@ -2431,24 +2460,24 @@ mod tests {
         drop(lock);
         let loaded = store.snapshot().unwrap().unwrap();
         assert_eq!(loaded.log.entries(), chain.entries.as_slice());
-        assert!(store.exists() && store.holds(LOG_FILE));
+        assert!(store.exists().unwrap() && store.holds(LOG_FILE).unwrap());
 
         let lock = store.lock().await.unwrap();
         handle.delete_blocking(&StateKey::new("control/head.json").unwrap(), &Expect::Any).unwrap();
-        assert!(!store.holds(HEAD_FILE));
+        assert!(!store.holds(HEAD_FILE).unwrap());
         assert_eq!(store.load(&lock).unwrap().unwrap().log.head(), head);
-        assert!(store.holds(HEAD_FILE), "a locked load writes the head again");
+        assert!(store.holds(HEAD_FILE).unwrap(), "a locked load writes the head again");
         store.update_commands(&lock, 100, |_book| Ok(())).unwrap();
-        assert!(store.holds(COMMANDS_FILE));
+        assert!(store.holds(COMMANDS_FILE).unwrap());
         store.set_aside_in_store(COMMANDS_FILE, 42).unwrap();
-        assert!(!store.holds(COMMANDS_FILE) && store.holds("commands.json.42.bak"));
+        assert!(!store.holds(COMMANDS_FILE).unwrap() && store.holds("commands.json.42.bak").unwrap());
         let kept = store.discard_pending_in_store(&lock, "discarded-4-abcd1234.json", b"{}").unwrap();
         assert!(kept.ends_with("evidence/discarded-4-abcd1234.json"));
         assert!(store.discard_pending_in_store(&lock, "discarded-4-abcd1234.json", b"{}").is_err(), "evidence is kept once");
         drop(lock);
 
         assert_eq!(store.update_counters(100, |book| Ok(book.spends().len())).await.unwrap(), 0);
-        assert!(store.holds(COUNTERS_FILE));
+        assert!(store.holds(COUNTERS_FILE).unwrap());
         handle.shutdown(Duration::from_secs(10)).unwrap();
         other.shutdown(Duration::from_secs(10)).unwrap();
     }
@@ -2457,7 +2486,7 @@ mod tests {
     async fn append_round_trips_with_0700_0600() {
         let base = temp_dir("roundtrip");
         let store = store(&base);
-        assert!(!store.exists());
+        assert!(!store.exists().unwrap());
         assert!(store.snapshot().unwrap().is_none());
         let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
         let lock = store.lock().await.unwrap();
@@ -2469,7 +2498,7 @@ mod tests {
         let loaded = store.snapshot().unwrap().unwrap();
         assert_eq!(loaded.log.head(), head);
         assert_eq!(loaded.log.entries(), chain.entries.as_slice());
-        assert!(store.exists());
+        assert!(store.exists().unwrap());
         #[cfg(unix)]
         {
             assert_eq!(mode(store.dir()), 0o700);
@@ -3115,7 +3144,7 @@ mod tests {
         // Asked again, the stored entry comes back; nothing is accepted yet.
         assert_eq!(store.sign_entry(&lock, &signer, &link, 2).unwrap(), signed);
         assert!(store.load(&lock).unwrap().is_none());
-        assert!(store.exists());
+        assert!(store.exists().unwrap());
         // Another entry at that seq is refused.
         let mut other = TestChain::new(seed, &party, Network::Devnet).unwrap();
         other.created_at = other.created_at.checked_add_secs(10).unwrap();

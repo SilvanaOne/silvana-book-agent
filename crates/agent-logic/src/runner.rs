@@ -16,7 +16,7 @@ use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinError, JoinHandle};
 use tokio::time::{interval, interval_at, Interval, MissedTickBehavior};
 use tokio_stream::StreamExt;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use orderbook_proto::ledger::TokenBalance;
 use orderbook_proto::orderbook::{CancelOrderResponse, Order, SettlementUpdate};
@@ -672,6 +672,43 @@ pub const MAX_QUOTED_TRADES: usize = 1_024;
 /// the in-memory verification buffer.
 pub const QUOTED_TRADE_GRACE: Duration = Duration::from_secs(300);
 
+/// How long the start waits for the session records of the restored orders.
+const PRELOAD_LIMIT: Duration = Duration::from_secs(20);
+/// Heartbeats between prunes of the session records: hourly.
+const SESSION_PRUNE_HEARTBEATS: u64 = 60;
+
+/// Prunes the archived session records no order names, off the async workers.
+fn prune_sessions(key: agent_control::AgentKey, named: Vec<String>) -> Option<JoinHandle<()>> {
+    let keep: std::collections::HashSet<String> = named.into_iter().collect();
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    Some(handle.spawn_blocking(move || {
+        let removed = crate::signer::prune_slot_archived_certs(&key, clock::now_secs(), &keep);
+        if removed > 0 {
+            info!(removed, "Archived session records past their retention removed");
+        }
+    }))
+}
+
+/// Reads the session records the restored orders name before their proposals arrive; one the
+/// store cannot answer now is read when a proposal needs it.
+async fn preload_sessions(tracker: &Mutex<OrderTracker>) {
+    let (key, ids) = {
+        let t = tracker.lock().await;
+        (t.agent_key(), t.session_ids())
+    };
+    let Ok(key) = key else {
+        return;
+    };
+    if ids.is_empty() {
+        return;
+    }
+    let load = tokio::task::spawn_blocking(move || crate::signer::session::preload_public_certs(&key, &ids));
+    match tokio::time::timeout(PRELOAD_LIMIT, load).await {
+        Ok(Ok(found)) => debug!(found, "Session records of the restored orders read"),
+        _ => warn!("The session records of the restored orders were not all read; their proposals wait for them"),
+    }
+}
+
 /// TTL assigned to V1 quoted RFQ trades restored from `agent-state.json` (which
 /// does not persist monotonic `Instant` timestamps).
 const RESTORED_QUOTED_TRADE_TTL: Duration = Duration::from_secs(900);
@@ -940,6 +977,12 @@ fn ctrl_c_signals() -> impl tokio_stream::Stream<Item = std::io::Result<()>> {
 
 /// Run `exit` after `delay` on a plain thread, which a stuck runtime cannot hold up;
 /// at once when that thread cannot start.
+/// Exits at once, the store's leases released first.
+fn forced_exit() {
+    crate::store::stop_installed();
+    std::process::exit(1)
+}
+
 fn arm_forced_exit(delay: Duration, exit: impl Fn() + Clone + Send + 'static) {
     let fallback = exit.clone();
     let armed = std::thread::Builder::new()
@@ -1112,9 +1155,12 @@ async fn snapshot_state<B: SettlementBackend + 'static>(
 }
 
 /// Write the snapshot, and a file's backup, on a blocking thread, within `limit`.
-async fn write_state(at: Snapshot, saved: SavedState, limit: Duration) -> Result<()> {
+async fn write_state(at: Snapshot, saved: SavedState, limit: Duration, backups: Option<PathBuf>) -> Result<()> {
     let rt = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow!("no tokio runtime to write the state file"))?;
+    if matches!(at, Snapshot::Store(_)) {
+        return write_to_store(&rt, at, saved, limit, backups).await;
+    }
     let write = rt.spawn_blocking(move || {
         at.save(&saved)?;
         if let Snapshot::File(path) = &at {
@@ -1126,6 +1172,55 @@ async fn write_state(at: Snapshot, saved: SavedState, limit: Duration) -> Result
         Ok(Ok(written)) => written,
         Ok(Err(e)) => Err(anyhow!("state writer failed: {e}")),
         Err(_) => Err(anyhow!("state write still running after {}s", limit.as_secs())),
+    }
+}
+
+/// How much of the stop's budget a snapshot the store did not take leaves for its local copy.
+const BACKUP_ROOM: Duration = Duration::from_secs(5);
+/// The first wait before the store is asked again.
+const STORE_SAVE_RETRY: Duration = Duration::from_millis(500);
+
+/// Signer mode: the save, tried again until the budget nears its end; a snapshot the store did
+/// not take is kept in `backups/` of the agent folder instead, for its operator.
+async fn write_to_store(
+    rt: &tokio::runtime::Handle,
+    at: Snapshot,
+    saved: SavedState,
+    limit: Duration,
+    backups: Option<PathBuf>,
+) -> Result<()> {
+    let saved = Arc::new(saved);
+    let for_store = Arc::clone(&saved);
+    let budget = limit.saturating_sub(BACKUP_ROOM);
+    let until = Instant::now().checked_add(budget);
+    let save = rt.spawn_blocking(move || {
+        let mut wait = STORE_SAVE_RETRY;
+        loop {
+            match at.save(&for_store) {
+                Ok(()) => return Ok(()),
+                Err(e) if until.is_some_and(|u| Instant::now().checked_add(wait).is_some_and(|next| next < u)) => {
+                    warn!("The store did not take the state ({e:#}); trying again");
+                    std::thread::sleep(wait);
+                    wait = wait.saturating_mul(2).min(Duration::from_secs(4));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    });
+    let failed = match tokio::time::timeout(budget, save).await {
+        Ok(Ok(Ok(()))) => return Ok(()),
+        Ok(Ok(Err(e))) => e,
+        Ok(Err(e)) => anyhow!("state writer failed: {e}"),
+        Err(_) => anyhow!("the store did not take the state within {}s", budget.as_secs()),
+    };
+    let Some(dir) = backups else {
+        return Err(failed);
+    };
+    let file = dir.join("agent-state.json");
+    let kept = rt.spawn_blocking(move || crate::state::save_backup(&file, &saved));
+    match tokio::time::timeout(BACKUP_ROOM, kept).await {
+        Ok(Ok(())) => Err(failed.context(format!("the state is kept in {} instead", dir.join("backups").display()))),
+        _ => Err(failed.context("its copy in the agent folder was not written either")),
     }
 }
 
@@ -1229,6 +1324,7 @@ where
         );
         t.strategy_starts_mut().restore(&saved.strategy_starts, clock::now_millis());
     }
+    preload_sessions(&tracker).await;
 
     // Create settlement executor with shared tracker
     let mut settlement_executor = SettlementExecutor::new(&config, tracker.clone(), backend)
@@ -1368,6 +1464,7 @@ where
     let mut heartbeat_timer = interval(Duration::from_secs(60));
     heartbeat_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut heartbeat_count: u64 = 0;
+    let mut session_prune: Option<JoinHandle<()>> = None;
     let poll_interval = poll_period(config.poll_interval_secs);
     let mut settlement_poll_timer = interval(poll_interval);
     settlement_poll_timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -1413,8 +1510,8 @@ where
         shutdown.clone(),
         lp_shutdown.clone(),
         window.clone(),
-        || arm_forced_exit(FORCED_EXIT_DELAY, || std::process::exit(1)),
-        || std::process::exit(1),
+        || arm_forced_exit(FORCED_EXIT_DELAY, forced_exit),
+        forced_exit,
     );
     if let Some(task) = crate::supervise::try_spawn("Ctrl-C handler", ctrl_c) {
         helper_tasks.0.push(task);
@@ -1716,6 +1813,12 @@ where
                         let pruned_orders = if let Ok(mut t) =
                             tokio::time::timeout(HEARTBEAT_STATS_TIMEOUT, tracker.lock()).await
                         {
+                            if heartbeat_count.is_multiple_of(SESSION_PRUNE_HEARTBEATS)
+                                && session_prune.as_ref().is_none_or(JoinHandle::is_finished)
+                                && let Ok(key) = t.agent_key()
+                            {
+                                session_prune = prune_sessions(key, t.session_ids());
+                            }
                             t.prune_inactive_orders(clock::now_millis())
                         } else {
                             0
@@ -1939,7 +2042,7 @@ where
         )
         .await;
         let (completed, rejected) = (saved.completed_proposals.len(), saved.rejected_proposals.len());
-        match write_state(at.clone(), saved, STATE_SAVE_TIMEOUT).await {
+        match write_state(at.clone(), saved, STATE_SAVE_TIMEOUT, crate::agent_dir::current()).await {
             Ok(()) => {
                 info!(
                     "State saved ({} active settlements, {} completed, {} rejected). Restart to resume.",
@@ -3634,11 +3737,30 @@ mod loop_tests {
     async fn state_write_saves_the_file_and_reports_failures() {
         let (_scratch, path) = scratch_state_file("write");
         let saved = SavedState::new("test-party".to_string(), 9);
-        write_state(Snapshot::File(path.clone()), saved, WAIT).await.unwrap();
+        write_state(Snapshot::File(path.clone()), saved, WAIT, None).await.unwrap();
         assert_eq!(crate::state::load_state(&path).unwrap().start_time_ms, 9);
         let missing = path.with_file_name("missing-dir").join("agent-state.json");
         let saved = SavedState::new("test-party".to_string(), 9);
-        assert!(write_state(Snapshot::File(missing), saved, WAIT).await.is_err());
+        assert!(write_state(Snapshot::File(missing), saved, WAIT, None).await.is_err());
+    }
+
+    // A store that never takes the state: the save is tried again, then kept in backups/
+    #[tokio::test]
+    async fn a_state_the_store_does_not_take_is_kept_in_the_agent_folder() {
+        use crate::store::{MemoryStore, Scope, StoreHandle};
+        let (_scratch, path) = scratch_state_file("store-backup");
+        let folder = path.parent().unwrap().to_path_buf();
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "lp-01::1220ab").unwrap(), &MemoryStore::new()).unwrap();
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        let saved = SavedState::new("test-party".to_string(), 11);
+        let started = Instant::now();
+        let limit = Duration::from_secs(8);
+        let err = write_state(Snapshot::Store(handle), saved, limit, Some(folder.clone())).await.unwrap_err();
+        assert!(started.elapsed() < limit, "within the stop's budget");
+        assert!(format!("{err:#}").contains("kept in"), "{err:#}");
+        let kept: Vec<_> = std::fs::read_dir(folder.join("backups")).unwrap().flatten().collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(crate::state::load_state(&kept[0].path()).unwrap().start_time_ms, 11);
     }
 
     // The startup sweep and the grid-exit sweep give up on cancels that never answer

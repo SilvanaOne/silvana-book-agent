@@ -3984,7 +3984,7 @@ fn load_linked_control_state(
     };
     let store = ControlStore::locate(&cenv, ctrl_net, &party_id)?;
     let has_marker = cenv.marker()?.is_some();
-    if !store.exists() && !has_marker {
+    if !store.exists()? && !has_marker {
         return Ok(None);
     }
     let Some(snapshot) = store.snapshot()? else {

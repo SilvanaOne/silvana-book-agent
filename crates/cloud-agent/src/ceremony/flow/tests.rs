@@ -335,7 +335,7 @@ fn a_request_is_kept_once_in_the_store() {
     assert!(keep_in(store, &path, b"{}").is_err(), "another document under the same name");
     assert_eq!(kept_read_in(store, &path).unwrap(), Some(json.clone()));
     keep_in(store, &path.with_extension("response.json"), b"{}\n").unwrap();
-    let kept = kept_requests_in(store, &folder);
+    let kept = kept_requests_in(store, &folder).unwrap();
     assert_eq!(kept.len(), 1, "a response is not a request");
     assert_eq!(kept[0].0, path);
     assert_eq!(kept[0].1, json);
@@ -636,4 +636,20 @@ fn a_kept_file_is_named_by_its_key_in_the_agents_store() {
     let path = Path::new("/agent/ceremonies/ab.json");
     assert_eq!(kept_place_in(true, path), "ceremonies/ab.json in the agent's store");
     assert_eq!(kept_place_in(false, path), "/agent/ceremonies/ab.json");
+}
+
+// In signer mode the request is no file of the host: finish takes the SHA-256 run printed
+#[test]
+fn finish_names_a_kept_request_by_its_sha() {
+    let sha = "ab".repeat(32);
+    assert_eq!(sha_named(Path::new(&sha)), Some(sha.as_str()));
+    assert_eq!(sha_named(Path::new(&format!("{sha}.json"))), Some(sha.as_str()));
+    for other in ["ab", "request.json", "/tmp/x.json", &format!("{}.json", "zz".repeat(32))] {
+        assert_eq!(sha_named(Path::new(other)), None, "{other}");
+    }
+    let kept = Path::new("ceremonies").join(format!("{sha}.json"));
+    assert_eq!(finish_hint(&kept), format!("cloud-agent ceremony finish --request {sha}"));
+    assert_eq!(finish_hint(Path::new("/tmp/r.json")), "cloud-agent ceremony finish --request /tmp/r.json");
+    let missing = finish_request(Path::new(&"cd".repeat(32))).unwrap_err();
+    assert!(format!("{missing:#}").contains("is kept here"), "{missing:#}");
 }

@@ -107,7 +107,7 @@ impl LeaseStore for MemoryStore {
         let id = (scope.clone(), name.clone());
         let generation = match inner.leases.get(&id) {
             None => 1,
-            Some(held) if held.holder == *holder => held.generation,
+            Some(held) if held.holder == *holder && held.expires_ms != RELEASED => held.generation,
             Some(held) if held.expires_ms > now_ms => {
                 return Err(StoreError::new(StoreCode::LeaseHeld, "another holder's lease runs"));
             }

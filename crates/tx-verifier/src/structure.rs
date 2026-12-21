@@ -23,6 +23,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::decode::canton_proto::com::daml::ledger::api::v2 as proto_v2;
 use crate::inspector::get_node_type;
 use crate::synchronizer::Synchronizer;
+use crate::text::short;
 use crate::types::OperationExpectation;
 use proto_v2::Identifier;
 use proto_v2::interactive::metadata::input_contract::Contract as InputContract;
@@ -30,7 +31,7 @@ use proto_v2::interactive::transaction::v1::node::NodeType;
 use proto_v2::interactive::{DamlTransaction, Metadata, PreparedTransaction};
 
 /// Deepest node nesting followed (roots are level 1).
-const MAX_NODE_DEPTH: usize = 256;
+pub(crate) const MAX_NODE_DEPTH: usize = 256;
 
 /// A kind of node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -297,12 +298,36 @@ pub struct Structure {
     pub packages: TemplatePackages,
 }
 
+/// A server-chosen text as a refusal quotes it: at most 160 characters, control and invisible
+/// characters escaped.
+fn quoted(text: &str) -> String {
+    short(text, 160).escape_debug().to_string()
+}
+
+/// At most three of `items`, quoted, and how many more there are.
+fn quoted_list(items: &[String]) -> String {
+    let shown: Vec<String> = items.iter().take(3).map(|item| quoted(item)).collect();
+    match items.len().saturating_sub(3) {
+        0 => format!("[{}]", shown.join(", ")),
+        more => format!("[{}, and {more} more]", shown.join(", ")),
+    }
+}
+
+/// Whether `id` is a node id as Canton reads it: a non-negative `i32` in its one decimal form.
+fn canonical_node_id(id: &str) -> bool {
+    id.parse::<i32>().is_ok_and(|n| n >= 0 && n.to_string() == id)
+}
+
 /// Every node reached from the roots, in pre-order, each with its id; each node exactly once.
+/// Node ids are canonical, and each create or exercise has at most one seed, no other node any.
 pub(crate) fn walk(tx: &DamlTransaction) -> Result<Vec<(&str, &NodeType)>, String> {
     let mut index: HashMap<&str, &NodeType> = HashMap::with_capacity(tx.nodes.len());
     for node in &tx.nodes {
         let node_type =
-            get_node_type(node).ok_or_else(|| format!("node {} has no content", node.node_id))?;
+            get_node_type(node).ok_or_else(|| format!("node {} has no content", quoted(&node.node_id)))?;
+        if !canonical_node_id(&node.node_id) {
+            return Err(format!("node id {} is not a canonical decimal", quoted(&node.node_id)));
+        }
         if index.insert(node.node_id.as_str(), node_type).is_some() {
             return Err(format!("node id {} is used twice", node.node_id));
         }
@@ -317,11 +342,11 @@ pub(crate) fn walk(tx: &DamlTransaction) -> Result<Vec<(&str, &NodeType)>, Strin
             ));
         }
         if !seen.insert(id) {
-            return Err(format!("node {id} is reached twice"));
+            return Err(format!("node {} is reached twice", quoted(id)));
         }
         let node = *index
             .get(id)
-            .ok_or_else(|| format!("node {id} is missing"))?;
+            .ok_or_else(|| format!("node {} is missing", quoted(id)))?;
         visits.push((id, node));
         let children: &[String] = match node {
             NodeType::Exercise(e) => &e.children,
@@ -336,6 +361,17 @@ pub(crate) fn walk(tx: &DamlTransaction) -> Result<Vec<(&str, &NodeType)>, Strin
             "node {} is not reached from any root",
             lost.node_id
         ));
+    }
+    let mut seeded = HashSet::with_capacity(tx.node_seeds.len());
+    for seed in &tx.node_seeds {
+        let id = seed.node_id.to_string();
+        let seedable = matches!(index.get(id.as_str()), Some(NodeType::Create(_) | NodeType::Exercise(_)));
+        if !seedable {
+            return Err(format!("a seed names node {id}, which is no create or exercise of the transaction"));
+        }
+        if !seeded.insert(seed.node_id) {
+            return Err(format!("node {id} has two seeds"));
+        }
     }
     Ok(visits)
 }
@@ -400,10 +436,7 @@ pub fn check(
     let operation = expectation.name();
 
     if !matches!(submitter.act_as.as_slice(), [only] if only == party) {
-        return Err(format!(
-            "act_as is {:?}, not only {party}",
-            submitter.act_as
-        ));
+        return Err(format!("act_as is {}, not only {party}", quoted_list(&submitter.act_as)));
     }
     synchronizer.check(&metadata.synchronizer_id)?;
     // Deprecated in the Ledger API protos, and refused when set.
@@ -453,30 +486,25 @@ pub fn check(
         if let Some(acting) = controllers
             && !matches!(acting.as_slice(), [only] if only == party)
         {
-            return Err(format!(
-                "root {root} is exercised by {acting:?}, not only {party}"
-            ));
+            return Err(format!("root {root} is exercised by {}, not only {party}", quoted_list(acting)));
         }
     }
     // Canton hashes the input contracts as a map keyed by contract id: of a contract listed
     // twice, only one copy is signed, so no copy may be read.
     if let Some(cid) = repeated_input(metadata) {
-        return Err(format!("input contract {cid} is listed more than once"));
+        return Err(format!("input contract {} is listed more than once", quoted(cid)));
     }
     for input in &metadata.input_contracts {
         let Some(InputContract::V1(c)) = &input.contract else {
             return Err("an input contract is not a v1 create".to_string());
         };
         if c.key.is_some() {
-            return Err(format!(
-                "input contract {} has a contract key",
-                c.contract_id
-            ));
+            return Err(format!("input contract {} has a contract key", quoted(&c.contract_id)));
         }
         let template = c
             .template_id
             .as_ref()
-            .ok_or_else(|| format!("input contract {} has no template id", c.contract_id))?;
+            .ok_or_else(|| format!("input contract {} has no template id", quoted(&c.contract_id)))?;
         TemplatePackages::add(&mut packages.inputs, template);
     }
     Ok(Structure {
@@ -555,8 +583,8 @@ mod tests {
             .map(|body| {
                 let raw = &fixture_lines(body)[0];
                 Honest {
-                    expectation: with_signed_fees(
-                        serde_json::from_value(raw["expectation"].clone()).unwrap(),
+                    expectation: with_recorded_terms(
+                        with_signed_fees(serde_json::from_value(raw["expectation"].clone()).unwrap(), raw),
                         raw,
                     ),
                     tx: fixture_transaction(raw),
@@ -564,6 +592,26 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// The two subscription requests as captured: their inspectors read facts that the built
+    /// shapes do not carry.
+    fn captured_recurring() -> Vec<Honest> {
+        fixture_lines(include_str!("../tests/fixtures/recurring/recurring_requests.jsonl"))
+            .iter()
+            .map(|raw| Honest {
+                expectation: serde_json::from_value(raw["expectation"].clone()).unwrap(),
+                tx: fixture_transaction(raw),
+                synchronizer: Synchronizer::expected(DEVNET),
+            })
+            .collect()
+    }
+
+    fn is_recurring(expectation: &OperationExpectation) -> bool {
+        matches!(
+            expectation,
+            OperationExpectation::RequestRecurringPrepaid { .. } | OperationExpectation::RequestRecurringPayasyougo { .. }
+        )
     }
 
     /// The records of a fixture file.
@@ -608,6 +656,16 @@ mod tests {
     }
 
     /// A settle's expectation with the fees its captured request signs, as the agent builds it.
+    /// An allocation with the terms the agent recorded for it, which its record carries.
+    fn with_recorded_terms(mut expectation: OperationExpectation, raw: &serde_json::Value) -> OperationExpectation {
+        if let OperationExpectation::Allocate { terms, .. } = &mut expectation
+            && terms.is_none()
+        {
+            *terms = Some(serde_json::from_value(raw["recorded_terms"].clone()).unwrap());
+        }
+        expectation
+    }
+
     fn with_signed_fees(
         mut expectation: OperationExpectation,
         raw: &serde_json::Value,
@@ -886,6 +944,7 @@ mod tests {
                     dvp_proposal_cid,
                 }],
                 holding_cids,
+                settlement_operator: None,
             },
             tx: p,
             synchronizer: Synchronizer::expected(DEVNET),
@@ -940,12 +999,13 @@ mod tests {
             &[AGENT],
         );
         let mut accept = exercise_on(
-            ("M", "T"),
+            ("Splice.AmuletTransferInstruction", "AmuletTransferInstruction"),
             "TransferInstruction_Accept",
             "00ab",
             &[AGENT],
             &["1"],
         );
+        accept.interface_id = Some(ident("Splice.Api.Token.TransferInstructionV1", "TransferInstruction"));
         accept.chosen_value = Some(record(vec![]));
         let rule = exercise_on(("M", "T"), "TransferRule_Transfer", "00", &[AGENT], &[]);
         let lone = |e: Exercise| tx_of(vec![exercise_node("0", e)]);
@@ -983,6 +1043,9 @@ mod tests {
                     party: AGENT.into(),
                     app_party: OTHER.into(),
                     amount: "5".into(),
+                    limit: None,
+                    locked_amount: None,
+                    lock_days: None,
                 },
                 lone(exercise_on(
                     ("RecurringPaymentAppService", "RecurringPaymentAppService"),
@@ -1102,9 +1165,20 @@ mod tests {
             .unwrap()
     }
 
+    // A refusal quoted the server's text whole: a 2 MB id or a newline went into logs and reports
+    #[test]
+    fn refusals_quote_server_text_escaped_and_bounded() {
+        assert_eq!(quoted("0071be9a"), "0071be9a");
+        assert_eq!(quoted("a\nforged line"), "a\\nforged line");
+        assert_eq!(quoted(&"x".repeat(5_000)).len(), 160);
+        let many: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+        assert_eq!(quoted_list(&many), "[p0, p1, p2, and 7 more]");
+    }
+
     #[test]
     fn every_operation_signs_its_honest_shape_only_with_its_own_hash() {
-        let all = honest();
+        let all: Vec<Honest> =
+            honest().into_iter().filter(|h| !is_recurring(&h.expectation)).chain(captured_recurring()).collect();
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
         assert_eq!((all.len(), names.len()), (29, 29), "{names:?}");
         // PayFee is not verified, so even its own hash of its old shape is never signed
@@ -1201,10 +1275,11 @@ mod tests {
                     h.expectation,
                     OperationExpectation::BatchPayCc { .. }
                         | OperationExpectation::ExecuteMulticall { .. }
-                )
+                ) && !is_recurring(&h.expectation)
             })
             .collect();
         all.extend([composed_batch_pay(), composed_multicall(), pay_fee()]);
+        all.extend(captured_recurring());
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
         assert_eq!((all.len(), names.len()), (30, 30), "{names:?}");
         let mut checked = 0;

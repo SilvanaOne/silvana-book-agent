@@ -19,6 +19,39 @@ use signing_gate::record::{
 const MARKER_ENV: &str = "AGENT_CONTROL_HEAD";
 /// The largest file the commands read.
 const MAX_INPUT: u64 = 1024 * 1024;
+/// How long an admin command waits for another to finish with the record folder.
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Tells the temporary files of one process apart.
+static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// An exclusive lock on `dir`, held while a command reads, changes and writes what is in it.
+fn folder_lock(dir: &Path) -> Result<fs::File> {
+    let path = dir.join(".admin.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&path)
+        .with_context(|| format!("{}", path.display()))?;
+    let deadline = std::time::Instant::now().checked_add(LOCK_WAIT).ok_or_else(|| anyhow!("time overflow"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(fs::TryLockError::WouldBlock) => bail!("another admin command holds {}; try again", path.display()),
+            Err(fs::TryLockError::Error(e)) => return Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+}
+
+/// The lock on the folder of `path`.
+fn lock_beside(path: &Path) -> Result<fs::File> {
+    folder_lock(path.parent().ok_or_else(|| anyhow!("{} has no folder", path.display()))?)
+}
 
 /// The public half of a root pair, as `cloud-agent airgap init-root` writes it.
 #[derive(Debug, Deserialize)]
@@ -46,7 +79,8 @@ pub struct NewRecord<'a> {
     pub server_env: &'a Path,
     /// `<id>,<base admin>,<base id>,<quote admin>,<quote id>` each.
     pub markets: &'a [String],
-    pub enforce: bool,
+    /// Only log what the rules refuse; new records enforce them otherwise.
+    pub observe: bool,
 }
 
 fn read_limited(path: &Path) -> Result<Vec<u8>> {
@@ -65,12 +99,12 @@ pub fn read_record(path: &Path) -> Result<PartyRecord> {
 }
 
 /// Writes `bytes` to `path` through a private temporary file beside it, mode 0600; an existing
-/// file is replaced only when `replace` is set.
+/// file is replaced only when `replace` is set. The caller holds the folder's lock.
 fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
     let name = path.file_name().ok_or_else(|| anyhow!("{} names no file", path.display()))?;
-    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-    let _ = fs::remove_file(&tmp);
+    let n = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{n}.tmp", name.to_string_lossy(), std::process::id()));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -80,11 +114,17 @@ fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     file.write_all(bytes).with_context(|| format!("{}", tmp.display()))?;
     file.sync_all().with_context(|| format!("{}", tmp.display()))?;
     drop(file);
-    if !replace && fs::symlink_metadata(path).is_ok() {
-        let _ = fs::remove_file(&tmp);
-        bail!("{} exists; it is not replaced", path.display());
+    // A link is refused where a file exists, so nothing written meanwhile is replaced
+    let placed = if replace { fs::rename(&tmp, path) } else { fs::hard_link(&tmp, path) };
+    let _ = fs::remove_file(&tmp);
+    match placed {
+        Ok(()) => {}
+        Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("{} exists; it is not replaced", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("{}", path.display())),
     }
-    fs::rename(&tmp, path).with_context(|| format!("{}", path.display()))
+    fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("sync {}", dir.display()))
 }
 
 fn write_record(path: &Path, record: &PartyRecord, replace: bool) -> Result<()> {
@@ -191,7 +231,7 @@ pub fn new_record(args: &NewRecord<'_>) -> Result<PartyRecord> {
         ptp_serial: 0,
         rules_sha256: document_sha256(&rules_bytes),
         rules,
-        policy_mode: if args.enforce { PolicyMode::Enforce } else { PolicyMode::Observe },
+        policy_mode: if args.observe { PolicyMode::Observe } else { PolicyMode::Enforce },
         paused: false,
         quote_limits: QuoteLimits { max_validity_secs: 300, max_per_minute: 120 },
         count_caps: CountCaps { issue_tickets_per_day: 50, split_holdings_per_day: 50, session_certs_per_hour: 30 },
@@ -212,8 +252,23 @@ pub fn new_record(args: &NewRecord<'_>) -> Result<PartyRecord> {
     Ok(record)
 }
 
-/// Writes a new record as `<records>/<lp>.json`; an existing file is never replaced.
+/// Writes a new record as `<records>/<lp>.json`; an existing file is never replaced, nor is a
+/// record written for an LP or a party another record names.
 pub fn write_new_record(records: &Path, record: &PartyRecord) -> Result<PathBuf> {
+    let _lock = folder_lock(records)?;
+    for entry in std::fs::read_dir(records).with_context(|| format!("record folder {}", records.display()))? {
+        let existing = entry?.path();
+        if existing.extension().and_then(|e| e.to_str()) != Some("json") || !existing.is_file() {
+            continue;
+        }
+        let other = read_record(&existing)?;
+        ensure!(
+            other.lp_id != record.lp_id && other.party_id != record.party_id,
+            "{} already names {} or its party",
+            existing.display(),
+            record.lp_id
+        );
+    }
     let path = records.join(format!("{}.json", record.lp_id));
     write_record(&path, record, false)?;
     Ok(path)
@@ -237,10 +292,13 @@ fn host(text: &str) -> Result<Host> {
 
 /// The hosting of a party still provisioning, as the server's first registration reported it.
 pub fn set_hosting(path: &Path, hosts: &[String], threshold: u32) -> Result<PartyRecord> {
+    let _lock = lock_beside(path)?;
     let mut record = read_record(path)?;
     ensure!(record.state == PartyState::Provisioning, "only a provisioning record's hosting is set here; a live party's changes by ceremony");
     let hosts = hosts.iter().map(|h| host(h)).collect::<Result<Vec<_>>>()?;
     ensure!(!hosts.is_empty(), "name at least one host");
+    let mut uids = std::collections::HashSet::new();
+    ensure!(hosts.iter().all(|h| uids.insert(h.participant_uid.as_str())), "a host is named twice");
     let confirming = hosts.iter().filter(|h| h.permission == 2).count();
     ensure!(
         threshold >= 1 && usize::try_from(threshold).is_ok_and(|t| t <= confirming),
@@ -252,9 +310,25 @@ pub fn set_hosting(path: &Path, hosts: &[String], threshold: u32) -> Result<Part
 }
 
 /// Orders `kind` and puts the record in the state it needs; refused while an answer is held.
+/// An onboarding is ordered only on a record that never was onboarded, any other ceremony only
+/// on an active party, or again from the state the same order put it in.
 pub fn set_order(path: &Path, kind: CeremonyKind) -> Result<PartyRecord> {
+    let _lock = lock_beside(path)?;
     let mut record = read_record(path)?;
     ensure!(record.ceremony_response.is_none(), "the record holds an answer: close its ceremony first");
+    let again = record.ceremony_order == Some(kind) && record.state == kind.required_state();
+    let allowed = match kind {
+        CeremonyKind::Onboarding => {
+            record.state == PartyState::Provisioning && record.op_cert.is_none() && (record.dnd_serial, record.ptp_serial) == (0, 0)
+        }
+        _ => record.state == PartyState::Active || again,
+    };
+    ensure!(
+        allowed,
+        "a {} ceremony is not ordered on a record in state {:?}",
+        kind.as_str(),
+        record.state
+    );
     record.state = kind.required_state();
     record.ceremony_order = Some(kind);
     write_record(path, &record, true)?;
@@ -274,6 +348,7 @@ fn request_of(path: &Path, sha256: &str) -> Result<Vec<u8>> {
 /// Takes the roots' answer into the record, once it answers the request this signer kept for the
 /// ordered ceremony, with valid signatures.
 pub fn import_response(path: &Path, response: &Path) -> Result<PartyRecord> {
+    let _lock = lock_beside(path)?;
     let mut record = read_record(path)?;
     let response = CeremonyResponse::from_json(&read_limited(response)?)?;
     let request = request_of(path, &response.request_sha256)?;
@@ -285,6 +360,7 @@ pub fn import_response(path: &Path, response: &Path) -> Result<PartyRecord> {
 
 /// Closes the ceremony whose answer the record holds: the new keys, serials and op-cert.
 pub fn close_ceremony(path: &Path) -> Result<PartyRecord> {
+    let _lock = lock_beside(path)?;
     let record = read_record(path)?;
     let response = record
         .ceremony_response
@@ -298,7 +374,8 @@ pub fn close_ceremony(path: &Path) -> Result<PartyRecord> {
 
 /// Writes the agent's config for the record's party: the server's values, its network, party and
 /// roots, and agent.toml. A private key or the control marker is refused, never dropped.
-pub fn put_config(path: &Path, server_env: &Path, agent_toml: Option<&Path>) -> Result<PathBuf> {
+pub fn put_config(path: &Path, server_env: &Path, agent_toml: Option<&Path>, store: Option<&Path>) -> Result<PathBuf> {
+    let _lock = lock_beside(path)?;
     let record = read_record(path)?;
     let mut env: Vec<(String, String)> = Vec::new();
     for (name, value) in server_values(server_env)? {
@@ -329,7 +406,8 @@ pub fn put_config(path: &Path, server_env: &Path, agent_toml: Option<&Path>) -> 
     };
     check_config(&config).map_err(|e| anyhow!("the config does not check: {e}"))?;
     let records = path.parent().ok_or_else(|| anyhow!("{} has no folder", path.display()))?;
-    let dir = records
+    let dir = store
+        .unwrap_or(records)
         .join("config")
         .join(&record.network)
         .join(agent_store::dir::party_folder(&record.party_id).map_err(|e| anyhow!("{e}"))?);

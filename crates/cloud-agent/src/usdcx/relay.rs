@@ -25,13 +25,12 @@ use orderbook_proto::orderbook::{
     QuoteXReserveWithdrawalFeeRequest, QuoteXReserveWithdrawalFeeResponse,
     SendEthRawTransactionRequest, SendEthRawTransactionResponse,
 };
-use rust_decimal::Decimal;
 use tonic::{Code, Status};
 
 use super::chain::{CANTON_DOMAIN, EthNetwork};
 use super::eth::{
-    ESTIMATE_ATTEMPTS, ESTIMATE_RETRY, EthChain, EthSigner, IGatewayMinter, IXReserve, NotSent,
-    ObservedDeposit, RECEIPT_POLL, RawLog, ReceiptInfo, Release, SignedTx, address_of,
+    ESTIMATE_ATTEMPTS, ESTIMATE_RETRY, EthChain, EthSigner, FeeCaps, GasQuote, IGatewayMinter, IXReserve, NotSent,
+    ObservedDeposit, RECEIPT_POLL, RawLog, ReceiptInfo, Release, SignedTx, address_of, next_nonce,
     is_definitive_rejection, max_gas_cost_at, observed_from_log, parse_private_key,
     receipt_info_of, sign_checked, with_margin,
 };
@@ -369,6 +368,32 @@ fn scanned(block: u64, from: u64, latest: u64) -> Result<()> {
     Ok(())
 }
 
+/// One record per `(tx_hash, log_index)` across the whole list, oldest first: a copy is dropped,
+/// and a key the rpc sent twice with another block or value is refused.
+fn unique_logs<T: PartialEq>(
+    records: Vec<T>,
+    key: impl Fn(&T) -> (B256, u64),
+    order: impl Fn(&T) -> (u64, u64, B256),
+) -> Result<Vec<T>> {
+    let mut at: std::collections::HashMap<(B256, u64), usize> = std::collections::HashMap::new();
+    let mut kept: Vec<T> = Vec::with_capacity(records.len());
+    for record in records {
+        let (tx, index) = key(&record);
+        match at.get(&(tx, index)) {
+            Some(&i) => ensure!(
+                kept.get(i) == Some(&record),
+                "the rpc sent log {index} of {tx} twice, with different blocks or values"
+            ),
+            None => {
+                at.insert((tx, index), kept.len());
+                kept.push(record);
+            }
+        }
+    }
+    kept.sort_by_key(order);
+    Ok(kept)
+}
+
 /// Sends signed bytes through the rpc. Only a refusal before relaying or a definitive node
 /// rejection is a [`NotSent`]; anything else may have reached a pool.
 async fn send_through(api: &dyn RelayApi, raw: &[u8]) -> Result<B256> {
@@ -568,13 +593,17 @@ impl EthChain for RelayChain {
         self.balance(owner, EthBalanceKind::Eth, "eth_getBalance").await
     }
 
-    async fn max_gas_cost(&self, needs_approve: bool) -> Result<(U256, Decimal)> {
+    async fn max_gas_cost(&self, needs_approve: bool) -> Result<GasQuote> {
         let fees = self
             .api
             .fees()
             .await
             .map_err(|s| relay_error("estimate EIP-1559 fees", &s))?;
-        max_gas_cost_at(u128_of(&fees.max_fee_per_gas, "max fee per gas")?, needs_approve)
+        let quoted = (
+            u128_of(&fees.max_fee_per_gas, "max fee per gas")?,
+            u128_of(&fees.max_priority_fee_per_gas, "max priority fee per gas")?,
+        );
+        max_gas_cost_at(quoted, needs_approve, &FeeCaps::of(self.net)?)
     }
 
     async fn usdc_balance(&self, owner: Address) -> Result<U256> {
@@ -659,8 +688,7 @@ impl EthChain for RelayChain {
             scanned(block_number, from_block, answer.latest_block)?;
             out.push(deposit);
         }
-        out.sort_by_key(|d| (d.block_number, d.log_index, d.tx_hash));
-        out.dedup_by_key(|d| (d.tx_hash, d.log_index));
+        let out = unique_logs(out, |d| (d.tx_hash, d.log_index), |d| (d.block_number, d.log_index, d.tx_hash))?;
         Ok((answer.latest_block, out))
     }
 
@@ -703,9 +731,7 @@ impl EthChain for RelayChain {
                 value: event.value,
             });
         }
-        out.sort_by_key(|r| (r.block_number, r.log_index, r.tx_hash));
-        out.dedup_by_key(|r| (r.tx_hash, r.log_index));
-        Ok(out)
+        unique_logs(out, |r| (r.tx_hash, r.log_index), |r| (r.block_number, r.log_index, r.tx_hash))
     }
 
     async fn broadcast_raw_bytes(&self, raw: &[u8]) -> Result<B256> {
@@ -719,6 +745,8 @@ impl EthChain for RelayChain {
             from: address_of(&key)?,
             key,
             chain_id: self.net.eth_chain_id,
+            caps: FeeCaps::of(self.net)?,
+            reuse: Mutex::new(Vec::new()),
             last_nonce: Mutex::new(None),
         }))
     }
@@ -730,6 +758,9 @@ struct RelaySigner {
     key: SigningKey,
     from: Address,
     chain_id: u64,
+    caps: FeeCaps,
+    /// Nonces of deposits recorded as not sent, for the next transaction.
+    reuse: Mutex<Vec<u64>>,
     /// The nonce of the last transaction signed here.
     last_nonce: Mutex<Option<u64>>,
 }
@@ -808,10 +839,8 @@ impl EthSigner for RelaySigner {
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))?;
-        let nonce = match last {
-            Some(n) => pending.max(n.checked_add(1).ok_or_else(|| anyhow!("nonce overflow"))?),
-            None => pending,
-        };
+        let reuse = std::mem::take(&mut *self.reuse.lock().map_err(|_| anyhow!("nonce lock poisoned"))?);
+        let nonce = next_nonce(&reuse, mined, pending, last)?;
         let gas = self.estimate(to, &input, nonce).await?;
         let fees = self
             .api
@@ -832,12 +861,18 @@ impl EthSigner for RelaySigner {
             access_list: Default::default(),
             input,
         };
-        let signed = sign_checked(&self.key, tx)?;
+        let signed = sign_checked(&self.key, tx, &self.caps)?;
         *self
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))? = Some(nonce);
         Ok(signed)
+    }
+
+    fn reuse_nonces(&self, nonces: Vec<u64>) {
+        if let Ok(mut reuse) = self.reuse.lock() {
+            *reuse = nonces;
+        }
     }
 
     async fn broadcast(&self, tx: SignedTx) -> Result<()> {
@@ -848,6 +883,7 @@ impl EthSigner for RelaySigner {
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use rust_decimal::Decimal;
 
     use alloy_primitives::LogData;
     use orderbook_proto::orderbook::XReserveAttestation;
@@ -1294,6 +1330,28 @@ mod tests {
         assert!(chain.eth_balance(DEPOSITOR).await.is_err());
     }
 
+    // A payout is counted from each release once: one key sent twice with another block is refused
+    #[test]
+    fn logs_are_kept_once_per_key_and_a_key_with_two_blocks_is_refused() {
+        let release = |tx: u8, index: u64, block: u64| Release {
+            tx_hash: B256::repeat_byte(tx),
+            log_index: index,
+            block_number: block,
+            transfer_spec_hash: B256::repeat_byte(0x55),
+            source_domain: 0,
+            value: U256::from(10u64),
+        };
+        let unique = |records| unique_logs(records, |r: &Release| (r.tx_hash, r.log_index), |r| (r.block_number, r.log_index, r.tx_hash));
+        let kept = unique(vec![release(2, 0, 9), release(1, 0, 8), release(2, 0, 9), release(1, 1, 8)]).unwrap();
+        let keys: Vec<(u64, u64)> = kept.iter().map(|r| (r.block_number, r.log_index)).collect();
+        assert_eq!(keys, vec![(8, 0), (8, 1), (9, 0)]);
+        let err = unique(vec![release(1, 0, 8), release(3, 0, 8), release(1, 0, 9)]).unwrap_err();
+        assert!(format!("{err:#}").contains("twice, with different blocks or values"), "{err:#}");
+        let mut more = release(1, 0, 8);
+        more.value = U256::from(11u64);
+        assert!(unique(vec![release(1, 0, 8), more]).is_err());
+    }
+
     #[tokio::test]
     async fn the_signer_fills_from_the_relay_and_signs_here() {
         let (chain, api) = chain(Fake {
@@ -1301,6 +1359,7 @@ mod tests {
             fees: Some(fees()),
             estimates: VecDeque::from([
                 Ok(EstimateEthGasResponse { gas: 0, node_error: Some(EthNodeError { code: 3, message: "allowance".into() }) }),
+                Ok(EstimateEthGasResponse { gas: 50_000, node_error: None }),
                 Ok(EstimateEthGasResponse { gas: 50_000, node_error: None }),
                 Ok(EstimateEthGasResponse { gas: 50_000, node_error: None }),
             ]),
@@ -1333,12 +1392,18 @@ mod tests {
         let second = signer.sign_call(usdc, approve_calldata(&MAINNET, U256::from(2u64))).await.unwrap();
         assert_eq!(second.nonce, 8);
         assert_eq!(api.with(|f| f.estimate_calls), 3);
+        // An unsent deposit's nonce no transaction used is taken again, once
+        signer.reuse_nonces(vec![7]);
+        let again = signer.sign_call(usdc, approve_calldata(&MAINNET, U256::from(3u64))).await.unwrap();
+        assert_eq!(again.nonce, 7);
         let key = parse_private_key(KEY).unwrap();
         let shown = RelaySigner {
             api: chain.api.clone(),
             from: address_of(&key).unwrap(),
             key,
             chain_id: 1,
+            caps: FeeCaps::of(&MAINNET).unwrap(),
+            reuse: Mutex::new(Vec::new()),
             last_nonce: Mutex::new(None),
         };
         assert!(!format!("{shown:?}").contains("4c0883a6"));

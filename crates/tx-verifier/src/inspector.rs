@@ -233,6 +233,7 @@ pub(crate) fn log_verbose(prepared_transaction_bytes: &[u8], expectation: &Opera
 
 fn inspect_accept_cip56(
     prepared: &PreparedTransaction,
+    bytes: &[u8],
     receiver_party: &str,
     expected_contract_id: &str,
 ) -> Result<InspectionResult> {
@@ -352,16 +353,33 @@ fn inspect_accept_cip56(
         });
     }
 
-    // interface_id should be TransferInstruction (Splice.Api.Token.TransferInstructionV1)
-    if let Some(iface) = &root_exercise.interface_id {
-        if !template_matches(iface, "Splice.Api.Token.TransferInstructionV1", "TransferInstruction") {
-            warnings.push(format!(
-                "Unexpected interface_id: {}.{} (expected Splice.Api.Token.TransferInstructionV1.TransferInstruction)",
-                iface.module_name, iface.entity_name
-            ));
+    // Exercised on the TransferInstruction interface of a transfer instruction the model knows
+    let on_interface = root_exercise
+        .interface_id
+        .as_ref()
+        .is_some_and(|i| template_matches(i, "Splice.Api.Token.TransferInstructionV1", "TransferInstruction"));
+    if !on_interface {
+        return Ok(recurring_refusal(
+            "AcceptCip56",
+            warnings,
+            "the root is not exercised on the TransferInstruction interface",
+        ));
+    }
+    let known_instruction = root_exercise.template_id.as_ref().is_some_and(|t| {
+        template_matches(t, "Splice.AmuletTransferInstruction", "AmuletTransferInstruction")
+            || template_matches(t, "Utility.Registry.App.V0.Model.Transfer", "TransferOffer")
+            || template_matches(t, "Utility.Registry.V0.Holding.Transfer", "TransferOffer")
+    });
+    if !known_instruction {
+        return Ok(recurring_refusal("AcceptCip56", warnings, "the accepted contract is no transfer instruction the model knows"));
+    }
+    // Accepting gives the receiver a holding; it spends or sends nothing of the receiver's
+    match crate::facts::extract_facts(bytes, receiver_party) {
+        Ok(facts) if facts.outflows.is_empty() && facts.consumed.is_empty() => {}
+        Ok(_) => {
+            return Ok(recurring_refusal("AcceptCip56", warnings, "the accept spends or sends holdings of the receiver"));
         }
-    } else {
-        warnings.push("Root exercise missing interface_id".to_string());
+        Err(e) => return Ok(recurring_refusal("AcceptCip56", warnings, format!("its facts cannot be read: {e}"))),
     }
 
     // consuming must be true (transfer offer is consumed)
@@ -618,15 +636,45 @@ fn inspect_request_user_service(
 // Recurring payment inspection (Phase B)
 // ============================================================================
 
-/// Verify a pay-as-you-go RecurringPaymentRequest Create transaction.
+/// A refused recurring request: `reason` is both its summary and its rejection.
+fn recurring_refusal(op_name: &str, warnings: Vec<String>, reason: impl Into<String>) -> InspectionResult {
+    let reason = reason.into();
+    InspectionResult {
+        accepted: false,
+        summary: format!("{op_name}: {reason}"),
+        warnings,
+        rejection_reason: Some(reason),
+    }
+}
+
+/// The summary of a verified recurring request.
+fn recurring_summary(op_name: &str, party: &str, app_party: &str, amount: &str, nodes: &str) -> String {
+    format!(
+        "{} VERIFIED: user {} requests from app {}, amount={}/day | {}",
+        op_name,
+        short(party, 16),
+        short(app_party, 16),
+        amount,
+        nodes,
+    )
+}
+
+/// The facts of a recurring request's transaction, as `party` sees them.
+fn recurring_facts(bytes: &[u8], party: &str) -> std::result::Result<crate::facts::TxFacts, String> {
+    crate::facts::extract_facts(bytes, party).map_err(|e| format!("its facts cannot be read: {e}"))
+}
+
+/// Verify a pay-as-you-go RecurringPaymentRequest Create transaction: the one create of the
+/// request as asked, with nothing of the agent locked, spent or moved.
 fn inspect_recurring_payasyougo(
     prepared: &PreparedTransaction,
+    bytes: &[u8],
     party: &str,
     app_party: &str,
     amount: &str,
 ) -> Result<InspectionResult> {
     let op_name = "RequestRecurringPayasyougo";
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     let tx = prepared
         .transaction
@@ -663,9 +711,8 @@ fn inspect_recurring_payasyougo(
             rejection_reason: Some(format!("Expected 1 root node, got {}", tx.roots.len())),
         });
     };
-
     if tx.nodes.len() != 1 {
-        warnings.push(format!("Expected 1 node, got {}", tx.nodes.len()));
+        return Ok(recurring_refusal(op_name, warnings, format!("Expected 1 node, got {}", tx.nodes.len())));
     }
 
     let root_node = tx
@@ -745,18 +792,17 @@ fn inspect_recurring_payasyougo(
         });
     }
 
-    // amountPerDayUsd — warn on mismatch (server may format differently)
-    let amount_val = get_record_field(record, "amountPerDayUsd");
-    let actual_amount = amount_val.and_then(get_numeric);
-    if let Some(actual) = actual_amount {
-        if !numeric_eq(actual, amount) {
-            warnings.push(format!(
-                "amountPerDayUsd mismatch: tx={}, expected={}",
-                actual, amount
+    // amountPerDayUsd must be the amount asked
+    match get_record_field(record, "amountPerDayUsd").and_then(get_numeric) {
+        Some(actual) if numeric_eq(actual, amount) => {}
+        Some(actual) => {
+            return Ok(recurring_refusal(
+                op_name,
+                warnings,
+                format!("amountPerDayUsd is {}, not the {} asked", short(actual, 40), short(amount, 40)),
             ));
         }
-    } else {
-        warnings.push("amountPerDayUsd field missing or not numeric".to_string());
+        None => return Ok(recurring_refusal(op_name, warnings, "amountPerDayUsd is missing or not numeric")),
     }
 
     // --- Check signatories contain party ---
@@ -772,16 +818,18 @@ fn inspect_recurring_payasyougo(
         });
     }
 
-    let summary = format!(
-        "{} VERIFIED: user {} requests from app {}, amount={}/day | 1 Create node",
-        op_name,
-        short(party, 16),
-        short(app_party, 16),
-        actual_amount.unwrap_or(amount),
-    );
+    // --- The request as its facts state it, and nothing moved ---
+    let Some(per_day) = crate::decimal::parse_exact(amount) else {
+        return Ok(recurring_refusal(op_name, warnings, "the amount asked is not an exact decimal"));
+    };
+    let checked = recurring_facts(bytes, party)
+        .and_then(|facts| crate::recurring::check_payasyougo(&facts, party, app_party, per_day));
+    if let Err(reason) = checked {
+        return Ok(recurring_refusal(op_name, warnings, reason));
+    }
 
+    let summary = recurring_summary(op_name, party, app_party, amount, "1 Create node");
     debug!("TX INSPECT: {}", summary);
-
     Ok(InspectionResult {
         accepted: true,
         summary,
@@ -790,18 +838,28 @@ fn inspect_recurring_payasyougo(
     })
 }
 
+/// The terms a prepaid expectation carries beyond its amount per day.
+#[derive(Clone, Copy)]
+struct PrepaidTerms<'a> {
+    limit: Option<&'a str>,
+    locked_amount: Option<&'a str>,
+    lock_days: Option<u32>,
+}
+
 /// Verify a prepaid recurring payment Exercise transaction.
 ///
-/// Prepaid uses ExerciseCommand on RecurringPaymentAppService with
-/// choice RecurringPaymentAppService_LockFundsForRequest.
+/// Prepaid uses ExerciseCommand on RecurringPaymentAppService with choice
+/// RecurringPaymentAppService_LockFundsForRequest; its facts must lock what was asked.
 fn inspect_recurring_prepaid(
     prepared: &PreparedTransaction,
+    bytes: &[u8],
     party: &str,
     app_party: &str,
     amount: &str,
+    terms: PrepaidTerms<'_>,
 ) -> Result<InspectionResult> {
     let op_name = "RequestRecurringPrepaid";
-    let mut warnings = Vec::new();
+    let warnings = Vec::new();
 
     let parts = match extract_root_exercise(prepared, op_name) {
         Ok(p) => p,
@@ -835,13 +893,13 @@ fn inspect_recurring_prepaid(
     }
 
     // --- Template: RecurringPaymentAppService ---
-    if let Some(tid) = &parts.root_exercise.template_id
-        && !template_matches(tid, "RecurringPaymentAppService", "RecurringPaymentAppService")
-    {
-        warnings.push(format!(
-            "Unexpected template: {}.{}",
-            tid.module_name, tid.entity_name
-        ));
+    let template_ok = parts
+        .root_exercise
+        .template_id
+        .as_ref()
+        .is_some_and(|tid| template_matches(tid, "RecurringPaymentAppService", "RecurringPaymentAppService"));
+    if !template_ok {
+        return Ok(recurring_refusal(op_name, warnings, "the root is not an exercise of RecurringPaymentAppService"));
     }
 
     // --- acting_parties must contain party (user) ---
@@ -858,62 +916,57 @@ fn inspect_recurring_prepaid(
     }
 
     // --- Check chosen_value fields ---
-    let chosen = parts.root_exercise.chosen_value.as_ref();
-    let chosen_record = chosen.and_then(as_record);
-
-    if let Some(cr) = chosen_record {
-        // user must match party
-        let user_val = get_record_field(cr, "user");
-        let user_party = user_val.and_then(get_party);
-        if user_party != Some(party) {
-            return Ok(InspectionResult {
-                accepted: false,
-                summary: format!("{}: user field does not match party", op_name),
+    let Some(cr) = parts.root_exercise.chosen_value.as_ref().and_then(as_record) else {
+        return Ok(recurring_refusal(op_name, warnings, "the choice's argument is not a Record"));
+    };
+    let user_party = get_record_field(cr, "user").and_then(get_party);
+    if user_party != Some(party) {
+        return Ok(InspectionResult {
+            accepted: false,
+            summary: format!("{}: user field does not match party", op_name),
+            warnings,
+            rejection_reason: Some(format!(
+                "user={}, expected={}",
+                user_party.unwrap_or("<missing>"),
+                party
+            )),
+        });
+    }
+    match get_record_field(cr, "amountPerDayUsd").and_then(get_numeric) {
+        Some(actual) if numeric_eq(actual, amount) => {}
+        Some(actual) => {
+            return Ok(recurring_refusal(
+                op_name,
                 warnings,
-                rejection_reason: Some(format!(
-                    "user={}, expected={}",
-                    user_party.unwrap_or("<missing>"),
-                    party
-                )),
-            });
+                format!("amountPerDayUsd is {}, not the {} asked", short(actual, 40), short(amount, 40)),
+            ));
         }
-
-        // amountPerDayUsd — warn on mismatch
-        let amount_val = get_record_field(cr, "amountPerDayUsd");
-        let actual_amount = amount_val.and_then(get_numeric);
-        if let Some(actual) = actual_amount {
-            if !numeric_eq(actual, amount) {
-                warnings.push(format!(
-                    "amountPerDayUsd mismatch: tx={}, expected={}",
-                    actual, amount
-                ));
-            }
-        } else {
-            warnings.push("amountPerDayUsd field missing or not numeric".to_string());
-        }
-    } else {
-        warnings.push("Could not parse chosen_value as Record".to_string());
+        None => return Ok(recurring_refusal(op_name, warnings, "amountPerDayUsd is missing or not numeric")),
     }
 
     // --- signatories must contain app_party (service owner) ---
     if !parts.root_exercise.signatories.contains(&app_party.to_string()) {
-        warnings.push(format!(
-            "signatories {:?} does not contain app_party {}",
-            parts.root_exercise.signatories, app_party
-        ));
+        return Ok(recurring_refusal(op_name, warnings, "the app does not sign the service it exercises"));
     }
 
-    let summary = format!(
-        "{} VERIFIED: user {} requests from app {}, amount={}/day | {}",
-        op_name,
-        short(party, 16),
-        short(app_party, 16),
-        amount,
-        node_summary(parts.tx),
-    );
+    // --- What its facts lock and create, against the terms asked ---
+    let (Some(limit), Some(locked), Some(lock_days)) = (terms.limit, terms.locked_amount, terms.lock_days) else {
+        return Ok(recurring_refusal(op_name, warnings, "the expectation states no limit, locked amount or lock days"));
+    };
+    let exact = crate::decimal::parse_exact;
+    let (Some(per_day), Some(limit), Some(locked_usd)) = (exact(amount), exact(limit), exact(locked)) else {
+        return Ok(recurring_refusal(op_name, warnings, "an amount asked is not an exact decimal"));
+    };
+    let want = crate::recurring::Prepaid { agent: party, app: app_party, per_day, limit, locked_usd, lock_days };
+    let checked = recurring_facts(bytes, party).and_then(|facts| {
+        crate::recurring::check_prepaid(&facts, &want, crate::recurring::LOCK_END_SKEW_MICROS).map(|_| ())
+    });
+    if let Err(reason) = checked {
+        return Ok(recurring_refusal(op_name, warnings, reason));
+    }
 
+    let summary = recurring_summary(op_name, party, app_party, amount, &node_summary(parts.tx));
     debug!("TX INSPECT: {}", summary);
-
     Ok(InspectionResult {
         accepted: true,
         summary,
@@ -1132,7 +1185,7 @@ pub fn inspect_observing(
         } => {
             let prepared = PreparedTransaction::decode(prepared_transaction_bytes)
                 .context("Failed to decode PreparedTransaction protobuf")?;
-            inspect_accept_cip56(&prepared, receiver_party, contract_id)
+            inspect_accept_cip56(&prepared, prepared_transaction_bytes, receiver_party, contract_id)
         }
         OperationExpectation::RequestUserService { party } => {
             let prepared = PreparedTransaction::decode(prepared_transaction_bytes)
@@ -1171,16 +1224,20 @@ pub fn inspect_observing(
         } => {
             let prepared = PreparedTransaction::decode(prepared_transaction_bytes)
                 .context("Failed to decode PreparedTransaction protobuf")?;
-            inspect_recurring_payasyougo(&prepared, party, app_party, amount)
+            inspect_recurring_payasyougo(&prepared, prepared_transaction_bytes, party, app_party, amount)
         }
         OperationExpectation::RequestRecurringPrepaid {
             party,
             app_party,
             amount,
+            limit,
+            locked_amount,
+            lock_days,
         } => {
             let prepared = PreparedTransaction::decode(prepared_transaction_bytes)
                 .context("Failed to decode PreparedTransaction protobuf")?;
-            inspect_recurring_prepaid(&prepared, party, app_party, amount)
+            let terms = PrepaidTerms { limit: limit.as_deref(), locked_amount: locked_amount.as_deref(), lock_days: *lock_days };
+            inspect_recurring_prepaid(&prepared, prepared_transaction_bytes, party, app_party, amount, terms)
         }
         // USDCx bridge operations: strict, fail-closed inspection.
         OperationExpectation::UsdcxRequestAgreement { .. }
@@ -1360,38 +1417,41 @@ mod tests {
     }
 
     #[test]
-    fn recurring_payasyougo_summary_with_multibyte_parties() {
+    fn recurring_summary_with_multibyte_parties() {
+        let summary = recurring_summary("RequestRecurringPrepaid", P_LONG, Q_LONG, "5", "1 Create node");
+        assert!(summary.contains("user €€€€€€€€::1220aa requests from app ₿₿₿₿₿₿₿₿::1220bb,"), "{summary}");
+    }
+
+    // These requests used to pass on their root alone; their facts decide now
+    #[test]
+    fn a_recurring_request_without_the_facts_asked_for_is_refused() {
         let c = create(
             ident("RecurringPaymentRequest", "RecurringPaymentRequest"),
             record(vec![("user", party(P_LONG)), ("app", party(Q_LONG)), ("amountPerDayUsd", numeric("5.0"))]),
             &[P_LONG],
         );
         let p = prepared(&["0"], vec![create_node("0", c)], vec![], &[P_LONG]);
-        let r = run(
-            &p,
-            OperationExpectation::RequestRecurringPayasyougo {
-                party: P_LONG.into(),
-                app_party: Q_LONG.into(),
-                amount: "5".into(),
-            },
-        );
-        assert!(r.accepted, "{r:?}");
-        assert!(r.summary.contains("user €€€€€€€€::1220aa requests from app ₿₿₿₿₿₿₿₿::1220bb,"), "{}", r.summary);
-    }
+        let payg = |amount: &str| OperationExpectation::RequestRecurringPayasyougo {
+            party: P_LONG.into(),
+            app_party: Q_LONG.into(),
+            amount: amount.into(),
+        };
+        let r = run(&p, payg("5"));
+        assert!(!r.accepted && r.summary.contains("its facts cannot be read"), "{r:?}");
+        let r = run(&p, payg("6"));
+        assert!(!r.accepted && r.summary.contains("not the 6 asked"), "{r:?}");
 
-    #[test]
-    fn recurring_prepaid_summary_with_multibyte_parties() {
         let ex = root_exercise("RecurringPaymentAppService_LockFundsForRequest", &[P_LONG]);
-        let r = run(
-            &single_exercise(ex, &[P_LONG]),
-            OperationExpectation::RequestRecurringPrepaid {
-                party: P_LONG.into(),
-                app_party: Q_LONG.into(),
-                amount: "5".into(),
-            },
-        );
-        assert!(r.accepted, "{r:?}");
-        assert!(r.summary.contains("user €€€€€€€€::1220aa requests from app ₿₿₿₿₿₿₿₿::1220bb,"), "{}", r.summary);
+        let prepaid = OperationExpectation::RequestRecurringPrepaid {
+            party: P_LONG.into(),
+            app_party: Q_LONG.into(),
+            amount: "5".into(),
+            limit: Some("30".into()),
+            locked_amount: Some("10".into()),
+            lock_days: Some(30),
+        };
+        let r = run(&single_exercise(ex, &[P_LONG]), prepaid);
+        assert!(!r.accepted, "a root on another template is refused: {r:?}");
     }
 
     #[test]
@@ -1418,11 +1478,6 @@ mod tests {
         use crate::{RefusalKind, VerifySetting};
         use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
         let single = |node: Node| prepared(&["0"], vec![node], vec![seed(0, 1)], &[P]);
-        let recurring = create(
-            ident("RecurringPaymentRequest", "RecurringPaymentRequest"),
-            record(vec![("user", party(P)), ("app", party(Q)), ("amountPerDayUsd", numeric("5.0"))]),
-            &[P],
-        );
         let user_service = create(
             ident("Utility.Settlement.App.V1.Service.User", "UserServiceRequest"),
             record(vec![("user", party(P)), ("operator", party(Q))]),
@@ -1430,6 +1485,7 @@ mod tests {
         );
         let mut accept = exercise("TransferInstruction_Accept", &[P], ids(&["1"]));
         accept.contract_id = "00ab".into();
+        as_transfer_instruction(&mut accept);
         let accept_cip56 = prepared(
             &["0"],
             vec![exercise_node("0", accept), exercise_node("1", root_exercise("TransferRule_Transfer", &[P]))],
@@ -1437,14 +1493,6 @@ mod tests {
             &[P],
         );
         let cases = [
-            (
-                single(exercise_node("0", root_exercise("RecurringPaymentAppService_LockFundsForRequest", &[P]))),
-                OperationExpectation::RequestRecurringPrepaid { party: P.into(), app_party: Q.into(), amount: "5".into() },
-            ),
-            (
-                single(create_node("0", recurring)),
-                OperationExpectation::RequestRecurringPayasyougo { party: P.into(), app_party: Q.into(), amount: "5".into() },
-            ),
             (single(create_node("0", user_service)), OperationExpectation::RequestUserService { party: P.into() }),
             (accept_cip56, OperationExpectation::AcceptCip56 { receiver_party: P.into(), contract_id: "00ab".into() }),
         ];
@@ -1521,12 +1569,19 @@ mod tests {
         }
     }
 
+    /// `e` as an accept of a CC transfer instruction, through its interface.
+    fn as_transfer_instruction(e: &mut Exercise) {
+        e.template_id = Some(ident("Splice.AmuletTransferInstruction", "AmuletTransferInstruction"));
+        e.interface_id = Some(ident("Splice.Api.Token.TransferInstructionV1", "TransferInstruction"));
+    }
+
     #[test]
     fn accept_cip56_duplicate_children_are_scanned_once() {
         // root lists child "1" 10k times and "1" lists a missing "2" 10k times
         const C: usize = 10_000;
         let mut root = root_exercise("TransferInstruction_Accept", &["r"]);
         root.contract_id = "cid".into();
+        as_transfer_instruction(&mut root);
         root.children = vec!["1".to_string(); C];
         let mut mid = root_exercise("Other", &["r"]);
         mid.children = vec!["2".to_string(); C];
@@ -1540,15 +1595,15 @@ mod tests {
             },
         );
         assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
-        assert!(r.accepted, "{r:?}");
-        assert!(r.warnings.iter().any(|w| w == "TransferRule_Transfer not found in exercise tree"));
+        assert!(!r.accepted && r.summary.contains("its facts cannot be read"), "a malformed tree is refused: {r:?}");
     }
 
     #[test]
     fn accept_cip56_finds_transfer_rule_one_level_down() {
         let mut root = root_exercise("TransferInstruction_Accept", &["r"]);
         root.contract_id = "cid".into();
-        root.children = ids(&["1", "1", "2"]);
+        as_transfer_instruction(&mut root);
+        root.children = ids(&["1", "2"]);
         let p = prepared(
             &["0"],
             vec![

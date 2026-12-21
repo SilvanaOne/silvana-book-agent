@@ -57,6 +57,8 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct Config {
     pub socket: PathBuf,
     pub records: PathBuf,
+    /// The agents' store: values, leases, configs and logs, each party within its quotas.
+    pub store: PathBuf,
     pub keys: PathBuf,
     /// What every call's token must be; its LP is the caller its record names.
     pub tokens: TokenRules,
@@ -108,7 +110,7 @@ impl Service {
                 instance: None,
             }),
             Err(reason) => {
-                warn!(%reason, "a call whose token the signer does not accept");
+                warn!(?reason, "a call whose token the signer does not accept");
                 Err(Status::unauthenticated("a token the signer does not accept"))
             }
         }
@@ -245,6 +247,31 @@ pub fn own_uid() -> Result<u32> {
     tokio::runtime::Handle::try_current().map_err(|_| anyhow!("the signer's uid is read inside its runtime"))?;
     let (one, _other) = UnixStream::pair().context("socket pair")?;
     Ok(one.peer_cred().context("the signer's own credentials")?.uid())
+}
+
+/// The text of `path`, at most `max` bytes: a regular file and folder of `owner` that no one else
+/// may write (nor read, when `secret`), the file read being the one checked, never a link.
+pub fn read_private(path: &Path, owner: u32, what: &str, max: u64, secret: bool) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read as _;
+    let folder = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let folder_meta = fs::symlink_metadata(folder).with_context(|| format!("{what} folder {}", folder.display()))?;
+    ensure!(folder_meta.is_dir(), "{what} folder {} is not a folder", folder.display());
+    ensure_owned(folder, &folder_meta, owner, &format!("{what} folder"))?;
+    let named = fs::symlink_metadata(path).with_context(|| format!("{what} {}", path.display()))?;
+    ensure!(named.file_type().is_file(), "{what} {} is not a regular file", path.display());
+    let file = fs::File::open(path).with_context(|| format!("{what} {}", path.display()))?;
+    let opened = file.metadata().with_context(|| format!("{what} {}", path.display()))?;
+    ensure!(
+        (opened.dev(), opened.ino()) == (named.dev(), named.ino()),
+        "{what} {} changed while it was opened",
+        path.display()
+    );
+    ensure_owned(path, &opened, owner, what)?;
+    ensure!(!secret || opened.mode() & 0o077 == 0, "{what} {} may be read by group or others", path.display());
+    ensure!(opened.len() <= max, "{what} {} is too large", path.display());
+    let mut text = zeroize::Zeroizing::new(String::new());
+    file.take(max).read_to_string(&mut text).with_context(|| format!("{what} {}", path.display()))?;
+    Ok(text)
 }
 
 /// Refuses a file or folder that `owner` does not own, or that group or others may write.
@@ -384,6 +411,9 @@ pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) ->
          run the agent as another user and pass --allow-uid with its uid, or pass --allow-own-uid"
     );
     store::ensure_records(&config.records, own)?;
+    let store_meta = fs::symlink_metadata(&config.store).with_context(|| format!("store folder {}", config.store.display()))?;
+    ensure!(store_meta.is_dir(), "store folder {} is not a folder", config.store.display());
+    ensure_owned(&config.store, &store_meta, own, "store folder")?;
     let gate = gate(&config, own)?;
     let shared = uids.iter().any(|uid| *uid != own);
     let listener = bind(&config.socket, own, shared).await?;
@@ -398,7 +428,7 @@ pub async fn serve(config: Config, shutdown: impl Future<Output = ()> + Send) ->
     let service = OperationalSignerServer::new(Service::new(gate, config.tokens.clone(), uids.clone()))
         .max_decoding_message_size(MAX_SIGN_REQUEST_BYTES)
         .max_encoding_message_size(MAX_RESPONSE_BYTES);
-    let backend = agent_store::dir::DirStore::open(config.records.clone()).map_err(|e| anyhow!("agent store: {e}"))?;
+    let backend = agent_store::dir::DirStore::open(config.store.clone()).map_err(|e| anyhow!("agent store: {e}"))?;
     let store = AgentStoreServer::new(StoreService::new(backend, crate::store_admit::TokenAuthorize::new(config.records.clone(), own, config.tokens.clone())))
         .max_decoding_message_size(agent_store::client::MAX_MESSAGE)
         .max_encoding_message_size(agent_store::client::MAX_MESSAGE);

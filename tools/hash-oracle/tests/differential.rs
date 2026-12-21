@@ -10,7 +10,7 @@ use api::interactive::transaction::v1 as node;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use canton_ledger::proto as api;
-use hash_oracle::{Answer, answers, generate, replay};
+use hash_oracle::{Answer, answers, generate, replay, vendored};
 use prost::Message as _;
 
 const FIXTURES: &str = concat!(
@@ -280,22 +280,25 @@ fn vectors() -> [(Vec<u8>, &'static str, &'static str); 2] {
 #[test]
 fn canton_vectors_hash_the_same_and_as_canton_does() {
     let [(v2, _, _), (v3, _, _)] = vectors();
-    for name in ["V2", "HASHING_SCHEME_VERSION_V2"] {
-        let both = answers(&v2, name);
-        assert!(both.agree(), "{name}: {both:?}");
-        assert_eq!(both.agent, Answer::Hash(hash(V2_HASH)), "{name}");
-    }
-    for name in ["V3", "HASHING_SCHEME_VERSION_V3"] {
-        let both = answers(&v3, name);
-        assert!(both.agree(), "{name}: {both:?}");
-        assert_eq!(both.agent, Answer::Hash(hash(V3_HASH)), "{name}");
+    // The vectors put nodes under two parents: the agent refuses them as no tree, and its
+    // vendored hasher alone hashes them as Canton does
+    for (bytes, names, expected) in [
+        (&v2, ["V2", "HASHING_SCHEME_VERSION_V2"], V2_HASH),
+        (&v3, ["V3", "HASHING_SCHEME_VERSION_V3"], V3_HASH),
+    ] {
+        for name in names {
+            let both = answers(bytes, name);
+            assert!(both.agree() && both.agent_tree_refused, "{name}: {both:?}");
+            assert_eq!(both.upstream, Answer::Hash(hash(expected)), "{name}");
+            assert_eq!(vendored(bytes, name), Answer::Hash(hash(expected)), "{name}");
+        }
     }
     // V3 hashes the keyless transaction too, and not as V2 does; V2 refuses the one with
     // keys and a max record time.
     let both = answers(&v2, "V3");
     assert!(both.agree(), "{both:?}");
     assert!(
-        matches!(both.agent, Answer::Hash(h) if h != hash(V2_HASH)),
+        matches!(vendored(&v2, "V3"), Answer::Hash(h) if h != hash(V2_HASH)),
         "{both:?}"
     );
     let both = answers(&v3, "V2");

@@ -666,6 +666,7 @@ impl MulticallSettler {
                 dvp_proposal_cid: dvp_proposal_cid.to_string(),
             }],
             holding_cids: holding_cids.clone(),
+            settlement_operator: Some(self.config.settlement_operator.clone()).filter(|o| !o.trim().is_empty()),
         };
         let request = PrepareTransactionRequest {
             operation: TransactionOperation::ExecuteMulticall as i32,
@@ -882,6 +883,7 @@ mod settle_tests {
                 terms: None,
                 calls: vec![],
                 holding_cids: vec![],
+                settlement_operator: None,
             },
         })
     }

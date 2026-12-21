@@ -61,8 +61,10 @@ pub(crate) fn step_lock(kind: CeremonyKind, then: &str) -> Result<Option<StepLoc
         return match store.lease_blocking(agent_logic::store::lease::AGENT, Duration::ZERO) {
             Ok(guard) => Ok(Some(StepLock::Lease { _guard: guard })),
             Err(e) if e.downcast_ref::<agent_logic::store::LeaseBusy>().is_some() => bail!(
-                "the agent runs: stop it first, since until the signer's record is closed the signer signs with the old \
-                 keys and serials; then {then}"
+                "the agent's lease is held: the agent runs, or one that stopped without releasing it left it, which runs \
+                 out within {} s. Stop the agent first, since until the signer's record is closed the signer signs with \
+                 the old keys and serials; then {then}",
+                agent_logic::store::LEASE_TTL.as_secs()
             ),
             Err(e) => Err(e),
         };

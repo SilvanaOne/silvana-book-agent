@@ -794,7 +794,7 @@ pub async fn run_restore(
     }
     let local = match ctx.store.load(&lock) {
         Ok(local) => local,
-        Err(e) if high_water.is_some() && !ctx.store.holds(LOG_FILE) => {
+        Err(e) if high_water.is_some() && matches!(ctx.store.holds(LOG_FILE), Ok(false)) => {
             tracing::warn!("agent control: restoring over {}: {e:#}", HEAD_FILE);
             None
         }

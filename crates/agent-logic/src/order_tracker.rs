@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use orderbook_proto::orderbook::{Order, OrderType, SettlementProposal};
 use rust_decimal::prelude::ToPrimitive;
 
-use crate::signer::{AgentSigner, OrderToSign};
+use crate::signer::{AgentSigner, OrderSignature, OrderToSign};
 use crate::state::{
     AdoptedTerms, INACTIVE_MATCHED_RETENTION_MS, INACTIVE_UNMATCHED_RETENTION_MS,
     SavedSettlementOrder, SavedTrackedOrder, StrategyStarts,
@@ -51,6 +51,9 @@ pub enum VerifyResult {
     /// Order not in tracker while a placement in its market is unconfirmed;
     /// hold the proposal and retry instead of looking it up
     PlacementInFlight { order_id: u64 },
+    /// The record of the session that signed the order cannot be read now;
+    /// hold the proposal and retry
+    SessionUnavailable { order_id: u64 },
 }
 
 /// Per-market count of order placements submitted but not yet tracked.
@@ -449,10 +452,14 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !signer.verify_order_signature(&tracked.signed_data, &tracked.signature) {
-            return VerifyResult::Rejected {
-                reason: format!("Order {} has invalid signature", order_id),
-            };
+        match signer.check_order_signature(&tracked.signed_data, &tracked.signature) {
+            OrderSignature::Valid => {}
+            OrderSignature::Invalid => {
+                return VerifyResult::Rejected {
+                    reason: format!("Order {} has invalid signature", order_id),
+                };
+            }
+            OrderSignature::Unknown => return VerifyResult::SessionUnavailable { order_id },
         }
 
         // Verify nonce > start_time
@@ -494,10 +501,14 @@ impl OrderTracker {
             Ok(signer) => signer,
             Err(e) => return VerifyResult::Rejected { reason: format!("Order {order_id}: signing key unavailable: {e}") },
         };
-        if !signer.verify_order_signature(&order.signed_data, &signature) {
-            return VerifyResult::Rejected {
-                reason: format!("Order {} signature verification failed (not signed by our key)", order_id),
-            };
+        match signer.check_order_signature(&order.signed_data, &signature) {
+            OrderSignature::Valid => {}
+            OrderSignature::Invalid => {
+                return VerifyResult::Rejected {
+                    reason: format!("Order {} signature verification failed (not signed by our key)", order_id),
+                };
+            }
+            OrderSignature::Unknown => return VerifyResult::SessionUnavailable { order_id },
         }
 
         // Verify nonce > start_time
@@ -742,28 +753,27 @@ impl OrderTracker {
             })
             .collect();
 
-        if let Some(signer) = self.signer.get() {
-            let mut keep_sids: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for o in self.orders.values() {
-                if let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&o.signed_data)
-                    && let Some(sid) = payload.get("sid").and_then(|v| v.as_str())
-                {
-                    keep_sids.insert(sid.to_string());
-                }
-            }
-            crate::signer::prune_slot_archived_certs(
-                &signer.public_key(),
-                crate::clock::now_secs(),
-                &keep_sids,
-            );
-        }
-
         (self.start_time_ms, orders, settlement_orders)
     }
 
     /// Import previously saved state into this tracker
     ///
     /// Used on restart to restore order verification and quantity accounting.
+    /// The key the tracked orders are verified against.
+    pub fn agent_key(&self) -> Result<agent_control::AgentKey> {
+        self.signer().map(AgentSigner::public_key)
+    }
+
+    /// The sessions that signed the tracked orders, each once.
+    pub fn session_ids(&self) -> Vec<String> {
+        let ids: std::collections::BTreeSet<String> = self
+            .orders
+            .values()
+            .filter_map(|o| message_signing::agent_session::extract_order_session_id(&o.signed_data))
+            .collect();
+        ids.into_iter().collect()
+    }
+
     pub fn import_state(
         &mut self,
         orders: Vec<SavedTrackedOrder>,

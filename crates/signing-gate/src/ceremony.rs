@@ -445,6 +445,11 @@ pub fn check_against_record(request: &CeremonyRequest, record: &PartyRecord) -> 
         "the record orders no {} ceremony",
         request.kind.as_str()
     );
+    ensure!(
+        request.kind != CeremonyKind::Onboarding
+            || (record.op_cert.is_none() && (record.dnd_serial, record.ptp_serial) == (0, 0)),
+        "an onboarding is ordered on a record that was onboarded before"
+    );
     let keys = &request.keys;
     ensure!(same_roots(&keys.root, &record.root_keys.current), "the request names other roots");
     let pending_roots = match request.kind {

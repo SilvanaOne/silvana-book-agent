@@ -583,6 +583,8 @@ fn merge(keep_change: bool) -> (Captured, Vec<u8>, OperationExpectation) {
             .expect("change");
         nodes_mut(&mut p).retain(|n| n.node_id != change);
         exercise_mut(&mut p, "AllocationFactory_TransferInternal").children.retain(|id| *id != change);
+        let removed: i32 = change.parse().expect("node id");
+        p.transaction.as_mut().expect("transaction").node_seeds.retain(|s| s.node_id != removed);
     }
     let OperationExpectation::TransferCip56 { instrument_id, instrument_admin, .. } = c.expectation.clone() else {
         panic!("not a transfer");

@@ -274,10 +274,11 @@ pub(crate) fn create_of((module, entity): (&str, &str), cid: &str, argument: Val
     Create { contract_id: cid.into(), ..create(ident(module, entity), argument, signatories) }
 }
 
-/// A transaction of `AGENT` with root "0", `nodes` and a seed for every node.
+/// A transaction of `AGENT` with root "0", `nodes` and a seed for every create and exercise.
 pub(crate) fn tx_of(nodes: Vec<Node>) -> PreparedTransaction {
     let seeds = nodes
         .iter()
+        .filter(|n| matches!(crate::inspector::get_node_type(n), Some(NodeType::Create(_) | NodeType::Exercise(_))))
         .filter_map(|n| n.node_id.parse::<u8>().ok())
         .map(|id| seed(i32::from(id), id.wrapping_add(1)))
         .collect();
@@ -347,6 +348,7 @@ pub(crate) fn multicall_expectation() -> crate::OperationExpectation {
         terms: None,
         calls: vec![crate::MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "00dd".into() }],
         holding_cids: vec!["00a1".into()],
+        settlement_operator: None,
     }
 }
 

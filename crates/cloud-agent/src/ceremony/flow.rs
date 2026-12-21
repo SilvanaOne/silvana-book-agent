@@ -11,7 +11,7 @@ use agent_logic::config::BaseConfig;
 use agent_logic::control_store::ControlEnv;
 use agent_logic::signer::{RemoteComposite, RemoteKeys, SignerRefusal};
 use agent_logic::store::{Expect, StateKey, StoreCode, StoreHandle, lease};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
@@ -98,8 +98,8 @@ pub enum CeremonyCommands {
     /// Finish a ceremony handed over earlier, from the request `run` kept.
     /// Stop the agent first (but for a genesis): until the record is closed, the signer signs with the old keys.
     Finish {
-        /// The request file, as `run` kept it in the agent folder's ceremonies/
-        #[arg(long, value_name = "FILE")]
+        /// The request: its SHA-256 as `run` printed it, read where `run` kept it, or a file
+        #[arg(long, value_name = "SHA|FILE")]
         request: PathBuf,
         /// The roots' response; without it the signer must hold the response
         #[arg(long, value_name = "FILE")]
@@ -608,8 +608,9 @@ pub(crate) fn kept_read_in(store: Option<&StoreHandle>, path: &Path) -> Result<O
 }
 
 /// Whether a file of the ceremony folder is kept; one that cannot be read counts as not.
-pub(crate) fn kept_exists(path: &Path) -> bool {
-    kept_read(path).ok().flatten().is_some()
+/// Whether the ceremony folder keeps `path`; a store that cannot answer is an error.
+pub(crate) fn kept_exists(path: &Path) -> Result<bool> {
+    Ok(kept_read(path)?.is_some())
 }
 
 /// Removes a file of the ceremony folder; one missing, or that cannot go, is left as it is.
@@ -627,35 +628,42 @@ pub(crate) fn kept_forget(path: &Path) {
 }
 
 /// The requests kept in `folder` under their SHA-256, with their bytes; other files are skipped.
-pub(crate) fn kept_requests(folder: &Path) -> Vec<(PathBuf, Vec<u8>, CeremonyRequest)> {
+pub(crate) fn kept_requests(folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>, CeremonyRequest)>> {
     kept_requests_in(agent_logic::store::installed().as_ref(), folder)
 }
 
-pub(crate) fn kept_requests_in(store: Option<&StoreHandle>, folder: &Path) -> Vec<(PathBuf, Vec<u8>, CeremonyRequest)> {
+/// The requests the ceremony folder keeps; a store that cannot answer is an error, never "none".
+pub(crate) fn kept_requests_in(store: Option<&StoreHandle>, folder: &Path) -> Result<Vec<(PathBuf, Vec<u8>, CeremonyRequest)>> {
     let request_name = |name: &str| {
         name.strip_suffix(".json").is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
     };
     if let Some(store) = store {
-        let Ok(keys) = store.list_blocking(&format!("{CEREMONY_FOLDER}/")) else {
-            return Vec::new();
-        };
-        return keys
-            .iter()
-            .filter_map(|key| {
-                let name = key.as_str().strip_prefix(CEREMONY_FOLDER)?.strip_prefix('/')?;
-                if !request_name(name) {
-                    return None;
-                }
-                let json = kept_read_in(Some(store), &folder.join(name)).ok()??;
-                let request = CeremonyRequest::from_json(&json).ok()?;
-                Some((folder.join(name), json, request))
-            })
-            .collect();
+        let keys = store
+            .list_blocking(&format!("{CEREMONY_FOLDER}/"))
+            .map_err(|e| anyhow!("the store's ceremonies could not be listed ({})", e.code()))?;
+        let mut out = Vec::new();
+        for key in &keys {
+            let Some(name) = key.as_str().strip_prefix(CEREMONY_FOLDER).and_then(|n| n.strip_prefix('/')) else {
+                continue;
+            };
+            if !request_name(name) {
+                continue;
+            }
+            let Some(json) = kept_read_in(Some(store), &folder.join(name))? else {
+                continue;
+            };
+            if let Ok(request) = CeremonyRequest::from_json(&json) {
+                out.push((folder.join(name), json, request));
+            }
+        }
+        return Ok(out);
     }
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e).with_context(|| format!("read {}", folder.display())),
     };
-    entries
+    Ok(entries
         .flatten()
         .map(|entry| entry.path())
         .filter(|path| {
@@ -669,7 +677,7 @@ pub(crate) fn kept_requests_in(store: Option<&StoreHandle>, folder: &Path) -> Ve
             let request = CeremonyRequest::from_json(&json).ok()?;
             Some((path, json, request))
         })
-        .collect()
+        .collect())
 }
 
 /// Whether the kept `request` is the one the record, as `keys` show it, orders now: its kind,
@@ -999,7 +1007,7 @@ impl Online {
     pub fn answered_kept(&self, keys: &RemoteKeys, flags: &RunFlags) -> Result<Option<(PathBuf, Vec<u8>, CeremonyResponse)>> {
         let now = u64::try_from(now_unix()?).map_err(|_| anyhow!("the clock is before 1970"))?;
         let party = super::recovery::Pinned::of(&self.remote);
-        let mut kept: Vec<_> = kept_requests(&self.folder)
+        let mut kept: Vec<_> = kept_requests(&self.folder)?
             .into_iter()
             .filter(|(_, _, request)| {
                 ordered_now(request, &party, keys, flags, self.recovery_op_cert.as_deref())
@@ -1071,7 +1079,7 @@ impl Online {
             Some(held) => Some(held),
             None => super::daemon::step_lock(
                 request.kind,
-                &format!("run `cloud-agent ceremony finish --request {}`, where the request is kept", kept.display()),
+                &format!("run `{}`; the request is kept as {}", finish_hint(kept), kept_place(kept)),
             )?,
         };
         let state = self.client.get_party_topology_state().await?;
@@ -1083,7 +1091,7 @@ impl Online {
         }
         ensure_serials(&state, request.dnd_serial, request.ptp_serial, "the request starts")?;
         let change = self.signed_change(&request, response)?;
-        let again = format!("run `cloud-agent ceremony finish --request {}` again", kept.display());
+        let again = format!("run `{}` again", finish_hint(kept));
         if carries_entry {
             self.control
                 .finish_entry(&self.remote, &request, response, None, out)
@@ -1295,6 +1303,7 @@ pub(crate) async fn wait_for_response(
     late: &str,
 ) -> Result<CeremonyResponse> {
     let sha256: [u8; 32] = sha2::Sha256::digest(json).into();
+    let kind = CeremonyRequest::from_json(json)?.kind;
     let deadline = tokio::time::Instant::now()
         .checked_add(limit)
         .ok_or_else(|| anyhow!("wait overflow"))?;
@@ -1307,6 +1316,15 @@ pub(crate) async fn wait_for_response(
             Ok(None) => {}
             Err(e) if refused(&e) => return Err(e.context("the signer refused to show the ceremony's response")),
             Err(e) => tracing::warn!("asking the signer for the ceremony response failed: {e:#}"),
+        }
+        // A closed or replaced ceremony answers no more: waiting on would only run out the clock
+        if let Ok(keys) = remote.refresh()
+            && keys.ceremony_order != Some(kind)
+        {
+            bail!(
+                "the signer's record no longer orders this {} ceremony: it was closed or another was ordered",
+                kind.as_str()
+            );
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
@@ -1400,7 +1418,7 @@ pub(crate) fn moved_past(e: anyhow::Error, kept: Option<&Path>) -> anyhow::Error
     if !format!("{e:#}").contains("retired topology serial") {
         return e;
     }
-    match kept.map(submitted_marker).filter(|marker| kept_exists(marker)) {
+    match kept.map(submitted_marker).filter(|marker| matches!(kept_exists(marker), Ok(true))) {
         Some(marker) => anyhow!(
             "the change of this request was submitted ({}), and the rpc no longer opens sessions at its starting \
              serials: the ledger has moved past them. Close the ceremony in the signer's record, then start the agent",
@@ -1420,6 +1438,33 @@ pub(crate) fn ceremony_folder() -> PathBuf {
         .join(CEREMONY_FOLDER)
 }
 
+/// The SHA-256 a kept request is named by, when `path` names it so.
+fn sha_named(path: &Path) -> Option<&str> {
+    let text = path.to_str()?;
+    let sha = text.strip_suffix(".json").unwrap_or(text);
+    (sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some(sha)
+}
+
+/// The request `finish` names and where it is kept: by its SHA-256, read from the ceremony folder
+/// (the agent's store in signer mode), or a file.
+pub(crate) fn finish_request(named: &Path) -> Result<(PathBuf, Vec<u8>)> {
+    if let Some(sha) = sha_named(named) {
+        let path = ceremony_folder().join(format!("{}.json", sha.to_ascii_lowercase()));
+        let json = kept_read(&path)?
+            .ok_or_else(|| anyhow!("no request {sha} is kept here: give the SHA-256 `cloud-agent ceremony run` printed"))?;
+        return Ok((path, json));
+    }
+    Ok((named.to_path_buf(), read_document(named)?))
+}
+
+/// The command that finishes the request kept at `kept`.
+pub(crate) fn finish_hint(kept: &Path) -> String {
+    match kept.file_name().and_then(|name| sha_named(Path::new(name))) {
+        Some(sha) => format!("cloud-agent ceremony finish --request {sha}"),
+        None => format!("cloud-agent ceremony finish --request {}", kept.display()),
+    }
+}
+
 /// Runs a ceremony command with the configured remote signer; `env_file` is the agent's, where the
 /// control marker is written.
 pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command: CeremonyCommands) -> Result<()> {
@@ -1437,7 +1482,7 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     if keys.ceremony_order == Some(CeremonyKind::OpRecovery) {
         return super::recovery::run_command(config, env_file, remote, command, &mut out).await;
     }
-    if super::onboarding::applies(&keys, &ceremony_folder(), &config.party_id) {
+    if super::onboarding::applies(&keys, &ceremony_folder(), &config.party_id, remote.network().as_str())? {
         return super::onboarding::run_command(&config, &signer, &remote, command, &mut out).await;
     }
     let control = Control {
@@ -1446,10 +1491,11 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
         env_file,
         rpc_config: None,
     };
-    let kept = match &command {
-        CeremonyCommands::Finish { request, .. } => Some(request.as_path()),
+    let named = match &command {
+        CeremonyCommands::Finish { request, .. } => Some(finish_request(request)?),
         _ => None,
     };
+    let kept = named.as_ref().map(|(path, _)| path.as_path());
     let client = DAppProviderClient::with_signer(
         &config.orderbook_grpc_url,
         &config.party_id,
@@ -1502,8 +1548,8 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
             let request = online.prepare(&flags, &mut out).await?;
             hand_over_and_finish(&mut online, &request, wait_hours, &mut out).await
         }
-        CeremonyCommands::Finish { request, response } => {
-            let json = read_document(&request)?;
+        CeremonyCommands::Finish { response, .. } => {
+            let (request, json) = named.ok_or_else(|| anyhow!("internal: finish without its request"))?;
             let response = match response {
                 Some(path) => CeremonyResponse::from_json(&read_document(&path)?)?,
                 None => online

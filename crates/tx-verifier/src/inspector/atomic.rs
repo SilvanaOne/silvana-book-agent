@@ -69,8 +69,9 @@ const RETIRE_CHOICE: &str = "AtomicDVP_Retire";
 const CANCEL_TICKETS_CHOICE: &str = "AtomicDVPService_CancelTickets";
 
 /// The structure of an atomic settle or upkeep transaction, refused in every mode: `party`
-/// alone in `act_as`, one root `choice` on `template` (and on contract `cid` when given), and
-/// no template the facts do not model, nor a recurring payment request or service.
+/// alone in `act_as`, one root `choice` on `template` (and on contract `cid` when given), no
+/// template the facts do not model, no consumed contract outside its inputs, and no recurring
+/// payment request or service.
 fn atomic_structure(
     op: &str,
     facts: &TxFacts,
@@ -91,6 +92,9 @@ fn atomic_structure(
     }
     if !facts.unmodelled.is_empty() {
         return Err(format!("{op}: unmodelled templates {:?}", facts.unmodelled));
+    }
+    if let Some(cid) = facts.unlisted_inputs.first() {
+        return Err(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
     }
     if facts.has_recurring_payment() {
         return Err(format!(
@@ -173,9 +177,6 @@ fn upkeep_structure(op: &str, facts: &TxFacts, expectation: &OperationExpectatio
         _ => return Err(format!("{op}: not an upkeep expectation")),
     };
     atomic_structure(op, facts, lp, (template, choice, root_cid))?;
-    if let Some(cid) = facts.unlisted_inputs.first() {
-        return Err(format!("{op}: the transaction consumes unlisted contract {}", short(cid, 16)));
-    }
     if facts.atomic_settle.is_some() || !facts.dvp.is_empty() || !facts.allocations.is_empty() {
         return Err(format!("{op}: the transaction also settles or allocates"));
     }
@@ -727,5 +728,15 @@ mod tests {
             app: Some(LP.into()),
         });
         assert!(atomic_structure("AtomicDvpSettle", &facts, USER, root).is_err());
+    }
+
+    // A consumed holding outside the inputs could come back to the LP as its change
+    #[test]
+    fn an_atomic_settle_consuming_an_unlisted_contract_is_refused() {
+        let root = (VENUE_TEMPLATE, SETTLE_CHOICE, Some("v1"));
+        let (mut facts, _) = buy_cc((REG, "USDCx", "0.15"), vec![], vec![], vec![]);
+        facts.unlisted_inputs.push("00dead".into());
+        let refused = atomic_structure("AtomicDvpSettle", &facts, USER, root).unwrap_err();
+        assert!(refused.contains("unlisted contract"), "{refused}");
     }
 }

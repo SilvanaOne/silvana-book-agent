@@ -80,6 +80,7 @@ fn process_env() -> ContentEnv<'static> {
         now_micros: agent_logic::clock::now_micros_i64(),
         open_purchase: &is_open_traffic_purchase,
         pinned_quote_keys: None,
+        pinned_cc_admin: None,
     }
 }
 
@@ -482,6 +483,7 @@ mod tests {
                     terms: None,
                     calls: vec![],
                     holding_cids: vec![],
+                    settlement_operator: None,
                 },
                 "MultiCall:MultiCall",
                 "Execute_MultiCall",
@@ -1076,7 +1078,7 @@ mod tests {
             }],
             holding_cids: vec![],
         });
-        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
+        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![], settlement_operator: None };
         let request = OwnRequest::Ledger(Some(&params));
         assert_eq!(check_with(&multicall, request, in_multicall(facts(vec![cc(BOB, "2")])), &pins()), Ok(()));
         refused_outflow(check_with(&multicall, request, in_multicall(facts(vec![pending])), &pins()));
@@ -1109,7 +1111,7 @@ mod tests {
             }],
             holding_cids: vec![],
         });
-        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
+        let multicall = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![], settlement_operator: None };
         let request = OwnRequest::Ledger(Some(&params));
         assert_eq!(check_with(&multicall, request, in_multicall(facts(vec![cc(BOB, "4"), cc(EVE, "2")])), &pins()), Ok(()));
         let split_up = in_multicall(facts(vec![cc(BOB, "1.5"), cc(BOB, "2.5"), cc(EVE, "2")]));
@@ -1158,6 +1160,7 @@ mod tests {
             terms,
             calls: vec![],
             holding_cids: vec![],
+            settlement_operator: None,
         };
         assert_eq!(check_with(&multicall(Some(quote.clone())), request, paid("p1", "20"), &pins()), Ok(()));
         // A proposal of the same id that makes the agent pay 200 USD is not the accepted quote.
@@ -1232,6 +1235,7 @@ mod tests {
             terms: Some(recorded(BOB, ME)),
             calls: vec![],
             holding_cids: vec![],
+            settlement_operator: None,
         };
         let leg = flow(BOB, "reg::1220ab", "TOK", "4", FlowKind::Allocation);
         let mut f = in_multicall(facts(vec![cc(BOB, "2"), leg.clone()]));
@@ -2101,7 +2105,7 @@ mod tests {
                 }))],
                 holding_cids: vec![],
             });
-            let e = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] };
+            let e = OperationExpectation::ExecuteMulticall { party: ME.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![], settlement_operator: None };
             assert_eq!(checked(&e, OwnRequest::Ledger(Some(&params)), &bytes), Ok(()));
         }
 

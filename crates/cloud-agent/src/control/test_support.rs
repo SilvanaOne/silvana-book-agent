@@ -1409,9 +1409,20 @@ pub(crate) mod burn_tx {
             }),
         };
         if let Some(tx) = prepared.transaction.as_mut() {
+            // Canton seeds creates and exercises only
+            let seeded = |n: &&daml_transaction::Node| {
+                matches!(
+                    n.versioned_node.as_ref(),
+                    Some(daml_transaction::node::VersionedNode::V1(V1Node {
+                        node_type: Some(NodeType::Create(_) | NodeType::Exercise(_)),
+                        ..
+                    }))
+                )
+            };
             tx.node_seeds = tx
                 .nodes
                 .iter()
+                .filter(seeded)
                 .map(|n| daml_transaction::NodeSeed {
                     node_id: n.node_id.parse().unwrap(),
                     seed: vec![7u8; 32],
@@ -1793,7 +1804,7 @@ mod tests {
         let err = format!("{:#}", result.unwrap_err());
         assert!(err.contains("commitment_mismatch"), "{err}");
         assert!(agent.head().is_none() && rpc.state().appends.is_empty() && agent.marker().is_none());
-        assert!(!agent.store().exists(), "nothing signed");
+        assert!(!agent.store().exists().unwrap(), "nothing signed");
 
         rpc.state().descriptors.get_mut(&commitment).unwrap().descriptor = bytes;
         let (result, out) = agent.run(link_cmd(&code), &["link"]).await;

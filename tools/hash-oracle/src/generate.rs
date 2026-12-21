@@ -1,11 +1,11 @@
 //! Deterministic prepared transactions for the differential tests.
 //!
 //! Mostly what a participant prepares, with every node kind, value type and metadata
-//! field, under hashing scheme V2 or V3; now and then something a hasher has to refuse
-//! (a missing seed, node or value, a node listed twice or under itself, a contract id that
-//! is not lower-case hex, a serialization version or a contract key the scheme does not
-//! cover, a time or count beyond what the encoding holds) or a scheme name it does not
-//! implement. The same seed gives the same transaction.
+//! field, under hashing scheme V2 or V3; now and then something the agent refuses (a missing
+//! seed, node or value, a node listed twice or under itself, which upstream may still hash, a
+//! contract id that is not lower-case hex, a serialization version or a contract key the
+//! scheme does not cover, a time or count beyond what the encoding holds) or a scheme name it
+//! does not implement. The same seed gives the same transaction.
 
 use api::interactive as ipb;
 use api::interactive::transaction::v1 as node;

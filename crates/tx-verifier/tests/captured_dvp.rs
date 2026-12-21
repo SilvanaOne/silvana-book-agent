@@ -199,6 +199,26 @@ fn multicalls() -> Vec<(Captured, PreparedTransaction, OperationExpectation)> {
         .collect()
 }
 
+// Allocate compared its executor with the pinned operator; the multicall did not
+#[test]
+fn a_multicall_allocation_to_another_executor_is_flagged() {
+    for (c, p, e) in multicalls() {
+        let pinned = |operator: &str| {
+            let mut e = e.clone();
+            if let OperationExpectation::ExecuteMulticall { settlement_operator, .. } = &mut e {
+                *settlement_operator = Some(operator.into());
+            }
+            e
+        };
+        let bytes = common::encode(&p);
+        let flagged = |observed: &[String]| observed.iter().any(|o| o.contains("is not the pinned settlement operator"));
+        let (r, observed) = common::inspect_bytes(&bytes, &pinned(&common::pins().settlement_operator));
+        assert!(r.accepted && !flagged(&observed), "{}: {observed:?}", c.fixture_id);
+        let (r, observed) = common::inspect_bytes(&bytes, &pinned(OTHER));
+        assert!(r.accepted && flagged(&observed), "{}: {observed:?}", c.fixture_id);
+    }
+}
+
 #[test]
 fn a_multicall_of_the_captured_accept_and_allocate_is_signed_with_its_own_hash() {
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
@@ -289,8 +309,8 @@ fn allocate_facts_carry_the_allocation() {
 }
 
 #[test]
-fn dvp_records_without_terms_warn_and_are_never_refused_by_default() {
-    for kind in ["propose_dvp", "accept_dvp", "allocate"] {
+fn dvp_records_without_terms_warn_and_an_allocation_without_them_is_refused() {
+    for kind in ["propose_dvp", "accept_dvp"] {
         for c in common::load(kind) {
             let (r, observed) = common::inspect_observing(&c);
             assert!(r.accepted, "{}: {:?}", c.fixture_id, r.rejection_reason);
@@ -299,6 +319,13 @@ fn dvp_records_without_terms_warn_and_are_never_refused_by_default() {
             let v = common::verify_default(&c);
             assert!(v.accepted, "{}: {:?}", c.fixture_id, v.rejection_reason);
         }
+    }
+    // Nothing else names the leg an allocation funds
+    for c in common::load("allocate") {
+        let (r, _) = common::inspect_observing(&c);
+        let reason = r.rejection_reason.clone().unwrap_or_default();
+        assert!(!r.accepted && reason.contains("no recorded DvP terms"), "{}: {reason}", c.fixture_id);
+        assert!(!common::verify_default(&c).accepted, "{}", c.fixture_id);
     }
 }
 

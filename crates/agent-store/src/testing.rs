@@ -374,7 +374,13 @@ async fn released<S: StateStore + LeaseStore>(c: &Case<'_>, a: &S, b: &S) -> Che
     if lb.generation <= la.generation {
         return Err(format!("generation went from {} to {}", la.generation, lb.generation));
     }
-    ok("b releases", b.release(s, &lb).await)
+    ok("b releases", b.release(s, &lb).await)?;
+    let again = ok("b takes it again", b.acquire(s, &n, &hb, T0, TTL_MS).await)?;
+    if again.generation <= lb.generation {
+        return Err(format!("taken again by its holder, generation went from {} to {}", lb.generation, again.generation));
+    }
+    refused("b's released lease writes", b.put(s, &lb, &k, b"b", &Expect::Any).await, StoreCode::LeaseLost)?;
+    ok("b releases again", b.release(s, &again).await)
 }
 
 async fn bulk<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {

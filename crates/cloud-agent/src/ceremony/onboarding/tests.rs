@@ -55,6 +55,7 @@ impl Signer {
         let config = Config {
             socket: dir.join("s.sock"),
             records: dir.join("records"),
+            store: dir.join("records"),
             keys: dir.join("keys"),
             tokens: TokenRules::new(ring, Revocations::default(), signing_gate::Network::Devnet, TEST_HOST_ROLE).unwrap(),
             allow_uids: Vec::new(),
@@ -174,7 +175,7 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     let mut out = Vec::new();
 
     let keys = remote.refresh().unwrap();
-    assert!(applies(&keys, &folder, &record.party_id), "the record orders the onboarding");
+    assert!(applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "the record orders the onboarding");
     let registered = register(&record.party_id, &agent, &remote, &keys, &flags, &mut ledger).await.unwrap();
     assert_eq!(registered.registration.hosting_participant, PARTICIPANT);
     assert_eq!(registered.invite_with_commitment, None, "this invite has no link part");
@@ -195,11 +196,16 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     let json = flow::request_bytes(&request).unwrap();
     let path = folder.join(format!("{}.json", document_sha256(&json)));
     flow::keep(&path, &json).unwrap();
-    remote.submit_ceremony(&json).unwrap();
     let mut kept = serde_json::to_vec_pretty(&registered.registration).unwrap();
     kept.push(b'\n');
     flow::keep_replacing(&registration_path(&folder), &kept).unwrap();
-    assert_eq!(kept_request(&folder, &remote, &keys).map(|(p, _, _)| p), Some(path.clone()), "a run again finds the kept request");
+    assert_eq!(kept_request(&folder, &remote, &keys).unwrap().map(|(p, _, _)| p), Some(path.clone()), "a run again finds the kept request");
+    // A hand-over cut short: kept here, unknown to the signer, so a run again hands it over
+    let mut said = Vec::new();
+    let fresh = fresh_kept_request(&folder, &remote, &keys, &mut said).unwrap().map(|(p, _, _)| p);
+    assert_eq!(fresh, Some(path.clone()));
+    let said = String::from_utf8(said).unwrap();
+    assert!(said.contains("Handed the kept onboarding request to the signer again") && said.contains(&document_sha256(&json)), "{said}");
     assert!(flow::held_response(&remote, &json).unwrap().is_none(), "the roots have not answered");
 
     let (_, mut response) = sample::ceremony_response(&request).unwrap();
@@ -213,6 +219,7 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     let registration = kept_registration(&folder).unwrap().unwrap();
     let answered = Answered { request: &request, json: &json, response: &held };
     submit(&agent, &remote, answered, &registration, &mut ledger, &mut out).await.unwrap();
+    flow::keep(&flow::submitted_marker(&path), b"submitted\n").unwrap();
     let [submitted] = ledger.submitted.as_slice() else {
         panic!("one submission");
     };
@@ -223,12 +230,22 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
 
     admin::close_ceremony(&signer.record).unwrap();
     wait_for_close(&remote, Duration::from_secs(5), &mut out).await.unwrap();
+    let ended = flow::wait_for_response(&remote, &json, Duration::from_secs(3_600), "late").await.unwrap_err();
+    assert!(format!("{ended:#}").contains("no longer orders this onboarding ceremony"), "{ended:#}");
     let keys = remote.refresh().unwrap();
     assert_eq!((keys.party_state, keys.dnd_serial, keys.ptp_serial), (PartyState::Active, 1, 1));
     assert!(keys.op_cert.is_some());
-    assert!(applies(&keys, &folder, &record.party_id), "closed, with its ledger steps still to run");
-    flow::keep(&folder.join(DONE_FILE), b"done\n").unwrap();
-    assert!(!applies(&keys, &folder, &record.party_id), "nothing left once they ran");
+    assert!(applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "closed, with its ledger steps still to run");
+    assert_eq!(closed_unsubmitted(&folder, &remote).unwrap(), None, "submitted before the close");
+    flow::keep_replacing(&folder.join(DONE_FILE), done_text("other::1220ab", &record.network).as_bytes()).unwrap();
+    assert!(applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "another party's steps ran here");
+    flow::keep_replacing(&folder.join(DONE_FILE), done_text(&record.party_id, &record.network).as_bytes()).unwrap();
+    assert!(!applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "nothing left once they ran");
+    flow::keep_replacing(&folder.join(DONE_FILE), b"done\n").unwrap();
+    assert!(!applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "an older marker of this folder's party");
+    // Closed before the submission was marked: the run stops instead of waiting for an activation
+    flow::kept_forget(&flow::submitted_marker(&path));
+    assert_eq!(closed_unsubmitted(&folder, &remote).unwrap(), Some(path.clone()));
 }
 
 #[test]

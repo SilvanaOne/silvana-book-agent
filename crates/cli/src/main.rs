@@ -414,6 +414,17 @@ const STORE_STOP_LIMIT: Duration = Duration::from_secs(10);
 const STORE_AGENT_TOML: &str = "the store's agent.toml";
 /// The exit code when another holder takes the agent's lease, so its unit starts it again.
 const LEASE_LOST_EXIT: i32 = 75;
+/// How long the releases may take when the agent's lease is lost, since the work goes on meanwhile.
+const LEASE_LOST_STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// In signer mode, releases the store's leases and stops it within `limit`.
+fn stop_store(limit: Duration) {
+    if let Some(start) = SIGNER_START.get()
+        && let Err(e) = start.store.shutdown(limit)
+    {
+        tracing::warn!("the store stopped late: {e:#}");
+    }
+}
 
 fn main() -> Result<()> {
     agent_logic::memory::configure_allocator();
@@ -496,6 +507,7 @@ fn main() -> Result<()> {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
                 agent_logic::errln!("Error: {}", cloud_agent::usdcx::rpc::redact(&format!("{e:#}")));
+                stop_store(STORE_STOP_LIMIT);
                 std::process::exit(3);
             }
             // The Ethereum endpoint may carry a key: an error shows it by its host only.
@@ -504,11 +516,7 @@ fn main() -> Result<()> {
         Ok(None) => Ok(()),
         Err(e) => Err(e),
     };
-    if let Some(start) = SIGNER_START.get()
-        && let Err(e) = start.store.shutdown(STORE_STOP_LIMIT)
-    {
-        tracing::warn!("the store stopped late: {e:#}");
-    }
+    stop_store(STORE_STOP_LIMIT);
     ran
 }
 
@@ -561,6 +569,14 @@ async fn refuse_unimported_folder(store: &agent_logic::store::StoreHandle) -> Re
         !held.iter().any(|k| k.as_str() == agent_logic::store::IMPORT_INCOMPLETE),
         "a `cloud-agent store import` did not finish: run it again"
     );
+    if let Some(mark) = held.iter().find(|k| k.as_str() == agent_logic::store::EXPORTED) {
+        let to = store.get(mark).await.ok().flatten().map(|item| String::from_utf8_lossy(&item.value).trim().to_string());
+        bail!(
+            "this agent's state was exported to {}, where it runs in disk mode: run `cloud-agent store import --from <that \
+             folder>` to run from the store again",
+            to.filter(|t| !t.is_empty()).unwrap_or_else(|| "a folder".to_string())
+        );
+    }
     let work = std::env::current_dir().ok();
     let agent = agent_logic::agent_dir::current();
     let places: [(Option<&Path>, &[&str]); 2] = [
@@ -600,6 +616,7 @@ async fn take_agent_lease(store: &agent_logic::store::StoreHandle) -> Result<age
         while lost.changed().await.is_ok() {
             if *lost.borrow() {
                 tracing::error!("another holder took the agent's lease; stopping at once");
+                stop_store(LEASE_LOST_STOP_LIMIT);
                 std::process::exit(LEASE_LOST_EXIT);
             }
         }
@@ -1593,6 +1610,7 @@ fn dry_run_refused(command: &Commands) -> Option<&'static str> {
         Commands::Onboard { .. } => Some("onboard"),
         Commands::Key { .. } => Some("key"),
         Commands::Hosting { .. } => Some("hosting"),
+        Commands::Store { .. } => Some("store"),
         _ => None,
     }
 }
@@ -2372,7 +2390,7 @@ mod tests {
         }
     }
 
-    // Onboarding, key and hosting commands ignored --dry-run and ran for real under it
+    // Onboarding, key, hosting and store commands ignored --dry-run and ran for real under it
     #[test]
     fn a_dry_run_of_onboard_key_or_hosting_is_refused_before_any_setup() {
         let onboard = [
@@ -2390,6 +2408,8 @@ mod tests {
             (&["key", "rotate-operational", "--dry-run"][..], "key"),
             (&["--dry-run", "hosting", "status"][..], "hosting"),
             (&onboard[..], "onboard"),
+            (&["--dry-run", "store", "import", "--from", "/nowhere"][..], "store"),
+            (&["--dry-run", "store", "fill", "clear"][..], "store"),
         ] {
             let err = prepare(parse(args).unwrap()).err().unwrap().to_string();
             assert!(

@@ -37,7 +37,7 @@ impl TokenAuthorize {
 
     fn verified(&self, bearer: Option<&str>) -> Result<Verified, StoreError> {
         self.rules.check(bearer).map_err(|reason| {
-            warn!(%reason, "a store call whose token the signer does not accept");
+            warn!(?reason, "a store call whose token the signer does not accept");
             unauthenticated()
         })
     }

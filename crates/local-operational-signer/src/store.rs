@@ -84,6 +84,7 @@ async fn find_record_where(
         .with_context(|| format!("record folder {}", dir.display()))?;
     let mut found = None;
     let mut count = 0usize;
+    let mut lps: Vec<String> = Vec::new();
     while let Some(entry) = entries.next_entry().await? {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
@@ -101,10 +102,18 @@ async fn find_record_where(
             .await
             .with_context(|| format!("record {}", path.display()))?;
         let record = PartyRecord::from_json(&text).with_context(|| format!("record {}", path.display()))?;
-        if wanted(&record) && record.network().ok() == Some(network) {
+        if record.network().ok() != Some(network) {
+            continue;
+        }
+        lps.push(record.lp_id.clone());
+        if wanted(&record) {
             ensure!(found.is_none(), "two records in {} for one party or LP", dir.display());
             found = Some(record);
         }
+    }
+    // A token names an LP, so the record found must be the one of its LP
+    if let Some(record) = &found {
+        ensure!(lps.iter().filter(|lp| **lp == record.lp_id).count() == 1, "two records in {} for one LP", dir.display());
     }
     Ok(found)
 }

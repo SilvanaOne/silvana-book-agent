@@ -83,6 +83,7 @@ impl Fixture {
         Config {
             socket: self.socket(),
             records: self.dir.join("records"),
+            store: self.dir.join("records"),
             keys: self.dir.join("keys"),
             tokens: token_rules(),
             allow_uids,
@@ -252,7 +253,8 @@ async fn the_record_is_read_on_every_call() {
     assert_eq!(refused_code(&paused), Some(5));
 
     f.record.paused = false;
-    f.record.caller = "someone-else".into();
+    f.record.lp_id = "lp-09".into();
+    f.record.caller = "lp-09-signer".into();
     f.write_record();
     let stranger = signer.sign(quote_request(&f.record, 3)).await.unwrap().into_inner();
     assert_eq!(refused_code(&stranger), Some(2));

@@ -38,12 +38,15 @@ pub struct Answers {
     pub agent: Answer,
     /// `canton_ledger::hashing`, from crates.io.
     pub upstream: Answer,
+    /// The agent refuses the transaction's tree before hashing it.
+    pub agent_tree_refused: bool,
 }
 
 impl Answers {
-    /// The same hash, or the same refusal.
+    /// The same hash, or the same refusal; or the agent refusing a tree that upstream hashes,
+    /// since the agent checks the tree before it hashes.
     pub fn agree(&self) -> bool {
-        self.agent == self.upstream
+        self.agent == self.upstream || (self.agent == Answer::Refused && self.agent_tree_refused)
     }
 }
 
@@ -60,6 +63,24 @@ pub fn agent(bytes: &[u8], scheme_name: &str) -> Answer {
         return Answer::Undecodable;
     }
     match tx_verifier::hasher::try_compute_hash(bytes, scheme_name) {
+        Ok(hash) => Answer::Hash(hash),
+        Err(_) => Answer::Refused,
+    }
+}
+
+/// The vendored hasher on its own, without the agent's tree check: Canton's hashing vectors
+/// put nodes under two parents, which no transaction does.
+pub fn vendored(bytes: &[u8], scheme_name: &str) -> Answer {
+    use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2::interactive::HashingSchemeVersion as Version;
+    let Ok(prepared) = AgentPrepared::decode(bytes) else {
+        return Answer::Undecodable;
+    };
+    let version = match scheme(scheme_name) {
+        Some(HashingSchemeVersion::V2) => Version::V2,
+        Some(HashingSchemeVersion::V3) => Version::V3,
+        _ => return Answer::Refused,
+    };
+    match tx_verifier::canton_hashing::hash_prepared_transaction(&prepared, version) {
         Ok(hash) => Answer::Hash(hash),
         Err(_) => Answer::Refused,
     }
@@ -84,5 +105,6 @@ pub fn answers(bytes: &[u8], scheme_name: &str) -> Answers {
     Answers {
         agent: agent(bytes, scheme_name),
         upstream: upstream(bytes, scheme_name),
+        agent_tree_refused: tx_verifier::hasher::tree_refusal(bytes).is_some(),
     }
 }

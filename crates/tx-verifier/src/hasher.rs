@@ -13,7 +13,7 @@
 
 use anyhow::{anyhow, bail, Context, Result};
 use prost::Message;
-use tracing::{debug, error};
+use tracing::debug;
 
 use crate::canton_hashing;
 use crate::decode::canton_proto::com::daml::ledger::api::v2::interactive::{
@@ -41,14 +41,15 @@ fn scheme_of(name: &str) -> Result<HashingSchemeVersion> {
 /// Compute the transaction hash from `PreparedTransaction` bytes.
 ///
 /// Returns the `[0u8; 32]` sentinel when no hash can be computed: nothing may then be signed.
-pub fn compute_hash(
+#[cfg(test)]
+pub(crate) fn compute_hash(
     prepared_transaction_bytes: &[u8],
     hashing_scheme_version: &str,
 ) -> Result<[u8; 32]> {
     match decode_and_hash(prepared_transaction_bytes, hashing_scheme_version)? {
         Ok(hash) => Ok(hash),
         Err(e) => {
-            error!("TX HASH computation failed: {:#}", e);
+            tracing::error!("TX HASH computation failed: {:#}", e);
             Ok([0u8; 32]) // sentinel: no hash to sign
         }
     }
@@ -84,8 +85,17 @@ pub(crate) fn decode_and_hash(
     }))
 }
 
+/// Why the transaction in `prepared_transaction_bytes` is no tree the hasher takes: a node
+/// listed twice, under itself, missing or unreached, a stray seed; `None` when it is one.
+pub fn tree_refusal(prepared_transaction_bytes: &[u8]) -> Option<String> {
+    let prepared = PreparedTransaction::decode(prepared_transaction_bytes).ok()?;
+    crate::structure::walk(prepared.transaction.as_ref()?).err()
+}
+
 fn hash_prepared(prepared: &PreparedTransaction, hashing_scheme_version: &str) -> Result<[u8; 32]> {
     let scheme = scheme_of(hashing_scheme_version)?;
+    let tx = prepared.transaction.as_ref().ok_or_else(|| anyhow!("the prepared transaction has no transaction"))?;
+    crate::structure::walk(tx).map_err(|reason| anyhow!("the transaction is no tree: {reason}"))?;
     canton_hashing::hash_prepared_transaction(prepared, scheme).map_err(|e| {
         let reason = e.to_string();
         match short(&reason, MAX_REASON_CHARS) {
@@ -225,19 +235,20 @@ mod tests {
     /// Node depths 0..=256 and value depths 0..=256 are accepted.
     const LEVELS: usize = 257;
 
-    /// The deepest transaction the hasher accepts from bytes, whose deepest node also holds
-    /// the deepest value that still decodes, hashes on the two mebibytes an async runtime
-    /// gives a thread, in an unoptimized build where frames are largest. One node more is
-    /// refused.
+    /// The deepest transaction the hasher accepts from bytes, as deep as its tree check lets
+    /// it, whose deepest node also holds the deepest value that still decodes, hashes on the
+    /// two mebibytes an async runtime gives a thread, in an unoptimized build where frames are
+    /// largest. One node more is refused.
     #[test]
     fn the_deepest_transaction_from_bytes_fits_a_small_stack() {
+        let nodes = crate::structure::MAX_NODE_DEPTH;
         let (values, deepest) = (1..=LEVELS)
             .rev()
-            .map(|values| (values, encode(&deep(LEVELS, values))))
+            .map(|values| (values, encode(&deep(nodes, values))))
             .find(|(_, bytes)| PreparedTransaction::decode(bytes.as_slice()).is_ok())
             .unwrap();
         assert!(values > 8, "only {values} value levels decode");
-        let too_deep = encode(&deep(LEVELS + 1, values));
+        let too_deep = encode(&deep(nodes + 1, values));
         let hashed = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
             .spawn(move || {
@@ -275,17 +286,20 @@ mod tests {
 
     #[test]
     fn many_nodes_and_seeds_hash_in_linear_time() {
-        // 10k seeded creates under one exercise plus 10k unrelated seeds
+        // 10k seeded creates under one exercise; a seed of no node of the transaction is refused
         const N: usize = 10_000;
         let mut nodes: Vec<Node> = (1..=N).map(|i| leaf(&i.to_string())).collect();
         let children = (1..=N).map(|i| i.to_string()).collect();
         nodes.push(exercise_node("0", exercise("C", &["p"], children)));
-        let mut seeds: Vec<NodeSeed> = (0..=N).map(|i| seed(i as i32, 1)).collect();
-        seeds.extend((1..=N).map(|i| seed(-(i as i32), 2)));
+        let seeds: Vec<NodeSeed> = (0..=N).map(|i| seed(i as i32, 1)).collect();
         let p = prepared(&["0"], nodes, seeds, &["p"]);
         let start = Instant::now();
         assert_ne!(try_compute_hash(&encode(&p), "V2").unwrap(), SENTINEL);
         assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+        let mut stray = p.clone();
+        stray.transaction.as_mut().unwrap().node_seeds.push(seed(-1, 2));
+        let err = try_compute_hash(&encode(&stray), "V2").unwrap_err();
+        assert!(err.to_string().contains("seed"), "{err}");
     }
 
     #[test]

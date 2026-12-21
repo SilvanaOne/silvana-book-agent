@@ -251,6 +251,9 @@ pub fn shape_of(name: &str, party: &str) -> Option<E> {
             party: p(),
             app_party: s(),
             amount: s(),
+            limit: None,
+            locked_amount: None,
+            lock_days: None,
         },
         "RequestRecurringPayasyougo" => E::RequestRecurringPayasyougo {
             party: p(),
@@ -283,6 +286,7 @@ pub fn shape_of(name: &str, party: &str) -> Option<E> {
             terms: None,
             calls: Vec::new(),
             holding_cids: Vec::new(),
+            settlement_operator: None,
         },
         "BatchPayCc" => E::BatchPayCc {
             party: p(),
@@ -473,6 +477,9 @@ fn ledger(request: &PrepareTransactionRequest, ctx: &Context<'_>) -> Rebuilt {
             party,
             app_party: p.app_party.clone(),
             amount: p.amount.clone(),
+            limit: Some(p.limit.clone()),
+            locked_amount: Some(p.locked_amount.clone()),
+            lock_days: Some(p.lock_days),
         }),
         P::RequestRecurringPayasyougo(p) => rebuilt(E::RequestRecurringPayasyougo {
             party,

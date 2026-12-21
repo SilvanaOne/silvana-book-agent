@@ -412,6 +412,21 @@ pub trait EthSigner: Send + Sync {
     /// Broadcast a signed transaction. An error does NOT prove it was not
     /// sent, unless it is a [`NotSent`].
     async fn broadcast(&self, tx: SignedTx) -> Result<()>;
+    /// Nonces of deposits recorded as not sent: the next transaction takes the lowest one no
+    /// transaction has used yet, so at most one of the two can be mined.
+    fn reuse_nonces(&self, nonces: Vec<u64>);
+}
+
+/// The nonce the next transaction takes: the lowest of `reuse` between the mined and the pending
+/// nonce, else the pending one, past the last nonce signed here.
+pub(super) fn next_nonce(reuse: &[u64], mined: u64, pending: u64, last: Option<u64>) -> Result<u64> {
+    if let Some(n) = reuse.iter().copied().filter(|n| (mined..=pending).contains(n)).min() {
+        return Ok(n);
+    }
+    match last {
+        Some(n) => Ok(pending.max(n.checked_add(1).ok_or_else(|| anyhow!("nonce overflow"))?)),
+        None => Ok(pending),
+    }
 }
 
 /// Read access to Ethereum, pinned to one network's chain, plus the
@@ -432,8 +447,8 @@ pub trait EthChain: Send + Sync {
     /// Next nonce of `owner` counting the node's mempool too (`pending`).
     async fn pending_nonce(&self, owner: Address) -> Result<u64>;
     async fn eth_balance(&self, owner: Address) -> Result<U256>;
-    /// Rough upper bound of the gas cost (wei, ETH) of approve (if needed) + deposit.
-    async fn max_gas_cost(&self, needs_approve: bool) -> Result<(U256, Decimal)>;
+    /// Rough upper bound of the gas cost of approve (if needed) + deposit, at fees within the caps.
+    async fn max_gas_cost(&self, needs_approve: bool) -> Result<GasQuote>;
     async fn usdc_balance(&self, owner: Address) -> Result<U256>;
     /// USDC allowance of `owner` for the xReserve contract.
     async fn usdc_allowance(&self, owner: Address) -> Result<U256>;
@@ -510,8 +525,28 @@ pub(super) fn with_margin(gas: u64) -> u64 {
     gas.saturating_add(gas / 5)
 }
 
-/// Rough upper bound of the gas cost (wei, ETH) of approve (if needed) + deposit at this fee.
-pub(super) fn max_gas_cost_at(max_fee_per_gas: u128, needs_approve: bool) -> Result<(U256, Decimal)> {
+/// The most a deposit's transactions may cost, and the fees it is quoted at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GasQuote {
+    pub wei: U256,
+    pub max_fee_per_gas: u128,
+    pub max_priority_fee_per_gas: u128,
+}
+
+impl GasQuote {
+    pub fn eth(&self) -> Decimal {
+        wei_to_eth(self.wei)
+    }
+}
+
+/// Rough upper bound of the gas cost of approve (if needed) + deposit at these fees, which the
+/// caps must allow.
+pub(super) fn max_gas_cost_at(
+    (max_fee_per_gas, max_priority_fee_per_gas): (u128, u128),
+    needs_approve: bool,
+    caps: &FeeCaps,
+) -> Result<GasQuote> {
+    caps.check(max_fee_per_gas, max_priority_fee_per_gas)?;
     let gas = if needs_approve {
         DEPOSIT_GAS.saturating_add(APPROVE_GAS)
     } else {
@@ -520,7 +555,73 @@ pub(super) fn max_gas_cost_at(max_fee_per_gas: u128, needs_approve: bool) -> Res
     let wei = U256::from(with_margin(gas))
         .checked_mul(U256::from(max_fee_per_gas))
         .ok_or_else(|| anyhow!("gas cost is out of range"))?;
-    Ok((wei, wei_to_eth(wei)))
+    Ok(GasQuote { wei, max_fee_per_gas, max_priority_fee_per_gas })
+}
+
+/// Sets the cap on the max fee per gas a USDCx transaction is signed with, in gwei.
+pub const MAX_FEE_ENV: &str = "USDCX_MAX_FEE_GWEI";
+/// Sets the cap on its priority fee per gas, in gwei.
+pub const MAX_PRIORITY_FEE_ENV: &str = "USDCX_MAX_PRIORITY_FEE_GWEI";
+const WEI_PER_GWEI: u128 = 1_000_000_000;
+
+/// The highest EIP-1559 fees a USDCx transaction is signed with, in wei per gas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeeCaps {
+    pub max_fee: u128,
+    pub priority: u128,
+}
+
+/// `wei` per gas in gwei, for a message.
+pub fn gwei(wei: u128) -> Decimal {
+    i128::try_from(wei)
+        .ok()
+        .and_then(|v| Decimal::try_from_i128_with_scale(v, 9).ok())
+        .map_or(Decimal::MAX, |d| d.normalize())
+}
+
+impl FeeCaps {
+    /// [`MAX_FEE_ENV`] and [`MAX_PRIORITY_FEE_ENV`], else the network's defaults.
+    pub fn of(net: &EthNetwork) -> Result<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        Self::from_values(net, var(MAX_FEE_ENV).as_deref(), var(MAX_PRIORITY_FEE_ENV).as_deref())
+    }
+
+    /// 100 gwei and 5 gwei on mainnet, 500 and 50 on a testnet, unless set.
+    pub fn from_values(net: &EthNetwork, max_fee: Option<&str>, priority: Option<&str>) -> Result<Self> {
+        let (fee, tip) = if net.name == "mainnet" { (100u128, 5u128) } else { (500, 50) };
+        let wei = |set: Option<&str>, default: u128, name: &str| -> Result<u128> {
+            let Some(text) = set else {
+                return default.checked_mul(WEI_PER_GWEI).ok_or_else(|| anyhow!("{name} is out of range"));
+            };
+            let given = Decimal::from_str_exact(text.trim()).map_err(|_| anyhow!("{name}={text} is not a number of gwei"))?;
+            let wei = given
+                .checked_mul(Decimal::from(WEI_PER_GWEI))
+                .filter(|w| w.fract().is_zero() && *w > Decimal::ZERO)
+                .and_then(|w| u128::try_from(w).ok())
+                .ok_or_else(|| anyhow!("{name}={text} is not a positive number of gwei"))?;
+            Ok(wei)
+        };
+        let caps = Self { max_fee: wei(max_fee, fee, MAX_FEE_ENV)?, priority: wei(priority, tip, MAX_PRIORITY_FEE_ENV)? };
+        ensure!(caps.priority <= caps.max_fee, "{MAX_PRIORITY_FEE_ENV} is above {MAX_FEE_ENV}");
+        Ok(caps)
+    }
+
+    /// Refuses fees above the caps.
+    pub fn check(&self, max_fee_per_gas: u128, max_priority_fee_per_gas: u128) -> Result<()> {
+        ensure!(
+            max_fee_per_gas <= self.max_fee,
+            "refusing to sign: the max fee per gas, {} gwei, is above the cap of {} gwei ({MAX_FEE_ENV})",
+            gwei(max_fee_per_gas),
+            gwei(self.max_fee)
+        );
+        ensure!(
+            max_priority_fee_per_gas <= self.priority,
+            "refusing to sign: the priority fee per gas, {} gwei, is above the cap of {} gwei ({MAX_PRIORITY_FEE_ENV})",
+            gwei(max_priority_fee_per_gas),
+            gwei(self.priority)
+        );
+        Ok(())
+    }
 }
 
 /// [`EthChain`] over an HTTP JSON-RPC provider.
@@ -651,13 +752,13 @@ impl EthChain for AlloyChain {
             .context("eth_getBalance")
     }
 
-    async fn max_gas_cost(&self, needs_approve: bool) -> Result<(U256, Decimal)> {
+    async fn max_gas_cost(&self, needs_approve: bool) -> Result<GasQuote> {
         let fees = self
             .provider
             .estimate_eip1559_fees()
             .await
             .context("estimate EIP-1559 fees")?;
-        max_gas_cost_at(fees.max_fee_per_gas, needs_approve)
+        max_gas_cost_at((fees.max_fee_per_gas, fees.max_priority_fee_per_gas), needs_approve, &FeeCaps::of(self.net)?)
     }
 
     async fn usdc_balance(&self, owner: Address) -> Result<U256> {
@@ -800,6 +901,8 @@ impl EthChain for AlloyChain {
             from: address_of(&key)?,
             key,
             chain_id: self.net.eth_chain_id,
+            caps: FeeCaps::of(self.net)?,
+            reuse: Mutex::new(Vec::new()),
             last_nonce: Mutex::new(None),
         }))
     }
@@ -885,8 +988,10 @@ pub(super) fn address_of(key: &SigningKey) -> Result<Address> {
 const MIN_GAS: u64 = 21_000;
 const MAX_GAS: u64 = 1_000_000;
 
-/// Signs `tx` when its gas limit is in range and its priority fee is within its max fee.
-pub(super) fn sign_checked(key: &SigningKey, tx: TxEip1559) -> Result<SignedTx> {
+/// Signs `tx` when its gas limit is in range and its fees are within the caps, its priority fee
+/// within its max fee.
+pub(super) fn sign_checked(key: &SigningKey, tx: TxEip1559, caps: &FeeCaps) -> Result<SignedTx> {
+    caps.check(tx.max_fee_per_gas, tx.max_priority_fee_per_gas)?;
     ensure!(
         (MIN_GAS..=MAX_GAS).contains(&tx.gas_limit),
         "refusing to sign: the gas limit {} is outside {MIN_GAS}..={MAX_GAS}",
@@ -922,6 +1027,9 @@ struct AlloySigner {
     key: SigningKey,
     from: Address,
     chain_id: u64,
+    caps: FeeCaps,
+    /// Nonces of deposits recorded as not sent, for the next transaction.
+    reuse: Mutex<Vec<u64>>,
     /// The nonce of the last transaction signed here: the next one is at
     /// least one higher, even when a lagging RPC node reports otherwise.
     last_nonce: Mutex<Option<u64>>,
@@ -957,10 +1065,12 @@ impl EthSigner for AlloySigner {
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))?;
-        let nonce = match last {
-            Some(n) => pending.max(n.checked_add(1).ok_or_else(|| anyhow!("nonce overflow"))?),
-            None => pending,
+        let reuse = std::mem::take(&mut *self.reuse.lock().map_err(|_| anyhow!("nonce lock poisoned"))?);
+        let mined = match reuse.is_empty() {
+            true => pending,
+            false => self.provider.get_transaction_count(self.from, "latest").await.context("eth_getTransactionCount")?,
         };
+        let nonce = next_nonce(&reuse, mined, pending, last)?;
         let mut request = TransactionRequest::default()
             .from(self.from)
             .to(to)
@@ -998,12 +1108,18 @@ impl EthSigner for AlloySigner {
             access_list: Default::default(),
             input,
         };
-        let signed = sign_checked(&self.key, tx)?;
+        let signed = sign_checked(&self.key, tx, &self.caps)?;
         *self
             .last_nonce
             .lock()
             .map_err(|_| anyhow!("nonce lock poisoned"))? = Some(nonce);
         Ok(signed)
+    }
+
+    fn reuse_nonces(&self, nonces: Vec<u64>) {
+        if let Ok(mut reuse) = self.reuse.lock() {
+            *reuse = nonces;
+        }
     }
 
     async fn broadcast(&self, tx: SignedTx) -> Result<()> {
@@ -1816,20 +1932,56 @@ mod tests {
     #[test]
     fn signing_checks_the_gas_and_fees() {
         let key = parse_private_key(&test_key()).unwrap();
-        let signed = sign_checked(&key, call_tx(60_000, 30_000_000_000, 1_000_000_000)).unwrap();
+        let open = FeeCaps { max_fee: u128::MAX, priority: u128::MAX };
+        let signed = sign_checked(&key, call_tx(60_000, 30_000_000_000, 1_000_000_000), &open).unwrap();
         assert_eq!(signed.max_cost, U256::from(60_000u64 * 30_000_000_000u64));
         assert_eq!(signed.nonce, 3);
         assert_eq!(signed.hash, keccak256(signed.raw()));
-        assert!(sign_checked(&key, call_tx(MIN_GAS, 1, 1)).is_ok());
-        assert!(sign_checked(&key, call_tx(MAX_GAS, u128::MAX, 0)).is_ok());
+        assert!(sign_checked(&key, call_tx(MIN_GAS, 1, 1), &open).is_ok());
+        assert!(sign_checked(&key, call_tx(MAX_GAS, u128::MAX, 0), &open).is_ok());
         for (tx, text) in [
             (call_tx(0, 1, 0), "gas limit 0"),
             (call_tx(MIN_GAS - 1, 1, 0), "gas limit 20999"),
             (call_tx(MAX_GAS + 1, 1, 0), "gas limit 1000001"),
             (call_tx(60_000, 10, 11), "priority fee"),
         ] {
-            let err = sign_checked(&key, tx).unwrap_err();
+            let err = sign_checked(&key, tx, &open).unwrap_err();
             assert!(format!("{err:#}").contains(text), "{err:#}");
         }
+    }
+
+    // A deposit recorded as not sent lends its unused nonce to the next transaction
+    #[test]
+    fn the_next_nonce_reuses_an_unsent_deposits_unused_nonce() {
+        assert_eq!(next_nonce(&[], 5, 7, None).unwrap(), 7);
+        assert_eq!(next_nonce(&[], 5, 7, Some(8)).unwrap(), 9);
+        assert_eq!(next_nonce(&[6, 5], 5, 7, Some(8)).unwrap(), 5, "the lowest unused one");
+        assert_eq!(next_nonce(&[3, 6], 5, 7, None).unwrap(), 6, "a used nonce is skipped");
+        assert_eq!(next_nonce(&[4], 5, 7, None).unwrap(), 7, "all used: the pending nonce");
+        assert_eq!(next_nonce(&[9], 5, 7, None).unwrap(), 7, "never past the pending nonce");
+    }
+
+    // Fees above the network's caps, or the ones set, are never signed
+    #[test]
+    fn fees_above_their_caps_are_refused() {
+        let mainnet = &crate::usdcx::chain::MAINNET;
+        let testnet = &crate::usdcx::chain::TESTNET;
+        let gwei = |n: u128| n * 1_000_000_000;
+        assert_eq!(FeeCaps::from_values(mainnet, None, None).unwrap(), FeeCaps { max_fee: gwei(100), priority: gwei(5) });
+        assert_eq!(FeeCaps::from_values(testnet, None, None).unwrap(), FeeCaps { max_fee: gwei(500), priority: gwei(50) });
+        let set = FeeCaps::from_values(mainnet, Some("40"), Some("1.5")).unwrap();
+        assert_eq!(set, FeeCaps { max_fee: gwei(40), priority: 1_500_000_000 });
+        for (fee, tip) in [(Some("x"), None), (Some("0"), None), (Some("-1"), None), (Some("1"), Some("2")), (None, Some("0.0000000001"))] {
+            assert!(FeeCaps::from_values(mainnet, fee, tip).is_err(), "{fee:?} {tip:?}");
+        }
+        let key = parse_private_key(&test_key()).unwrap();
+        let over_fee = sign_checked(&key, call_tx(60_000, gwei(41), gwei(1)), &set).unwrap_err();
+        assert!(format!("{over_fee:#}").contains(MAX_FEE_ENV), "{over_fee:#}");
+        let over_tip = sign_checked(&key, call_tx(60_000, gwei(40), gwei(2)), &set).unwrap_err();
+        assert!(format!("{over_tip:#}").contains(MAX_PRIORITY_FEE_ENV), "{over_tip:#}");
+        assert!(sign_checked(&key, call_tx(60_000, gwei(40), 1_500_000_000), &set).is_ok());
+        let quote = max_gas_cost_at((gwei(40), gwei(1)), true, &set).unwrap();
+        assert_eq!((quote.max_fee_per_gas, quote.max_priority_fee_per_gas), (gwei(40), gwei(1)));
+        assert!(max_gas_cost_at((gwei(41), gwei(1)), true, &set).is_err(), "refused before it is shown");
     }
 }
