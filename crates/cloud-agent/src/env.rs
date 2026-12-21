@@ -247,8 +247,8 @@ fn check_env_pair(k: &str, v: &str) -> Result<()> {
 /// a test value, could turn up inside an ordinary value by chance and stop a start for nothing.
 const MIN_SECRET_LEN: usize = 16;
 
-/// The variables the server's settings template may set (`SERVER_KEYS` of the template module)
-/// must never carry a private key: the agent sends some of them to the server. Refuses the start
+/// The variables the server's settings template may set (`SERVER_KEYS` of the template module,
+/// and [`OLDER_SERVER_KEYS`]) must never carry a private key: the agent sends some of them to the server. Refuses the start
 /// when a line of `file`, the env file loaded at startup with its body as read (`None` when none
 /// was), gives one of them a value with a `$`, quoted or not (outside single quotes the loader
 /// replaces `$NAME` and `${NAME}` with another variable's value), or when, once loaded, one of
@@ -279,6 +279,14 @@ fn refuse_dollar_values(path: &Path, body: &[u8]) -> Result<()> {
     )
 }
 
+/// Variables an older server template could also write, which env files it wrote may hold.
+const OLDER_SERVER_KEYS: [&str; 3] = ["AGENT_ROLE", "PARTY_AGENT", "VENUE_BRANCH"];
+
+/// The variables a server's template may set or may have set.
+fn scanned_keys() -> impl Iterator<Item = &'static str> {
+    SERVER_KEYS.into_iter().chain(OLDER_SERVER_KEYS)
+}
+
 /// Each variable the server's template may set that a line of `text` gives a value with a `$`,
 /// quoted or not, with the line its assignment starts on.
 fn dollar_values(text: &str) -> Vec<(usize, &'static str)> {
@@ -286,7 +294,7 @@ fn dollar_values(text: &str) -> Vec<(usize, &'static str)> {
         .into_iter()
         .filter_map(|(line, logical)| {
             let (key, value) = assignment_parts(logical)?;
-            let key = SERVER_KEYS.into_iter().find(|k| *k == key)?;
+            let key = scanned_keys().find(|k| *k == key)?;
             value_before_comment(value).contains('$').then_some((line, key))
         })
         .collect()
@@ -335,7 +343,7 @@ fn copied_secrets(get: &dyn Fn(&str) -> Option<OsString>) -> Vec<(&'static str, 
         })
         .collect();
     let mut found = Vec::new();
-    for key in SERVER_KEYS {
+    for key in scanned_keys() {
         let Some(value) = get(key).map(|value| Zeroizing::new(value.into_encoded_bytes())) else {
             continue;
         };
@@ -848,7 +856,7 @@ mod tests {
                 assert_eq!(dollar_values(&format!("A=1\n{line}\nB=2\n")), [(2, "NODE_NAME")], "{line}");
             }
         }
-        for key in SERVER_KEYS {
+        for key in scanned_keys() {
             assert_eq!(dollar_values(&format!("{key}=${{PARTY_AGENT_PRIVATE_KEY}}\n")), [(1, key)], "{key}");
         }
         // Each line named, with its own number
@@ -1006,10 +1014,12 @@ mod tests {
         );
         // Every key variable, in every variable the template may set
         for secret in PRIVATE_KEY_ENV_VARS {
-            for server in SERVER_KEYS {
+            for server in scanned_keys() {
                 assert_eq!(copies(&[(secret, key), (server, holding)]), [(server, secret)], "{secret} in {server}");
             }
         }
+        // AGENT_ROLE goes into the JWT's role claim: an older template could have written it
+        assert_eq!(copies(&[("PARTY_AGENT_PRIVATE_KEY", key), ("AGENT_ROLE", holding)]), [("AGENT_ROLE", "PARTY_AGENT_PRIVATE_KEY")]);
         // The key without the spaces and line breaks around it
         let padded = format!("  {key}\n");
         assert_eq!(
@@ -1043,7 +1053,7 @@ mod tests {
         assert!(copies(&[]).is_empty());
         // A key in a variable the template cannot set, or a value that holds only part of it
         assert!(
-            copies(&[("PARTY_AGENT_PRIVATE_KEY", key), ("PARTY_AGENT", key), ("ORDERBOOK_GRPC_URL", key)]).is_empty()
+            copies(&[("PARTY_AGENT_PRIVATE_KEY", key), ("AGENT_NAME", key), ("ORDERBOOK_GRPC_URL", key)]).is_empty()
         );
         assert!(copies(&[("PARTY_AGENT_PRIVATE_KEY", key), ("NODE_NAME", &key[..20])]).is_empty());
     }

@@ -149,3 +149,80 @@ fn a_client_that_cannot_be_built_stops_the_start() {
     let refused = StoreHandle::start::<MemoryStore, _>(scope(), || anyhow::bail!("no endpoint"));
     assert!(format!("{:#}", refused.unwrap_err()).contains("no endpoint"));
 }
+
+#[test]
+fn a_guard_dropped_just_before_shutdown_is_released() {
+    let store = MemoryStore::new();
+    for round in 0..20 {
+        let handle = start(&store);
+        let guard = handle.lease_blocking(lease::CEREMONIES, Duration::ZERO).unwrap();
+        drop(guard);
+        handle.shutdown(STOP).unwrap();
+        let next = start(&store);
+        let taken = next.lease_blocking(lease::CEREMONIES, Duration::ZERO);
+        assert!(taken.is_ok(), "round {round}: the release was cut off by the stop");
+        drop(taken);
+        next.shutdown(STOP).unwrap();
+    }
+}
+
+// A take whose caller stopped waiting, before or after its answer, leaves no lease behind
+#[tokio::test]
+async fn a_lease_no_caller_turned_into_a_guard_is_released() {
+    let store = MemoryStore::new();
+    let (first, second) = (start(&store), start(&store));
+    let (tx, rx) = oneshot::channel();
+    drop(rx);
+    first.tx.send((Op::Take { name: lease::FILL, wait: Duration::ZERO }, Responder::Async(tx))).unwrap();
+    assert!(second.lease(lease::FILL, Duration::from_secs(5)).await.is_ok(), "the answer was never taken");
+
+    let (tx, rx) = oneshot::channel();
+    first.tx.send((Op::Take { name: lease::CONTROL, wait: Duration::ZERO }, Responder::Async(tx))).unwrap();
+    let answer = rx.await.unwrap().unwrap();
+    assert!(matches!(answer, Answer::Lease { .. }));
+    drop(answer);
+    assert!(second.lease(lease::CONTROL, Duration::from_secs(5)).await.is_ok(), "the answer was dropped unused");
+    first.shutdown(STOP).unwrap();
+    second.shutdown(STOP).unwrap();
+}
+
+// A stop releases every lease at once, within one release limit
+#[test]
+fn a_stop_releases_every_lease_together() {
+    let store = MemoryStore::new();
+    let handle = start(&store);
+    let names = [lease::AGENT, lease::FILL, lease::CONTROL, lease::COUNTERS, lease::SESSIONS];
+    let guards: Vec<LeaseGuard> = names.iter().map(|name| handle.lease_blocking(name, Duration::ZERO).unwrap()).collect();
+    std::mem::forget(guards);
+    let started = Instant::now();
+    handle.shutdown(STOP).unwrap();
+    assert!(started.elapsed() < RELEASE_LIMIT.saturating_add(MARGIN), "one limit for all");
+    let next = start(&store);
+    for name in names {
+        assert!(next.lease_blocking(name, Duration::ZERO).is_ok(), "{name} was released");
+    }
+    next.shutdown(STOP).unwrap();
+}
+
+// An own key's writes each expect the last version: one sent before a newer write and landing
+// after it is refused, and another writer's change is read again once
+#[test]
+fn a_late_write_of_an_own_key_cannot_replace_a_newer_one() {
+    let handle = start(&MemoryStore::new());
+    let key = key("net-positions.json");
+    let _held = handle.lease_blocking(lease_for(key.as_str()).unwrap(), Duration::ZERO).unwrap();
+    let value = |h: &StoreHandle| h.get_blocking(&key).unwrap().map(|item| item.value);
+    let first = handle.put_own_blocking(&key, b"1").unwrap();
+    handle.put_own_blocking(&key, b"2").unwrap();
+    let late = handle.put_blocking(&key, b"1", &Expect::Version(first)).unwrap_err();
+    assert_eq!(late.code(), StoreCode::Conflict);
+    assert_eq!(value(&handle).as_deref(), Some(&b"2"[..]));
+    handle.put_blocking(&key, b"3", &Expect::Any).unwrap();
+    handle.put_own_blocking(&key, b"4").unwrap();
+    assert_eq!(value(&handle).as_deref(), Some(&b"4"[..]));
+    handle.delete_own_blocking(&key).unwrap();
+    assert_eq!(value(&handle), None);
+    handle.put_own_blocking(&key, b"5").unwrap();
+    assert_eq!(value(&handle).as_deref(), Some(&b"5"[..]));
+    handle.shutdown(STOP).unwrap();
+}

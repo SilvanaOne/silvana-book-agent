@@ -1,7 +1,7 @@
 //! Trailing signed net flow per (counterparty, token) and per token, decayed
 //! over a window and checkpointed to JSON. Reads are pure; file IO is lock-free.
 
-use agent_store::{Expect, StateKey, StoreError};
+use agent_store::{StateKey, StoreError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -564,7 +564,7 @@ impl NetPositionTracker {
             NetPositionsAt::File(path) => path,
             NetPositionsAt::Store(handle) => {
                 let key = StateKey::new(STORE_KEY).map_err(|e| store_io(&e))?;
-                return handle.put_blocking(&key, json.as_bytes(), &Expect::Any).map(|_| ()).map_err(|e| store_io(&e));
+                return handle.put_own_blocking(&key, json.as_bytes()).map(|_| ()).map_err(|e| store_io(&e));
             }
         };
         let tmp = path.with_extension("json.tmp");

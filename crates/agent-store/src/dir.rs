@@ -1,13 +1,14 @@
 //! A store in a folder, for a signer that serves agents from its own disk: values, leases timed
 //! by the caller's clock, an admin-written config and dated log files. One process owns it.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest as _, Sha256};
 
@@ -35,6 +36,25 @@ const TASK_LIMIT: Duration = Duration::from_secs(5);
 /// The longest party id a folder can name: its hex must fit one file name.
 const MAX_FOLDER_PARTY: usize = 127;
 
+/// What one party may keep in the store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quotas {
+    /// Values; at most as many as one list returns.
+    pub keys: usize,
+    /// Bytes of values.
+    pub bytes: u64,
+    /// Lease names.
+    pub leases: usize,
+    /// Log bytes in one day of the store's clock.
+    pub log_day: u64,
+}
+
+impl Default for Quotas {
+    fn default() -> Self {
+        Self { keys: MAX_LIST, bytes: 256 * 1024 * 1024, leases: 64, log_day: 64 * 1024 * 1024 }
+    }
+}
+
 /// `<root>/{state,leases,config,logs}/<network>/<party>/…`, with `<root>/tmp` for writes in flight.
 #[derive(Clone)]
 pub struct DirStore {
@@ -43,9 +63,40 @@ pub struct DirStore {
 
 struct Inner {
     root: PathBuf,
-    lock: Mutex<()>,
+    quotas: Quotas,
+    /// Held for every change; it keeps each party's values as counted on first use.
+    lock: Mutex<HashMap<PathBuf, Usage>>,
     next: AtomicU64,
     _owner: fs::File,
+}
+
+/// A party's values and their bytes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Usage {
+    keys: usize,
+    bytes: u64,
+}
+
+impl Usage {
+    /// After a value of `old` bytes is replaced by one of `new`; a change that grows a party past
+    /// its quota is `TooLarge`.
+    fn replaced(self, old: Option<u64>, new: Option<u64>, quotas: &Quotas) -> Result<Usage> {
+        let keys = self.keys.saturating_sub(usize::from(old.is_some())).saturating_add(usize::from(new.is_some()));
+        let bytes = self.bytes.saturating_sub(old.unwrap_or(0)).saturating_add(new.unwrap_or(0));
+        if (keys > quotas.keys && keys > self.keys) || (bytes > quotas.bytes && bytes > self.bytes) {
+            return Err(StoreError::too_large("the party's values are at their quota"));
+        }
+        Ok(Usage { keys, bytes })
+    }
+}
+
+fn len64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
+}
+
+fn now_ms() -> i64 {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
 /// A party's folder name: the hex of its id, which a case-insensitive disk keeps apart.
@@ -81,6 +132,11 @@ impl DirStore {
     /// The store in `root`, which must be a folder; what it needs inside is made 0700. A second
     /// handle on the same folder, from this process or another, is refused while this one lives.
     pub fn open(root: PathBuf) -> Result<Self> {
+        Self::open_with(root, Quotas::default())
+    }
+
+    /// [`DirStore::open`], each party held to `quotas`.
+    pub fn open_with(root: PathBuf, quotas: Quotas) -> Result<Self> {
         let meta = fs::metadata(&root).map_err(io("store folder"))?;
         if !meta.is_dir() {
             return Err(StoreError::malformed("the store folder is not a folder"));
@@ -103,7 +159,8 @@ impl DirStore {
                 let _ = fs::remove_file(entry.path());
             }
         }
-        Ok(Self { inner: Arc::new(Inner { root, lock: Mutex::new(()), next: AtomicU64::new(0), _owner: owner }) })
+        let inner = Inner { root, quotas, lock: Mutex::new(HashMap::new()), next: AtomicU64::new(0), _owner: owner };
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     async fn run<T: Send + 'static>(&self, f: impl FnOnce(&Inner) -> Result<T> + Send + 'static) -> Result<T> {
@@ -123,8 +180,60 @@ impl Inner {
         Ok(self.root.join(kind).join(scope.network()).join(party_folder(scope.party())?))
     }
 
-    fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
+    fn guard(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Usage>> {
         self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The values under the party's folder `dir`, as counted once and kept since.
+    fn usage(held: &mut HashMap<PathBuf, Usage>, dir: &Path) -> Result<Usage> {
+        if let Some(usage) = held.get(dir) {
+            return Ok(*usage);
+        }
+        let usage = Self::count(dir)?;
+        held.insert(dir.to_path_buf(), usage);
+        Ok(usage)
+    }
+
+    /// The value files under `dir` and their bytes, visiting at most [`MAX_WALK`] entries.
+    fn count(dir: &Path) -> Result<Usage> {
+        let mut usage = Usage::default();
+        let mut stack = vec![dir.to_path_buf()];
+        let mut visited = 0usize;
+        while let Some(dir) = stack.pop() {
+            let entries = match fs::read_dir(&dir) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io("count")(e)),
+            };
+            for entry in entries {
+                visited = visited.saturating_add(1);
+                if visited > MAX_WALK {
+                    return Err(StoreError::too_large("the party's values are at their quota"));
+                }
+                let entry = entry.map_err(io("count"))?;
+                let kind = entry.file_type().map_err(io("count"))?;
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else if kind.is_file() && entry.file_name().to_str().is_some_and(|n| n.ends_with(VALUE_SUFFIX)) {
+                    let bytes = entry.metadata().map_err(io("count"))?.len();
+                    usage = Usage { keys: usage.keys.saturating_add(1), bytes: usage.bytes.saturating_add(bytes) };
+                }
+            }
+        }
+        Ok(usage)
+    }
+
+    /// Room for one more lease name in the party's folder.
+    fn lease_room(&self, scope: &Scope) -> Result<()> {
+        let entries = match fs::read_dir(self.dir(LEASES, scope)?) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(io("leases")(e)),
+        };
+        if entries.take(self.quotas.leases).count() >= self.quotas.leases {
+            return Err(StoreError::too_large("the party's leases are at their quota"));
+        }
+        Ok(())
     }
 
     fn make_dir(path: &Path) -> Result<()> {
@@ -237,10 +346,6 @@ impl Inner {
             .transpose()
     }
 
-    fn current(&self, scope: &Scope, key: &StateKey) -> Result<Option<Version>> {
-        Ok(self.get(scope, key)?.map(|i| i.version))
-    }
-
     fn list(&self, scope: &Scope, prefix: &str) -> Result<Vec<StateKey>> {
         let base = self.dir(STATE, scope)?;
         let folder = prefix.rfind('/').and_then(|i| prefix.get(..i)).unwrap_or("");
@@ -297,35 +402,27 @@ impl Inner {
         Ok(config)
     }
 
-    fn append(&self, scope: &Scope, events: &[LogEvent]) -> Result<()> {
+    /// Into the file of the store's day, each line with its own time, within the day's quota.
+    fn append(&self, scope: &Scope, events: &[LogEvent], now_ms: i64) -> Result<()> {
         let dir = self.dir(LOGS, scope)?;
         Self::make_dir(&dir)?;
-        let mut open: Option<(String, fs::File)> = None;
+        let mut text = String::new();
         for e in events {
-            let day = day_of(e.unix_ms)?;
-            if open.as_ref().is_none_or(|(d, _)| *d != day) {
-                if let Some((_, f)) = open.take() {
-                    f.sync_all().map_err(io("log"))?;
-                }
-                let path = dir.join(format!("{day}.jsonl"));
-                let f = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path).map_err(io("log"))?;
-                open = Some((day, f));
-            }
-            let line = format!(
+            text.push_str(&format!(
                 "{{\"t\":{},\"level\":\"{}\",\"target\":{},\"line\":{}}}\n",
                 e.unix_ms,
                 e.level.as_str(),
                 json_string(&e.target),
                 json_string(&e.line)
-            );
-            if let Some((_, f)) = open.as_mut() {
-                f.write_all(line.as_bytes()).map_err(io("log"))?;
-            }
+            ));
         }
-        if let Some((_, f)) = open {
-            f.sync_all().map_err(io("log"))?;
+        let path = dir.join(format!("{}.jsonl", day_of(now_ms)?));
+        let mut f = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path).map_err(io("log"))?;
+        let size = f.metadata().map_err(io("log"))?.len();
+        if size.saturating_add(len64(text.len())) > self.quotas.log_day {
+            return Err(StoreError::too_large("the party's log is at its quota for the day"));
         }
-        Ok(())
+        f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(io("log"))
     }
 }
 
@@ -363,12 +460,20 @@ impl StateStore for DirStore {
         check_value(value)?;
         let (scope, lease, key, value, expect) = (scope.clone(), lease.clone(), key.clone(), value.to_vec(), expect.clone());
         self.run(move |s| {
-            let _held = s.guard();
+            let mut held = s.guard();
             s.fence(&scope, &lease)?;
-            if !expected(s.current(&scope, &key)?.as_ref(), &expect) {
+            let current = s.get(&scope, &key)?;
+            if !expected(current.as_ref().map(|i| &i.version), &expect) {
                 return Err(conflict());
             }
-            s.write(&s.item_path(&scope, &key)?, &value)?;
+            let dir = s.dir(STATE, &scope)?;
+            let old = current.map(|i| len64(i.value.len()));
+            let after = Inner::usage(&mut held, &dir)?.replaced(old, Some(len64(value.len())), &s.quotas)?;
+            if let Err(e) = s.write(&s.item_path(&scope, &key)?, &value) {
+                held.remove(&dir);
+                return Err(e);
+            }
+            held.insert(dir, after);
             version_of(&[&value])
         })
         .await
@@ -377,12 +482,24 @@ impl StateStore for DirStore {
     async fn delete(&self, scope: &Scope, lease: &Lease, key: &StateKey, expect: &Expect) -> Result<()> {
         let (scope, lease, key, expect) = (scope.clone(), lease.clone(), key.clone(), expect.clone());
         self.run(move |s| {
-            let _held = s.guard();
+            let mut held = s.guard();
             s.fence(&scope, &lease)?;
-            if !expected(s.current(&scope, &key)?.as_ref(), &expect) {
+            let current = s.get(&scope, &key)?;
+            if !expected(current.as_ref().map(|i| &i.version), &expect) {
                 return Err(conflict());
             }
-            Inner::remove(&s.item_path(&scope, &key)?)
+            let dir = s.dir(STATE, &scope)?;
+            let removed = Inner::remove(&s.item_path(&scope, &key)?);
+            match (held.get(&dir).copied(), current) {
+                (Some(usage), Some(old)) if removed.is_ok() => {
+                    held.insert(dir, usage.replaced(Some(len64(old.value.len())), None, &s.quotas)?);
+                }
+                _ if removed.is_err() => {
+                    held.remove(&dir);
+                }
+                _ => {}
+            }
+            removed
         })
         .await
     }
@@ -401,8 +518,11 @@ impl LeaseStore for DirStore {
         self.run(move |s| {
             let _held = s.guard();
             let generation = match s.read_lease(&scope, &name)? {
-                None => 1,
-                Some(held) if held.holder == holder => held.generation,
+                None => {
+                    s.lease_room(&scope)?;
+                    1
+                }
+                Some(held) if held.holder == holder && held.expires_ms != RELEASED => held.generation,
                 Some(held) if held.expires_ms > now_ms => {
                     return Err(StoreError::new(StoreCode::LeaseHeld, "another holder's lease runs"));
                 }
@@ -454,7 +574,7 @@ impl LogSink for DirStore {
         let (scope, events) = (scope.clone(), events.to_vec());
         self.run(move |s| {
             let _held = s.guard();
-            s.append(&scope, &events)
+            s.append(&scope, &events, now_ms())
         })
         .await
     }

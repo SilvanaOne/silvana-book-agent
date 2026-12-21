@@ -12,6 +12,8 @@ use crate::types::{ExpectedDvpTerms, ExpectedQuantity, MulticallCall};
 
 /// The warning of a DvP step that carries no terms recorded by the agent.
 const NO_TERMS: &str = "no recorded DvP terms: the transaction's terms are not compared";
+/// Why an allocation without the agent's recorded terms is refused: nothing names the leg it may fund.
+const NO_TERMS_ALLOCATE: &str = "no recorded DvP terms: nothing names the leg the allocation may fund";
 
 /// The module of the allocation factory interface.
 pub(super) const ALLOCATION_FACTORY_MODULE: &str = "Splice.Api.Token.AllocationInstructionV1";
@@ -102,21 +104,37 @@ pub(super) fn inspect_allocate(
         return Err(wrong_expectation("Allocate"));
     };
     let prepared = decode_prepared(prepared_transaction_bytes)?;
-    let mut result = check_allocate(&prepared, party, proposal_id, dvp_cid)?;
+    let result = check_allocate(&prepared, party, proposal_id, dvp_cid)?;
     if result.accepted {
-        if terms.is_none() {
-            result.warnings.push(NO_TERMS.to_string());
+        let Some(terms) = terms else {
+            return Ok(refused(format!("Allocate REJECTED: {NO_TERMS_ALLOCATE}"), NO_TERMS_ALLOCATE.to_string()));
+        };
+        if let Err(reason) = allocation_below(&prepared) {
+            return Ok(refused(format!("Allocate REJECTED: {reason}"), reason));
         }
         observed.extend(allocation_findings(
             &prepared,
             prepared_transaction_bytes,
             party,
             proposal_id,
-            terms.as_ref(),
+            Some(terms),
             settlement_operator.as_deref(),
         ));
     }
     Ok(result)
+}
+
+/// Below the allocation's root, only what an allocation of a DvP leg runs.
+fn allocation_below(prepared: &PreparedTransaction) -> std::result::Result<(), String> {
+    let tx = prepared.transaction.as_ref().ok_or("the prepared transaction has no transaction")?;
+    let nodes = build_nodes_dict(tx);
+    let [root_id] = tx.roots.as_slice() else {
+        return Err(format!("expected 1 root node, got {}", tx.roots.len()));
+    };
+    match nodes.get(root_id).copied().and_then(get_node_type) {
+        Some(NodeType::Exercise(root)) => check_below(&root.children, &nodes, &ALLOCATION, "the allocation"),
+        _ => Err("the root is not an exercise".to_string()),
+    }
 }
 
 /// ExecuteMulticall: the agent's accept and allocate calls. Its structure refuses in every
@@ -128,7 +146,8 @@ pub(super) fn inspect_execute_multicall(
     expectation: &OperationExpectation,
     observed: &mut Vec<String>,
 ) -> Result<InspectionResult> {
-    let OperationExpectation::ExecuteMulticall { party, op_count, terms, calls, holding_cids } = expectation else {
+    let OperationExpectation::ExecuteMulticall { party, op_count, terms, calls, holding_cids, settlement_operator } = expectation
+    else {
         return Err(wrong_expectation("ExecuteMulticall"));
     };
     let op = "ExecuteMulticall";
@@ -179,6 +198,15 @@ pub(super) fn inspect_execute_multicall(
             ));
         }
         observed.extend(deadline_findings(op, &prepared, allocation));
+        if let Some(operator) = settlement_operator.as_deref()
+            && allocation.executor != operator
+        {
+            observed.push(format!(
+                "{op}: the settlement executor {} is not the pinned settlement operator {}",
+                short(&allocation.executor, 16),
+                short(operator, 16)
+            ));
+        }
         if let Some(terms) = terms.as_ref().filter(|t| t.proposal_id == allocation.settlement_ref_id) {
             observed.extend(leg_findings(op, party, terms, allocation));
         }
@@ -1626,6 +1654,7 @@ mod tests {
         crate::inspector::inspect_observing(&encode(p), e, false).expect("inspection")
     }
 
+
     #[track_caller]
     fn assert_multicall_refused(p: &PreparedTransaction, e: &OperationExpectation, needle: &str) {
         let (r, _) = multicall_observed(p, e);
@@ -1931,21 +1960,42 @@ mod tests {
         }
     }
 
+    fn some_terms() -> ExpectedDvpTerms {
+        let leg = |id: &str| ExpectedQuantity { instrument_admin: Q.into(), instrument_id: id.into(), amount: "1".into() };
+        ExpectedDvpTerms { proposal_id: "prop".into(), buyer: P.into(), seller: Q.into(), delivery: leg("CC"), payment: leg("USDC") }
+    }
+
+    fn allocate_expecting(terms: Option<ExpectedDvpTerms>) -> OperationExpectation {
+        OperationExpectation::Allocate {
+            party: P.into(),
+            proposal_id: "prop".into(),
+            dvp_cid: String::new(),
+            terms,
+            settlement_operator: None,
+        }
+    }
+
     #[test]
     fn allocate_summary_with_multibyte_party() {
         let ex = root_exercise("AllocationFactory_Allocate", &[P]);
-        let r = run(
-            &single_exercise(ex, &[P]),
-            OperationExpectation::Allocate {
-                party: P.into(),
-                proposal_id: "prop".into(),
-                dvp_cid: String::new(),
-                terms: None,
-                settlement_operator: None,
-            },
-        );
+        let r = run(&single_exercise(ex, &[P]), allocate_expecting(Some(some_terms())));
         assert!(r.accepted, "{r:?}");
         assert!(r.summary.contains("€€€€€€€€ allocates for prop"), "{}", r.summary);
+    }
+
+    // Without terms nothing named the leg, and enforce saw only a warning
+    #[test]
+    fn an_allocation_is_refused_without_recorded_terms_or_with_more_below_it() {
+        let ex = root_exercise("AllocationFactory_Allocate", &[P]);
+        let r = run(&single_exercise(ex, &[P]), allocate_expecting(None));
+        assert!(!r.accepted && r.rejection_reason.as_deref() == Some(NO_TERMS_ALLOCATE), "{r:?}");
+
+        let root = exercise("AllocationFactory_Allocate", &[P], ids(&["1"]));
+        let mut drain = exercise("Drain", &[P], vec![]);
+        drain.template_id = Some(ident("M", "T"));
+        let p = prepared(&["0"], vec![exercise_node("0", root), exercise_node("1", drain)], vec![seed(0, 1), seed(1, 2)], &[P]);
+        let r = run(&p, allocate_expecting(Some(some_terms())));
+        assert!(!r.accepted && r.summary.starts_with("Allocate REJECTED: "), "an unexpected choice below the root: {r:?}");
     }
 
     const USER_SERVICE: &str = "Utility.Settlement.App.V1.Service.User";

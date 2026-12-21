@@ -450,6 +450,12 @@ impl PartyRecord {
         PartyId::parse(&self.party_id).map_err(|_| anyhow!("record party_id is not a party id"))?;
         Network::parse(&self.network).map_err(|_| anyhow!("record network is unknown"))?;
         ensure!(!self.caller.is_empty(), "record names no caller");
+        ensure!(self.caller == format!("{}-signer", self.lp_id), "the record's caller is not its LP's signer");
+        let mut uids = std::collections::HashSet::new();
+        ensure!(
+            self.hosting.hosts.iter().all(|h| uids.insert(h.participant_uid.as_str())),
+            "the record names a host twice"
+        );
         for slot in [Some(&self.op_keys.current), self.op_keys.pending.as_ref(), self.op_keys.previous.as_ref()]
             .into_iter()
             .flatten()

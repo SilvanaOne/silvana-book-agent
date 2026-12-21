@@ -363,12 +363,22 @@ pub(crate) mod fixture {
         prepared.encode_to_vec()
     }
 
-    /// Seeds every node, so the hash computes.
+    /// Seeds every create and exercise, as Canton does, so the hash computes.
     fn seed(prepared: &mut PreparedTransaction) {
+        let seeded = |n: &&daml_transaction::Node| {
+            matches!(
+                n.versioned_node.as_ref(),
+                Some(daml_transaction::node::VersionedNode::V1(V1Node {
+                    node_type: Some(NodeType::Create(_) | NodeType::Exercise(_)),
+                    ..
+                }))
+            )
+        };
         if let Some(tx) = prepared.transaction.as_mut() {
             tx.node_seeds = tx
                 .nodes
                 .iter()
+                .filter(seeded)
                 .map(|n| daml_transaction::NodeSeed {
                     node_id: n.node_id.parse().unwrap(),
                     seed: vec![7u8; 32],
@@ -1001,6 +1011,37 @@ async fn record(agent: &TestAgent, id: &str) -> Option<CommandRecord> {
 
 fn code(item: &PendingCommand) -> String {
     format!("{CODE_PREFIX}{}", item.command_id)
+}
+
+// Executed but not counted: it stays executing, and the next round counts it once
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_executed_command_whose_use_is_not_counted_stays_executing_until_it_is() {
+    let (_rpc, agent) = linked(0x9d, "exec-uncounted").await;
+    let ctx = agent.context().await;
+    let item = command_item(&agent, transfer_cc(&fixture::bob(), "10"), now(), 600, agent.head().unwrap());
+    let receipts = Receipts::listing(vec![item.clone()]);
+    let counts = Arc::new(Counts::default());
+    let counters = agent.store().dir().join(agent_logic::control_store::COUNTERS_FILE);
+    let spoiled = counters.clone();
+    let mut ledger = FakeLedger::new(
+        &agent,
+        honest(move |_| std::fs::write(&spoiled, "not json").unwrap(), None),
+        End::Executed("update-1"),
+        &counts,
+    );
+    let mut out = Vec::new();
+    let first = run_execute(&ctx, receipts.as_ref(), &mut ledger, &Scripted::new(["transfer 10 CC"]), &mut out, &code(&item)).await;
+    assert!(first.is_err(), "{first:?}");
+    assert_eq!(record(&agent, &item.command_id).await.unwrap().status, CommandStatus::Executing);
+    std::fs::remove_file(&counters).unwrap();
+    ledger.found = Some("update-1".into());
+    let mut exec = Executor { ctx: &ctx, rpc: receipts.as_ref(), ledger: &mut ledger };
+    let done = settle_open(&mut exec, &BTreeSet::new()).await.unwrap();
+    assert!(matches!(done.first().map(|(_, h)| h), Some(Handled::Executed { .. })), "{done:?}");
+    assert_eq!(record(&agent, &item.command_id).await.unwrap().status, CommandStatus::Executed);
+    let spends = ctx.store.update_counters(now().unix_secs(), |b| Ok(b.spends().to_vec())).await.unwrap();
+    let own = spends.iter().filter(|s| s.key.starts_with(&format!("command:{}", item.command_id))).count();
+    assert_eq!(own, 1, "{spends:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

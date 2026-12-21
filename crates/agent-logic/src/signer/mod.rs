@@ -282,6 +282,15 @@ pub struct SignedOrder {
     pub signed_data: Vec<u8>,
 }
 
+/// Whether an order's signature is this agent's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderSignature {
+    Valid,
+    Invalid,
+    /// The record of its session cannot be read now: neither valid nor invalid.
+    Unknown,
+}
+
 /// What opening the key produced.
 struct Opened {
     public_key: AgentKey,
@@ -1783,23 +1792,34 @@ impl AgentSigner {
     /// Verify an order signature created by either an active/archived 1-hour `ML-DSA-65` session
     /// (when `signed_data` contains `"sid"`) or directly by the party key (legacy orders).
     pub fn verify_order_signature(&self, signed_data: &[u8], signature_b64: &str) -> bool {
+        self.check_order_signature(signed_data, signature_b64) == OrderSignature::Valid
+    }
+
+    /// [`AgentSigner::verify_order_signature`], with `Unknown` when the record of the order's
+    /// session cannot be read now.
+    pub fn check_order_signature(&self, signed_data: &[u8], signature_b64: &str) -> OrderSignature {
+        let valid = |ok: bool| if ok { OrderSignature::Valid } else { OrderSignature::Invalid };
         if let Some(sid) = message_signing::agent_session::extract_order_session_id(signed_data) {
-            let Some(cert) = session::find_public_cert_for(&self.public_key, &sid) else {
-                return false;
+            let cert = match session::find_public_cert_for(&self.public_key, &sid) {
+                session::CertLookup::Found(cert) => cert,
+                session::CertLookup::Absent => return OrderSignature::Invalid,
+                session::CertLookup::Unavailable => return OrderSignature::Unknown,
             };
-            return cert.scopes().has_order()
-                && message_signing::verify_canton_hash_signature(
-                    cert.session_public_key(),
-                    signed_data,
-                    signature_b64,
-                )
-                .is_ok();
+            return valid(
+                cert.scopes().has_order()
+                    && message_signing::verify_canton_hash_signature(
+                        cert.session_public_key(),
+                        signed_data,
+                        signature_b64,
+                    )
+                    .is_ok(),
+            );
         }
-        crate::auth::verify_order_signature_with_agent_key(
+        valid(crate::auth::verify_order_signature_with_agent_key(
             &self.public_key,
             signed_data,
             signature_b64,
-        )
+        ))
     }
 
     /// The base64 signature of the onboarding multihash.
@@ -2057,9 +2077,12 @@ fn find_store(
     match party {
         Some(party) => {
             let store = ControlStore::locate(env, network, &party)?;
-            Ok(store.exists().then_some(store))
+            Ok(store.exists()?.then_some(store))
         }
-        None => Ok(ControlStore::locate_for_key(env, network, public_key)?.filter(ControlStore::exists)),
+        None => match ControlStore::locate_for_key(env, network, public_key)? {
+            Some(store) if store.exists()? => Ok(Some(store)),
+            _ => Ok(None),
+        },
     }
 }
 
@@ -2079,7 +2102,8 @@ fn refuse_with_control_store(public_key: &[u8], env: &ControlEnv) -> Result<()> 
             return Ok(());
         };
         let store = ControlStore::in_store(handle, network, &party);
-        return if store.exists() { Err(refuse(store.dir())) } else { Ok(()) };
+        let linked = store.exists().context("signing refused: the control store cannot be checked")?;
+        return if linked { Err(refuse(store.dir())) } else { Ok(()) };
     }
     let is_composite = public_key.len() == agent_control::COMPOSITE_P384_MLDSA65_KEY_LEN;
     if let Ok(base) = env.base() {
@@ -2093,7 +2117,9 @@ fn refuse_with_control_store(public_key: &[u8], env: &ControlEnv) -> Result<()> 
         if let Some(legacy) = env.legacy_base() {
             let found = ControlStore::find_legacy(&legacy, network, public_key)
                 .context("signing refused: the control directory cannot be checked")?;
-            if let Some(store) = found.filter(ControlStore::exists) {
+            if let Some(store) = found
+                && store.exists().context("signing refused: the control directory cannot be checked")?
+            {
                 return Err(refuse(store.dir()));
             }
         }

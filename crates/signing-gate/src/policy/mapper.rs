@@ -7,7 +7,7 @@ use agent_control::{
 };
 use rust_decimal::Decimal;
 use tx_verifier::OperationExpectation;
-use tx_verifier::facts::{FlowKind, TxFacts, ValueFlow};
+use tx_verifier::facts::{FlowKind, ServiceRequestFact, TxFacts, ValueFlow};
 
 use crate::record::{Instrument, PartyRecord};
 
@@ -72,6 +72,7 @@ pub fn is_lp_kind(kind: OperationKind) -> bool {
             | K::TransferCip56
             | K::AcceptCip56
             | K::RequestPreapproval
+            | K::RequestUserService
             | K::SplitCc
             | K::IssueTickets
             | K::SplitHoldings
@@ -102,6 +103,7 @@ pub enum MapError {
     BadInstrument,
     Venue(String),
     TooManyTickets(usize),
+    Service(String),
 }
 
 impl std::fmt::Display for MapError {
@@ -114,6 +116,7 @@ impl std::fmt::Display for MapError {
             Self::BadInstrument => f.write_str("an instrument is not well formed"),
             Self::Venue(what) => write!(f, "venue: {what}"),
             Self::TooManyTickets(n) => write!(f, "{n} tickets in one batch"),
+            Self::Service(what) => write!(f, "user service request: {what}"),
         }
     }
 }
@@ -246,6 +249,27 @@ fn needs_fields(kind: OperationKind) -> bool {
     )
 }
 
+/// A user-service request names the record's party and its settlement operator, the venue
+/// provider; no other kind creates one.
+fn check_service_requests(kind: OperationKind, requests: &[ServiceRequestFact], record: &PartyRecord) -> Result<(), MapError> {
+    if kind != OperationKind::RequestUserService {
+        if requests.is_empty() {
+            return Ok(());
+        }
+        return Err(MapError::Service(format!("{} creates one", kind.name())));
+    }
+    let [request] = requests else {
+        return Err(MapError::Service(format!("{} created, not one", requests.len())));
+    };
+    if request.user != record.party_id {
+        return Err(MapError::Service("for another user".into()));
+    }
+    if request.operator != record.venue_provider {
+        return Err(MapError::Service("to another operator".into()));
+    }
+    Ok(())
+}
+
 /// The intent of an LP transaction: its kind, every outflow, the instruments it moves and
 /// trades, its market, memos and delivery.
 pub fn intent_of(
@@ -264,6 +288,7 @@ pub fn intent_of(
     if needs_fields(kind) && coverage != Coverage::Fields {
         return Err(MapError::Unverified(kind));
     }
+    check_service_requests(kind, &facts.service_requests, record)?;
     let issued = tickets_issued(expectation);
     if issued > MAX_TICKETS_PER_BATCH {
         return Err(MapError::TooManyTickets(issued));
@@ -505,10 +530,29 @@ pub(crate) mod tests {
             intent_of(&issue(1_001), &facts, tx_verifier::Coverage::Fields, &record),
             Err(MapError::TooManyTickets(1_001))
         );
-        let user = expectation(r#"{"RequestUserService":{"party":"a"}}"#);
-        assert!(matches!(
-            intent_of(&user, &facts, tx_verifier::Coverage::Unverified, &record),
-            Err(MapError::NotLpKind(_))
-        ));
+    }
+
+    #[test]
+    fn a_user_service_request_is_signed_only_for_the_records_operator() {
+        let record = record_with_market();
+        let user = expectation(&format!(r#"{{"RequestUserService":{{"party":"{}"}}}}"#, record.party_id));
+        let request = |user: &str, operator: &str| ServiceRequestFact { operator: operator.into(), user: user.into() };
+        let with = |requests: Vec<ServiceRequestFact>| TxFacts { service_requests: requests, ..TxFacts::default() };
+        let pinned = with(vec![request(&record.party_id, &record.venue_provider)]);
+        let mapped = intent_of(&user, &pinned, tx_verifier::Coverage::Unverified, &record).unwrap();
+        assert_eq!(mapped.intent.kind, OperationKind::RequestUserService);
+        assert!(mapped.intent.outgoing.is_empty());
+        for wrong in [
+            vec![],
+            vec![request(&record.party_id, "other::1220ab")],
+            vec![request("other::1220ab", &record.venue_provider)],
+            vec![request(&record.party_id, &record.venue_provider); 2],
+        ] {
+            let refused = intent_of(&user, &with(wrong.clone()), tx_verifier::Coverage::Unverified, &record);
+            assert!(matches!(refused, Err(MapError::Service(_))), "{wrong:?}: {refused:?}");
+        }
+        let issue = expectation(&format!(r#"{{"IssueTickets":{{"lp_party":"{}","ticket_count":1}}}}"#, record.party_id));
+        let refused = intent_of(&issue, &pinned, tx_verifier::Coverage::Fields, &record);
+        assert!(matches!(refused, Err(MapError::Service(_))), "another kind creates none: {refused:?}");
     }
 }

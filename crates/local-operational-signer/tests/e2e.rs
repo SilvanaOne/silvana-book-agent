@@ -69,7 +69,7 @@ fn moved() -> Moved {
     let update = captured_update.moved(&venue_party, &[(&captured_update.venue_key(), &quote_key)]);
     Moved {
         dvp: trading_party(DVP_HINT, &[&propose, &accept]),
-        venue: trading_party(VENUE_HINT, &[&create, &update]),
+        venue: with_lp(trading_party(VENUE_HINT, &[&create, &update]), "lp-02"),
         issue: Tx::captured("issue_tickets", "issue_tickets-1").moved(&venue_party, &[]),
         split: Tx::captured("split_holdings", "split_holdings-1").moved(&venue_party, &[]),
         foreign_create: captured_create.moved(&venue_party, &[]),
@@ -462,7 +462,7 @@ fn caps_hold_per_operation_per_day_and_under_concurrency() {
         rules.fees.cc_per_consent = Some(Amount::parse("2").unwrap());
         rules.fees.cc_per_day = Some(Amount::parse("3").unwrap());
     });
-    let mut burst = composite("burst");
+    let mut burst = with_lp(composite("burst"), "lp-03");
     with_rules(&mut burst, |rules| rules.fees.cc_per_day = Some(Amount::parse("3").unwrap()));
     let m = moved();
     let mut venue = m.venue.clone();
@@ -707,7 +707,7 @@ fn session_certificates_follow_the_op_cert() {
 #[test]
 fn control_objects_sign_only_for_the_party_s_own_log() {
     let record = composite("control");
-    let other = composite("stranger");
+    let other = with_lp(composite("stranger"), "lp-04");
     let signer = Signer::start("control", &[&record, &other], "");
     let agent = signer.agent(&record);
     let key = record.current_agent_key().unwrap();
@@ -735,7 +735,8 @@ fn control_objects_sign_only_for_the_party_s_own_log() {
     let rotation = rotation_entry(&state, next, 2);
     let response = raw.sign(request(&record, 4, sign_request::Intent::ControlEntry(proto::Canonical { bytes: rotation })));
     assert_eq!(refused(&response), Some(CEREMONY), "a key rotation");
-    let response = raw.sign(request(&other, 5, sign_request::Intent::ControlEntry(proto::Canonical { bytes: entry })));
+    let theirs = raw_as(&signer.socket(), &other.lp_id);
+    let response = theirs.sign(request(&other, 5, sign_request::Intent::ControlEntry(proto::Canonical { bytes: entry })));
     assert_eq!(refused(&response), Some(CONTENT), "another party's entry");
 
     let receipt = agent_control::Receipt {
@@ -755,7 +756,7 @@ fn control_objects_sign_only_for_the_party_s_own_log() {
     .unwrap();
     let response = raw.sign(request(&record, 6, sign_request::Intent::Receipt(proto::Canonical { bytes: receipt.clone() })));
     signed(&response);
-    let response = raw.sign(request(&other, 7, sign_request::Intent::Receipt(proto::Canonical { bytes: receipt })));
+    let response = theirs.sign(request(&other, 7, sign_request::Intent::Receipt(proto::Canonical { bytes: receipt })));
     assert_eq!(refused(&response), Some(CONTENT), "another party's receipt");
 }
 
@@ -1009,11 +1010,22 @@ fn an_onboarding_request_signs_only_while_provisioning() {
     assert_eq!(code(&err), Some(PARTY_STATE), "an onboarded party: {err:#}");
 }
 
+// A token names its LP; two records of one LP would let it reach both parties
+#[test]
+fn two_records_of_one_lp_serve_neither() {
+    let own = composite("own");
+    let twin = composite("twin");
+    let signer = Signer::start("twins", &[&own, &twin], "");
+    let raw = signer.raw();
+    assert!(raw.get_keys("devnet", &own.party_id).is_err());
+    assert!(raw.get_keys("devnet", &twin.party_id).is_err());
+}
+
 #[test]
 fn another_caller_gets_no_other_party_s_keys() {
     let own = composite("own");
     let mut theirs = composite("theirs");
-    theirs.caller = "lp-02-signer".into();
+    theirs = with_lp(theirs, "lp-02");
     let signer = Signer::start("callers", &[&own, &theirs], "");
     let raw = signer.raw();
     let keys = raw.get_keys("devnet", &own.party_id).unwrap();
@@ -1021,7 +1033,7 @@ fn another_caller_gets_no_other_party_s_keys() {
     let status = raw.get_keys("devnet", &theirs.party_id).err().unwrap();
     assert_eq!(status.code(), tonic::Code::PermissionDenied);
     assert_eq!(status.message(), "request refused (code 2)");
-    assert!(Agent::connect(&signer.socket(), &theirs).is_err());
+    assert!(Agent::connect_as(&signer.socket(), &theirs, "lp-01").is_err());
     let cert = session_cert(&theirs, now_secs(), 3600);
     let response = raw.sign(request(&theirs, 1, sign_request::Intent::SessionCert(proto::Canonical { bytes: cert })));
     assert_eq!(refused(&response), Some(CALLER_CODE));

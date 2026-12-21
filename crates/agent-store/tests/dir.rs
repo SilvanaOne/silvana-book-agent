@@ -3,9 +3,11 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use agent_store::dir::{DirStore, party_folder};
+use agent_store::dir::{DirStore, Quotas, party_folder};
 use agent_store::testing::{Caps, Ground, conformance};
-use agent_store::{ConfigSource, Level, LogEvent, LogSink, Scope, StateStore, StoreCode};
+use agent_store::{
+    ConfigSource, Expect, Holder, LeaseName, LeaseStore, Level, LogEvent, LogSink, Scope, StateKey, StateStore, StoreCode,
+};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
@@ -51,7 +53,7 @@ async fn config_is_the_admins_files() {
 }
 
 #[tokio::test]
-async fn logs_land_in_dated_files_as_json_lines() {
+async fn logs_land_in_the_file_of_the_stores_day_as_json_lines() {
     let root = folder();
     let store = DirStore::open(root.clone()).unwrap();
     let scope = Scope::new("devnet", "lp-01::1220ab").unwrap();
@@ -62,10 +64,53 @@ async fn logs_land_in_dated_files_as_json_lines() {
     ];
     store.append(&scope, &events).await.unwrap();
     let dir = root.join("logs/devnet").join(party_folder("lp-01::1220ab").unwrap());
-    let before = std::fs::read_to_string(dir.join("2025-12-19.jsonl")).unwrap();
-    let after = std::fs::read_to_string(dir.join("2025-12-20.jsonl")).unwrap();
-    assert_eq!(before, "{\"t\":1766188799999,\"level\":\"INFO\",\"target\":\"agent\",\"line\":\"{\\\"m\\\":\\\"late\\\"}\"}\n");
-    assert_eq!(after, "{\"t\":1766188800000,\"level\":\"WARN\",\"target\":\"agent\",\"line\":\"a \\\"quoted\\\" \\\\ line\\u0001\"}\n");
+    let files: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    let [file] = files.as_slice() else { panic!("{files:?}") };
+    let date = file.strip_suffix(".jsonl").unwrap();
+    assert!(date.len() == 10 && date.starts_with("20") && date.as_bytes()[4] == b'-', "{file}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(file)).unwrap(),
+        "{\"t\":1766188799999,\"level\":\"INFO\",\"target\":\"agent\",\"line\":\"{\\\"m\\\":\\\"late\\\"}\"}\n\
+         {\"t\":1766188800000,\"level\":\"WARN\",\"target\":\"agent\",\"line\":\"a \\\"quoted\\\" \\\\ line\\u0001\"}\n"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn each_party_is_held_to_its_quotas() {
+    let root = folder();
+    let quotas = Quotas { keys: 2, bytes: 10, leases: 2, log_day: 200 };
+    let store = DirStore::open_with(root.clone(), quotas).unwrap();
+    let (a, b) = (Scope::new("devnet", "lp-01::1220ab").unwrap(), Scope::new("devnet", "lp-02::1220cd").unwrap());
+    let holder = Holder::new("i-1", "boot-1").unwrap();
+    let (now, ttl) = (1_766_188_800_000i64, 60_000i64);
+    let name = |n: &str| LeaseName::new(n).unwrap();
+    let key = |k: &str| StateKey::new(k).unwrap();
+    fn full<T>(r: agent_store::Result<T>) -> bool {
+        r.err().map(|e| e.code()) == Some(StoreCode::TooLarge)
+    }
+    let lease = store.acquire(&a, &name("agent"), &holder, now, ttl).await.unwrap();
+    store.put(&a, &lease, &key("one"), b"12345", &Expect::Any).await.unwrap();
+    assert!(full(store.put(&a, &lease, &key("two"), b"123456", &Expect::Any).await), "past the bytes");
+    store.put(&a, &lease, &key("two"), b"12345", &Expect::Any).await.unwrap();
+    assert!(full(store.put(&a, &lease, &key("three"), b"", &Expect::Any).await), "past the keys");
+    store.put(&a, &lease, &key("two"), b"1", &Expect::Any).await.unwrap();
+    store.delete(&a, &lease, &key("one"), &Expect::Any).await.unwrap();
+    store.put(&a, &lease, &key("three"), b"123456789", &Expect::Any).await.unwrap();
+    drop(store);
+    let store = DirStore::open_with(root.clone(), quotas).unwrap();
+    assert!(full(store.put(&a, &lease, &key("two"), b"12", &Expect::Any).await), "counted again from the disk");
+
+    store.acquire(&a, &name("fill"), &holder, now, ttl).await.unwrap();
+    assert!(full(store.acquire(&a, &name("usdcx"), &holder, now, ttl).await), "past the lease names");
+    store.acquire(&a, &name("fill"), &holder, now, ttl).await.unwrap();
+    let other = store.acquire(&b, &name("agent"), &holder, now, ttl).await.unwrap();
+    store.put(&b, &other, &key("one"), b"1234567890", &Expect::Any).await.unwrap();
+
+    let line = |n: usize| LogEvent { unix_ms: now, level: Level::Info, target: "agent".into(), line: "x".repeat(n) };
+    store.append(&a, &[line(100)]).await.unwrap();
+    assert!(full(store.append(&a, &[line(100)]).await), "past the day's log");
+    store.append(&b, &[line(100)]).await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 

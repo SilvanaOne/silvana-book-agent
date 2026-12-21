@@ -27,7 +27,19 @@ fn kinds() -> BTreeSet<String> {
 
 /// Every captured record.
 fn records() -> Vec<Captured> {
-    let records: Vec<Captured> = kinds().iter().flat_map(|kind| common::load(kind)).collect();
+    let records: Vec<Captured> = kinds()
+        .iter()
+        .flat_map(|kind| common::load(kind))
+        .map(|mut c| {
+            // An allocation is verified with the terms the agent recorded for it
+            if let tx_verifier::OperationExpectation::Allocate { terms, .. } = &mut c.expectation
+                && terms.is_none()
+            {
+                terms.clone_from(&c.recorded_terms);
+            }
+            c
+        })
+        .collect();
     assert!(records.len() >= 29, "{} records", records.len());
     records
 }

@@ -22,7 +22,7 @@ pub mod handle;
 pub use agent_store::{Expect, Item, MAX_VALUE, Scope, StateKey, StoreCode, StoreError, Version};
 #[cfg(any(test, feature = "testkit"))]
 pub use agent_store::memory::MemoryStore;
-pub use handle::{IMPORT_INCOMPLETE, LeaseGuard, StoreHandle, lease_for};
+pub use handle::{EXPORTED, IMPORT_INCOMPLETE, LeaseGuard, StoreHandle, lease_for};
 
 /// `disk` or `signer`; unset, `signer` when the signer link has a token.
 pub const AGENT_STORE_ENV: &str = "AGENT_STORE";
@@ -61,6 +61,19 @@ pub fn install(handle: StoreHandle) {
 /// The installed store, in signer mode; `None` in disk mode.
 pub fn installed() -> Option<StoreHandle> {
     crate::sync::read(&INSTALLED).clone()
+}
+
+/// How long the releases before a forced exit may take.
+pub const FORCED_STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Before a forced exit: the installed store's leases released and its thread stopped, within
+/// [`FORCED_STOP_LIMIT`]; nothing in disk mode.
+pub fn stop_installed() {
+    if let Some(handle) = installed()
+        && let Err(e) = handle.shutdown(FORCED_STOP_LIMIT)
+    {
+        warn!("the store stopped late: {e:#}");
+    }
 }
 
 /// How long a lease runs without renewal.

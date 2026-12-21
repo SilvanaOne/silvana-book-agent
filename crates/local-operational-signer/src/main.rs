@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -46,6 +46,10 @@ enum Command {
         /// The folder of party records (*.json), the signer's alone; ceremony requests go to its ceremonies/.
         #[arg(long)]
         records: PathBuf,
+        /// The agents' store folder, the signer's alone; --records when not given. A folder of its
+        /// own, as on its own volume, keeps the agents' data apart from the records.
+        #[arg(long)]
+        store_dir: Option<PathBuf>,
         /// The folder of key files (mode 0700, files 0600).
         #[arg(long)]
         keys: PathBuf,
@@ -154,9 +158,9 @@ struct NewArgs {
     /// A market the party may trade: `<id>,<base admin>,<base id>,<quote admin>,<quote id>` (repeatable).
     #[arg(long = "market")]
     markets: Vec<String>,
-    /// Refuse what the rules refuse, rather than only logging it.
+    /// Only log what the rules refuse, rather than refusing it (for a trial).
     #[arg(long)]
-    enforce: bool,
+    observe: bool,
 }
 
 #[derive(Subcommand)]
@@ -186,6 +190,9 @@ enum ConfigCommand {
         server_env: PathBuf,
         #[arg(long)]
         agent_toml: Option<PathBuf>,
+        /// The store folder `serve --store-dir` names; the record's folder when not given.
+        #[arg(long)]
+        store_dir: Option<PathBuf>,
     },
 }
 
@@ -218,7 +225,7 @@ fn run_admin(command: Command) -> Result<()> {
                 quote,
                 server_env,
                 markets,
-                enforce,
+                observe,
             } = *args;
             let record = admin::new_record(&admin::NewRecord {
                 root_pub: &root_pub,
@@ -231,7 +238,7 @@ fn run_admin(command: Command) -> Result<()> {
                 quote: &quote,
                 server_env: &server_env,
                 markets: &markets,
-                enforce,
+                observe,
             })?;
             let path = admin::write_new_record(&records, &record)?;
             println!("wrote {}: {}", path.display(), describe(&record));
@@ -253,8 +260,8 @@ fn run_admin(command: Command) -> Result<()> {
             let closed = admin::close_ceremony(&record)?;
             println!("closed: {}", describe(&closed));
         }
-        Command::Config(ConfigCommand::Put { record, server_env, agent_toml }) => {
-            let dir = admin::put_config(&record, &server_env, agent_toml.as_deref())?;
+        Command::Config(ConfigCommand::Put { record, server_env, agent_toml, store_dir }) => {
+            let dir = admin::put_config(&record, &server_env, agent_toml.as_deref(), store_dir.as_deref())?;
             println!("config written to {}", dir.display());
         }
         _ => {}
@@ -331,12 +338,7 @@ fn write_new_private(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn read_seed(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    let mut text = Zeroizing::new(String::new());
-    fs::File::open(path)
-        .with_context(|| format!("{}", path.display()))?
-        .take(MAX_SEED_FILE)
-        .read_to_string(&mut text)
-        .with_context(|| format!("{}", path.display()))?;
+    let text = local_operational_signer::read_private(path, own_uid()?, "seed file", MAX_SEED_FILE, true)?;
     let mut seed = Zeroizing::new([0u8; 32]);
     hex::decode_to_slice(text.trim(), seed.as_mut()).map_err(|_| anyhow!("{} does not hold 64 hex digits", path.display()))?;
     Ok(seed)
@@ -376,6 +378,7 @@ async fn run(cli: Cli) -> Result<()> {
         Command::Serve {
             socket,
             records,
+            store_dir,
             keys,
             network,
             token_ring,
@@ -393,6 +396,7 @@ async fn run(cli: Cli) -> Result<()> {
             serve(
                 Config {
                     socket,
+                    store: store_dir.unwrap_or_else(|| records.clone()),
                     records,
                     keys,
                     tokens,

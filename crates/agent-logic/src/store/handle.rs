@@ -11,6 +11,7 @@ use agent_store::client::{CALL_TIMEOUT, SignerStore};
 use agent_store::{Expect, Item, Lease, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version};
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
 use tracing::warn;
 
 use super::{HeldLease, RELEASE_LIMIT, RENEW_EVERY, code, holder, lease, timed_out};
@@ -23,11 +24,13 @@ const MARGIN: Duration = Duration::from_secs(1);
 
 /// Present while a `store import` has not finished; nothing starts on such a store.
 pub const IMPORT_INCOMPLETE: &str = "import-incomplete";
+/// Set by `cloud-agent store export`: the agent runs from the folder it went to, not the store.
+pub const EXPORTED: &str = "exported";
 
 /// The lease that guards a key: a write is sent only while this process holds it.
 pub fn lease_for(key: &str) -> Option<&'static str> {
     match key {
-        "net-positions.json" | "traffic-topup-payment.json" | IMPORT_INCOMPLETE => Some(lease::AGENT),
+        "net-positions.json" | "traffic-topup-payment.json" | IMPORT_INCOMPLETE | EXPORTED => Some(lease::AGENT),
         "fill-state.json" => Some(lease::FILL),
         "control/counters.json" => Some(lease::COUNTERS),
         "usdcx/burns.json" => Some(lease::USDCX_BURNS),
@@ -57,7 +60,30 @@ enum Answer {
     Version(Version),
     Done,
     Keys(Vec<StateKey>),
-    Lease { id: u64, lost: watch::Receiver<bool> },
+    Lease { taken: Taken, lost: watch::Receiver<bool> },
+}
+
+/// A lease taken for a caller, released when dropped unless it becomes the caller's guard: a
+/// caller that stopped waiting leaves no lease behind.
+struct Taken {
+    id: u64,
+    tx: mpsc::UnboundedSender<Request>,
+    kept: bool,
+}
+
+impl Taken {
+    fn keep(mut self) -> u64 {
+        self.kept = true;
+        self.id
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        if !self.kept {
+            let _ = self.tx.send((Op::Release { id: self.id }, Responder::Nobody));
+        }
+    }
 }
 
 type Reply = std::result::Result<Answer, anyhow::Error>;
@@ -106,6 +132,8 @@ pub struct StoreHandle {
     scope: Scope,
     tx: mpsc::UnboundedSender<Request>,
     done: Arc<Mutex<Option<Receiver<()>>>>,
+    /// The version each key this process writes alone was last written or read at.
+    own: Arc<Mutex<HashMap<String, Expect>>>,
 }
 
 /// Handles are the same store when they share one thread, as clones do.
@@ -151,12 +179,13 @@ impl StoreHandle {
         let (ready_tx, ready_rx) = sync_channel::<std::result::Result<(), String>>(1);
         let (done_tx, done_rx) = sync_channel::<()>(1);
         let served = scope.clone();
+        let own = tx.downgrade();
         std::thread::Builder::new()
             .name("agent-store".to_string())
-            .spawn(move || run(served, connect, rx, &ready_tx, &done_tx))
+            .spawn(move || run(served, connect, (rx, own), &ready_tx, &done_tx))
             .map_err(|e| anyhow!("the store's thread did not start: {e}"))?;
         match ready_rx.recv_timeout(START_LIMIT) {
-            Ok(Ok(())) => Ok(Self { scope, tx, done: Arc::new(Mutex::new(Some(done_rx))) }),
+            Ok(Ok(())) => Ok(Self { scope, tx, done: Arc::new(Mutex::new(Some(done_rx))), own: Arc::default() }),
             Ok(Err(reason)) => bail!("the store did not start: {reason}"),
             Err(_) => bail!("the store did not start in time"),
         }
@@ -219,6 +248,43 @@ impl StoreHandle {
         }
     }
 
+    /// Writes a key this process alone writes, expecting the version it last wrote or read, so a
+    /// write that lands late cannot replace a newer one; a conflict reads the version again once.
+    pub fn put_own_blocking(&self, key: &StateKey, value: &[u8]) -> agent_store::Result<Version> {
+        let written = self.own_change(key, |expect| self.put_blocking(key, value, expect))?;
+        self.remember(key, Expect::Version(written.clone()));
+        Ok(written)
+    }
+
+    /// [`StoreHandle::put_own_blocking`] for a removal.
+    pub fn delete_own_blocking(&self, key: &StateKey) -> agent_store::Result<()> {
+        self.own_change(key, |expect| self.delete_blocking(key, expect))?;
+        self.remember(key, Expect::Absent);
+        Ok(())
+    }
+
+    fn own_change<T>(&self, key: &StateKey, change: impl Fn(&Expect) -> agent_store::Result<T>) -> agent_store::Result<T> {
+        let known = self.own.lock().unwrap_or_else(PoisonError::into_inner).get(key.as_str()).cloned();
+        let expect = match known {
+            Some(expect) => expect,
+            None => self.read_own(key)?,
+        };
+        match change(&expect) {
+            Err(e) if e.code() == StoreCode::Conflict => change(&self.read_own(key)?),
+            other => other,
+        }
+    }
+
+    fn read_own(&self, key: &StateKey) -> agent_store::Result<Expect> {
+        let expect = self.get_blocking(key)?.map_or(Expect::Absent, |item| Expect::Version(item.version));
+        self.remember(key, expect.clone());
+        Ok(expect)
+    }
+
+    fn remember(&self, key: &StateKey, expect: Expect) {
+        self.own.lock().unwrap_or_else(PoisonError::into_inner).insert(key.as_str().to_string(), expect);
+    }
+
     pub fn list_blocking(&self, prefix: &str) -> agent_store::Result<Vec<StateKey>> {
         match self.ask_blocking(Op::List(prefix.to_string()), CALL_TIMEOUT).map_err(store_error)? {
             Answer::Keys(keys) => Ok(keys),
@@ -256,7 +322,7 @@ impl StoreHandle {
 
     fn guard(&self, name: &'static str, answer: Answer) -> Result<LeaseGuard> {
         match answer {
-            Answer::Lease { id, lost } => Ok(LeaseGuard { name, id, lost, tx: self.tx.clone(), released: false }),
+            Answer::Lease { taken, lost } => Ok(LeaseGuard { name, id: taken.keep(), lost, tx: self.tx.clone(), released: false }),
             _ => Err(anyhow::Error::new(mixed())),
         }
     }
@@ -361,7 +427,7 @@ fn locked<S: LeaseStore + Clone + 'static>(held: &HeldMap<S>) -> MutexGuard<'_, 
 fn run<S, F>(
     scope: Scope,
     connect: F,
-    rx: mpsc::UnboundedReceiver<Request>,
+    (rx, own): (mpsc::UnboundedReceiver<Request>, mpsc::WeakUnboundedSender<Request>),
     ready: &SyncSender<std::result::Result<(), String>>,
     done: &SyncSender<()>,
 ) where
@@ -383,34 +449,64 @@ fn run<S, F>(
         }
     };
     let _ = ready.try_send(Ok(()));
-    runtime.block_on(serve(store, scope, rx));
+    runtime.block_on(serve(store, scope, rx, own));
     runtime.shutdown_timeout(RELEASE_LIMIT);
     let _ = done.try_send(());
 }
 
-async fn serve<S>(store: S, scope: Scope, mut rx: mpsc::UnboundedReceiver<Request>)
+async fn serve<S>(store: S, scope: Scope, mut rx: mpsc::UnboundedReceiver<Request>, own: mpsc::WeakUnboundedSender<Request>)
 where
     S: StateStore + LeaseStore + Clone + 'static,
 {
     let held: HeldMap<S> = Arc::new(Mutex::new(HashMap::new()));
     let next = Arc::new(AtomicU64::new(1));
+    let mut releasing: Vec<JoinHandle<()>> = Vec::new();
+    let mut taking: Vec<JoinHandle<()>> = Vec::new();
     while let Some((op, reply)) = rx.recv().await {
         if matches!(op, Op::Shutdown) {
-            release_all(&held).await;
+            stop(releasing, taking, &held).await;
             let _ = reply.send(Ok(Answer::Done));
             return;
         }
-        dispatch(op, reply, &store, &scope, &held, &next);
+        let take = matches!(op, Op::Take { .. });
+        if let Some(task) = dispatch(op, reply, &store, &scope, &held, &next, &own) {
+            let tasks = if take { &mut taking } else { &mut releasing };
+            tasks.retain(|task| !task.is_finished());
+            tasks.push(task);
+        }
     }
-    release_all(&held).await;
+    stop(releasing, taking, &held).await;
 }
 
+/// The releases in flight finished, the takes in flight given up, then every lease released.
+async fn stop<S: LeaseStore + Clone + 'static>(releasing: Vec<JoinHandle<()>>, taking: Vec<JoinHandle<()>>, held: &HeldMap<S>) {
+    for task in &taking {
+        task.abort();
+    }
+    finish_releases(releasing).await;
+    release_all(held).await;
+}
+
+/// Waits, up to the release limit, for the releases still in flight, so a stop cuts none off.
+async fn finish_releases(releasing: Vec<JoinHandle<()>>) {
+    let all = async {
+        for task in releasing {
+            let _ = task.await;
+        }
+    };
+    let _ = tokio::time::timeout(RELEASE_LIMIT.saturating_add(MARGIN), all).await;
+}
+
+/// Releases every lease at once, all within one release limit.
 async fn release_all<S: LeaseStore + Clone + 'static>(held: &HeldMap<S>) {
     let all: Vec<Held<S>> = locked(held).drain().map(|(_, h)| h).collect();
-    for h in all {
+    let releases = all.into_iter().map(|h| async move {
         if let Err(e) = h.lease.release().await {
             warn!(error = %e, "a lease was not released; it runs out by itself");
         }
+    });
+    if tokio::time::timeout(RELEASE_LIMIT.saturating_add(MARGIN), futures::future::join_all(releases)).await.is_err() {
+        warn!("the leases were not all released in time; they run out by themselves");
     }
 }
 
@@ -436,8 +532,14 @@ fn answer_later(reply: Responder, work: impl Future<Output = Reply> + Send + 'st
 }
 
 /// Takes the lease for a caller; if the caller stopped waiting meanwhile, lets it go again.
-async fn take_for<S>(reply: Responder, store: S, scope: Scope, name: &'static str, wait: Duration, held: HeldMap<S>, next: Arc<AtomicU64>)
-where
+async fn take_for<S>(
+    reply: Responder,
+    (store, scope): (S, Scope),
+    (name, wait): (&'static str, Duration),
+    held: HeldMap<S>,
+    next: Arc<AtomicU64>,
+    own: mpsc::WeakUnboundedSender<Request>,
+) where
     S: StateStore + LeaseStore + Clone + 'static,
 {
     let taken = match holder() {
@@ -453,21 +555,28 @@ where
     };
     let lost = lease.lost();
     let id = next.fetch_add(1, Ordering::Relaxed);
+    let Some(tx) = own.upgrade() else {
+        // Every handle is gone: no one could hold it.
+        let _ = lease.release().await;
+        let _ = reply.send(Err(gone()));
+        return;
+    };
     // A lease of this name held before can no longer be current.
     drop(locked(&held).insert(name, Held { id, lease }));
-    if reply.send(Ok(Answer::Lease { id, lost })) {
-        return;
-    }
-    let unwanted = {
-        let mut map = locked(&held);
-        if map.get(name).is_some_and(|h| h.id == id) { map.remove(name) } else { None }
-    };
-    if let Some(h) = unwanted {
-        let _ = h.lease.release().await;
-    }
+    // An answer no caller takes drops its `Taken`, which releases the lease.
+    let _ = reply.send(Ok(Answer::Lease { taken: Taken { id, tx, kept: false }, lost }));
 }
 
-fn dispatch<S>(op: Op, reply: Responder, store: &S, scope: &Scope, held: &HeldMap<S>, next: &Arc<AtomicU64>)
+/// Starts `op`; a release's or a take's task is returned, for a stop to wait for or give up.
+fn dispatch<S>(
+    op: Op,
+    reply: Responder,
+    store: &S,
+    scope: &Scope,
+    held: &HeldMap<S>,
+    next: &Arc<AtomicU64>,
+    own: &mpsc::WeakUnboundedSender<Request>,
+) -> Option<JoinHandle<()>>
 where
     S: StateStore + LeaseStore + Clone + 'static,
 {
@@ -490,26 +599,31 @@ where
         }
         Op::List(prefix) => answer_later(reply, async move { bounded(store.list(&scope, &prefix)).await.map(Answer::Keys) }),
         Op::Take { name, wait } => {
-            let task = take_for(reply, store, scope, name, wait, Arc::clone(held), Arc::clone(next));
-            let _ = crate::supervise::try_spawn("store lease", task);
+            let task = take_for(reply, (store, scope), (name, wait), Arc::clone(held), Arc::clone(next), own.clone());
+            return crate::supervise::try_spawn("store lease", task);
         }
-        Op::Release { id } => {
-            let found = {
-                let mut map = locked(held);
-                let name = map.iter().find(|(_, h)| h.id == id).map(|(name, _)| *name);
-                name.and_then(|name| map.remove(name))
-            };
-            answer_later(reply, async move {
-                match found {
-                    Some(h) => h.lease.release().await.map(|()| Answer::Done),
-                    None => Ok(Answer::Done),
-                }
-            });
-        }
+        Op::Release { id } => return release_later(reply, held, id),
         Op::Shutdown => {
             let _ = reply.send(Ok(Answer::Done));
         }
     }
+    None
+}
+
+/// Releases lease `id` from a task of its own, and answers once it is released.
+fn release_later<S: LeaseStore + Clone + 'static>(reply: Responder, held: &HeldMap<S>, id: u64) -> Option<JoinHandle<()>> {
+    let found = {
+        let mut map = locked(held);
+        let name = map.iter().find(|(_, h)| h.id == id).map(|(name, _)| *name);
+        name.and_then(|name| map.remove(name))
+    };
+    crate::supervise::try_spawn("store release", async move {
+        let answer = match found {
+            Some(h) => h.lease.release().await.map(|()| Answer::Done),
+            None => Ok(Answer::Done),
+        };
+        let _ = reply.send(answer);
+    })
 }
 
 #[cfg(test)]

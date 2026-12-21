@@ -137,6 +137,7 @@ impl Signer {
         let config = Config {
             socket: signer.socket(),
             records: signer.dir.join("records"),
+            store: signer.dir.join("records"),
             keys,
             tokens: token_rules(),
             allow_uids: Vec::new(),
@@ -303,19 +304,43 @@ pub struct Agent {
 
 /// The agent's link to a signer on a Unix socket, with the test agent's token.
 pub fn unix_link(socket: &Path) -> agent_logic::signer::SignerLink {
+    unix_link_for(socket, "lp-01")
+}
+
+/// The link of LP `lp`'s agent, with its own token.
+pub fn unix_link_for(socket: &Path, lp: &str) -> agent_logic::signer::SignerLink {
+    let token = test_signer_token(lp, "devnet").unwrap();
     agent_logic::signer::SignerLink {
         endpoint: agent_logic::signer::SignerEndpoint::Unix(socket.to_path_buf()),
-        token: Some(agent_logic::signer::SignerToken::new(&agent_token()).unwrap()),
+        token: Some(agent_logic::signer::SignerToken::new(&token).unwrap()),
     }
+}
+
+/// A raw client of LP `lp`, with its own token.
+pub fn raw_as(socket: &Path, lp: &str) -> Raw {
+    Raw::connect_with(socket, Some(test_signer_token(lp, "devnet").unwrap()))
+}
+
+/// `record` as LP `lp`'s own, with that LP's signer as its caller.
+pub fn with_lp(mut record: PartyRecord, lp: &str) -> PartyRecord {
+    record.lp_id = lp.into();
+    record.caller = format!("{lp}-signer");
+    record
 }
 
 impl Agent {
     pub fn connect(socket: &Path, record: &PartyRecord) -> anyhow::Result<Self> {
+        Self::connect_as(socket, record, &record.lp_id)
+    }
+
+    /// The agent of `record`'s party, calling with LP `lp`'s token.
+    pub fn connect_as(socket: &Path, record: &PartyRecord, lp: &str) -> anyhow::Result<Self> {
         let [root_p384, root_mldsa65] = record.root_keys.current.public_keys()?;
         let (PartyPublicKey::EcP384(root_p384), PartyPublicKey::MlDsa65(root_mldsa65)) = (root_p384, root_mldsa65) else {
             anyhow::bail!("not a composite root pair");
         };
-        let remote = RemoteComposite::connect(&unix_link(socket), Network::Devnet, &record.party_id, root_p384, root_mldsa65)?;
+        let remote =
+            RemoteComposite::connect(&unix_link_for(socket, lp), Network::Devnet, &record.party_id, root_p384, root_mldsa65)?;
         let signer = agent_logic::signer::resolve_with(
             SealedPartyKey::RemoteCompositeP384MlDsa65(Arc::clone(&remote)),
             &ControlEnv::default(),

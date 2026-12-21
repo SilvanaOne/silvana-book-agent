@@ -50,16 +50,16 @@ genesis of the agent's control log.
 | Command | What it does |
 | --- | --- |
 | `cloud-agent ceremony status` | Shows the record's state, the ceremony it orders, the serials and any pending keys |
-| `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder. It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
-| `cloud-agent ceremony finish --request <file>` | Finishes a kept request once the roots have answered. Without `--response`, the answer is taken from the signer |
+| `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder (in signer mode, in its store). It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
+| `cloud-agent ceremony finish --request <SHA-256>` | Finishes a kept request once the roots have answered: give the SHA-256 that `run` printed, which is read where `run` kept the request (in signer mode, the store), or a file. Without `--response`, the answer is taken from the signer |
 | `cloud-agent ceremony server-config --network <net> --out <new folder>` | Writes the rpc's agent config into a new folder: `server.env` and `agent.toml`, for the signer's operator. It needs no agent, key or login |
 
 `run` takes `--invite-code <AGT-…>`, `--agent-name <name>` and `--email` for an onboarding,
 `--remove-host <UID>` and `--threshold <N>` for hosting changes, and `--code` for a genesis: a link
 code (`LNK-…`), or the invite code the agent registered with, whose link part names its owner. If the roots have already answered a kept request for the ceremony that is due,
 `run` finishes that request instead of preparing a new one. A dropped terminal session loses
-nothing: the request is kept before the wait, and `ceremony finish --request <file>` finishes it
-later.
+nothing: the request is kept before the wait, and `ceremony finish --request <SHA-256>` finishes it
+later. A `run` waiting for the roots stops once the record no longer orders its ceremony.
 
 After the finish step, close the ceremony in the signer's record. Then start the agent, which
 signs with the new keys and serials.
@@ -78,27 +78,35 @@ made in the signer. Its party id is the agent's hint and the namespace of its tw
      agent config.
    - `local-operational-signer record new --records <folder> --root-pub root-pub.json --hint <name>
      --lp lp-NN --network devnet --keys <folder> --server-env <server.env>` writes the record:
-     `PROVISIONING`, with the onboarding ordered. It prints the party id.
+     `PROVISIONING`, with the onboarding ordered. It prints the party id. The record enforces its
+     rules; `--observe` makes it only log what they refuse.
    - `local-operational-signer config put --record <record> --server-env <server.env>
-     --agent-toml <agent.toml>` writes the agent's config into the store, and `token mint` makes
-     its `SIGNER_JWT`.
+     --agent-toml <agent.toml>` writes the agent's config into the store (`--store-dir` when the
+     signer serves the store from one), and `token mint` makes its `SIGNER_JWT`.
 3. **The agent's host:** `cloud-agent ceremony run --invite-code <AGT-…> --agent-name <name>`.
    - The operational keys sign the registration.
    - While the record names no hosts, `run` stops and prints the host the server named. The
      operator sets it with `local-operational-signer record hosting --record <record> --host
      <participant>=confirmation --threshold 1`, and `run` is started again.
-   - `run` then keeps the request and hands it to the signer.
+   - `run` then keeps the request and hands it to the signer. A `run` started again hands a kept
+     request to the signer again if the signer does not hold it, and registers again once the
+     request is 23 hours old.
 4. **Offline:** `cloud-agent airgap sign` signs the four topology transactions and the op-cert, once
    `sign serial 1` is typed.
 5. **The signer's operator:** `local-operational-signer ceremony import --record <record>
    --response <file>` checks the answer against the request the signer kept.
-6. **The host:** the waiting `run` adds the operational signatures, submits the topology, and
-   waits for the close.
+6. **The host:** the waiting `run` adds the operational signatures, submits the topology, prints
+   "Submitted the topology of <party>", and waits for the close.
 7. **The signer's operator:** `local-operational-signer ceremony close --record <record>`: the
-   record becomes `ACTIVE`, with the op-cert.
+   record becomes `ACTIVE`, with the op-cert. Close only after step 6 printed "Submitted": a closed
+   record no longer signs the onboarding's part. If it was closed too early, `run` stops and says
+   so. The operator then moves the record out of the records folder, makes it again with
+   `record new` (the same roots give the same party) and `record hosting`, and the onboarding
+   starts over from step 3.
 8. **The host:** `run` opens the agent's first session and does the ledger steps: preapprovals,
-   the user service, the faucet on devnet, the first top-up, and USDCx where its bridge runs. A
-   `run` started again picks up where the last one stopped.
+   the user service, the faucet on devnet, the first top-up, and USDCx where its bridge runs. The
+   signer signs the user-service request only to the record's venue provider, the settlement
+   operator. A `run` started again picks up where the last one stopped, with no flags.
 
 **Linking the agent to its owner.**
 1. The operator orders a genesis: `local-operational-signer record order --record <record> --order genesis`.
@@ -129,7 +137,8 @@ Files written there are never replaced.
   until the record is closed the signer signs with the old keys and serials. So the finish step
   refuses while the agent runs. `run` can wait for the roots while the agent trades. If `run`
   reaches the finish step with the agent still running, it stops there and keeps the request:
-  stop the agent, then run `ceremony finish --request <file>`.
+  stop the agent, then run `ceremony finish --request <SHA-256>`. An agent that stopped without
+  releasing its lease leaves it held for up to 60 seconds.
 - **A recovery** keeps the agent stopped from its second stage, when the new keys open their
   recovery session, until the record is closed.
 - **The start check.** The agent starts only when the ledger shows the signer's keys at its
@@ -167,15 +176,25 @@ keeps the folder.
   live in the store. The op-cert is read from the signer at each start and kept in memory.
 - **Pins** come only from the config: in signer mode the agent writes no env file.
 - **Moving an agent in.** With the agent stopped, `cloud-agent store import --from <agent folder>`
-  copies its state into the store, which must hold none, and reads each value back. The folder is
-  left as it was. In signer mode, the agent and its commands refuse to run while the folder holds
-  state and the store holds none, and while an import has not finished.
+  copies its state into the store, which must hold none, and reads each value back, a fill in
+  progress included. The folder must be this agent's: its `.env`'s `PARTY_AGENT`, `CANTON_CHAIN`
+  and `AGENT_CONTROL_HEAD` must match the store, and a folder with a control store needs that
+  marker. The folder is left as it was. In signer mode, the agent and its commands refuse to run
+  while the folder holds state and the store holds none, and while an import has not finished.
 - **Moving back.** `cloud-agent store export --to <new folder>` writes the state into a new
   folder and prints the `AGENT_CONTROL_HEAD` line for its env file. `--usdcx-network` names the
-  network the USDCx logs belong to.
+  network the USDCx logs belong to. The store is then marked exported: signer mode refuses to
+  start on it until `store import --from <that folder>` brings the state back, replacing what the
+  store held.
+- **A fill's round of unknown outcome.** `cloud-agent store fill clear` ends it as not committed;
+  with `--committed`, an atomic round counts as filled. It takes only the `fill` lease, so the
+  agent may run. A committed V1 round is resolved by running the fill again unchanged, which pays
+  its processing fees.
 
-The reference signer serves the store from `--records`, for the parties it holds records for, to
-a caller whose token names the LP of the party's record (its `lp_id`).
+The reference signer serves the store from `--store-dir`, or `--records` when it is not given,
+for the parties it holds records for, to a caller whose token names the LP of the party's record
+(its `lp_id`). Each party keeps at most 10,000 values and 256 MiB of them, 64 lease names, and
+64 MiB of logs a day; logs are filed by the store's day.
 
 ## Running the reference signer
 
@@ -185,7 +204,9 @@ not as the agent's user: a caller with the signer's uid could rewrite the record
 
 - **Tokens.** Every call needs a token from the ring that names the signer's network and host role.
   Its LP calls as `lp-NN-signer`, the `caller` its record names, and the record's `lp_id` is
-  `lp-NN`. `--revoked-kids` and `--revoked-subs` refuse tokens by key id or by LP.
+  `lp-NN`: a record whose `caller` is not its `lp_id` with `-signer` is refused, and two records of
+  one LP or one party serve neither. `--revoked-kids` and `--revoked-subs` refuse tokens by key id
+  or by LP.
   - `local-operational-signer token keygen --seed-file <new file> --ring <id>` makes a ring's seed
     in a new private file and prints its entry for the `--token-ring` file: one
     `<ring>=<base64url SHA-256>` line per ring. The seed mints tokens for every LP: keep it off the
@@ -195,8 +216,9 @@ not as the agent's user: a caller with the signer's uid could rewrite the record
     file, for the agent's `SIGNER_JWT`. It lives 365 days unless `--ttl-days` says less.
 - **Its operator's commands.** `record new`, `record hosting` and `record order` write records;
   `ceremony import` and `ceremony close` take a ceremony's answer into a record and close it;
-  `config put` writes an agent's config. They replace a file only through a private temporary
-  file beside it, and print what changed.
+  `config put` writes an agent's config. They write through a private temporary file beside the
+  record, under the folder's `.admin.lock`, and print what changed. `record order` orders an
+  onboarding only on a new record, and another ceremony only on an `ACTIVE` one.
 - **One network.** The signer serves the network `--network` names; it does not read records of
   another.
 

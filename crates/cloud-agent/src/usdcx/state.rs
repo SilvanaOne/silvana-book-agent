@@ -727,6 +727,16 @@ impl DepositLog {
         self.deposits.iter_mut().find(|d| d.id == id)
     }
 
+    /// The nonces of deposits signed here for `depositor` that failed unmined: the address's
+    /// next transaction takes one still unused, so such a deposit and the next cannot both be mined.
+    pub fn failed_nonces(&self, depositor: &str) -> Vec<u64> {
+        self.deposits
+            .iter()
+            .filter(|d| d.signed_here && d.status == DepositStatus::Failed && d.mined_block.is_none() && d.depositor == depositor)
+            .filter_map(|d| d.tx_nonce)
+            .collect()
+    }
+
     /// A deposit this agent signed that may still be mined.
     pub fn open_unmined(&self) -> Option<&DepositEntry> {
         self.deposits
@@ -742,6 +752,33 @@ impl DepositLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Only failed, unmined deposits this agent signed for the address lend their nonces
+    #[test]
+    fn failed_unmined_deposits_of_the_address_give_their_nonces() {
+        let entry = |status, nonce: u64, mined: Option<u64>, depositor: &str, signed_here| {
+            let mut e: DepositEntry = serde_json::from_value(serde_json::json!({
+                "id": format!("d-{nonce}"), "amount": "1", "depositor": depositor, "signed_here": signed_here,
+                "eth_block": 1, "ledger_offset": 1, "status": "started", "created_at": "2025-01-02T00:00:00Z"
+            }))
+            .unwrap();
+            e.status = status;
+            e.tx_nonce = Some(nonce);
+            e.mined_block = mined;
+            e
+        };
+        let log = DepositLog {
+            deposits: vec![
+                entry(DepositStatus::Failed, 5, None, "0xaa", true),
+                entry(DepositStatus::Failed, 6, Some(9), "0xaa", true),
+                entry(DepositStatus::Failed, 7, None, "0xbb", true),
+                entry(DepositStatus::Failed, 8, None, "0xaa", false),
+                entry(DepositStatus::Sent, 9, None, "0xaa", true),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(log.failed_nonces("0xaa"), vec![5]);
+    }
 
     fn at(minute: u32) -> OffsetDateTime {
         agent_logic::clock::parse_rfc3339_utc(&format!("2026-11-12T10:{minute:02}:00Z")).unwrap()

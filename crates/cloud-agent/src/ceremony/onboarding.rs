@@ -75,6 +75,11 @@ pub(crate) struct Registration {
     pub hosting_participant: String,
     /// The invite code the agent registered with, without its link part.
     pub invite_code: String,
+    /// The name and email it registered with, so a run again needs no flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
 }
 
 /// A registration, with what onboarding keeps of it and the transactions the roots are to sign.
@@ -96,6 +101,20 @@ pub struct OnboardFlags {
     pub email: Option<String>,
 }
 
+impl OnboardFlags {
+    /// The flags given, with a kept registration of `party_id` filling those left out.
+    pub(crate) fn or_kept(self, kept: Option<&Registration>, party_id: &str) -> Self {
+        let Some(kept) = kept.filter(|kept| kept.party_id == party_id) else {
+            return self;
+        };
+        Self {
+            invite_code: self.invite_code.or_else(|| Some(kept.invite_code.clone())),
+            agent_name: self.agent_name.or_else(|| kept.agent_name.clone()),
+            email: self.email.or_else(|| kept.email.clone()),
+        }
+    }
+}
+
 fn registration_path(folder: &Path) -> PathBuf {
     folder.join(REGISTRATION_FILE)
 }
@@ -109,14 +128,76 @@ pub(crate) fn kept_registration(folder: &Path) -> Result<Option<Registration>> {
 
 /// Whether a ceremony command continues an onboarding: the record orders one, or it is closed and
 /// the folder keeps an onboarding of this party whose ledger steps have not run.
-pub(crate) fn applies(keys: &RemoteKeys, folder: &Path, party_id: &str) -> bool {
+pub(crate) fn applies(keys: &RemoteKeys, folder: &Path, party_id: &str, network: &str) -> Result<bool> {
     if keys.party_state == PartyState::Provisioning && keys.ceremony_order == Some(CeremonyKind::Onboarding) {
-        return true;
+        return Ok(true);
     }
-    keys.party_state == PartyState::Active
-        && keys.ceremony_order.is_none()
-        && !flow::kept_exists(&folder.join(DONE_FILE))
-        && kept_registration(folder).ok().flatten().is_some_and(|r| r.party_id == party_id)
+    if keys.party_state != PartyState::Active || keys.ceremony_order.is_some() || ledger_steps_ran(folder, party_id, network)? {
+        return Ok(false);
+    }
+    Ok(kept_registration(folder)?.is_some_and(|r| r.party_id == party_id))
+}
+
+/// The done marker names the party and network whose ledger steps ran.
+fn done_text(party_id: &str, network: &str) -> String {
+    format!("{party_id} {network}\n")
+}
+
+/// Whether the ledger steps of `party_id` on `network` ran from this folder. A marker written
+/// before it named them counts when the folder's registration is of this party.
+fn ledger_steps_ran(folder: &Path, party_id: &str, network: &str) -> Result<bool> {
+    let Some(kept) = flow::kept_read(&folder.join(DONE_FILE))? else {
+        return Ok(false);
+    };
+    let text = String::from_utf8_lossy(&kept);
+    if text.trim() == "done" {
+        return Ok(kept_registration(folder)?.is_some_and(|r| r.party_id == party_id));
+    }
+    Ok(text == done_text(party_id, network))
+}
+
+/// The newest onboarding of this party kept here, when none kept here was submitted: the record
+/// was closed before this agent submitted its change, so the party never reached the ledger.
+fn closed_unsubmitted(folder: &Path, remote: &RemoteComposite) -> Result<Option<PathBuf>> {
+    let party = super::recovery::Pinned::of(remote);
+    let mut newest: Option<(i64, PathBuf)> = None;
+    for (path, _, request) in flow::kept_requests(folder)? {
+        if request.kind != CeremonyKind::Onboarding || request.party_id != party.party_id || request.network != party.network {
+            continue;
+        }
+        if flow::kept_exists(&flow::submitted_marker(&path))? {
+            return Ok(None);
+        }
+        if newest.as_ref().is_none_or(|(at, _)| request.created_at_unix > *at) {
+            newest = Some((request.created_at_unix, path));
+        }
+    }
+    Ok(newest.map(|(_, path)| path))
+}
+
+/// How long after its creation a kept onboarding request is handed to the signer again: the
+/// signer takes one dated up to a day behind its clock, less an hour for the roots.
+const KEPT_REQUEST_FRESH_SECS: i64 = 23 * 3_600;
+
+/// The kept onboarding request the record orders now, while the signer still takes it: handed to
+/// the signer again when it holds no answer, since a hand-over cut short leaves it unknown there.
+pub(crate) fn fresh_kept_request(
+    folder: &Path,
+    remote: &RemoteComposite,
+    keys: &RemoteKeys,
+    out: &mut dyn Write,
+) -> Result<Option<(PathBuf, Vec<u8>, CeremonyRequest)>> {
+    let now = flow::now_unix()?;
+    let fresh = |r: &CeremonyRequest| now.saturating_sub(r.created_at_unix) < KEPT_REQUEST_FRESH_SECS;
+    let Some((path, json, request)) = kept_request(folder, remote, keys)?.filter(|(_, _, r)| fresh(r)) else {
+        return Ok(None);
+    };
+    if !flow::kept_exists(&flow::submitted_marker(&path))? && flow::held_response(remote, &json)?.is_none() {
+        remote.submit_ceremony(&json)?;
+        writeln!(out, "Handed the kept onboarding request to the signer again; kept as {}", flow::kept_place(&path))?;
+        writeln!(out, "Request SHA-256: {}", signing_gate::record::document_sha256(&json))?;
+    }
+    Ok(Some((path, json, request)))
 }
 
 fn message_signatures(signer: &AgentSigner, canonical: &[u8]) -> Result<Vec<MessageSignature>> {
@@ -152,10 +233,10 @@ fn hosts_text(hosting: &Hosting) -> String {
 }
 
 /// The kept onboarding request the record, as `keys` show it, orders now.
-pub(crate) fn kept_request(folder: &Path, remote: &RemoteComposite, keys: &RemoteKeys) -> Option<(PathBuf, Vec<u8>, CeremonyRequest)> {
+pub(crate) fn kept_request(folder: &Path, remote: &RemoteComposite, keys: &RemoteKeys) -> Result<Option<(PathBuf, Vec<u8>, CeremonyRequest)>> {
     let party = super::recovery::Pinned::of(remote);
     let is = |named: &str, key: &[u8]| named.eq_ignore_ascii_case(&hex::encode(key));
-    let mut kept: Vec<_> = flow::kept_requests(folder)
+    let mut kept: Vec<_> = flow::kept_requests(folder)?
         .into_iter()
         .filter(|(_, _, request)| {
             request.kind == CeremonyKind::Onboarding
@@ -169,7 +250,7 @@ pub(crate) fn kept_request(folder: &Path, remote: &RemoteComposite, keys: &Remot
         })
         .collect();
     kept.sort_by_key(|(_, _, request)| std::cmp::Reverse(request.created_at_unix));
-    kept.into_iter().next()
+    Ok(kept.into_iter().next())
 }
 
 /// Registers the party with the record's keys, the hosting participant alone, and checks the four
@@ -248,6 +329,8 @@ pub(crate) async fn register(
             waiting_list_id: response.waiting_list_id,
             hosting_participant: host,
             invite_code: register_code,
+            agent_name: Some(agent_name.to_owned()),
+            email: flags.email.clone(),
         },
         evidence,
         invite_with_commitment: link_commitment.is_some().then(|| invite.trim().to_owned()),
@@ -284,8 +367,8 @@ pub(crate) fn request_for(remote: &RemoteComposite, keys: &RemoteKeys, registere
 }
 
 /// Keeps the registration evidence, and the invite's link part if it has one, in the control store.
-fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
-    use agent_logic::control_store::{ChainNetwork, ControlEnv, PendingInviteLink};
+async fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
     let ChainNetwork::Mapped(network) = agent_logic::control_store::chain_network(config.canton_chain.as_deref()) else {
         bail!("CANTON_CHAIN is not devnet or mainnet");
     };
@@ -295,9 +378,21 @@ fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
         party: Some(config.party_id.clone()),
         ..ControlEnv::from_process()
     };
-    let store = crate::keep_evidence(&env, network, &party, &registered.evidence)?;
-    if let Some(invite_with_commitment) = &registered.invite_with_commitment {
-        store.write_pending_invite_link(&PendingInviteLink { invite_with_commitment: invite_with_commitment.clone() })?;
+    let store = ControlStore::locate(&env, network, &party)?;
+    keep_evidence_in(&store, &registered.evidence, registered.invite_with_commitment.as_deref()).await
+}
+
+/// The evidence and the invite under the control store's lock, in the agent's store its lease.
+async fn keep_evidence_in(
+    store: &agent_logic::control_store::ControlStore,
+    evidence: &RegisterEvidence,
+    invite_with_commitment: Option<&str>,
+) -> Result<()> {
+    use agent_logic::control_store::PendingInviteLink;
+    let _lock = store.lock().await?;
+    store.write_evidence(evidence)?;
+    if let Some(invite) = invite_with_commitment {
+        store.write_pending_invite_link(&PendingInviteLink { invite_with_commitment: invite.to_owned() })?;
     }
     Ok(())
 }
@@ -440,15 +535,14 @@ async fn wait_for_activation(config: &BaseConfig, out: &mut dyn Write) -> Result
 
 /// The ledger steps through the signer, once: preapprovals, user service, faucet on devnet, the
 /// first top-up and USDCx where its bridge runs.
-async fn ledger_steps(config: &BaseConfig, folder: &Path, out: &mut dyn Write) -> Result<()> {
-    let done = folder.join(DONE_FILE);
-    if flow::kept_exists(&done) {
+async fn ledger_steps(config: &BaseConfig, folder: &Path, network: &str, out: &mut dyn Write) -> Result<()> {
+    if ledger_steps_ran(folder, &config.party_id, network)? {
         writeln!(out, "The onboarding's ledger steps have run already.")?;
         return Ok(());
     }
     wait_for_activation(config, out).await?;
     Box::pin(crate::complete_ledger_onboarding_remote(config)).await?;
-    flow::keep(&done, b"done\n")?;
+    flow::keep_replacing(&folder.join(DONE_FILE), done_text(&config.party_id, network).as_bytes())?;
     writeln!(out, "Onboarded {}.", config.party_id)?;
     writeln!(
         out,
@@ -498,18 +592,19 @@ pub(crate) async fn run_command(
     if keys.party_state == PartyState::Provisioning {
         let (path, json, request) = match named.as_ref() {
             Some((file, _)) => {
-                let json = flow::read_document(file)?;
+                let (path, json) = flow::finish_request(file)?;
                 let request = CeremonyRequest::from_json(&json)?;
-                (file.clone(), json, request)
+                (path, json, request)
             }
-            None => match kept_request(&folder, remote, &keys) {
+            None => match fresh_kept_request(&folder, remote, &keys, out)? {
                 Some(kept) => kept,
                 None => {
+                    let flags = flags.or_kept(kept_registration(&folder)?.as_ref(), &config.party_id);
                     let registered = register(&config.party_id, signer, remote, &keys, &flags, &mut grpc(config).await?).await?;
                     let mut kept = serde_json::to_vec_pretty(&registered.registration)?;
                     kept.push(b'\n');
                     flow::keep_replacing(&registration_path(&folder), &kept)?;
-                    keep_evidence(config, &registered)?;
+                    keep_evidence(config, &registered).await?;
                     writeln!(
                         out,
                         "Registered {} (waiting list {}); the server hosts it on {}.",
@@ -520,7 +615,7 @@ pub(crate) async fn run_command(
                     let path = folder.join(format!("{}.json", signing_gate::record::document_sha256(&json)));
                     flow::keep(&path, &json)?;
                     remote.submit_ceremony(&json)?;
-                    writeln!(out, "Handed the onboarding request to the signer; kept as {}", path.display())?;
+                    writeln!(out, "Handed the onboarding request to the signer; kept as {}", flow::kept_place(&path))?;
                     writeln!(out, "Request SHA-256: {}", signing_gate::record::document_sha256(&json))?;
                     (path, json, request)
                 }
@@ -528,7 +623,7 @@ pub(crate) async fn run_command(
         };
         ensure!(request.kind == CeremonyKind::Onboarding, "{} is not an onboarding request", path.display());
         let marker = flow::submitted_marker(&path);
-        if !flow::kept_exists(&marker) {
+        if !flow::kept_exists(&marker)? {
             let response = match named.as_ref().and_then(|(_, response)| response.as_ref()) {
                 Some(file) => CeremonyResponse::from_json(&flow::read_document(file)?)?,
                 None => match flow::held_response(remote, &json)? {
@@ -553,8 +648,19 @@ pub(crate) async fn run_command(
             flow::keep(&marker, b"submitted\n")?;
         }
         wait_for_close(remote, limit, out).await?;
+    } else if let Some(kept) = closed_unsubmitted(&folder, remote)? {
+        bail!(
+            "the onboarding of {} was closed in the signer's record before this agent submitted its topology ({} \
+             was never marked submitted), so the party is not on the ledger and the closed record no longer signs \
+             its part. Ask the signer's operator to move the party's record out of the records folder and make it \
+             again with `local-operational-signer record new` (the same roots give the same party) and `record \
+             hosting`, then run `cloud-agent ceremony run` again, and close that onboarding only after the run says \
+             \"Submitted the topology\"",
+            config.party_id,
+            flow::kept_place(&kept)
+        );
     }
-    ledger_steps(config, &folder, out).await
+    ledger_steps(config, &folder, remote.network().as_str(), out).await
 }
 
 #[cfg(test)]

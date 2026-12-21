@@ -392,6 +392,7 @@ pub fn multicall_of(accept: &Captured, allocate: &Captured) -> (PreparedTransact
                 _ => panic!("not a contract id"),
             })
             .collect(),
+            settlement_operator: None,
     };
     (PreparedTransaction { transaction: Some(tx), metadata: Some(metadata) }, expectation)
 }

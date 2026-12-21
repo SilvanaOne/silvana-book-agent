@@ -131,6 +131,13 @@ pub enum OperationExpectation {
         party: String,
         app_party: String,
         amount: String,
+        /// The terms the request asks for; without them a prepaid request is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        locked_amount: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lock_days: Option<u32>,
     },
     RequestRecurringPayasyougo {
         party: String,
@@ -175,6 +182,9 @@ pub enum OperationExpectation {
         /// The holdings the agent puts in the multicall's pool.
         #[serde(default)]
         holding_cids: Vec<String>,
+        /// The settlement operator, when pinned: each allocation's executor.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        settlement_operator: Option<String>,
     },
     /// CC payments to several receivers in one multicall.
     BatchPayCc {
@@ -703,6 +713,7 @@ mod tests {
                 terms: Some(terms.clone()),
                 calls: vec![MulticallCall::AcceptDvpAndAllocate { proposal_id: "p".into(), dvp_proposal_cid: "c".into() }],
                 holding_cids: vec!["h".into()],
+                settlement_operator: None,
             },
         ] {
             let back = load(&serde_json::to_string(&e).unwrap());

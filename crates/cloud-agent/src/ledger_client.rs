@@ -5970,7 +5970,7 @@ mod bounded_io_tests {
                 transfer_with(me, |p| p.metadata.as_mut().unwrap().submitter_info.as_mut().unwrap().act_as.push(EVE.into()))
             };
             let o = submit_linked(seed, transfer_request(), transfer_expectation(&me), body, false, false).await;
-            refused_before_signing(&o, &rejected(&format!("act_as is {:?}, not only {me}", [me.as_str(), EVE])));
+            refused_before_signing(&o, &rejected(&format!("act_as is [{me}, {EVE}], not only {me}")));
             // A template outside the model.
             let body = |me: &str| {
                 transfer_with(me, |p| {

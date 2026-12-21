@@ -150,7 +150,7 @@ fn submitted_key(at: Option<&prost_types::Timestamp>) -> (i64, i32) {
 /// Re-reads the control log under its lock, forward only; false while not linked. An
 /// agent with no control store is never touched. A linked one takes unset pins from its env file.
 pub async fn reread(ctx: &ControlContext) -> Result<bool> {
-    if !ctx.guard.is_linked() && !ctx.store.exists() {
+    if !ctx.guard.is_linked() && !ctx.store.exists()? {
         return Ok(false);
     }
     match tokio::time::timeout(
@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(report, Report::default());
         assert!(agent_logic::sync::lock(&executor.seen).is_empty());
         assert!(
-            !ctx.store.exists() && !ctx.store.dir().exists(),
+            !ctx.store.exists().unwrap() && !ctx.store.dir().exists(),
             "no store is created"
         );
     }

@@ -97,6 +97,9 @@ pub struct TxFacts {
     /// Every read of a mining round through its fetch choice outside rolled-back nodes, in
     /// node order.
     pub round_reads: Vec<RoundRead>,
+    /// Every request for the settlement app's user service created outside rolled-back nodes,
+    /// in node order.
+    pub service_requests: Vec<ServiceRequestFact>,
 }
 
 impl TxFacts {
@@ -155,6 +158,17 @@ pub struct RoundRead {
     /// The round's `amuletPrice`, in USD per CC, from its input contract; `None` when the
     /// transaction does not carry it.
     pub amulet_price: Option<Decimal>,
+    /// The round's `dso` and its input contract's signatories, empty when it is not carried.
+    pub dso: Option<String>,
+    pub signatories: Vec<String>,
+}
+
+/// A request for the settlement app's user service, as created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceRequestFact {
+    /// The operator asked to create the service.
+    pub operator: String,
+    pub user: String,
 }
 
 /// One root exercise.
@@ -489,6 +503,8 @@ pub fn extract_facts(
         facts.round_reads.push(RoundRead {
             contract_id: e.contract_id.clone(),
             amulet_price: round_price(&inputs, &e.contract_id)?,
+            dso: round_dso(&inputs, &e.contract_id)?,
+            signatories: inputs.get(e.contract_id.as_str()).map(|c| c.signatories.clone()).unwrap_or_default(),
         });
     }
 
@@ -506,8 +522,9 @@ pub fn extract_facts(
             Model::Amulet | Model::RegistryHolding if !transient => {
                 let (owner, held) = holding(&c.contract_id, arg, model)?;
                 if owner == party {
+                    let lock = if model == Model::RegistryHolding { registry_lock(arg, party, &held)? } else { None };
                     facts.inflows.push(held);
-                    None
+                    lock
                 } else {
                     Some(ValueFlow {
                         to: owner.to_string(),
@@ -586,6 +603,13 @@ pub fn extract_facts(
                 facts
                     .recurring_requests
                     .push(recurring_request(&c.contract_id, arg)?);
+                None
+            }
+            Model::ServiceRequest => {
+                facts.service_requests.push(ServiceRequestFact {
+                    operator: party_field(arg, "operator")?.to_string(),
+                    user: party_field(arg, "user")?.to_string(),
+                });
                 None
             }
             _ => None,
@@ -760,6 +784,8 @@ enum Model {
     RecurringService,
     /// A mining round: only read, through its fetch choice.
     MiningRound,
+    /// A request for the settlement app's user service, which moves no value.
+    ServiceRequest,
     /// Moves value only through the contracts it creates.
     Neutral,
     /// Activity markers and reward coupons.
@@ -819,7 +845,7 @@ const MODELS: &[(&str, &str, Model)] = &[
     (
         "Utility.Settlement.App.V1.Service.User",
         "UserServiceRequest",
-        Model::Neutral,
+        Model::ServiceRequest,
     ),
     ("AtomicDVP", "SettlementTicket", Model::Ticket),
     ("AtomicDVP", "AtomicDVPService", Model::Neutral),
@@ -1012,6 +1038,47 @@ fn holding<'a>(
             locked,
         },
     ))
+}
+
+/// A registry holding of the party locked by others than its registrar: a lock flow to them;
+/// `None` when it is unlocked, or locked by its registrar or the party alone.
+fn registry_lock(arg: &Record, party: &str, held: &HoldingFact) -> Result<Option<ValueFlow>, FactsError> {
+    if !held.locked {
+        return Ok(None);
+    }
+    let lock = match get_record_field(arg, "lock").map(|v| v.sum.as_ref()) {
+        Some(Some(Sum::Optional(o))) => o.value.as_deref().and_then(as_record),
+        _ => None,
+    }
+    .ok_or_else(|| malformed("lock is not an Optional record"))?;
+    let registrar = party_field(arg, "registrar")?;
+    let others: Vec<&str> = party_set(field(lock, "lockers")?)?
+        .into_iter()
+        .filter(|locker| *locker != party && *locker != registrar && *locker != held.instrument_admin)
+        .collect();
+    if others.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ValueFlow {
+        to: others.join(","),
+        instrument_admin: held.instrument_admin.clone(),
+        instrument_id: held.instrument_id.clone(),
+        amount: held.amount,
+        kind: FlowKind::Lock,
+    }))
+}
+
+/// The members of a `DA.Set` of parties.
+fn party_set(v: &Value) -> Result<BTreeSet<&str>, FactsError> {
+    let set = as_record(v).ok_or_else(|| malformed("a set is not a record"))?;
+    match set.fields.first().and_then(|f| f.value.as_ref()).and_then(|v| v.sum.as_ref()) {
+        Some(Sum::GenMap(map)) => map
+            .entries
+            .iter()
+            .map(|entry| entry.key.as_ref().and_then(get_party).ok_or_else(|| malformed("a set member is not a party")))
+            .collect(),
+        _ => Err(malformed("a set holds no map")),
+    }
 }
 
 /// Whether a registry holding's `lock : Optional Lock` is set; a trailing `None` may be
@@ -1209,6 +1276,13 @@ fn input_of<'a>(
 fn service_app(inputs: &HashMap<&str, &Create>, cid: &str) -> Result<Option<String>, FactsError> {
     input_of(inputs, cid, Model::RecurringService)?
         .map(|arg| party_field(arg, "app").map(str::to_string))
+        .transpose()
+}
+
+/// The DSO of the mining round `cid`, from its input contract.
+fn round_dso(inputs: &HashMap<&str, &Create>, cid: &str) -> Result<Option<String>, FactsError> {
+    input_of(inputs, cid, Model::MiningRound)?
+        .map(|arg| party_field(arg, "dso").map(str::to_string))
         .transpose()
 }
 
@@ -3909,15 +3983,26 @@ mod tests {
         c
     }
 
+    /// A `DA.Set` of `parties`, as the ledger encodes it.
+    fn party_set_value(parties: &[&str]) -> Value {
+        let unit = || Some(Value { sum: Some(Sum::Unit(())) });
+        let entries = parties.iter().map(|p| v2::gen_map::Entry { key: Some(party(p)), value: unit() }).collect();
+        record(vec![("map", Value { sum: Some(Sum::GenMap(v2::GenMap { entries })) })])
+    }
+
     #[test]
     fn registry_holdings_report_their_lock() {
-        let set = || optional(Some(record(vec![("context", text("held"))])));
+        let locked_by = |lockers: &[&str]| {
+            optional(Some(record(vec![("lockers", party_set_value(lockers)), ("context", text("held"))])))
+        };
+        let set = || locked_by(&[REG]);
         let mut p = transfer_tx(vec![
             reg_holding_with_lock("h1", P, "2.0", set()),
             reg_holding_with_lock("h2", P, "3.0", optional(None)),
             reg_holding("h3", P, "4.0"),
             reg_holding_with_lock("h4", Q, "5.0", set()),
             amulet("c1", P, "6.0"),
+            reg_holding_with_lock("h5", P, "9.0", locked_by(&[REG, Q])),
         ]);
         add_root(&mut p, "r2", spend("in1", HOLDING_T), vec![]);
         add_root(&mut p, "r3", spend("in2", HOLDING_T), vec![]);
@@ -3932,14 +4017,18 @@ mod tests {
                 held("h2", REG, "TOK", "3"),
                 held("h3", REG, "TOK", "4"),
                 held("c1", DSO, "Amulet", "6"),
+                locked(held("h5", REG, "TOK", "9")),
             ]
         );
         assert_eq!(
             f.consumed,
             vec![locked(held("in1", REG, "TOK", "7")), held("in2", REG, "TOK", "8")]
         );
-        // a lock is not read as a flow: another owner's locked holding is a holding flow
-        assert_eq!(f.outflows, vec![flow(Q, REG, "TOK", "5", FlowKind::Holding)]);
+        // the registrar's lock is no flow, another locker's is; another owner's holding is a holding flow
+        assert_eq!(
+            f.outflows,
+            vec![flow(Q, REG, "TOK", "5", FlowKind::Holding), flow(Q, REG, "TOK", "9", FlowKind::Lock)]
+        );
         let bad = transfer_tx(vec![reg_holding_with_lock("h1", P, "2.0", text("x"))]);
         assert!(malformed_reason(&bad).contains("lock"));
     }
@@ -4245,6 +4334,8 @@ mod tests {
             vec![RoundRead {
                 contract_id: "round".into(),
                 amulet_price: Some(dec("0.005")),
+                dso: Some(DSO.into()),
+                signatories: vec![DSO.into()],
             }]
         );
         assert_eq!(
@@ -4428,6 +4519,30 @@ mod tests {
             }
         }
         assert!(malformed_reason(&swapped).contains("is a Splice.Round:OpenMiningRound"));
+    }
+
+    #[test]
+    fn a_user_service_request_names_its_operator_and_a_rolled_back_one_is_not_read() {
+        let request = |cid: &str, operator: &str| {
+            with_cid(
+                create(
+                    ident("Utility.Settlement.App.V1.Service.User", "UserServiceRequest"),
+                    record(vec![("operator", party(operator)), ("user", party(P))]),
+                    &[P],
+                ),
+                cid,
+            )
+        };
+        let mut p = prepared(&["0"], vec![create_node("0", request("us1", Q))], vec![], &[P]);
+        add_root(
+            &mut p,
+            "r",
+            root(RULES, "C", &["rb"]),
+            vec![rollback_node("rb", ids(&["x"])), create_node("x", request("us2", X))],
+        );
+        let f = facts(&p);
+        assert_eq!(f.service_requests, vec![ServiceRequestFact { operator: Q.into(), user: P.into() }]);
+        assert!(f.outflows.is_empty());
     }
 
     #[test]

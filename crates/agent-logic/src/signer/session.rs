@@ -70,6 +70,16 @@ const SESSION_INDEX: &str = "sessions/expiry.json";
 const SESSION_LEASE_WAIT: Duration = Duration::from_secs(5);
 /// The most records one prune removes from the store; the rest go at the next.
 const MAX_STORE_PRUNE: usize = 200;
+/// The waits before each later try of a session record the store refused.
+const RECORD_SAVE_RETRIES: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(120),
+];
+/// The most session records one preload reads.
+const MAX_PRELOAD: usize = 256;
 
 /// Session authentication mode for `silvana-book-agent`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -549,28 +559,85 @@ pub(crate) fn must_refuse_legacy_fallback(key: &AgentKey) -> bool {
     }
 }
 
+/// A public session cert looked up by its session id.
+#[derive(Clone, Debug)]
+pub(crate) enum CertLookup {
+    Found(Box<VerifiedSessionCert>),
+    Absent,
+    /// The store did not answer: neither found nor absent.
+    Unavailable,
+}
+
 /// Look up a verified public session cert by `session_id` for `agent_key` (active session,
-/// in-memory archive of rotated sessions, or `<state_file>.sessions/<sid>.json`).
-pub(crate) fn find_public_cert_for(
-    agent_key: &AgentKey,
-    session_id: &str,
-) -> Option<VerifiedSessionCert> {
-    let slot = crate::sync::read(&SESSIONS).get(agent_key).cloned()?;
+/// in-memory archive of rotated sessions, or the archive: `<state_file>.sessions/` or the store).
+pub(crate) fn find_public_cert_for(agent_key: &AgentKey, session_id: &str) -> CertLookup {
+    let Some(slot) = crate::sync::read(&SESSIONS).get(agent_key).cloned() else {
+        return CertLookup::Absent;
+    };
     if let Some(active) = crate::sync::read(&slot.active).as_ref()
         && active.session_id() == session_id
     {
-        return Some(active.verified_cert().clone());
+        return CertLookup::Found(Box::new(active.verified_cert().clone()));
     }
     if let Some(found) = crate::sync::read(&slot.known_public_certs)
         .get(session_id)
         .cloned()
     {
-        return Some(found);
+        return CertLookup::Found(Box::new(found));
     }
-    let archive = crate::sync::read(&slot.archive).clone()?;
-    let cert = archive.find(agent_key, session_id)?;
-    crate::sync::write(&slot.known_public_certs).insert(session_id.to_string(), cert.clone());
-    Some(cert)
+    let Some(archive) = crate::sync::read(&slot.archive).clone() else {
+        return CertLookup::Absent;
+    };
+    let lookup = archive.find(agent_key, session_id);
+    if let CertLookup::Found(cert) = &lookup {
+        crate::sync::write(&slot.known_public_certs).insert(session_id.to_string(), cert.as_ref().clone());
+    }
+    lookup
+}
+
+/// Reads the archived records of `session_ids` ahead of the orders that name them, stopping at
+/// the first the store cannot answer; how many were found. Blocks: run it off the async workers.
+pub fn preload_public_certs(agent_key: &AgentKey, session_ids: &[String]) -> usize {
+    let mut found = 0usize;
+    for session_id in session_ids.iter().take(MAX_PRELOAD) {
+        match find_public_cert_for(agent_key, session_id) {
+            CertLookup::Found(_) => found = found.saturating_add(1),
+            CertLookup::Absent => {}
+            CertLookup::Unavailable => break,
+        }
+    }
+    found
+}
+
+/// Saves the public record of `active`; one the store refused is tried again from a thread of
+/// its own, since orders it signs are verified by it after a restart.
+fn save_or_retry(archive: Archive, active: Arc<ActiveSession>) {
+    let Err(e) = archive.save(&active) else {
+        return;
+    };
+    warn!("Failed to archive public session cert to {archive}: {e}");
+    if !matches!(archive, Archive::Store(_)) {
+        return;
+    }
+    let retry = move || {
+        for wait in RECORD_SAVE_RETRIES {
+            std::thread::sleep(wait);
+            match archive.save(&active) {
+                Ok(()) => {
+                    info!(session = %active.session_id(), "The session record was saved on a later try");
+                    return;
+                }
+                Err(e) => debug!(error = %format!("{e:#}"), "The session record was refused again"),
+            }
+        }
+        tracing::error!(
+            session = %active.session_id(),
+            "The session record was not saved: orders of this session cannot be verified after a restart"
+        );
+    };
+    if std::thread::Builder::new().name("session-record".into()).spawn(retry).is_err() {
+        warn!("No thread could save the session record again");
+    }
 }
 
 /// True if `status` indicates `orderbook-rpc` rejected a session JWT with `4185` (`UnknownAgentSession`).
@@ -663,13 +730,22 @@ impl Archive {
         }
     }
 
-    fn find(&self, agent_key: &AgentKey, session_id: &str) -> Option<VerifiedSessionCert> {
+    fn find(&self, agent_key: &AgentKey, session_id: &str) -> CertLookup {
+        let found = |cert: Option<VerifiedSessionCert>| cert.map_or(CertLookup::Absent, |c| CertLookup::Found(Box::new(c)));
         match self {
-            Self::Dir(dir) => load_single_archived_cert(dir, agent_key, session_id),
+            Self::Dir(dir) => found(load_single_archived_cert(dir, agent_key, session_id)),
             Self::Store(handle) => {
-                let key = crate::store::disk::session_key(session_id).ok()?;
-                let item = handle.get_blocking(&key).ok()??;
-                verify_archived_cert(&item.value, agent_key, session_id)
+                let Ok(key) = crate::store::disk::session_key(session_id) else {
+                    return CertLookup::Absent;
+                };
+                match handle.get_blocking(&key) {
+                    Ok(Some(item)) => found(verify_archived_cert(&item.value, agent_key, session_id)),
+                    Ok(None) => CertLookup::Absent,
+                    Err(e) => {
+                        warn!(code = %e.code(), "A session record could not be read from the store");
+                        CertLookup::Unavailable
+                    }
+                }
             }
         }
     }
@@ -1039,10 +1115,8 @@ impl SessionManager {
             }
         }
         *crate::sync::write(&slot.archive) = Some(archive.clone());
-        if let Some(active) = crate::sync::read(&slot.active).clone()
-            && let Err(e) = archive.save(&active)
-        {
-            warn!("Failed to archive active public session cert to {archive}: {e}");
+        if let Some(active) = crate::sync::read(&slot.active).clone() {
+            save_or_retry(archive, active);
         }
     }
 
@@ -1856,10 +1930,8 @@ enum ReopenOutcome {
 
 fn activate_slot(agent_key: &AgentKey, slot: &KeySessionSlot, active: Arc<ActiveSession>) {
     let archive = crate::sync::read(&slot.archive).clone();
-    if let Some(archive) = archive
-        && let Err(e) = archive.save(&active)
-    {
-        warn!("Failed to archive public session cert to {archive}: {e}");
+    if let Some(archive) = archive {
+        save_or_retry(archive, Arc::clone(&active));
     }
     {
         let mut known = crate::sync::write(&slot.known_public_certs);
@@ -2868,6 +2940,34 @@ mod tests {
         SessionManager::clear_for_tests(&key);
     }
 
+    // An order of a session only the store knows is neither valid nor invalid while it is down
+    #[test]
+    fn an_order_whose_session_record_cannot_be_read_is_neither_valid_nor_invalid() {
+        use crate::signer::{OrderSignature, OrderToSign};
+        use crate::store::{MemoryStore, Scope, StoreHandle};
+        let mut seed = [0x85u8; 32];
+        let party_id = crate::control_store::testing::party_for(seed, "store-unavailable").unwrap().to_string();
+        let sealed = Secret::seal(&mut seed).unwrap();
+        let signer = crate::signer::resolve(&sealed).unwrap();
+        let key = signer.public_key();
+        SessionManager::clear_for_tests(&key);
+        SessionManager::activate_local_for_tests(&signer, "devnet", &party_id, crate::clock::now_secs()).unwrap();
+        let order = OrderToSign { market_id: "CC-USDC", order_type: "bid", price: "0.15", quantity: "10", nonce: 7 };
+        let signed = signer.sign_order(&order).unwrap();
+        let check = || signer.check_order_signature(&signed.signed_data, &signed.signature);
+        assert_eq!(check(), OrderSignature::Valid);
+        let slot = slot_for(&key);
+        *crate::sync::write(&slot.active) = None;
+        crate::sync::write(&slot.known_public_certs).clear();
+        let handle = StoreHandle::in_memory(Scope::new("devnet", "lp-01::1220ab").unwrap(), &MemoryStore::new()).unwrap();
+        *crate::sync::write(&slot.archive) = Some(Archive::Store(handle.clone()));
+        assert_eq!(check(), OrderSignature::Invalid, "no record of the session");
+        handle.shutdown(Duration::from_secs(10)).unwrap();
+        assert_eq!(check(), OrderSignature::Unknown, "a store that does not answer");
+        assert!(!signer.verify_order_signature(&signed.signed_data, &signed.signature));
+        SessionManager::clear_for_tests(&key);
+    }
+
     // In signer mode a record goes to the store once, under the sessions lease, is found by its
     // id, and is pruned by the store's index once 7 days past expiry unless an order names it.
     #[test]
@@ -2883,9 +2983,11 @@ mod tests {
         let first = ActiveSession::mint(&signer, "devnet", &party_id, crate::clock::now_secs()).unwrap();
         archive.save(&first).unwrap();
         archive.save(&first).unwrap();
-        let found = archive.find(&key, first.session_id()).expect("found by its id");
+        let CertLookup::Found(found) = archive.find(&key, first.session_id()) else {
+            panic!("found by its id")
+        };
         assert_eq!(found.session_id, first.session_id());
-        assert!(archive.find(&key, "unknown-session").is_none());
+        assert!(matches!(archive.find(&key, "unknown-session"), CertLookup::Absent));
         let index_item = handle.get_blocking(&session_index_key().unwrap()).unwrap().unwrap();
         let index: BTreeMap<String, u64> = serde_json::from_slice(&index_item.value).unwrap();
         assert_eq!(index.get(first.session_id()), Some(&first.expires_at()));
@@ -2895,7 +2997,11 @@ mod tests {
         assert_eq!(archive.prune(late, &named), 0, "an order still names it");
         assert_eq!(archive.prune(first.expires_at(), &HashSet::new()), 0, "not yet 7 days past expiry");
         assert_eq!(archive.prune(late, &HashSet::new()), 1);
-        assert!(archive.find(&key, first.session_id()).is_none());
+        assert!(matches!(archive.find(&key, first.session_id()), CertLookup::Absent));
         handle.shutdown(Duration::from_secs(10)).unwrap();
+        assert!(
+            matches!(archive.find(&key, "unknown-session"), CertLookup::Unavailable),
+            "a store that does not answer is no absent record"
+        );
     }
 }

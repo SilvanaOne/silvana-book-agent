@@ -285,6 +285,7 @@ fn transaction(env: &Env<'_>, tx: &proto::TransactionIntent) -> Result<Recompute
         now_micros: env.now_micros,
         open_purchase: &open_purchase,
         pinned_quote_keys: Some(&quote_keys),
+        pinned_cc_admin: Some(env.record.cc.admin.as_str()),
     };
     check_before_signing(
         &content_env,
@@ -511,21 +512,25 @@ fn registration_hosting(text: &str, hosting: &crate::record::Hosting) -> Result<
         return Err(content("the registration's confirmation_threshold is not the record's"));
     }
     let extras: Vec<&str> = line_value(text, "extra_hosts").map(|v| v.split(',').collect()).unwrap_or_default();
-    let mut named = 0usize;
-    for host in &hosting.hosts {
-        let permission = match host.permission {
-            2 => "confirmation",
-            3 => "observation",
-            _ => continue,
-        };
-        if extras.contains(&format!("{}:{permission}", host.participant_uid).as_str()) {
-            named = named.saturating_add(1);
+    let offered: Vec<String> = hosting
+        .hosts
+        .iter()
+        .filter_map(|host| match host.permission {
+            2 => Some(format!("{}:confirmation", host.participant_uid)),
+            3 => Some(format!("{}:observation", host.participant_uid)),
+            _ => None,
+        })
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    for extra in &extras {
+        if !seen.insert(*extra) {
+            return Err(content("the registration names a host twice"));
+        }
+        if !offered.iter().any(|o| o == extra) {
+            return Err(content("the registration asks for a host the record does not name so"));
         }
     }
-    if named != extras.len() {
-        return Err(content("the registration asks for a host the record does not name so"));
-    }
-    if hosting.hosts.len().saturating_sub(named) > 1 {
+    if hosting.hosts.len().saturating_sub(extras.len()) > 1 {
         return Err(content("the registration leaves out hosts the record names"));
     }
     Ok(())
@@ -1094,6 +1099,13 @@ mod tests {
         assert!(register(&record, &hint, &[], 2).is_err(), "leaves out a host the record names");
         let observing = (extra.0.clone(), "observation".to_string());
         assert!(register(&record, &hint, &[observing], 2).is_err(), "names the host with another permission");
+        // A host named twice used to count twice, so an unlisted one could slip in beside it
+        let unlisted = ("PAR::stranger::1220cccc".to_string(), "confirmation".to_string());
+        assert!(register(&record, &hint, &[extra.clone(), extra.clone()], 2).is_err(), "a host named twice");
+        assert!(register(&record, &hint, &[extra.clone(), unlisted], 2).is_err(), "an unlisted host beside a listed one");
+        let mut twice = record.clone();
+        twice.hosting.hosts.push(twice.hosting.hosts[1].clone());
+        assert!(twice.check().is_err(), "a record naming a host twice");
     }
 
     #[test]

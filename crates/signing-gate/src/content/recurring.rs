@@ -4,21 +4,18 @@
 //! Either creates exactly the request the agent asked for, and nothing else carries one.
 
 use orderbook_proto::ledger::prepare_transaction_request::Params;
-use rust_decimal::Decimal;
 use tx_verifier::OperationExpectation;
-use tx_verifier::facts::{HoldingFact, LockFact, RecurringRequestFact, TxFacts};
+use tx_verifier::facts::TxFacts;
+use tx_verifier::recurring::{self, Prepaid};
 
-use super::{AMULET, ContentEnv, ContentRefusal, LOCK_KINDS, Leg, amount, clean};
+use super::{AMULET, ContentEnv, ContentRefusal, LOCK_KINDS, Leg, amount};
 
 /// How far past the requested days a lock may end, after the transaction's preparation, and
 /// how far ahead of this signer's clock that preparation may be: the server dates the lock
 /// by its own clock just before the participant prepares the transaction, so only the
 /// clocks' difference moves it later. The allowance the quote check gives a server's time.
 const LOCK_CLOCK_SKEW_MICROS: i64 = crate::policy::quote::QUOTE_CLOCK_SKEW_MICROS;
-const MICROS_PER_DAY: i64 = 86_400_000_000;
 const MICROS_PER_SEC: i64 = 1_000_000;
-/// The decimal places of a Daml `Decimal`.
-const DAML_SCALE: u32 = 10;
 
 fn refused(kind: &str, why: impl std::fmt::Display) -> ContentRefusal {
     ContentRefusal::BadRequest(format!("{kind} recurring payment request: {why}"))
@@ -29,162 +26,15 @@ fn secs(micros: i64) -> i64 {
     micros.checked_div(MICROS_PER_SEC).unwrap_or(0)
 }
 
-/// The terms the agent asked for, as the created request must state them.
-struct Terms<'a> {
-    user: &'a str,
-    app: &'a str,
-    per_day: Decimal,
-    limit: Decimal,
-    locked_usd: Option<Decimal>,
-    lock: Option<&'a LockFact>,
-}
-
-/// The first term of `request` that is not the one asked for.
-fn differing_term(request: &RecurringRequestFact, want: &Terms<'_>) -> Option<&'static str> {
-    let lock = want.lock;
-    [
-        (request.user == want.user, "user"),
-        (request.app == want.app, "app"),
-        (request.amount_per_day_usd == want.per_day, "amount per day"),
-        (request.limit_usd == want.limit, "limit"),
-        (
-            request.required_locked_amount_usd == want.locked_usd,
-            "locked amount",
-        ),
-        (
-            request.locked_amulet_cid.as_deref() == lock.map(|l| l.contract_id.as_str()),
-            "locked amulet",
-        ),
-        (request.locked_amount == lock.map(|l| l.amount), "locked CC"),
-        (
-            request.lock_expires_at_micros == lock.and_then(|l| l.expires_at_micros),
-            "lock expiry",
-        ),
-    ]
-    .into_iter()
-    .find(|(same, _)| !same)
-    .map(|(_, term)| term)
-}
-
-/// The one request the transaction creates, with the terms asked for.
-fn check_request(facts: &TxFacts, want: &Terms<'_>) -> Result<(), String> {
-    let [request] = facts.recurring_requests.as_slice() else {
-        return Err(format!(
-            "it creates {} recurring payment requests, not one",
-            facts.recurring_requests.len()
-        ));
-    };
-    match differing_term(request, want) {
-        Some(term) => Err(format!("the request's {term} is not the one asked for")),
-        None => Ok(()),
-    }
-}
-
-/// `value` in units of 10^-10; `None` with more decimal places, or past the range.
-fn daml_units(value: Decimal) -> Option<i128> {
-    let value = value.normalize();
-    let shift = DAML_SCALE.checked_sub(value.scale())?;
-    value.mantissa().checked_mul(10_i128.checked_pow(shift)?)
-}
-
-/// Whether `cc` is `usd` divided by `price` as the template divides: a Daml `Decimal`
-/// quotient, to 10 decimal places, an exact half rounded either way.
-fn is_locked_cc(cc: Decimal, usd: Decimal, price: Decimal) -> bool {
-    let quotient = || {
-        let (cc, usd, price) = (daml_units(cc)?, daml_units(usd)?, daml_units(price)?);
-        if price <= 0 {
-            return None;
-        }
-        let scaled = usd.checked_mul(10_i128.checked_pow(DAML_SCALE)?)?;
-        let (whole, rest) = (scaled.checked_div(price)?, scaled.checked_rem(price)?);
-        let up = whole.checked_add(1)?;
-        Some(match rest.checked_mul(2)?.cmp(&price) {
-            std::cmp::Ordering::Less => cc == whole,
-            std::cmp::Ordering::Equal => cc == whole || cc == up,
-            std::cmp::Ordering::Greater => cc == up,
-        })
-    };
-    quotient().unwrap_or(false)
-}
-
-/// The lock and the agent's change come out of the CC the agent spends, the rest burnt as a
-/// CC transfer's fee; nothing else of the agent is spent, and only CC comes back to it.
-fn check_funding(facts: &TxFacts, lock: &LockFact) -> Result<(), String> {
-    let cc = |h: &&HoldingFact| {
-        !h.locked && h.instrument_id == AMULET && h.instrument_admin == lock.instrument_admin
-    };
-    let named = |h: &HoldingFact| {
-        let locked = if h.locked { "locked " } else { "" };
-        let amount = h.amount.normalize();
-        format!(
-            "{amount} {locked}{}@{}",
-            clean(&h.instrument_id),
-            clean(&h.instrument_admin)
-        )
-    };
-    if let Some(h) = facts.consumed.iter().find(|h| !cc(h)) {
-        return Err(format!(
-            "it spends the agent's {}, not only its unlocked CC",
-            named(h)
-        ));
-    }
-    if let Some(h) = facts.inflows.iter().find(|h| !cc(h)) {
-        return Err(format!(
-            "it gives the agent {}, not only its CC change",
-            named(h)
-        ));
-    }
-    if !facts.unlisted_inputs.is_empty() {
-        return Err("it spends contracts that are not among its inputs".to_string());
-    }
-    let total = |holdings: &[HoldingFact]| {
-        holdings
-            .iter()
-            .try_fold(Decimal::ZERO, |sum, h| sum.checked_add(h.amount))
-    };
-    let spent = total(&facts.consumed);
-    let out = total(&facts.inflows).and_then(|change| change.checked_add(lock.amount));
-    match (spent, out) {
-        (Some(spent), Some(out)) if out <= spent => Ok(()),
-        (Some(spent), Some(out)) => Err(format!(
-            "the lock and the change, {} CC, are more than the {} CC it spends",
-            out.normalize(),
-            spent.normalize()
-        )),
-        _ => Err("the agent's CC overflows a decimal".to_string()),
-    }
-}
-
-/// The lock ends no later than `days` after the transaction's preparation, which is no
-/// later than this signer's clock, each within [`LOCK_CLOCK_SKEW_MICROS`].
-fn check_expiry(
-    env: &ContentEnv<'_>,
-    facts: &TxFacts,
-    lock: &LockFact,
-    days: u32,
-) -> Result<(), String> {
-    let prepared = facts
-        .prepared_at_micros
-        .ok_or("the transaction states no preparation time")?;
+/// The transaction was prepared no later than this signer's clock, within
+/// [`LOCK_CLOCK_SKEW_MICROS`].
+fn check_clock(env: &ContentEnv<'_>, facts: &TxFacts) -> Result<(), String> {
+    let prepared = facts.prepared_at_micros.ok_or("the transaction states no preparation time")?;
     let ahead = prepared.saturating_sub(env.now_micros);
     if ahead > LOCK_CLOCK_SKEW_MICROS {
         return Err(format!(
             "the transaction was prepared {} s ahead of this signer's clock",
             secs(ahead)
-        ));
-    }
-    let expires = lock.expires_at_micros.ok_or("the lock states no expiry")?;
-    let end = i64::from(days)
-        .checked_mul(MICROS_PER_DAY)
-        .and_then(|d| d.checked_add(prepared));
-    let Some(end) = end else {
-        return Err(format!("{days} lock days are past the time range"));
-    };
-    let over = expires.saturating_sub(end);
-    if over > LOCK_CLOCK_SKEW_MICROS {
-        return Err(format!(
-            "the lock ends {} s past the requested {days} day(s) after the transaction's preparation",
-            secs(over)
         ));
     }
     Ok(())
@@ -216,76 +66,12 @@ pub(super) fn prepaid_legs(
     }
     let limit = amount(&p.limit, "the limit")?;
     let locked_usd = amount(&p.locked_amount, "the locked amount")?;
-
-    let [service] = facts.recurring_services.as_slice() else {
-        return Err(refuse(format!(
-            "it exercises {} recurring payment services, not one",
-            facts.recurring_services.len()
-        )));
-    };
-    match &service.app {
-        Some(app) if app == app_party => {}
-        Some(app) => {
-            return Err(refuse(format!(
-                "the service it exercises is {}'s, not the app's",
-                clean(app)
-            )));
-        }
-        None => {
-            return Err(refuse(
-                "the service it exercises is not among its inputs".to_string(),
-            ));
-        }
+    check_clock(env, facts).map_err(refuse)?;
+    let want = Prepaid { agent, app: app_party, per_day, limit, locked_usd, lock_days: p.lock_days };
+    let lock = recurring::check_prepaid(facts, &want, LOCK_CLOCK_SKEW_MICROS).map_err(refuse)?;
+    if env.pinned_cc_admin.is_some_and(|admin| admin != lock.instrument_admin) {
+        return Err(refuse("the lock is not of the pinned CC".to_string()));
     }
-    if facts.roots.first().map(|r| r.contract_id.as_str()) != Some(service.contract_id.as_str()) {
-        return Err(refuse("its root is not the service's exercise".to_string()));
-    }
-
-    let [lock] = facts.locks.as_slice() else {
-        return Err(refuse(format!(
-            "it locks {} amulets of the agent, not one",
-            facts.locks.len()
-        )));
-    };
-    if lock.holders != [app_party] {
-        let holders: Vec<String> = lock.holders.iter().map(|h| clean(h)).collect();
-        return Err(refuse(format!(
-            "the lock is held by [{}], not by the app alone",
-            holders.join(", ")
-        )));
-    }
-    check_expiry(env, facts, lock, p.lock_days).map_err(refuse)?;
-    let want = Terms {
-        user: agent,
-        app: app_party,
-        per_day,
-        limit,
-        locked_usd: Some(locked_usd),
-        lock: Some(lock),
-    };
-    check_request(facts, &want).map_err(refuse)?;
-
-    let [round] = facts.round_reads.as_slice() else {
-        return Err(refuse(format!(
-            "it reads {} mining rounds, not one",
-            facts.round_reads.len()
-        )));
-    };
-    let Some(price) = round.amulet_price else {
-        return Err(refuse(
-            "the round it reads is not among its inputs".to_string(),
-        ));
-    };
-    if !is_locked_cc(lock.amount, locked_usd, price) {
-        return Err(refuse(format!(
-            "the lock holds {} CC, not the requested {} USD at {} USD per CC",
-            lock.amount.normalize(),
-            locked_usd.normalize(),
-            price.normalize()
-        )));
-    }
-    check_funding(facts, lock).map_err(refuse)?;
-
     let leg = Leg::exact(
         app_party,
         Some(&lock.instrument_admin),
@@ -327,28 +113,7 @@ pub(super) fn payasyougo_legs(
             ));
         }
     }
-    if facts.root_nodes != 1 || !facts.roots.is_empty() {
-        return Err(refuse(
-            "it is not the one create of the request".to_string(),
-        ));
-    }
-    if !facts.locks.is_empty() || !facts.outflows.is_empty() {
-        return Err(refuse("it locks or moves the agent's holdings".to_string()));
-    }
-    if !facts.consumed.is_empty() || !facts.inflows.is_empty() {
-        return Err(refuse(
-            "it spends or creates holdings of the agent".to_string(),
-        ));
-    }
-    let want = Terms {
-        user: agent,
-        app: app_party,
-        per_day,
-        limit: per_day,
-        locked_usd: None,
-        lock: None,
-    };
-    check_request(facts, &want).map_err(refuse)?;
+    recurring::check_payasyougo(facts, agent, app_party, per_day).map_err(refuse)?;
     Ok(Vec::new())
 }
 
@@ -387,7 +152,9 @@ mod tests {
     use super::super::{
         ContentEnv, ContentRefusal, OwnRequest, PlatformParties, check_before_signing,
     };
-    use super::{LOCK_CLOCK_SKEW_MICROS, MICROS_PER_DAY, Params};
+    use super::{LOCK_CLOCK_SKEW_MICROS, Params};
+
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
 
     /// Requests prepared by a participant from the server's builders, with synthetic parties.
     const FIXTURES: &str = concat!(
@@ -481,10 +248,22 @@ mod tests {
         params: Option<&Params>,
         facts: TxFacts,
     ) -> Result<(), ContentRefusal> {
+        check_pinned(now, r, expectation, params, facts, Some(DSO))
+    }
+
+    fn check_pinned(
+        now: i64,
+        r: &Recorded,
+        expectation: &OperationExpectation,
+        params: Option<&Params>,
+        facts: TxFacts,
+        cc_admin: Option<&str>,
+    ) -> Result<(), ContentRefusal> {
         let env = ContentEnv {
             now_micros: now,
             open_purchase: &|_: &str| false,
             pinned_quote_keys: None,
+            pinned_cc_admin: cc_admin,
         };
         let platform = PlatformParties::default();
         check_before_signing(
@@ -624,6 +403,26 @@ mod tests {
         let mut f = r.facts.clone();
         f.round_reads.push(f.round_reads[0].clone());
         refused(check(&r, f), "it reads 2 mining rounds, not one");
+    }
+
+    #[test]
+    fn a_prepaid_lock_is_priced_by_a_round_its_admin_signed_and_is_the_pinned_cc() {
+        let r = prepaid();
+        let round = |change: &dyn Fn(&mut tx_verifier::facts::RoundRead)| {
+            let mut f = r.facts.clone();
+            change(&mut f.round_reads[0]);
+            f
+        };
+        let not_signed = "the round it reads is not signed by the locked CC's admin alone";
+        refused(check(&r, round(&|x| x.signatories = vec![OTHER.into()])), not_signed);
+        refused(check(&r, round(&|x| x.signatories.push(OTHER.into()))), not_signed);
+        refused(check(&r, round(&|x| x.signatories.clear())), not_signed);
+        refused(check(&r, round(&|x| x.dso = Some(OTHER.into()))), not_signed);
+        refused(check(&r, round(&|x| x.dso = None)), not_signed);
+        let now = prepared(&r) + SECOND;
+        let pinned = |admin| check_pinned(now, &r, &r.expectation, Some(&r.params), r.facts.clone(), admin);
+        refused(pinned(Some(OTHER)), "the lock is not of the pinned CC");
+        assert!(pinned(None).is_ok() && pinned(Some(DSO)).is_ok());
     }
 
     #[test]
@@ -832,6 +631,9 @@ mod tests {
             party: USER.into(),
             app_party: OTHER.into(),
             amount: "1.5".into(),
+            limit: None,
+            locked_amount: None,
+            lock_days: None,
         };
         let params = prepaid_params(&r, |p| p.app_party = OTHER.into());
         refused(

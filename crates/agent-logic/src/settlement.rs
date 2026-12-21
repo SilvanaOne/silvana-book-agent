@@ -1639,6 +1639,11 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 info!("[{proposal_id}] Order {pending_id} placement in flight, holding proposal");
                 return Ok(());
             }
+            VerifyResult::SessionUnavailable { order_id: held_id } => {
+                self.hold(&proposal_id, prior_hold);
+                warn!("[{proposal_id}] Order {held_id}: its session record cannot be read now, holding proposal");
+                return Ok(());
+            }
             VerifyResult::NeedServerLookup { order_id: lookup_id } => {
                 // Path B: User order — fetch from server and verify
                 info!("[{}] Order {} not in tracker, fetching from server", proposal_id, lookup_id);
@@ -2906,6 +2911,9 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
                 VerifyResult::NeedServerLookup { .. } | VerifyResult::PlacementInFlight { .. } => {
                     UserOrderVerdict::LookupFailed("adopted order not tracked".to_string())
                 }
+                VerifyResult::SessionUnavailable { .. } => {
+                    UserOrderVerdict::LookupFailed("its session record cannot be read now".to_string())
+                }
             };
         }
         match tracker.verify_and_import_order(&order, proposal) {
@@ -2916,6 +2924,9 @@ impl<B: SettlementBackend + 'static> SettlementExecutor<B> {
             }
             VerifyResult::PlacementInFlight { .. } => {
                 UserOrderVerdict::LookupFailed("order placement still in flight".to_string())
+            }
+            VerifyResult::SessionUnavailable { .. } => {
+                UserOrderVerdict::LookupFailed("its session record cannot be read now".to_string())
             }
         }
     }

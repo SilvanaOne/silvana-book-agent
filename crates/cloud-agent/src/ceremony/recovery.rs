@@ -219,7 +219,7 @@ struct Kept {
 fn kept_first_stages(remote: &RemoteComposite, folder: &Path, keys: &RemoteKeys) -> Result<Vec<Kept>> {
     let party = Pinned::of(remote);
     let mut out = Vec::new();
-    for (path, json, request) in kept_requests(folder) {
+    for (path, json, request) in kept_requests(folder)? {
         if !first_stage_of(&request, &party, keys) {
             continue;
         }
@@ -271,7 +271,7 @@ async fn answered_first_stage(
         }
         Some(Kept { path, json, request, .. }) => {
             remote.submit_ceremony(&json)?;
-            writeln!(out, "Handed the recovery's first stage to the signer again; kept as {}", path.display())?;
+            writeln!(out, "Handed the recovery's first stage to the signer again; kept as {}", super::flow::kept_place(&path))?;
             (path, json, request)
         }
         None => {
@@ -285,7 +285,7 @@ async fn answered_first_stage(
                 "Handed the recovery's first stage to the signer: the op-cert of the new pair at hosting serial {}, \
                  which the roots sign alone; kept as {}",
                 request.new_ptp_serial.unwrap_or_default(),
-                path.display()
+                super::flow::kept_place(&path)
             )?;
             (path, json, request)
         }
@@ -351,7 +351,7 @@ pub async fn run_command(
             hand_over_and_finish(&mut online, &request, wait_hours, out).await
         }
         CeremonyCommands::Finish { request, response } => {
-            let json = read_document(&request)?;
+            let (request, json) = super::flow::finish_request(&request)?;
             let parsed = CeremonyRequest::from_json(&json)?;
             match recovery_stage(&parsed) {
                 Some(RecoveryStage::Change) => {}
@@ -374,7 +374,7 @@ pub async fn run_command(
             ceremony::check_response(&json, &response)?;
             let lock = super::daemon::step_lock(
                 CeremonyKind::OpRecovery,
-                &format!("run `cloud-agent ceremony finish --request {}` again", request.display()),
+                &format!("run `{}` again", super::flow::finish_hint(&request)),
             )?;
             let keys = remote.refresh()?;
             let bundle = recovery_bundle(&parsed, &response, keys.op_cert.as_ref())?;

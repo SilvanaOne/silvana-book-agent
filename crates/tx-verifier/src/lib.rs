@@ -29,6 +29,7 @@ pub mod facts;
 pub mod hasher;
 pub mod inspector;
 pub mod packages;
+pub mod recurring;
 pub mod structure;
 pub mod synchronizer;
 #[cfg(test)]
@@ -138,6 +139,10 @@ pub fn verify_and_hash(
 
 /// The rule every hash refusal states.
 const HASH_RULE: &str = "only a self-computed hash equal to the server's is signed";
+
+/// Why a transaction under hashing scheme V3 is not signed: no V3 transaction has been
+/// captured to check the hasher against, only Canton's vectors.
+const V3_NOT_SIGNED: &str = "hashing scheme V3 is not verified on a captured transaction yet";
 
 /// [`verify_and_hash`] with an explicit [`VerifyMode`], which decides how the field checks act;
 /// a mismatched or uncomputed hash refuses in every mode.
@@ -261,13 +266,18 @@ pub fn verify_and_hash_with(
         }
     }
 
-    // Step 3: Compute hash from PreparedTransaction (a decode failure is an error)
-    let computed = match hasher::decode_and_hash(prepared_transaction_bytes, hashing_scheme_version)? {
-        Ok(hash) if hash != [0u8; 32] => Ok(hash),
-        Ok(_) => Err("the computed hash is all zero".to_string()),
-        Err(e) => {
-            error!("TX HASH computation failed: {:#}", e);
-            Err(format!("{e:#}"))
+    // Step 3: Compute hash from PreparedTransaction (a decode failure is an error); V3 is
+    // checked only against Canton's vectors so far, so nothing hashed under it is signed
+    let computed = if matches!(hashing_scheme_version, "V3" | "HASHING_SCHEME_VERSION_V3") {
+        Err(V3_NOT_SIGNED.to_string())
+    } else {
+        match hasher::decode_and_hash(prepared_transaction_bytes, hashing_scheme_version)? {
+            Ok(hash) if hash != [0u8; 32] => Ok(hash),
+            Ok(_) => Err("the computed hash is all zero".to_string()),
+            Err(e) => {
+                error!("TX HASH computation failed: {:#}", e);
+                Err(format!("{e:#}"))
+            }
         }
     };
 
@@ -408,6 +418,21 @@ mod tests {
         assert_eq!(r.computed_hash, [0u8; 32], "{what}");
         let reason = r.rejection_reason.as_deref().unwrap_or_default();
         assert!(reason.ends_with(HASH_RULE), "{what}: {reason}");
+    }
+
+    // The server picks the scheme; a V3 hash has only Canton's vectors behind it
+    #[test]
+    fn a_transaction_hashed_under_v3_is_not_signed_even_with_its_own_hash() {
+        let (p, exp) = transfer_cc();
+        let bytes = encode(&p);
+        let v3 = hasher::try_compute_hash(&bytes, "V3").unwrap();
+        for scheme in ["V3", "HASHING_SCHEME_VERSION_V3"] {
+            for mode in every_mode() {
+                let r = verify_and_hash_with(&bytes, &BASE64.encode(v3), scheme, &exp, mode.clone(), false).unwrap();
+                assert_hash_refused(&r, scheme);
+                assert!(r.rejection_reason.as_deref().unwrap_or_default().contains(V3_NOT_SIGNED), "{r:?}");
+            }
+        }
     }
 
     #[test]
@@ -608,7 +633,7 @@ mod tests {
             TransferCc { sender_party: P.into(), receiver_party: Q.into(), amount: "1".into(), command_id: s(), dso_party: None },
             PrepayTraffic { sender_party: P.into(), amount: "1".into(), command_id: s(), receiver_party: None, dso_party: None },
             RequestPreapproval { party: P.into(), operator: None, instrument_admin: None },
-            RequestRecurringPrepaid { party: P.into(), app_party: Q.into(), amount: "1".into() },
+            RequestRecurringPrepaid { party: P.into(), app_party: Q.into(), amount: "1".into(), limit: None, locked_amount: None, lock_days: None },
             RequestRecurringPayasyougo { party: P.into(), app_party: Q.into(), amount: "1".into() },
             RequestUserService { party: P.into() },
             TransferCip56 {
@@ -622,7 +647,7 @@ mod tests {
             },
             AcceptCip56 { receiver_party: P.into(), contract_id: s() },
             SplitCc { party: P.into(), output_amounts: vec!["1".into()], amulet_cids: vec![], dso_party: None },
-            ExecuteMulticall { party: P.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![] },
+            ExecuteMulticall { party: P.into(), op_count: 1, terms: None, calls: vec![], holding_cids: vec![], settlement_operator: None },
             BatchPayCc {
                 party: P.into(),
                 targets: vec![BatchPayTarget { receiver: Q.into(), amount: "1".into() }],

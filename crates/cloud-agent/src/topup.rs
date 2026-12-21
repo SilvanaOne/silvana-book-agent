@@ -217,7 +217,7 @@ impl PaymentAt {
             Self::Store(handle) => {
                 let bytes = payment_bytes(record)?;
                 handle
-                    .put_blocking(&payment_key()?, &bytes, &agent_logic::store::Expect::Any)
+                    .put_own_blocking(&payment_key()?, &bytes)
                     .map(|_| ())
                     .map_err(|e| anyhow!("the store refused the top-up payment record ({})", e.code()))
             }
@@ -229,7 +229,7 @@ impl PaymentAt {
             Self::File(path) => remove_payment_file(path),
             Self::Store(handle) => {
                 let removed = payment_key().and_then(|key| {
-                    handle.delete_blocking(&key, &agent_logic::store::Expect::Any).map_err(|e| anyhow!("the store refused ({})", e.code()))
+                    handle.delete_own_blocking(&key).map_err(|e| anyhow!("the store refused ({})", e.code()))
                 });
                 if let Err(e) = removed {
                     warn!(error = %format!("{e:#}"), "The top-up payment record was not removed from the store");

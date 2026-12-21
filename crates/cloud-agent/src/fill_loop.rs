@@ -32,7 +32,7 @@ use agent_logic::config::BaseConfig;
 use agent_logic::confirm::Unanswered;
 use agent_logic::rpc_client::OrderbookRpcClient;
 use agent_logic::state::{SavedFillState, UnresolvedKind, UnresolvedRound};
-use agent_logic::store::{Expect, StateKey, StoreHandle};
+use agent_logic::store::{StateKey, StoreHandle};
 use serde::{Deserialize, Serialize};
 use agent_logic::clock;
 use agent_logic::num::Px;
@@ -643,6 +643,9 @@ fn restore_plan(saved: Option<&SavedFillState>, params: &FillParams) -> RestoreP
 
 /// The order's progress and the operator's ways past a saved round of unknown outcome.
 fn unknown_round_help(kind: UnresolvedKind, filled: f64, total: f64, remaining: f64, qty: f64) -> String {
+    if agent_logic::store::installed().is_some() {
+        return store_round_help(kind, filled, total, remaining, qty);
+    }
     let rest = remaining - qty;
     let last = rest <= 0.000001;
     let if_committed = match kind {
@@ -677,6 +680,58 @@ fn unknown_round_help(kind: UnresolvedKind, filled: f64, total: f64, remaining: 
          commit, set fill_state.unresolved to null in agent-state.json and rerun this command; if it \
          committed, {if_committed}."
     )
+}
+
+/// [`unknown_round_help`] in signer mode, where `cloud-agent store fill clear` edits the record.
+fn store_round_help(kind: UnresolvedKind, filled: f64, total: f64, remaining: f64, qty: f64) -> String {
+    use rust_decimal::prelude::FromPrimitive as _;
+    let amount = |v: f64| agent_logic::num::Dp(Decimal::from_f64(v).unwrap_or_default(), 6).to_string();
+    let rest = remaining - qty;
+    let if_committed = match kind {
+        UnresolvedKind::V1 => format!(
+            "rerun this command unchanged once the settlement status can be read: that run counts {qty} and pays the \
+             round's two processing fees, which the LP waits for before it allocates. `cloud-agent store fill clear` \
+             or another --amount skips those fees, so that trade does not settle and should not be counted"
+        ),
+        UnresolvedKind::Atomic if rest <= 0.000001 => {
+            "the order is complete: run `cloud-agent store fill clear --committed`, so the next run of this command \
+             starts a new order"
+                .to_string()
+        }
+        UnresolvedKind::Atomic => format!(
+            "run `cloud-agent store fill clear --committed`, which counts {qty} as filled, then rerun this command, \
+             or rerun with --amount {}",
+            amount(rest)
+        ),
+    };
+    format!(
+        "The order had filled {} of {} with {} remaining. If the round did not commit, run `cloud-agent store \
+         fill clear` and rerun this command; if it committed, {if_committed}.",
+        amount(filled),
+        amount(total),
+        amount(remaining)
+    )
+}
+
+/// What `cloud-agent store fill clear` did to the fill in progress.
+pub(crate) fn clear_round(handle: &StoreHandle, party_id: &str, committed: bool) -> Result<String> {
+    let mut fill = load_fill_state_from(handle, party_id)?.ok_or_else(|| anyhow::anyhow!("the store holds no fill in progress"))?;
+    let round = fill.unresolved.take().ok_or_else(|| anyhow::anyhow!("the fill in progress has no round of unknown outcome"))?;
+    if committed {
+        anyhow::ensure!(
+            round.kind == UnresolvedKind::Atomic,
+            "a committed V1 round is resolved by rerunning the fill command unchanged, which pays its processing fees"
+        );
+        fill.filled_total += round.qty;
+        fill.remaining = (fill.remaining - round.qty).max(0.0);
+    }
+    let said = if committed {
+        format!("round {} counted as filled: {} of {} filled, {} remaining", round.id, fill.filled_total, fill.total_amount, fill.remaining)
+    } else {
+        format!("round {} cleared as not committed: the fill goes on from {} remaining", round.id, fill.remaining)
+    };
+    save_fill_state_to(handle, party_id, fill)?;
+    Ok(said)
 }
 
 /// Why a saved order is not continued.
@@ -834,7 +889,10 @@ pub async fn run_fill_loop_in(
     // Shutdown signal for the fill loop (Ctrl-C sets persistent flag + wakes sleeps)
     let shutdown_flag = Arc::new(AtomicBool::new(false));
     let fill_shutdown = Arc::new(Notify::new());
-    let force_exit = || std::process::exit(1);
+    let force_exit = || {
+        agent_logic::store::stop_installed();
+        std::process::exit(1)
+    };
     let ctrl_c = watch_ctrl_c(tokio::signal::ctrl_c, shutdown_flag.clone(), fill_shutdown.clone(), force_exit);
     let _ctrl_c = AbortOnDrop(rt.spawn(ctrl_c));
 
@@ -1797,10 +1855,10 @@ pub(crate) fn load_fill_state_from(handle: &StoreHandle, party_id: &str) -> Resu
     Ok(Some(stored.fill_state))
 }
 
-fn save_fill_state_to(handle: &StoreHandle, party_id: &str, fill_state: SavedFillState) -> Result<()> {
+pub(crate) fn save_fill_state_to(handle: &StoreHandle, party_id: &str, fill_state: SavedFillState) -> Result<()> {
     let stored = StoredFill { party_id: party_id.to_string(), saved_at: clock::format_rfc3339(clock::now_utc()), fill_state };
     handle
-        .put_blocking(&fill_key()?, &serde_json::to_vec(&stored)?, &Expect::Any)
+        .put_own_blocking(&fill_key()?, &serde_json::to_vec(&stored)?)
         .map(|_| ())
         .map_err(|e| anyhow::anyhow!("the store refused the fill state ({})", e.code()))
 }
@@ -1871,27 +1929,24 @@ async fn v1_quote<C: Rfq>(
         rfq_response.lps_responded
     );
 
-    // Filter quotes by price limit
-    let within_limit = |q: &&RfqQuoteInfo| {
-        let price: f64 = q.price.parse().unwrap_or(0.0);
-        match params.direction {
-            FillDirection::Buy => price <= price_limit,
-            FillDirection::Sell => price >= price_limit,
-        }
+    // A quote is judged by the price its amounts imply, within the amount asked
+    let bounds = |asked: f64| QuoteBounds::new(asked, params.min_settlement, price_limit, params.direction);
+    let Some(first) = bounds(request_amount) else {
+        return V1Quote::Stop(NOT_A_NUMBER.to_string());
     };
-    let acceptable_quotes: Vec<_> = rfq_response.quotes.iter().filter(within_limit).collect();
+    let all_quotes: Vec<&RfqQuoteInfo> = rfq_response.quotes.iter().collect();
     if params.dry_run {
-        let best = pick_best_quote_opt(&acceptable_quotes, params.direction);
+        let best = pick_best_quote_opt(&all_quotes, &first);
         show_v1_quotes(&rfq_response, best, price_limit);
         return V1Quote::DryRun;
     }
 
     let (rfq_id, best_quote_id, best_price, best_qty, best_quote_qty) =
-        if let Some(best) = pick_best_quote_opt(&acceptable_quotes, params.direction) {
+        if let Some(best) = pick_best_quote_opt(&all_quotes, &first) {
             (
                 rfq_response.rfq_id.clone(),
                 best.quote_id.clone(),
-                best.price.clone(),
+                implied_price(&best.quantity, &best.quote_quantity),
                 best.quantity.clone(),
                 best.quote_quantity.clone(),
             )
@@ -1941,12 +1996,15 @@ async fn v1_quote<C: Rfq>(
                     return V1Quote::Retry;
                 }
             };
-            let retry_quotes: Vec<_> = retry_resp.quotes.iter().filter(within_limit).collect();
-            if let Some(best) = pick_best_quote_opt(&retry_quotes, params.direction) {
+            let Some(adapted) = bounds(request_amount) else {
+                return V1Quote::Stop(NOT_A_NUMBER.to_string());
+            };
+            let retry_quotes: Vec<&RfqQuoteInfo> = retry_resp.quotes.iter().collect();
+            if let Some(best) = pick_best_quote_opt(&retry_quotes, &adapted) {
                 (
                     retry_resp.rfq_id.clone(),
                     best.quote_id.clone(),
-                    best.price.clone(),
+                    implied_price(&best.quantity, &best.quote_quantity),
                     best.quantity.clone(),
                     best.quote_quantity.clone(),
                 )
@@ -2003,10 +2061,11 @@ fn show_v1_quotes(resp: &RequestQuotesResponse, best: Option<&RfqQuoteInfo>, pri
     );
     for q in &resp.quotes {
         agent_logic::out!(
-            "  Quote {} from {}: price {}, quantity {}, quote quantity {}, estimated fee {}",
+            "  Quote {} from {}: price {} (by its amounts {}), quantity {}, quote quantity {}, estimated fee {}",
             log_safe(&q.quote_id),
             log_safe(&q.lp_name),
             log_safe(&q.price),
+            implied_price(&q.quantity, &q.quote_quantity),
             log_safe(&q.quantity),
             log_safe(&q.quote_quantity),
             log_safe(&q.estimated_total_fee)
@@ -2030,7 +2089,7 @@ fn show_v1_quotes(resp: &RequestQuotesResponse, best: Option<&RfqQuoteInfo>, pri
             Px(price_limit, 6),
             log_safe(&q.quote_id),
             log_safe(&q.lp_name),
-            log_safe(&q.price)
+            implied_price(&q.quantity, &q.quote_quantity)
         ),
         None => agent_logic::out!("No quote is within the limit {}", Px(price_limit, 6)),
     }
@@ -2059,10 +2118,11 @@ fn show_atomic_quotes(
     );
     for q in &resp.quotes {
         agent_logic::out!(
-            "  Quote {} from {}: price {}, quantity {}, quote quantity {}, settlement fee {}",
+            "  Quote {} from {}: price {} (by its amounts {}), quantity {}, quote quantity {}, settlement fee {}",
             log_safe(&q.quote_id),
             log_safe(&q.lp_name),
             log_safe(&q.price),
+            implied_price(&q.quantity, &q.quote_quantity),
             log_safe(&q.quantity),
             log_safe(&q.quote_quantity),
             fee(q)
@@ -2086,7 +2146,7 @@ fn show_atomic_quotes(
             Px(price_limit, 6),
             log_safe(&q.quote_id),
             log_safe(&q.lp_name),
-            log_safe(&q.price)
+            implied_price(&q.quantity, &q.quote_quantity)
         ),
         None => agent_logic::out!("No quote is within the limit {}", Px(price_limit, 6)),
     }
@@ -2159,25 +2219,18 @@ async fn atomic_round<C: Rfq, S: AtomicSettle>(
         rfq_response.lps_requested, rfq_response.lps_responded
     );
 
-    let within_limit = |q: &&AtomicQuoteInfo| {
-        let price: f64 = q.price.parse().unwrap_or(0.0);
-        match params.direction {
-            FillDirection::Buy => price <= price_limit,
-            FillDirection::Sell => price >= price_limit,
-        }
+    let bounds = |asked: f64| QuoteBounds::new(asked, params.min_settlement, price_limit, params.direction);
+    let Some(first) = bounds(request_amount) else {
+        return AtomicRoundResult::Abort { reason: NOT_A_NUMBER.to_string(), marker: None };
     };
-    let acceptable: Vec<&AtomicQuoteInfo> = rfq_response.quotes.iter().filter(within_limit).collect();
+    let all_quotes: Vec<&AtomicQuoteInfo> = rfq_response.quotes.iter().collect();
     // Accepting has the LP reserve its holdings and a ticket and sign, so a dry run stops here
     if params.dry_run {
-        show_atomic_quotes(
-            &rfq_response,
-            pick_best_atomic_quote_opt(&acceptable, params.direction),
-            price_limit,
-        );
+        show_atomic_quotes(&rfq_response, pick_best_atomic_quote_opt(&all_quotes, &first), price_limit);
         return AtomicRoundResult::DryRun;
     }
 
-    let (rfq_id, best) = if let Some(best) = pick_best_atomic_quote_opt(&acceptable, params.direction)
+    let (rfq_id, best) = if let Some(best) = pick_best_atomic_quote_opt(&all_quotes, &first)
     {
         (rfq_response.rfq_id.clone(), best.clone())
     } else {
@@ -2220,9 +2273,11 @@ async fn atomic_round<C: Rfq, S: AtomicSettle>(
                 return AtomicRoundResult::Retry;
             }
         };
-        let retry_quotes: Vec<&AtomicQuoteInfo> =
-            retry_resp.quotes.iter().filter(within_limit).collect();
-        match pick_best_atomic_quote_opt(&retry_quotes, params.direction) {
+        let Some(adapted) = bounds(request_amount) else {
+            return AtomicRoundResult::Abort { reason: NOT_A_NUMBER.to_string(), marker: None };
+        };
+        let retry_quotes: Vec<&AtomicQuoteInfo> = retry_resp.quotes.iter().collect();
+        match pick_best_atomic_quote_opt(&retry_quotes, &adapted) {
             Some(best) => (retry_resp.rfq_id.clone(), best.clone()),
             None => {
                 warn!(
@@ -2257,7 +2312,7 @@ async fn atomic_round<C: Rfq, S: AtomicSettle>(
         .unwrap_or_else(|| "none".to_string());
     info!(
         "[round {}] Accepting atomic quote {} @ {} (qty={}, LP={}, settlement fee: {})",
-        round, best.quote_id, best.price, best.quantity, best.lp_name, fee_display
+        round, best.quote_id, implied_price(&best.quantity, &best.quote_quantity), best.quantity, best.lp_name, fee_display
     );
 
     let accept_resp = match client.accept_atomic(&rfq_id, &best.quote_id).await {
@@ -2322,43 +2377,102 @@ fn round_result(settled: Result<SwapOutcome>, round: u32, quote_id: &str, qty: f
     }
 }
 
-/// Pick the best atomic quote (lowest price for buy, highest for sell).
-fn pick_best_atomic_quote_opt<'a>(
-    quotes: &[&'a AtomicQuoteInfo],
-    direction: FillDirection,
-) -> Option<&'a AtomicQuoteInfo> {
-    match direction {
-        FillDirection::Buy => quotes.iter().min_by(|a, b| {
-            let pa: f64 = a.price.parse().unwrap_or(f64::MAX);
-            let pb: f64 = b.price.parse().unwrap_or(f64::MAX);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        FillDirection::Sell => quotes.iter().max_by(|a, b| {
-            let pa: f64 = a.price.parse().unwrap_or(f64::NEG_INFINITY);
-            let pb: f64 = b.price.parse().unwrap_or(f64::NEG_INFINITY);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        }),
+/// [`pick_best_quote_opt`] for atomic quotes.
+fn pick_best_atomic_quote_opt<'a>(quotes: &[&'a AtomicQuoteInfo], bounds: &QuoteBounds) -> Option<&'a AtomicQuoteInfo> {
+    fn amounts(q: &AtomicQuoteInfo) -> (&str, &str) {
+        (&q.quantity, &q.quote_quantity)
     }
-    .copied()
+    bounds.best(quotes, amounts)
 }
 
 use orderbook_proto::orderbook::RfqQuoteInfo;
 
-/// Pick the best quote, returning None if the list is empty
-fn pick_best_quote_opt<'a>(quotes: &[&'a RfqQuoteInfo], direction: FillDirection) -> Option<&'a RfqQuoteInfo> {
-    match direction {
-        FillDirection::Buy => quotes.iter().min_by(|a, b| {
-            let pa: f64 = a.price.parse().unwrap_or(f64::MAX);
-            let pb: f64 = b.price.parse().unwrap_or(f64::MAX);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        }),
-        FillDirection::Sell => quotes.iter().max_by(|a, b| {
-            let pa: f64 = a.price.parse().unwrap_or(f64::NEG_INFINITY);
-            let pb: f64 = b.price.parse().unwrap_or(f64::NEG_INFINITY);
-            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
-        }),
+/// The best quote `bounds` accept, by the price its amounts imply; none if no quote passes.
+fn pick_best_quote_opt<'a>(quotes: &[&'a RfqQuoteInfo], bounds: &QuoteBounds) -> Option<&'a RfqQuoteInfo> {
+    fn amounts(q: &RfqQuoteInfo) -> (&str, &str) {
+        (&q.quantity, &q.quote_quantity)
     }
-    .copied()
+    bounds.best(quotes, amounts)
+}
+
+/// Why a round cannot judge quotes: its own amount, minimum or limit.
+const NOT_A_NUMBER: &str = "the amount, minimum settlement or price limit is not a finite number";
+
+/// A quote's base quantity and the price its two amounts imply, quote per base; the LP's price
+/// text is only shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QuoteTerms {
+    quantity: Decimal,
+    price: Decimal,
+}
+
+impl QuoteTerms {
+    /// `None` unless both amounts are exact positive decimals.
+    fn of(quantity: &str, quote_quantity: &str) -> Option<Self> {
+        let quantity = exact_positive(quantity)?;
+        let price = exact_positive(quote_quantity)?.checked_div(quantity)?;
+        Some(Self { quantity, price })
+    }
+}
+
+/// Digits with at most one point between digits, above zero.
+fn exact_positive(text: &str) -> Option<Decimal> {
+    let (whole, fraction) = match text.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (text, None),
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || fraction.is_some_and(|f| !digits(f)) {
+        return None;
+    }
+    Decimal::from_str(text).ok().filter(|value| *value > Decimal::ZERO)
+}
+
+/// The price a quote's amounts imply, as shown; "none" when they do not parse.
+fn implied_price(quantity: &str, quote_quantity: &str) -> String {
+    QuoteTerms::of(quantity, quote_quantity).map_or_else(|| "none".to_string(), |terms| terms.price.normalize().to_string())
+}
+
+/// What a round may take: at most the amount asked, as sent to 10 places, at least the minimum,
+/// at a price within the limit.
+#[derive(Clone, Copy, Debug)]
+struct QuoteBounds {
+    asked: Decimal,
+    min: Decimal,
+    limit: Decimal,
+    direction: FillDirection,
+}
+
+impl QuoteBounds {
+    fn new(asked: f64, min: f64, limit: f64, direction: FillDirection) -> Option<Self> {
+        use rust_decimal::prelude::FromPrimitive as _;
+        let exact = |value: f64| Decimal::from_f64(value).filter(|_| value.is_finite());
+        Some(Self { asked: exact(asked)?.round_dp(10), min: exact(min)?, limit: exact(limit)?, direction })
+    }
+
+    /// The quote's terms, if they are within these bounds.
+    fn terms(&self, quantity: &str, quote_quantity: &str) -> Option<QuoteTerms> {
+        let terms = QuoteTerms::of(quantity, quote_quantity)?;
+        let priced = match self.direction {
+            FillDirection::Buy => terms.price <= self.limit,
+            FillDirection::Sell => terms.price >= self.limit,
+        };
+        (priced && terms.quantity >= self.min && terms.quantity <= self.asked).then_some(terms)
+    }
+
+    /// Among the quotes within these bounds, the lowest implied price for a buy, the highest
+    /// for a sell.
+    fn best<'a, Q>(&self, quotes: &[&'a Q], amounts: fn(&Q) -> (&str, &str)) -> Option<&'a Q> {
+        let priced = quotes.iter().filter_map(|q| {
+            let (quantity, quote_quantity) = amounts(q);
+            self.terms(quantity, quote_quantity).map(|terms| (*q, terms.price))
+        });
+        match self.direction {
+            FillDirection::Buy => priced.min_by(|a, b| a.1.cmp(&b.1)),
+            FillDirection::Sell => priced.max_by(|a, b| a.1.cmp(&b.1)),
+        }
+        .map(|(q, _)| q)
+    }
 }
 
 #[cfg(test)]
@@ -2705,6 +2819,21 @@ mod tests {
         assert!(last.contains("rerun this command unchanged") && last.contains("processing fees"), "{last}");
     }
 
+    // In signer mode the record is the store's fill-state.json: the help names the command that edits it
+    #[test]
+    fn signer_mode_help_names_store_fill_clear() {
+        for kind in [UnresolvedKind::V1, UnresolvedKind::Atomic] {
+            for (remaining, qty) in [(6.0, 1.5), (1.0, 1.0)] {
+                let help = store_round_help(kind, 4.0, 10.0, remaining, qty);
+                assert!(help.contains("`cloud-agent store fill clear`") && !help.contains("agent-state.json"), "{help}");
+            }
+        }
+        let atomic = store_round_help(UnresolvedKind::Atomic, 4.0, 10.0, 6.0, 1.5);
+        assert!(atomic.contains("fill clear --committed`, which counts 1.5") && atomic.contains("--amount 4.500000"), "{atomic}");
+        let v1 = store_round_help(UnresolvedKind::V1, 4.0, 10.0, 6.0, 1.5);
+        assert!(v1.contains("rerun this command unchanged") && !v1.contains("--committed"), "{v1}");
+    }
+
     /// Removes its directory when dropped, also when a test fails.
     struct ScratchDir(PathBuf);
 
@@ -2942,13 +3071,18 @@ mod tests {
         }
     }
 
+    /// 10 base at `price`, its quote quantity matching.
+    fn total_at(price: &str) -> String {
+        (Decimal::from_str(price).unwrap() * Decimal::TEN).normalize().to_string()
+    }
+
     fn v1_quote_at(id: &str, price: &str) -> RfqQuoteInfo {
         RfqQuoteInfo {
             quote_id: id.into(),
             lp_name: "lp-1".into(),
             price: price.into(),
             quantity: "10".into(),
-            quote_quantity: "1.5".into(),
+            quote_quantity: total_at(price),
             ..Default::default()
         }
     }
@@ -2959,9 +3093,50 @@ mod tests {
             lp_name: "lp-1".into(),
             price: price.into(),
             quantity: "10".into(),
-            quote_quantity: "1.5".into(),
+            quote_quantity: total_at(price),
             ..Default::default()
         }
+    }
+
+    fn quote_with(id: &str, price: &str, quantity: &str, quote_quantity: &str) -> RfqQuoteInfo {
+        RfqQuoteInfo {
+            quote_id: id.into(),
+            lp_name: "lp-1".into(),
+            price: price.into(),
+            quantity: quantity.into(),
+            quote_quantity: quote_quantity.into(),
+            ..Default::default()
+        }
+    }
+
+    // A quote's price text used to decide, so an LP could name any amounts below a low price
+    #[test]
+    fn a_quote_is_judged_by_the_price_its_amounts_imply_within_the_amount_asked() {
+        let buy = QuoteBounds::new(10.0, 5.0, 0.2, FillDirection::Buy).unwrap();
+        let pick = |quotes: &[RfqQuoteInfo]| {
+            let refs: Vec<&RfqQuoteInfo> = quotes.iter().collect();
+            pick_best_quote_opt(&refs, &buy).map(|q| q.quote_id.clone())
+        };
+        assert_eq!(pick(&[quote_with("a", "0.01", "10", "20")]), None, "the amounts imply 2.0, not the 0.01 named");
+        assert_eq!(pick(&[quote_with("b", "x", "10", "1.5")]), Some("b".into()), "the price text is only shown");
+        assert_eq!(pick(&[quote_with("c", "0.1", "1000", "100")]), None, "more than the amount asked");
+        assert_eq!(pick(&[quote_with("d", "0.1", "4", "0.4")]), None, "less than the minimum");
+        for (quantity, total) in [("ten", "1.5"), ("10", "1e1"), ("-10", "1.5"), ("0", "0"), ("10.", "1.5"), (" 10", "1.5"), ("10", "0")] {
+            assert_eq!(pick(&[quote_with("e", "0.15", quantity, total)]), None, "{quantity} / {total}");
+        }
+        let cheap_text = quote_with("f", "0.001", "10", "1.9");
+        let cheap = quote_with("g", "0.19", "10", "1.6");
+        assert_eq!(pick(&[cheap_text, cheap]), Some("g".into()), "ranked by the implied price");
+
+        let sell = QuoteBounds::new(10.0, 5.0, 0.2, FillDirection::Sell).unwrap();
+        let low = quote_with("h", "9", "10", "1.5");
+        let high = quote_with("i", "0.21", "10", "2.1");
+        let refs = vec![&low, &high];
+        assert_eq!(pick_best_quote_opt(&refs, &sell).map(|q| q.quote_id.as_str()), Some("i"));
+        assert_eq!(pick_best_quote_opt(&refs[..1], &sell), None, "an implied 0.15 is below a sell limit of 0.2");
+        assert!(QuoteBounds::new(f64::NAN, 5.0, 0.2, FillDirection::Buy).is_none());
+        assert_eq!(implied_price("10", "1.5"), "0.15");
+        assert_eq!(implied_price("10", "x"), "none");
     }
 
     // A dry run used to accept a real quote, so the LP proposed a DvP that nobody settled

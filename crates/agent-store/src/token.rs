@@ -77,6 +77,7 @@ pub fn split_kid(kid: &str) -> Result<(&str, &str)> {
     let parts = kid.split_once('.').filter(|(ring, token)| is_ring_id(ring) && is_token_id(token));
     match parts {
         Some(parts) if (3..=64).contains(&kid.len()) => Ok(parts),
+        _ if kid.len() > 64 => bail!("a key id of {} bytes is not <ring>.<token> of 3 to 64 of [A-Za-z0-9_-]", kid.len()),
         _ => bail!("{kid:?} is not a key id <ring>.<token> of 3 to 64 of [A-Za-z0-9_-]"),
     }
 }
@@ -257,7 +258,8 @@ fn decode_part<T: DeserializeOwned>(part: &str, what: &str) -> Result<T> {
     let bytes = URL_SAFE_NO_PAD
         .decode(part)
         .map_err(|_| anyhow!("the token's {what} is not base64url"))?;
-    serde_json::from_slice(&bytes).map_err(|e| anyhow!("the token's {what} does not parse: {e}"))
+    serde_json::from_slice(&bytes)
+        .map_err(|e| anyhow!("the token's {what} does not parse ({:?} at column {})", e.classify(), e.column()))
 }
 
 /// A token's key id and claims, read without checking its signature: for a runtime to see that
@@ -314,7 +316,7 @@ pub fn verify(token: &str, ring: &Ring, revoked: &Revocations, audience: &str, n
     ensure!(is_lp(&claims.sub), "the token names no LP");
     ensure!(!revoked.subs.contains(&claims.sub), "the tokens of {} are revoked", claims.sub);
     ensure!(is_host_role(&claims.hst), "the token names no host role");
-    ensure!(claims.aud == audience, "the token is for {}", claims.aud);
+    ensure!(claims.aud == audience, "the token is not for {audience}");
     ensure!(claims.exp > now, "the token expired");
     ensure!(claims.iat <= now.saturating_add(CLOCK_SKEW_SECS), "the token was issued in the future");
     ensure!(claims.exp.saturating_sub(claims.iat) <= MAX_TTL_SECS, "the token lives too long");
@@ -497,6 +499,35 @@ mod tests {
             Mint { issued_at: u64::MAX, ..base.clone() },
         ] {
             assert!(mint(&SEED, &bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_refused_tokens_own_text_stays_out_of_its_refusal() {
+        let token = minted("lp-01", "lp-host-01", "devnet", 86_400);
+        let none = Revocations::default();
+        let parts: Vec<&str> = token.split('.').collect();
+        let claims = |json: String| format!("{}.{}.{}", parts[0], URL_SAFE_NO_PAD.encode(json), parts[2]);
+        let other_aud = Claims {
+            sub: "lp-01".into(),
+            aud: "devnet\nFAKE".into(),
+            role: ROLE.into(),
+            hst: "lp-host-01".into(),
+            iat: NOW,
+            exp: NOW + 86_400,
+        };
+        let header = |kid: &str| {
+            let json = format!(r#"{{"alg":"{ALG}","typ":"{TYP}","kid":"{kid}","pk":"x"}}"#);
+            format!("{}.{}.{}", URL_SAFE_NO_PAD.encode(json), parts[1], parts[2])
+        };
+        let unknown = r#"{"sub":"lp-01","aud":"a","role":"r","hst":"h","iat":1,"exp":2,"x\nFAKE":1}"#;
+        for bad in [
+            claims(serde_json::to_string(&other_aud).unwrap()),
+            claims(unknown.to_string()),
+            header(&format!("r.{}FAKE", "t".repeat(4000))),
+        ] {
+            let refused = format!("{:#}", check(&bad, &none, NOW).unwrap_err());
+            assert!(!refused.contains("FAKE") && !refused.contains('\n') && refused.len() < 200, "{refused}");
         }
     }
 

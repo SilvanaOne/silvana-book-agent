@@ -410,8 +410,19 @@ fn encode(s: &Settle) -> Vec<u8> {
     if s.venue_listed {
         inputs.push(venue_contract(&s.venue_lp));
     }
+    // Canton seeds creates and exercises only
+    let seeded = |n: &&daml_transaction::Node| {
+        matches!(
+            n.versioned_node.as_ref(),
+            Some(daml_transaction::node::VersionedNode::V1(V1Node {
+                node_type: Some(NodeType::Create(_) | NodeType::Exercise(_)),
+                ..
+            }))
+        )
+    };
     let node_seeds = nodes
         .iter()
+        .filter(seeded)
         .map(|n| daml_transaction::NodeSeed {
             node_id: n.node_id.parse().unwrap(),
             seed: vec![7u8; 32],

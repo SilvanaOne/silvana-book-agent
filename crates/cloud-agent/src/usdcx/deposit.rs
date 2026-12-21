@@ -140,7 +140,8 @@ pub(crate) async fn deposit(
         units_to_decimal(balance)?
     );
     let needs_approve = chain.usdc_allowance(from).await? < value;
-    let (max_gas_wei, max_gas_eth) = chain.max_gas_cost(needs_approve).await?;
+    let quote = chain.max_gas_cost(needs_approve).await?;
+    let (max_gas_wei, max_gas_eth) = (quote.wei, quote.eth());
     ensure!(
         chain.eth_balance(from).await? >= max_gas_wei,
         "{} may not have enough ETH for gas (needs up to ~{max_gas_eth} ETH)",
@@ -165,6 +166,11 @@ pub(crate) async fn deposit(
         if needs_approve { "approve + " } else { "" }
     );
     agent_logic::out!("  Max gas cost:      ~{max_gas_eth} ETH");
+    agent_logic::out!(
+        "  Fees per gas:      up to {} gwei, of which priority {} gwei",
+        super::eth::gwei(quote.max_fee_per_gas),
+        super::eth::gwei(quote.max_priority_fee_per_gas)
+    );
     agent_logic::out!(
         "  Then:              {}",
         if agreement.pre_approval {
@@ -209,17 +215,21 @@ pub(crate) async fn deposit(
     log.save(&ctx.dir)?;
     agent_logic::out!("  Deposit:           {id}");
 
+    signer.reuse_nonces(log.failed_nonces(&lower(from)));
+    // One budget for both transactions: what the approval may cost is not the deposit's
+    let mut gas_spent = U256::ZERO;
     if needs_approve {
         // No deposit is signed until the approval is mined: its errors are final.
         let signed = match signer
             .sign_call(addr(ctx.eth.usdc), approve_calldata(ctx.eth, value))
             .await
-            .and_then(|s| within_gas_budget(s, max_gas_wei))
+            .and_then(|s| within_gas_budget(s, max_gas_wei, gas_spent))
         {
             Ok(s) => s,
             Err(e) => return fail_unsent(ctx, &mut log, &id, "approve not signed", e),
         };
         let hash = signed.hash;
+        gas_spent = signed.max_cost;
         if let Some(entry) = log.get_mut(&id) {
             entry.approve_tx = Some(hash.to_string());
         }
@@ -260,7 +270,7 @@ pub(crate) async fn deposit(
             deposit_calldata(ctx.eth, value, &party),
         )
         .await
-        .and_then(|s| within_gas_budget(s, max_gas_wei))
+        .and_then(|s| within_gas_budget(s, max_gas_wei, gas_spent))
     {
         Ok(s) => s,
         Err(e) => return fail_unsent(ctx, &mut log, &id, "deposit not signed; nothing sent", e),
@@ -326,14 +336,16 @@ fn mining_line(what: &str) -> String {
 /// How many times the gas cost confirmed before signing a signed transaction may reach.
 const GAS_BUDGET_FACTOR: u64 = 3;
 
-/// `signed`, unless its gas could cost more than [`GAS_BUDGET_FACTOR`] times `confirmed`.
-fn within_gas_budget(signed: SignedTx, confirmed: U256) -> Result<SignedTx> {
+/// `signed`, unless its gas and the `spent` of the deposit's earlier transaction could cost
+/// more than [`GAS_BUDGET_FACTOR`] times `confirmed`, which covers them both.
+fn within_gas_budget(signed: SignedTx, confirmed: U256, spent: U256) -> Result<SignedTx> {
     let budget = confirmed.saturating_mul(U256::from(GAS_BUDGET_FACTOR));
+    let total = spent.saturating_add(signed.max_cost);
     ensure!(
-        signed.max_cost <= budget,
-        "its gas could cost up to {} ETH, above {GAS_BUDGET_FACTOR}x the {} ETH shown before \
-         signing (gas prices rose or the fee estimate is off): run the deposit again",
-        wei_to_eth(signed.max_cost),
+        total <= budget,
+        "its gas could cost up to {} ETH with the approval's, above {GAS_BUDGET_FACTOR}x the {} ETH \
+         shown before signing (gas prices rose or the fee estimate is off): run the deposit again",
+        wei_to_eth(total),
         wei_to_eth(confirmed)
     );
     Ok(signed)
@@ -2480,8 +2492,9 @@ mod tests {
 
     #[test]
     fn a_signed_deposit_stays_within_the_gas_shown() {
-        use super::super::eth::{parse_private_key, sign_checked};
+        use super::super::eth::{FeeCaps, parse_private_key, sign_checked};
         let key = parse_private_key(&hex::encode(alloy_primitives::keccak256(b"gas budget"))).unwrap();
+        let caps = FeeCaps { max_fee: 1_000, priority: 1_000 };
         let signed = |max_fee: u128| {
             let tx = alloy_consensus::TxEip1559 {
                 chain_id: 1,
@@ -2490,12 +2503,16 @@ mod tests {
                 to: alloy_primitives::Address::repeat_byte(0x33).into(),
                 ..Default::default()
             };
-            sign_checked(&key, tx).unwrap()
+            sign_checked(&key, tx, &caps).unwrap()
         };
         let shown = U256::from(100_000u64 * 10);
-        assert!(within_gas_budget(signed(30), shown).is_ok());
-        let err = within_gas_budget(signed(31), shown).unwrap_err();
+        assert!(within_gas_budget(signed(30), shown, U256::ZERO).is_ok());
+        let err = within_gas_budget(signed(31), shown, U256::ZERO).unwrap_err();
         assert!(format!("{err:#}").contains("above 3x"), "{err:#}");
-        assert!(within_gas_budget(signed(1), U256::ZERO).is_err());
+        assert!(within_gas_budget(signed(1), U256::ZERO, U256::ZERO).is_err());
+        // The approval's gas counts against the same budget as the deposit's
+        let approve = signed(20).max_cost;
+        assert!(within_gas_budget(signed(10), shown, approve).is_ok());
+        assert!(within_gas_budget(signed(11), shown, approve).is_err());
     }
 }

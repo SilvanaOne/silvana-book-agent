@@ -414,6 +414,17 @@ const STORE_STOP_LIMIT: Duration = Duration::from_secs(10);
 const STORE_AGENT_TOML: &str = "the store's agent.toml";
 /// The exit code when another holder takes the agent's lease, so its unit starts it again.
 const LEASE_LOST_EXIT: i32 = 75;
+/// How long the releases may take when the agent's lease is lost, since the work goes on meanwhile.
+const LEASE_LOST_STOP_LIMIT: Duration = Duration::from_secs(2);
+
+/// In signer mode, releases the store's leases and stops it within `limit`.
+fn stop_store(limit: Duration) {
+    if let Some(start) = SIGNER_START.get()
+        && let Err(e) = start.store.shutdown(limit)
+    {
+        tracing::warn!("the store stopped late: {e:#}");
+    }
+}
 
 fn main() -> Result<()> {
     agent_logic::memory::configure_allocator();
@@ -496,6 +507,7 @@ fn main() -> Result<()> {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
                 agent_logic::errln!("Error: {}", cloud_agent::usdcx::rpc::redact(&format!("{e:#}")));
+                stop_store(STORE_STOP_LIMIT);
                 std::process::exit(3);
             }
             // The Ethereum endpoint may carry a key: an error shows it by its host only.
@@ -504,11 +516,7 @@ fn main() -> Result<()> {
         Ok(None) => Ok(()),
         Err(e) => Err(e),
     };
-    if let Some(start) = SIGNER_START.get()
-        && let Err(e) = start.store.shutdown(STORE_STOP_LIMIT)
-    {
-        tracing::warn!("the store stopped late: {e:#}");
-    }
+    stop_store(STORE_STOP_LIMIT);
     ran
 }
 
@@ -561,6 +569,14 @@ async fn refuse_unimported_folder(store: &agent_logic::store::StoreHandle) -> Re
         !held.iter().any(|k| k.as_str() == agent_logic::store::IMPORT_INCOMPLETE),
         "a `cloud-agent store import` did not finish: run it again"
     );
+    if let Some(mark) = held.iter().find(|k| k.as_str() == agent_logic::store::EXPORTED) {
+        let to = store.get(mark).await.ok().flatten().map(|item| String::from_utf8_lossy(&item.value).trim().to_string());
+        bail!(
+            "this agent's state was exported to {}, where it runs in disk mode: run `cloud-agent store import --from <that \
+             folder>` to run from the store again",
+            to.filter(|t| !t.is_empty()).unwrap_or_else(|| "a folder".to_string())
+        );
+    }
     let work = std::env::current_dir().ok();
     let agent = agent_logic::agent_dir::current();
     let places: [(Option<&Path>, &[&str]); 2] = [
@@ -600,6 +616,7 @@ async fn take_agent_lease(store: &agent_logic::store::StoreHandle) -> Result<age
         while lost.changed().await.is_ok() {
             if *lost.borrow() {
                 tracing::error!("another holder took the agent's lease; stopping at once");
+                stop_store(LEASE_LOST_STOP_LIMIT);
                 std::process::exit(LEASE_LOST_EXIT);
             }
         }
@@ -1293,7 +1310,7 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
     // Skip `control` commands so `control show --offline` makes zero network calls.
     // A dry run archives no session certificate beside the state file.
-    if !matches!(command, Commands::Control { .. }) {
+    if session_up_front(&command) {
         agent_logic::signer::SessionManager::ensure_for_config(
             &base_config,
             (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
@@ -1327,6 +1344,12 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
         tracing::warn!("the agent's lease was not released; it runs out by itself: {e:#}");
     }
     ran
+}
+
+/// Whether the session opens before the command runs; ceremony clients open their own, and a
+/// party still being onboarded has no op-cert to open one with.
+fn session_up_front(command: &Commands) -> bool {
+    !matches!(command, Commands::Control { .. } | Commands::Ceremony { .. })
 }
 
 /// How a configured command attaches to the control log; `None` for the control commands.
@@ -1587,6 +1610,7 @@ fn dry_run_refused(command: &Commands) -> Option<&'static str> {
         Commands::Onboard { .. } => Some("onboard"),
         Commands::Key { .. } => Some("key"),
         Commands::Hosting { .. } => Some("hosting"),
+        Commands::Store { .. } => Some("store"),
         _ => None,
     }
 }
@@ -2366,7 +2390,7 @@ mod tests {
         }
     }
 
-    // Onboarding, key and hosting commands ignored --dry-run and ran for real under it
+    // Onboarding, key, hosting and store commands ignored --dry-run and ran for real under it
     #[test]
     fn a_dry_run_of_onboard_key_or_hosting_is_refused_before_any_setup() {
         let onboard = [
@@ -2384,6 +2408,8 @@ mod tests {
             (&["key", "rotate-operational", "--dry-run"][..], "key"),
             (&["--dry-run", "hosting", "status"][..], "hosting"),
             (&onboard[..], "onboard"),
+            (&["--dry-run", "store", "import", "--from", "/nowhere"][..], "store"),
+            (&["--dry-run", "store", "fill", "clear"][..], "store"),
         ] {
             let err = prepare(parse(args).unwrap()).err().unwrap().to_string();
             assert!(
@@ -2473,6 +2499,20 @@ mod tests {
         assert!(opts.purpose == Purpose::Agent && opts.no_reject && opts.force);
         let info = parse(&["info", "balance"]).unwrap().command;
         assert_eq!(attach_options(&info, Flags::default()).unwrap().purpose, Purpose::Other);
+    }
+
+    #[test]
+    fn ceremony_and_control_commands_open_no_session_up_front() {
+        for args in [
+            vec!["ceremony", "run", "--invite-code", "AGT-x", "--agent-name", "a"],
+            vec!["ceremony", "status"],
+            vec!["control", "sync"],
+        ] {
+            assert!(!session_up_front(&parse(&args).unwrap().command), "{args:?}");
+        }
+        for args in [vec!["agent"], vec!["info", "balance"]] {
+            assert!(session_up_front(&parse(&args).unwrap().command), "{args:?}");
+        }
     }
 
     fn refused(args: &[&str]) -> bool {

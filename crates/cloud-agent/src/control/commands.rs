@@ -869,10 +869,10 @@ async fn count_uses(desk: Answers<'_>, lock: &ControlLock, id: &Uuid7, at: i64) 
             Ok(())
         })
         .await;
-    if let Err(e) = counted {
-        error!("agent control: command {id} executed but its use was not counted: {e:#}");
-    }
-    Ok(())
+    counted.map_err(|e| {
+        error!("agent control: command {id} executed but its use was not counted; it stays executing until it is: {e:#}");
+        e.context(format!("command {id} executed but its use was not counted yet"))
+    })
 }
 
 fn usage_entries(usage: &[UsageDelta]) -> Vec<CommandUsage> {

@@ -2594,6 +2594,9 @@ pub async fn run_subscription(
                 party: config.party_id.clone(),
                 app_party: app.clone(),
                 amount: amount.clone(),
+                limit: Some(limit.clone()),
+                locked_amount: Some(locked_amount.clone()),
+                lock_days: Some(lock_days),
             };
             let result = client
                 .submit_transaction(

@@ -425,7 +425,9 @@ fn build(o: &Map<String, Value>, format: Format, source: &Source) -> Result<Reco
     let expectation = match format {
         Format::LedgerService => None,
         Format::Agent | Format::Fixture | Format::E2e => {
-            Some(expectation_of(o.get("expectation"))?)
+            let mut expectation = expectation_of(o.get("expectation"))?;
+            with_recorded_terms(&mut expectation, o.get("recorded_terms"))?;
+            Some(expectation)
         }
     };
     let request = match format {
@@ -458,6 +460,23 @@ fn build(o: &Map<String, Value>, format: Format, source: &Source) -> Result<Reco
         expectation,
         request,
     })
+}
+
+/// An allocation's expectation with the terms its record keeps beside it, as the agent sends
+/// them.
+fn with_recorded_terms(expectation: &mut OperationExpectation, recorded: Option<&Value>) -> Result<(), String> {
+    let OperationExpectation::Allocate { terms, .. } = expectation else {
+        return Ok(());
+    };
+    match recorded.filter(|v| !v.is_null()) {
+        Some(recorded) if terms.is_none() => {
+            let parsed = serde_json::from_value(recorded.clone())
+                .map_err(|e| format!("the recorded terms do not parse: {e}"))?;
+            *terms = Some(parsed);
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// The recorded expectation; an operation this release does not know (a retired one, say)

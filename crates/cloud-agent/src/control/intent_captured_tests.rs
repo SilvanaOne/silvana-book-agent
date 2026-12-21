@@ -153,13 +153,22 @@ fn allocate_passes() {
 
 #[test]
 fn allocate_without_recorded_terms_is_refused() {
-    let platform = platform();
     for mut r in load("allocate") {
         if let OperationExpectation::Allocate { terms, .. } = &mut r.expectation {
             *terms = None;
         }
-        let result = content_check(&r, &platform);
-        assert!(matches!(result, Err(ContentRefusal::BadRequest(_))), "{}: {result:?}", r.id);
+        // The verification refuses it, before any content check
+        let v = tx_verifier::verify_and_hash_with(
+            &r.prepared,
+            &r.server_hash_base64,
+            &r.hashing_scheme_version,
+            &r.expectation,
+            captured_linked(),
+            false,
+        )
+        .unwrap();
+        let reason = v.rejection_reason.unwrap_or_default();
+        assert!(!v.accepted && reason.contains("no recorded DvP terms"), "{}: {reason}", r.id);
     }
 }
 

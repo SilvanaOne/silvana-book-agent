@@ -25,6 +25,8 @@ pub struct ContentEnv<'a> {
     pub open_purchase: &'a dyn Fn(&str) -> bool,
     /// When set, a venue's quote key must be one of these SPKIs, in hex.
     pub pinned_quote_keys: Option<&'a [String]>,
+    /// When set, the CC a request locks is this admin's.
+    pub pinned_cc_admin: Option<&'a str>,
 }
 
 /// Platform parties pinned in the agent's own env, never taken from server data.
