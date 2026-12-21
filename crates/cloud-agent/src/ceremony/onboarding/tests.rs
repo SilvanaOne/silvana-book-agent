@@ -236,3 +236,24 @@ fn hostings_are_the_same_in_any_order() {
     assert!(!same_hosting(&a, &Hosting { hosts: vec![host("PAR::a", 2)], confirmation_threshold: 1 }));
     assert_eq!(hosts_text(&Hosting { hosts: Vec::new(), confirmation_threshold: 1 }), "no hosts");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_evidence_is_kept_under_the_control_lease_in_the_agents_store() {
+    use agent_logic::control_store::{ControlStore, PendingInviteLink};
+    use agent_logic::store::{MemoryStore, Scope, StoreHandle};
+    let party = agent_logic::control_store::testing::party_for([0x4e; 32], "agent-1").unwrap();
+    let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &MemoryStore::new()).unwrap();
+    let store = ControlStore::in_store(handle, agent_control::Network::Devnet, &party);
+    let evidence = RegisterEvidence {
+        public_key_hex: "00".into(),
+        invite_code: "AGT-x".into(),
+        canonical_b64: "Y2Fu".into(),
+        signature_b64: "c2ln".into(),
+        recorded_at: 5,
+    };
+    assert!(store.write_evidence(&evidence).is_err(), "a write without the control lease is refused");
+    keep_evidence_in(&store, &evidence, Some("AGT-x-y")).await.unwrap();
+    assert_eq!(store.read_evidence().unwrap(), Some(evidence));
+    let invite = PendingInviteLink { invite_with_commitment: "AGT-x-y".into() };
+    assert_eq!(store.read_pending_invite_link().unwrap(), Some(invite));
+}

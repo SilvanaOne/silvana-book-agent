@@ -1293,7 +1293,7 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // daemon startup and all network CLI subcommands authenticate via `sid` from RPC #1.
     // Skip `control` commands so `control show --offline` makes zero network calls.
     // A dry run archives no session certificate beside the state file.
-    if !matches!(command, Commands::Control { .. }) {
+    if session_up_front(&command) {
         agent_logic::signer::SessionManager::ensure_for_config(
             &base_config,
             (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
@@ -1327,6 +1327,12 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
         tracing::warn!("the agent's lease was not released; it runs out by itself: {e:#}");
     }
     ran
+}
+
+/// Whether the session opens before the command runs; ceremony clients open their own, and a
+/// party still being onboarded has no op-cert to open one with.
+fn session_up_front(command: &Commands) -> bool {
+    !matches!(command, Commands::Control { .. } | Commands::Ceremony { .. })
 }
 
 /// How a configured command attaches to the control log; `None` for the control commands.
@@ -2473,6 +2479,20 @@ mod tests {
         assert!(opts.purpose == Purpose::Agent && opts.no_reject && opts.force);
         let info = parse(&["info", "balance"]).unwrap().command;
         assert_eq!(attach_options(&info, Flags::default()).unwrap().purpose, Purpose::Other);
+    }
+
+    #[test]
+    fn ceremony_and_control_commands_open_no_session_up_front() {
+        for args in [
+            vec!["ceremony", "run", "--invite-code", "AGT-x", "--agent-name", "a"],
+            vec!["ceremony", "status"],
+            vec!["control", "sync"],
+        ] {
+            assert!(!session_up_front(&parse(&args).unwrap().command), "{args:?}");
+        }
+        for args in [vec!["agent"], vec!["info", "balance"]] {
+            assert!(session_up_front(&parse(&args).unwrap().command), "{args:?}");
+        }
     }
 
     fn refused(args: &[&str]) -> bool {

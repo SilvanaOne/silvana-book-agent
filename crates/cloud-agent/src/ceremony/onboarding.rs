@@ -284,8 +284,8 @@ pub(crate) fn request_for(remote: &RemoteComposite, keys: &RemoteKeys, registere
 }
 
 /// Keeps the registration evidence, and the invite's link part if it has one, in the control store.
-fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
-    use agent_logic::control_store::{ChainNetwork, ControlEnv, PendingInviteLink};
+async fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
+    use agent_logic::control_store::{ChainNetwork, ControlEnv, ControlStore};
     let ChainNetwork::Mapped(network) = agent_logic::control_store::chain_network(config.canton_chain.as_deref()) else {
         bail!("CANTON_CHAIN is not devnet or mainnet");
     };
@@ -295,9 +295,21 @@ fn keep_evidence(config: &BaseConfig, registered: &Registered) -> Result<()> {
         party: Some(config.party_id.clone()),
         ..ControlEnv::from_process()
     };
-    let store = crate::keep_evidence(&env, network, &party, &registered.evidence)?;
-    if let Some(invite_with_commitment) = &registered.invite_with_commitment {
-        store.write_pending_invite_link(&PendingInviteLink { invite_with_commitment: invite_with_commitment.clone() })?;
+    let store = ControlStore::locate(&env, network, &party)?;
+    keep_evidence_in(&store, &registered.evidence, registered.invite_with_commitment.as_deref()).await
+}
+
+/// The evidence and the invite under the control store's lock, in the agent's store its lease.
+async fn keep_evidence_in(
+    store: &agent_logic::control_store::ControlStore,
+    evidence: &RegisterEvidence,
+    invite_with_commitment: Option<&str>,
+) -> Result<()> {
+    use agent_logic::control_store::PendingInviteLink;
+    let _lock = store.lock().await?;
+    store.write_evidence(evidence)?;
+    if let Some(invite) = invite_with_commitment {
+        store.write_pending_invite_link(&PendingInviteLink { invite_with_commitment: invite.to_owned() })?;
     }
     Ok(())
 }
@@ -509,7 +521,7 @@ pub(crate) async fn run_command(
                     let mut kept = serde_json::to_vec_pretty(&registered.registration)?;
                     kept.push(b'\n');
                     flow::keep_replacing(&registration_path(&folder), &kept)?;
-                    keep_evidence(config, &registered)?;
+                    keep_evidence(config, &registered).await?;
                     writeln!(
                         out,
                         "Registered {} (waiting list {}); the server hosts it on {}.",
