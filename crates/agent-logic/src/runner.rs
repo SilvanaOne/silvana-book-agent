@@ -937,7 +937,7 @@ async fn watch_ctrl_c<S>(
     if !next_ctrl_c(&mut signals).await {
         return;
     }
-    warn!("Ctrl-C received, shutting down gracefully...");
+    warn!("Ctrl-C or SIGTERM received, shutting down gracefully...");
     window.begin();
     shutdown.signal();
     if let Some(ref lp) = lp_shutdown {
@@ -946,11 +946,11 @@ async fn watch_ctrl_c<S>(
     if !next_ctrl_c(&mut signals).await {
         return;
     }
-    warn!("Second Ctrl-C received: cutting the stop short and saving state; a third exits at once");
+    warn!("Second stop signal received: cutting the stop short and saving state; a third exits at once");
     window.cut_short();
     arm_exit();
     if next_ctrl_c(&mut signals).await {
-        warn!("Third Ctrl-C received, forcing immediate shutdown");
+        warn!("Third stop signal received, forcing immediate shutdown");
         exit_now();
     }
 }
@@ -970,9 +970,24 @@ where
     }
 }
 
-/// Every Ctrl-C the process receives.
+/// Every Ctrl-C or SIGTERM the process receives.
 fn ctrl_c_signals() -> impl tokio_stream::Stream<Item = std::io::Result<()>> {
-    futures::stream::unfold((), |()| async { Some((signal::ctrl_c().await, ())) })
+    futures::stream::unfold((), |()| async { Some((stop_signal().await, ())) })
+}
+
+/// The next Ctrl-C or SIGTERM: a service manager's stop counts as a Ctrl-C. When SIGTERM cannot be
+/// watched (logged), the next Ctrl-C.
+pub async fn stop_signal() -> std::io::Result<()> {
+    match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => tokio::select! {
+            ctrl_c = signal::ctrl_c() => ctrl_c,
+            _ = term.recv() => Ok(()),
+        },
+        Err(e) => {
+            warn!("SIGTERM cannot be watched, so only Ctrl-C stops gracefully: {e}");
+            signal::ctrl_c().await
+        }
+    }
 }
 
 /// Run `exit` after `delay` on a plain thread, which a stuck runtime cannot hold up;
@@ -3389,6 +3404,19 @@ mod loop_tests {
         futures::stream::iter(script)
     }
 
+    #[tokio::test]
+    async fn a3_a_sigterm_is_a_stop_signal_as_ctrl_c_is() {
+        // The handler is in place before the signal is sent, so it cannot end the test run.
+        let _handler = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
+        let waiting = tokio::spawn(stop_signal());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let pid = std::process::id().to_string();
+        let sent = std::process::Command::new("kill").args(["-TERM", pid.as_str()]).status().unwrap();
+        assert!(sent.success());
+        let got = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(matches!(got, Ok(Ok(Ok(())))), "{got:?}");
+    }
+
     fn unavailable() -> std::io::Result<()> {
         Err(std::io::Error::other("no signal driver"))
     }
@@ -3437,7 +3465,7 @@ mod loop_tests {
         let w = watch(vec![Ok(())], StopWindow::new(Some(ms(100)))).await;
         assert!(w.shutdown.is_shutting_down() && w.lp.is_shutting_down());
         assert!(!w.window.is_cut() && !w.armed && !w.exited);
-        assert_eq!(logs.count("Ctrl-C received, shutting down gracefully..."), 1);
+        assert_eq!(logs.count("Ctrl-C or SIGTERM received, shutting down gracefully..."), 1);
         tokio::time::sleep(ms(150)).await;
         assert_eq!(w.window.remaining(), Some(Duration::ZERO), "the window began at the Ctrl-C");
     }
@@ -3451,7 +3479,7 @@ mod loop_tests {
         assert!(w.shutdown.is_shutting_down() && w.lp.is_shutting_down() && w.window.is_cut());
         assert_eq!(w.window.remaining(), Some(Duration::ZERO));
         assert!(w.armed && !w.exited, "the exit is armed, not run");
-        let second = "Second Ctrl-C received: cutting the stop short and saving state; a third exits at once";
+        let second = "Second stop signal received: cutting the stop short and saving state; a third exits at once";
         assert_eq!(logs.count(second), 1);
 
         let w = watch(vec![Ok(()), Ok(()), Ok(())], StopWindow::new(None)).await;

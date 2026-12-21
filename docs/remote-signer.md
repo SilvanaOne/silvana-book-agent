@@ -172,8 +172,24 @@ keeps the folder.
   Commands take only the leases of what they write: `control`, `counters`, `usdcx-burns`,
   `usdcx-deposits`, and `fill` for `buy` and `sell`. A lease runs 60 seconds and is renewed every
   20. If another holder takes the agent's lease, the agent exits at once with code 75.
-- **What stays on the host:** the logs. The snapshot, the session records and every other file
-  live in the store. The op-cert is read from the signer at each start and kept in memory.
+- **What stays on the host:** only the console or file logs (`LOG_DESTINATION`), which the store
+  also gets. The snapshot, the session records and every other file live in the store. The
+  op-cert is read from the signer at each start and kept in memory.
+- **Logs.** Every log line also goes to the store, as JSON with its time, level and target: at
+  once for WARN and ERROR, otherwise every second or at 10,000 lines or 900 KiB. A command's last
+  error goes there too. Before a line is queued, these are masked: the values of env variables
+  whose names hold `JWT`, `TOKEN`, `SECRET`, `PRIVATE_KEY`, `MNEMONIC` or `SEED` (16 bytes or
+  more) or `PASSWORD` or `SECRET` (8 bytes or more), as the env was at the start, plus
+  `ETHEREUM_RPC_URL` when a command sets it later; `*_URL` values with user info, a query or a
+  long path segment, and those parts on their own; JWTs; the values after `Bearer`, `Basic` and
+  `x-api-key`; and URLs' user info and query values. The agent never waits for the store: a full
+  queue drops its oldest INFO, DEBUG and TRACE lines first, and the next batch says how many,
+  counting batches the store refused. The store's transport (`h2`, `hyper`, `tower`, `tonic`)
+  sends only WARN and ERROR. A stop sends what is queued first, within half its time and at most
+  3 seconds; Ctrl-C and SIGTERM both stop the agent so. `LOG_STORE=off` keeps the logs on the host.
+- **The reference signer's log quota.** A party gets 64 MiB of logs a day; INFO and finer lines
+  may fill three quarters of it. Once the store refuses them, the agent sends only WARN and ERROR
+  until the next UTC day.
 - **Pins** come only from the config: in signer mode the agent writes no env file.
 - **Moving an agent in.** With the agent stopped, `cloud-agent store import --from <agent folder>`
   copies its state into the store, which must hold none, and reads each value back, a fill in

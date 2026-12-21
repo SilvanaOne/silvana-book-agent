@@ -1738,7 +1738,7 @@ pub async fn run_fill(
     control_survey::spawn_summary(fill_backend_shutdown.clone(), &config);
     let s = fill_backend_shutdown.clone();
     let ctrl_c = agent_logic::supervise::try_spawn("fill backend Ctrl-C", async move {
-        match tokio::signal::ctrl_c().await {
+        match agent_logic::runner::stop_signal().await {
             Ok(()) => s.signal(),
             Err(e) => warn!("Ctrl-C listener unavailable ({e}); the fill backend stops with the fill loop"),
         }

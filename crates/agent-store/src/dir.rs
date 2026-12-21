@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use crate::error::{Result, StoreCode, StoreError};
 use crate::names::{Holder, LeaseName, Scope, StateKey, Version, check_prefix};
 use crate::store::{
-    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, LogEvent, LogSink, RELEASED, StateStore, check_batch,
+    AgentConfig, ConfigSource, Expect, Item, Lease, LeaseStore, Level, LogEvent, LogSink, RELEASED, StateStore, check_batch,
     check_config, check_ttl, check_value, expected, fences,
 };
 use crate::{MAX_CONFIG, MAX_LIST, MAX_VALUE};
@@ -419,8 +419,12 @@ impl Inner {
         let path = dir.join(format!("{}.jsonl", day_of(now_ms)?));
         let mut f = fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path).map_err(io("log"))?;
         let size = f.metadata().map_err(io("log"))?.len();
-        if size.saturating_add(len64(text.len())) > self.quotas.log_day {
-            return Err(StoreError::too_large("the party's log is at its quota for the day"));
+        // INFO and finer lines may fill three quarters of the day, so WARN and ERROR keep room.
+        let quiet = events.iter().any(|e| matches!(e.level, Level::Info | Level::Debug | Level::Trace));
+        let cap = if quiet { self.quotas.log_day.saturating_mul(3).checked_div(4).unwrap_or(0) } else { self.quotas.log_day };
+        if size.saturating_add(len64(text.len())) > cap {
+            let what = if quiet { "its INFO and finer lines" } else { "the day" };
+            return Err(StoreError::too_large(format!("the party's log is at its quota for {what}")));
         }
         f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(io("log"))
     }

@@ -416,13 +416,31 @@ const STORE_AGENT_TOML: &str = "the store's agent.toml";
 const LEASE_LOST_EXIT: i32 = 75;
 /// How long the releases may take when the agent's lease is lost, since the work goes on meanwhile.
 const LEASE_LOST_STOP_LIMIT: Duration = Duration::from_secs(2);
+/// The log lines' share of that stop.
+const LEASE_LOST_LOG_LIMIT: Duration = Duration::from_millis(200);
 
-/// In signer mode, releases the store's leases and stops it within `limit`.
+/// In signer mode, sends the queued log lines, releases the store's leases and stops it within `limit`.
 fn stop_store(limit: Duration) {
     if let Some(start) = SIGNER_START.get()
         && let Err(e) = start.store.shutdown(limit)
     {
         tracing::warn!("the store stopped late: {e:#}");
+    }
+}
+
+/// As `stop_store`, giving the log lines `logs` of the `limit`.
+fn stop_store_with_logs(limit: Duration, logs: Duration) {
+    if let Some(start) = SIGNER_START.get()
+        && let Err(e) = start.store.shutdown_with_logs(limit, logs)
+    {
+        tracing::warn!("the store stopped late: {e:#}");
+    }
+}
+
+/// In signer mode the store also gets the command's last error; the console shows it once, on stderr.
+fn log_last_error(text: &str) {
+    if SIGNER_START.get().is_some() {
+        tracing::error!(target: agent_logic::logging::STORE_ONLY, "{text}");
     }
 }
 
@@ -506,7 +524,9 @@ fn main() -> Result<()> {
         Ok(Some(job)) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
-                agent_logic::errln!("Error: {}", cloud_agent::usdcx::rpc::redact(&format!("{e:#}")));
+                let text = cloud_agent::usdcx::rpc::redact(&format!("{e:#}"));
+                agent_logic::errln!("Error: {}", text);
+                log_last_error(&text);
                 stop_store(STORE_STOP_LIMIT);
                 std::process::exit(3);
             }
@@ -516,6 +536,9 @@ fn main() -> Result<()> {
         Ok(None) => Ok(()),
         Err(e) => Err(e),
     };
+    if let Err(e) = &ran {
+        log_last_error(&format!("{e:#}"));
+    }
     stop_store(STORE_STOP_LIMIT);
     ran
 }
@@ -616,7 +639,7 @@ async fn take_agent_lease(store: &agent_logic::store::StoreHandle) -> Result<age
         while lost.changed().await.is_ok() {
             if *lost.borrow() {
                 tracing::error!("another holder took the agent's lease; stopping at once");
-                stop_store(LEASE_LOST_STOP_LIMIT);
+                stop_store_with_logs(LEASE_LOST_STOP_LIMIT, LEASE_LOST_LOG_LIMIT);
                 std::process::exit(LEASE_LOST_EXIT);
             }
         }
@@ -1272,6 +1295,7 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
 fn use_ethereum_rpc(url: &str) {
     // SAFETY: no other thread reads the environment at this point.
     unsafe { std::env::set_var("ETHEREUM_RPC_URL", url) };
+    agent_logic::store_logs::add_secret("ETHEREUM_RPC_URL", url);
 }
 
 #[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]

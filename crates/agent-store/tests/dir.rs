@@ -79,7 +79,7 @@ async fn logs_land_in_the_file_of_the_stores_day_as_json_lines() {
 #[tokio::test]
 async fn each_party_is_held_to_its_quotas() {
     let root = folder();
-    let quotas = Quotas { keys: 2, bytes: 10, leases: 2, log_day: 200 };
+    let quotas = Quotas { keys: 2, bytes: 10, leases: 2, log_day: 400 };
     let store = DirStore::open_with(root.clone(), quotas).unwrap();
     let (a, b) = (Scope::new("devnet", "lp-01::1220ab").unwrap(), Scope::new("devnet", "lp-02::1220cd").unwrap());
     let holder = Holder::new("i-1", "boot-1").unwrap();
@@ -107,10 +107,12 @@ async fn each_party_is_held_to_its_quotas() {
     let other = store.acquire(&b, &name("agent"), &holder, now, ttl).await.unwrap();
     store.put(&b, &other, &key("one"), b"1234567890", &Expect::Any).await.unwrap();
 
-    let line = |n: usize| LogEvent { unix_ms: now, level: Level::Info, target: "agent".into(), line: "x".repeat(n) };
-    store.append(&a, &[line(100)]).await.unwrap();
-    assert!(full(store.append(&a, &[line(100)]).await), "past the day's log");
-    store.append(&b, &[line(100)]).await.unwrap();
+    let line = |level, n: usize| LogEvent { unix_ms: now, level, target: "agent".into(), line: "x".repeat(n) };
+    store.append(&a, &[line(Level::Info, 100)]).await.unwrap();
+    assert!(full(store.append(&a, &[line(Level::Info, 100)]).await), "past the day's share for INFO and finer");
+    store.append(&a, &[line(Level::Warn, 100)]).await.unwrap();
+    assert!(full(store.append(&a, &[line(Level::Error, 100)]).await), "past the day's log");
+    store.append(&b, &[line(Level::Info, 100)]).await.unwrap();
     let _ = std::fs::remove_dir_all(&root);
 }
 

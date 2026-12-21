@@ -1,12 +1,15 @@
-//! Shared logging initialization for orderbook agents
-//!
-//! Handles LOG_DESTINATION=console|file, LOG_DIR, LOG_FILE_PREFIX env vars.
+//! The agents' logging: LOG_DESTINATION=console|file, LOG_DIR and LOG_FILE_PREFIX; in signer mode
+//! the lines also go to the store (`store_logs`, off with LOG_STORE=off).
 
 use std::path::Path;
 
 use anyhow::{Context, Result};
 use tracing_appender::rolling::{RollingFileAppender, Rotation};
+use tracing_subscriber::filter::filter_fn;
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
+
+/// The target of lines meant for the store only, such as a command's last error.
+pub const STORE_ONLY: &str = "store_only";
 
 /// Initialize the tracing subscriber.
 ///
@@ -33,6 +36,10 @@ pub fn init_logging(verbose: bool, crate_names: &[&str], default_log_prefix: &st
         })
     };
 
+    let (shipper, not_started) = match crate::store_logs::start_for_installed() {
+        Ok(shipper) => (shipper, None),
+        Err(e) => (None, Some(e)),
+    };
     let installed = if logs_to_file() {
         let log_dir = std::env::var("LOG_DIR").unwrap_or_else(|_| "./logs".to_string());
         let log_prefix = std::env::var("LOG_FILE_PREFIX")
@@ -41,17 +48,22 @@ pub fn init_logging(verbose: bool, crate_names: &[&str], default_log_prefix: &st
         let (non_blocking, guard) = spawn_log_writer(file_appender);
         std::mem::forget(guard);
         tracing_subscriber::registry()
-            .with(fmt::layer().with_writer(non_blocking).with_ansi(true))
+            .with(fmt::layer().with_writer(non_blocking).with_ansi(true).with_filter(filter_fn(|m| m.target() != STORE_ONLY)))
+            .with(shipper.as_ref().map(crate::store_logs::layer))
             .with(filter)
             .try_init()
     } else {
         tracing_subscriber::registry()
-            .with(fmt::layer())
+            .with(fmt::layer().with_filter(filter_fn(|m| m.target() != STORE_ONLY)))
+            .with(shipper.as_ref().map(crate::store_logs::layer))
             .with(filter)
             .try_init()
     };
     if let Err(e) = installed {
         tracing::warn!("logging was already initialised; keeping the existing subscriber: {e}");
+    }
+    if let Some(e) = not_started {
+        tracing::warn!("the logs stay on this host: {e:#}");
     }
     Ok(())
 }

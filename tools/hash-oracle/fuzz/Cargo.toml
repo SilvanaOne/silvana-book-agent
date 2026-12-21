@@ -1,11 +1,9 @@
-# A fuzz target for the hash oracle: libFuzzer's inputs go to both hashers, which must
-# answer alike. Needs a nightly toolchain and cargo-fuzz (cargo install cargo-fuzz), then
-# from tools/hash-oracle: cargo +nightly fuzz run prepared_transaction_hash
-#
-# Not part of the oracle's workspace and not built by its tests: cargo-fuzz builds with a
-# nightly toolchain and sanitizer flags.
+# A fuzz target for the hash oracle: libFuzzer's inputs go to both hashers, which must answer alike.
+# Not in the oracle's workspace or its tests: cargo-fuzz builds it with nightly and sanitizer flags.
 [workspace]
 
+# From tools/hash-oracle, with cargo-fuzz installed, building under the repository's target/:
+# cargo +nightly fuzz run --target-dir "$(git rev-parse --show-toplevel)/target/hash-oracle-fuzz" prepared_transaction_hash
 [package]
 name = "hash-oracle-fuzz"
 version = "0.0.0"

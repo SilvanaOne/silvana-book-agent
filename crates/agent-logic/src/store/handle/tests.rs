@@ -226,3 +226,14 @@ fn a_late_write_of_an_own_key_cannot_replace_a_newer_one() {
     assert_eq!(value(&handle).as_deref(), Some(&b"5"[..]));
     handle.shutdown(STOP).unwrap();
 }
+
+#[test]
+fn appended_log_lines_reach_the_store_in_their_order() {
+    let store = MemoryStore::new();
+    let handle = start(&store);
+    let at = |unix_ms, line: &str| agent_store::LogEvent { unix_ms, level: agent_store::Level::Info, target: "t".into(), line: line.into() };
+    let batch = vec![at(1, "{\"n\":1}"), at(2, "{\"n\":2}")];
+    handle.append_logs_blocking(batch.clone()).unwrap();
+    assert_eq!(store.logs(&scope()).unwrap(), batch);
+    handle.shutdown(STOP).unwrap();
+}

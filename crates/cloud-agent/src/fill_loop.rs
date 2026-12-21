@@ -893,7 +893,7 @@ pub async fn run_fill_loop_in(
         agent_logic::store::stop_installed();
         std::process::exit(1)
     };
-    let ctrl_c = watch_ctrl_c(tokio::signal::ctrl_c, shutdown_flag.clone(), fill_shutdown.clone(), force_exit);
+    let ctrl_c = watch_ctrl_c(agent_logic::runner::stop_signal, shutdown_flag.clone(), fill_shutdown.clone(), force_exit);
     let _ctrl_c = AbortOnDrop(rt.spawn(ctrl_c));
 
     // Create orderbook client for RFQ operations (quotes, prices)
