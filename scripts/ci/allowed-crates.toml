@@ -1,2 +1,8 @@
 # Crates that a release or a mainnet build may use although they are fresh (younger than 7 days) or vulnerable.
 # make allow and make update write this file; every build prints it.
+
+[[fresh]]
+crate = "fips204"
+version = "0.5.2"
+until = "2026-12-27"
+reason = "fixes RUSTSEC-2026-0707"
