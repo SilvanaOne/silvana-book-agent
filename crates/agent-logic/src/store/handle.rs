@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_store::client::{CALL_TIMEOUT, SignerStore};
 use agent_store::{
@@ -55,7 +55,8 @@ enum Op {
     Take { name: &'static str, wait: Duration },
     Release { id: u64 },
     AppendLogs(Vec<LogEvent>),
-    Shutdown,
+    /// Stop by `by`, the caller's deadline: the leases first, then the log appends in flight.
+    Shutdown { by: Option<Instant> },
 }
 
 enum Answer {
@@ -324,10 +325,10 @@ impl StoreHandle {
 
     /// As [`Self::shutdown`], giving the queued log lines `logs` of the `limit`.
     pub fn shutdown_with_logs(&self, limit: Duration, logs: Duration) -> Result<()> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         crate::store_logs::flush_before_stop(self, logs.min(limit));
         let (tx, rx) = sync_channel(1);
-        if self.tx.send((Op::Shutdown, Responder::Blocking(tx))).is_ok() {
+        if self.tx.send((Op::Shutdown { by: started.checked_add(limit) }, Responder::Blocking(tx))).is_ok() {
             let _ = rx.recv_timeout(limit.saturating_sub(started.elapsed()));
         }
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner).take();
@@ -337,6 +338,11 @@ impl StoreHandle {
                 .map_err(|_| anyhow!("the store's thread did not stop in time")),
             None => Ok(()),
         }
+    }
+
+    /// Whether the store's thread has stopped, so no call reaches the store any more.
+    pub fn is_stopped(&self) -> bool {
+        self.tx.is_closed()
     }
 
     fn guard(&self, name: &'static str, answer: Answer) -> Result<LeaseGuard> {
@@ -483,8 +489,8 @@ where
     let mut taking: Vec<JoinHandle<()>> = Vec::new();
     let mut appending: Vec<JoinHandle<()>> = Vec::new();
     while let Some((op, reply)) = rx.recv().await {
-        if matches!(op, Op::Shutdown) {
-            stop(releasing, appending, taking, &held).await;
+        if let Op::Shutdown { by } = &op {
+            stop(releasing, appending, taking, &held, *by).await;
             let _ = reply.send(Ok(Answer::Done));
             return;
         }
@@ -502,32 +508,36 @@ where
             tasks.push(task);
         }
     }
-    stop(releasing, appending, taking, &held).await;
+    stop(releasing, appending, taking, &held, None).await;
 }
 
-/// The releases and log appends in flight finished, the takes in flight given up, then every lease
-/// released.
+/// The takes in flight given up, the releases in flight and every lease held released together,
+/// then the log appends in flight given the time left before `by`.
 async fn stop<S: LeaseStore + Clone + 'static>(
     releasing: Vec<JoinHandle<()>>,
     appending: Vec<JoinHandle<()>>,
     taking: Vec<JoinHandle<()>>,
     held: &HeldMap<S>,
+    by: Option<Instant>,
 ) {
     for task in &taking {
         task.abort();
     }
-    finish_releases(releasing.into_iter().chain(appending).collect()).await;
-    release_all(held).await;
+    let limit = RELEASE_LIMIT.saturating_add(MARGIN);
+    // No lease waits for a log line: when the agent's lease is lost, the process exits within 2 s.
+    futures::future::join(finish(releasing, limit), release_all(held)).await;
+    let left = by.map_or(limit, |by| by.saturating_duration_since(Instant::now()).min(limit));
+    finish(appending, left).await;
 }
 
-/// Waits, up to the release limit, for the releases still in flight, so a stop cuts none off.
-async fn finish_releases(releasing: Vec<JoinHandle<()>>) {
+/// Waits up to `limit` for the tasks still in flight, so a stop cuts none off that can finish.
+async fn finish(tasks: Vec<JoinHandle<()>>, limit: Duration) {
     let all = async {
-        for task in releasing {
+        for task in tasks {
             let _ = task.await;
         }
     };
-    let _ = tokio::time::timeout(RELEASE_LIMIT.saturating_add(MARGIN), all).await;
+    let _ = tokio::time::timeout(limit, all).await;
 }
 
 /// Releases every lease at once, all within one release limit.
@@ -642,7 +652,7 @@ where
                 let _ = reply.send(bounded(store.append(&scope, &events)).await.map(|()| Answer::Done));
             });
         }
-        Op::Shutdown => {
+        Op::Shutdown { .. } => {
             let _ = reply.send(Ok(Answer::Done));
         }
     }

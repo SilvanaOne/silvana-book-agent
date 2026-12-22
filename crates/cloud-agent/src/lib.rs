@@ -1721,12 +1721,8 @@ pub async fn run_fill(
     fill_lm
         .set_settlement_traffic(agent_logic::liquidity::settlement_traffic_cc(config.settlement_traffic_cc))
         .await;
-    // CloudSettlementBackend spawns the ACS / merge / payment-queue workers.
-    // Wire Ctrl-C and natural fill-loop completion to its `Shutdown` so those
-    // workers exit promptly instead of being cleaned up only when the runtime
-    // drops at process exit. (`run_fill_loop` has its own independent Ctrl-C
-    // handling — both observe the same signal; `tokio::signal::ctrl_c()` is
-    // idempotent across multiple awaiters.)
+    // The backend's ACS, merge and payment-queue workers stop on the fill loop's end or a Ctrl-C or
+    // SIGTERM (`runner::stop_signal`), which reaches this listener and the fill loop's alike.
     let fill_backend_shutdown = Shutdown::new();
     // A dry run archives no session certificate beside the state file
     agent_logic::signer::SessionManager::ensure_for_config(

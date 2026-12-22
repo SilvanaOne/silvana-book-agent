@@ -786,9 +786,11 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `--verbose`         | Enable verbose logging                                       |
 | `--config <PATH>`   | Path to agent.toml (default: `agent.toml`)                   |
 | `--config-dir <DIR>` | Run from this agent folder: `.env`, `agent.toml`, `agent-state.json`, `backups/` and `logs/` live there |
-| `--shutdown-timeout-secs <SECS>` | Longest stop after Ctrl-C, 1–3600 seconds (default: no overall limit) |
+| `--shutdown-timeout-secs <SECS>` | Longest stop after Ctrl-C or SIGTERM, 1–3600 seconds (default: no overall limit) |
 
-**Stopping the agent.** The first Ctrl-C starts a graceful stop: the agent takes no new work, lets the settlement steps in flight finish (up to 5 minutes for settlement tasks; a main-loop step can take up to `canton_op_timeout_secs`, default 600 s), cancels its grid orders and saves `agent-state.json`, which the next start resumes from. With `--shutdown-timeout-secs N` the stop is bounded: after N seconds the steps still running are dropped and picked up again at the next start, cancelling grid orders still gets up to 30 s, and the state is always saved, so a stop takes at most about N + 70 seconds. A second Ctrl-C cuts the stop short, saves the state and exits within 45 seconds; a third exits at once without saving.
+**Stopping the agent.** The first Ctrl-C or SIGTERM starts a graceful stop: the agent takes no new work, lets the settlement steps in flight finish (up to 5 minutes for settlement tasks; a main-loop step can take up to `canton_op_timeout_secs`, default 600 s), cancels its grid orders and saves `agent-state.json`, which the next start resumes from. With `--shutdown-timeout-secs N` the stop is bounded: after N seconds the steps still running are dropped and picked up again at the next start, cancelling grid orders still gets up to 30 s, and the state is always saved, so a stop takes at most about N + 70 seconds. A second Ctrl-C or SIGTERM cuts the stop short, saves the state and exits within 45 seconds; a third exits at once without saving. One that comes during the start, while the agent waits for its lease or the instrument registry, ends the start.
+
+**Under a service manager.** Give the agent `--shutdown-timeout-secs N` and the service a stop timeout of at least N + 80 seconds (systemd's `TimeoutStopSec=`; its default is 90 seconds): the agent also sends its queued log lines and releases its leases before it exits. When the stop timeout runs out, systemd kills the agent, which then saves no state and releases no lease.
 
 ### Full CLI Reference
 

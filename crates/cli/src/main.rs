@@ -98,8 +98,8 @@ enum Commands {
         /// Accept all proposals without verification (for migration from old worker without saved state)
         #[arg(long)]
         no_reject: bool,
-        /// Longest stop after Ctrl-C, 1-3600 seconds: steps still running then are dropped and resume
-        /// at the next start; cancelling grid orders gets 30s more (default: no overall limit)
+        /// Longest stop after Ctrl-C or SIGTERM, 1-3600 seconds: steps still running then are dropped and
+        /// resume at the next start; cancelling grid orders gets 30s more (default: no overall limit)
         #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..=3600))]
         shutdown_timeout_secs: Option<u64>,
     },
@@ -500,8 +500,8 @@ fn main() -> Result<()> {
     // Every command that loads an env file, before anything connects (the signer included):
     // no variable the server's template may set holds a `$` or a private key.
     cloud_agent::env::check_server_values(loaded.as_ref().map(|(file, body)| (file.as_path(), body.as_slice())))?;
-    start_signer_mode()?;
-    agent_logic::agent_dir::set(agent_folder(cli.env_file.as_deref(), onboarding)?)?;
+    choose_ethereum_rpc(&cli)?;
+    start_signer_mode(matches!(cli.command, Commands::Agent { .. }))?;
 
     // Initialize logging (LOG_DESTINATION=console|file). `control_survey` is the target of the
     // survey's lines, which observe mode relies on: its summary of what enforcing would refuse.
@@ -511,7 +511,21 @@ fn main() -> Result<()> {
         "cloud-agent",
     )?;
     agent_logic::panic_hook::install();
-    if let Some(dir) = &config_dir {
+
+    // From here on an error reaches the store too, the agent folder's included.
+    let ran = agent_folder(cli.env_file.as_deref(), onboarding)
+        .and_then(agent_logic::agent_dir::set)
+        .and_then(|()| run_command(cli, config_dir.as_deref()));
+    if let Err(e) = &ran {
+        log_last_error(&format!("{e:#}"));
+    }
+    stop_store(STORE_STOP_LIMIT);
+    ran
+}
+
+/// The command, once logging runs and the agent folder is set.
+fn run_command(cli: Cli, config_dir: Option<&Path>) -> Result<()> {
+    if let Some(dir) = config_dir {
         // Console logs share stdout with the output of the one-shot commands
         if matches!(cli.command, Commands::Agent { .. }) || agent_logic::logging::logs_to_file() {
             tracing::info!("Config folder: {}", dir.display());
@@ -519,9 +533,8 @@ fn main() -> Result<()> {
             agent_logic::errln!("Config folder: {}", dir.display());
         }
     }
-
-    let ran = match prepare(cli) {
-        Ok(Some(job)) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
+    match prepare(cli)? {
+        Some(job) => match run_on_runtime(job.run(), SHUTDOWN_GRACE) {
             // Something was or may have been submitted and is not finished.
             Err(e) if cloud_agent::usdcx::is_pending(&e) || cloud_agent::control::controller::is_pending(&e) => {
                 let text = cloud_agent::usdcx::rpc::redact(&format!("{e:#}"));
@@ -533,19 +546,47 @@ fn main() -> Result<()> {
             // The Ethereum endpoint may carry a key: an error shows it by its host only.
             other => other.map_err(|e| anyhow!("{}", cloud_agent::usdcx::rpc::redact(&format!("{e:?}")))),
         },
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    if let Err(e) = &ran {
-        log_last_error(&format!("{e:#}"));
+        None => Ok(()),
     }
-    stop_store(STORE_STOP_LIMIT);
-    ran
+}
+
+/// The node in the env file that an empty `ETHEREUM_RPC_URL` in the environment hid, set while the
+/// process is single-threaded, for a `usdcx` command that reads Ethereum: the file and the value.
+static FILE_ETHEREUM_RPC: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// Before any thread starts: when the environment holds `ETHEREUM_RPC_URL` empty, a `usdcx` command
+/// that reads Ethereum uses the node the env file names.
+fn choose_ethereum_rpc(cli: &Cli) -> Result<()> {
+    if !matches!(&cli.command, Commands::Usdcx { command, .. } if command.needs_ethereum()) {
+        return Ok(());
+    }
+    let env_file = match &cli.env_file {
+        Some(path) => Some(path.clone()),
+        None => cloud_agent::env::find_dotenv()?,
+    };
+    let current = std::env::var("ETHEREUM_RPC_URL").ok();
+    if let Some((file, value)) = ethereum_rpc_in_file(current.as_deref(), env_file.as_deref()) {
+        use_ethereum_rpc(&value);
+        let _ = FILE_ETHEREUM_RPC.set((file, value));
+    }
+    Ok(())
+}
+
+/// The env file's node, when `current` leaves `ETHEREUM_RPC_URL` unset and the file names one.
+fn ethereum_rpc_in_file(current: Option<&str>, env_file: Option<&Path>) -> Option<(PathBuf, String)> {
+    use cloud_agent::usdcx::rpc;
+    if !rpc::is_unset(current) {
+        return None;
+    }
+    let file = env_file?;
+    cloud_agent::read_env_value(file, "ETHEREUM_RPC_URL")
+        .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
+        .map(|value| (file.to_path_buf(), value))
 }
 
 /// In signer mode: the config from the signer, applied as an explicit env file is, with the
 /// store's control marker; then the store. Disk mode leaves everything as it is.
-fn start_signer_mode() -> Result<()> {
+fn start_signer_mode(daemon: bool) -> Result<()> {
     use agent_logic::signer::SignerMode;
     use agent_logic::store::StoreMode;
     let get = |k: &str| std::env::var(k).ok();
@@ -560,7 +601,13 @@ fn start_signer_mode() -> Result<()> {
         .enable_all()
         .build()
         .context("failed to start the runtime that reads the agent's config")?;
-    let fetched = runtime.block_on(async { tokio::time::timeout(SIGNER_START_LIMIT, agent_logic::store::start_signer(&link)).await });
+    let fetched = runtime.block_on(async {
+        // The agent's stop signals are counted from here on; failing that, from run_configured on.
+        if daemon {
+            let _ = agent_logic::runner::hold_stop_signals();
+        }
+        tokio::time::timeout(SIGNER_START_LIMIT, agent_logic::store::start_signer(&link)).await
+    });
     runtime.shutdown_timeout(Duration::from_secs(5));
     let start = fetched.map_err(|_| anyhow!("the signer at {link} gave no config in time"))??;
     let marker = start.marker.as_deref().map(|m| (agent_logic::control_store::MARKER_ENV, m));
@@ -1237,20 +1284,11 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
         && cloud_agent::usdcx::eth_network(network.as_deref(), &base_config).is_some()
     {
         use cloud_agent::usdcx::rpc;
-        let mut current = std::env::var("ETHEREUM_RPC_URL").ok();
+        let current = std::env::var("ETHEREUM_RPC_URL").ok();
         let mut noted = false;
-        if rpc::is_unset(current.as_deref()) {
-            // An empty variable in the environment hides a node in the env file: that one is used.
-            let in_file = env_file.as_deref().and_then(|file| {
-                cloud_agent::read_env_value(file, "ETHEREUM_RPC_URL")
-                    .filter(|v| rpc::direct_endpoint(Some(v)).is_some())
-                    .map(|value| (file, value))
-            });
-            if let Some((file, value)) = in_file {
-                use_ethereum_rpc(&value);
-                agent_logic::errln!("{}", rpc::hidden_note(&value, file));
-                current = Some(value);
-            }
+        if let Some((file, value)) = FILE_ETHEREUM_RPC.get().filter(|(_, v)| current.as_deref() == Some(v.as_str())) {
+            // An empty variable in the environment hid this node in the env file: it was set at the start.
+            agent_logic::errln!("{}", rpc::hidden_note(value, file));
         } else if cli.env_file.is_some()
             && let rpc::InEffect::Public(old) = rpc::in_effect(current.as_deref())
             && let Some(exported) = SHELL_ETHEREUM_RPC
@@ -1291,11 +1329,10 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     }))))
 }
 
-#[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
+#[expect(clippy::disallowed_methods, reason = "startup only, before any thread starts")]
 fn use_ethereum_rpc(url: &str) {
-    // SAFETY: no other thread reads the environment at this point.
+    // SAFETY: called before the signer's and the log threads start; no other thread runs yet.
     unsafe { std::env::set_var("ETHEREUM_RPC_URL", url) };
-    agent_logic::store_logs::add_secret("ETHEREUM_RPC_URL", url);
 }
 
 #[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
@@ -1314,6 +1351,13 @@ fn scrub_private_key_env() {
 async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     let ConfiguredCommand { config: mut base_config, command, flags, quote_for_atomic, eth_key, env_file } = job;
 
+    // The daemon's stop signals are counted from here on (in signer mode, since the start): one before
+    // or during the waits below ends the start, and one after them reaches the agent's own watcher.
+    let daemon = matches!(command, Commands::Agent { .. });
+    if daemon && let Err(e) = agent_logic::runner::watch_stop_signals() {
+        tracing::warn!("Ctrl-C and SIGTERM are watched only once the agent runs: {e}");
+    }
+
     // Checks that need no network fail before any registry wait
     preflight(&base_config, &command)?;
 
@@ -1323,7 +1367,10 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
         Some(store) => {
             refuse_unimported_folder(&store).await?;
             match &command {
-                Commands::Agent { .. } => Some(take_agent_lease(&store).await?),
+                Commands::Agent { .. } => match agent_logic::runner::unless_stopped(take_agent_lease(&store)).await {
+                    Some(lease) => Some(lease?),
+                    None => return stopped_before_start(),
+                },
                 _ => None,
             }
         }
@@ -1351,7 +1398,14 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
 
     // Instrument registry (CC → Amulet + DSO, USDC → registry, …) from orderbook-rpc;
     // `registry_need` decides whether a failure stops the command or is only logged.
-    load_registry(&mut base_config, registry_need(&command), REGISTRY_BACKOFF).await?;
+    let loading = load_registry(&mut base_config, registry_need(&command), REGISTRY_BACKOFF);
+    match agent_logic::runner::unless_stopped(loading).await {
+        Some(loaded) => loaded?,
+        None => return stopped_before_start(),
+    }
+    if daemon && agent_logic::runner::stop_requested() {
+        return stopped_before_start();
+    }
     let base_config = base_config;
 
     // Install the best-effort error reporter (ReportErrors -> orderbook-rpc)
@@ -1368,6 +1422,12 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
         tracing::warn!("the agent's lease was not released; it runs out by itself: {e:#}");
     }
     ran
+}
+
+/// A Ctrl-C or SIGTERM came before the agent started: nothing to stop but the start.
+fn stopped_before_start() -> Result<()> {
+    tracing::warn!("Ctrl-C or SIGTERM received before the agent started; exiting");
+    Ok(())
 }
 
 /// Whether the session opens before the command runs; ceremony clients open their own, and a
@@ -2791,6 +2851,31 @@ mod tests {
         // Without --config-dir it stays beside the env file
         assert_eq!(onboard_agent_toml(Path::new("custom.toml"), env_file, false), Path::new("/agents/a/sub/agent.toml"));
         assert_eq!(onboard_agent_toml(Path::new("agent.toml"), Path::new(".env"), false), Path::new("agent.toml"));
+    }
+
+    #[test]
+    fn ar15_the_stop_timeouts_help_names_sigterm() {
+        let mut command = Cli::command();
+        let help = command.find_subcommand_mut("agent").unwrap().render_long_help().to_string();
+        assert!(help.contains("Longest stop after Ctrl-C or SIGTERM, 1-3600 seconds"), "{help}");
+    }
+
+    // An empty ETHEREUM_RPC_URL in the environment gives way to the env file's node, chosen at
+    // the start (main calls this before the signer's and the log threads run)
+    #[test]
+    fn ar14_the_env_files_node_is_chosen_when_the_environment_holds_none() {
+        let dir = std::env::temp_dir().join(format!("eth-rpc-choice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent.env");
+        let node = "https://eth.example/v2/k3y-0123456789abcdef";
+        std::fs::write(&file, format!("ETHEREUM_RPC_URL={node}\n")).unwrap();
+        assert_eq!(ethereum_rpc_in_file(None, Some(&file)), Some((file.clone(), node.to_string())));
+        assert_eq!(ethereum_rpc_in_file(Some(" "), Some(&file)).map(|(_, v)| v).as_deref(), Some(node), "empty is unset");
+        assert_eq!(ethereum_rpc_in_file(Some("https://mine.example/k"), Some(&file)), None, "the environment's node stays");
+        assert_eq!(ethereum_rpc_in_file(None, None), None);
+        std::fs::write(&file, "ETHEREUM_RPC_URL=https://ethereum-rpc.publicnode.com\n").unwrap();
+        assert_eq!(ethereum_rpc_in_file(None, Some(&file)), None, "the old public default names no node");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

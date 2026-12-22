@@ -35,11 +35,29 @@ const SHORT_SECRET_MIN: usize = 8;
 const URL_KEY_MIN: usize = 20;
 /// The store's own transport: its lines below WARN stay out of the store.
 const TRANSPORT_TARGETS: [&str; 4] = ["h2", "hyper", "tower", "tonic"];
-/// Words after which a credential follows in a header or a log line.
-const AUTH_WORDS: [&str; 6] = ["Bearer ", "bearer ", "BEARER ", "Basic ", "basic ", "BASIC "];
+/// Words after which a credential follows, in any case.
+const AUTH_WORDS: [&str; 2] = ["bearer", "basic"];
+/// The `Token` scheme, only as written: the word is common in other lines.
+const TOKEN_WORD: &str = "Token";
+/// What stands between an auth word and its credential.
+const AUTH_GAP: &[u8] = b" \t:";
+/// Keys whose value is a credential, in any case.
+const CREDENTIAL_KEYS: [&str; 6] = ["x-api-key", "api-key", "api_key", "apikey", "x-auth-token", "authorization"];
+/// What stands between such a key and its value; a `:` or `=` must be part of it.
+const KEY_GAP: &[u8] = b"\"' :=\t";
+/// The schemes a key's value may start with, before its credential.
+const SCHEMES: [&str; 3] = ["bearer", "basic", "token"];
+/// Query names with these words carry credentials, in any case.
+const QUERY_SECRET_WORDS: [&str; 9] = ["token", "key", "secret", "pass", "pwd", "auth", "sig", "jwt", "session"];
+/// What a credential, a key's value or a URL's part is masked with.
+const MASK: &str = "<redacted>";
 const DAY_MS: i64 = 86_400_000;
+/// A refusal sent this soon after a UTC midnight may still count against the store's day before.
+const DAY_SKEW_MS: i64 = 15 * 60 * 1000;
 /// How long the sender waits after the store refused a batch of only WARN and ERROR lines as too large.
 const LOUD_BACKOFF: Duration = Duration::from_secs(60);
+/// While INFO and finer lines are dropped, how often a drop count goes out with no line beside it.
+const LONE_NOTE_EVERY: Duration = Duration::from_secs(600);
 
 /// When a batch goes out: at once for WARN and ERROR, otherwise after `tick` or at these sizes.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +67,8 @@ pub struct Limits {
     pub batch_bytes: usize,
     pub queue_events: usize,
     pub queue_bytes: usize,
+    /// How long the sender waits after a batch failed.
+    pub retry: Duration,
 }
 
 impl Default for Limits {
@@ -59,16 +79,27 @@ impl Default for Limits {
             batch_bytes: MAX_LOG_BYTES,
             queue_events: MAX_LOG_EVENTS.saturating_mul(4),
             queue_bytes: MAX_LOG_BYTES.saturating_mul(4),
+            retry: Duration::from_secs(1),
         }
     }
 }
 
 impl Limits {
-    /// Limits with room for at least one whole line in a batch and in the queue.
+    /// Limits with room for at least one whole line in a batch and in the queue, and batches the
+    /// store takes.
     fn check(&self) -> Result<()> {
         let line = MAX_LOG_LINE.saturating_add(TARGET_MAX).saturating_add(512);
-        if self.tick.is_zero() || self.batch_events == 0 || self.queue_events == 0 || self.batch_bytes < line || self.queue_bytes < line {
+        if self.tick.is_zero()
+            || self.retry.is_zero()
+            || self.batch_events == 0
+            || self.queue_events == 0
+            || self.batch_bytes < line
+            || self.queue_bytes < line
+        {
             bail!("the log limits leave no room for a line");
+        }
+        if self.batch_events > MAX_LOG_EVENTS || self.batch_bytes > MAX_LOG_BYTES {
+            bail!("the log limits pass the store's: at most {MAX_LOG_EVENTS} lines and {MAX_LOG_BYTES} bytes a batch");
         }
         Ok(())
     }
@@ -77,47 +108,187 @@ impl Limits {
 /// Delivers one batch to the store.
 pub type Deliver = Box<dyn Fn(Vec<LogEvent>) -> Result<()> + Send + Sync>;
 
+/// A batch failed because the store's thread has stopped: nothing can be sent any more.
+#[derive(Debug)]
+pub struct StoreStopped;
+
+impl std::fmt::Display for StoreStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the store has stopped")
+    }
+}
+
+impl std::error::Error for StoreStopped {}
+
+/// A queued line and its place in the order the lines came in.
+#[derive(Clone)]
+struct Queued {
+    seq: u64,
+    event: LogEvent,
+}
+
 #[derive(Default)]
 struct Queue {
-    events: VecDeque<LogEvent>,
+    /// WARN and ERROR lines, oldest first.
+    loud: VecDeque<Queued>,
+    /// INFO and finer lines, oldest first: a full queue drops these first.
+    quiet: VecDeque<Queued>,
+    next_seq: u64,
     bytes: usize,
-    /// How many queued lines are INFO or finer.
-    quiet: usize,
     dropped: u64,
     urgent: bool,
-    flushing: bool,
+    /// How many flushes wait; meanwhile what is queued goes out at once.
+    flushing: usize,
     sending: bool,
     stopped: bool,
+    /// The store's thread has stopped.
+    closed: bool,
     /// Until then INFO and finer lines are dropped: the store's day is full for them.
     quiet_until_ms: i64,
     /// Until then nothing is sent, after the store refused a batch of only WARN and ERROR.
     paused_until: Option<Instant>,
+    /// Until then nothing is sent, after a batch failed.
+    retry_at: Option<Instant>,
+    /// When a drop count last went out with no line beside it.
+    lone_note_at: Option<Instant>,
+}
+
+/// What the sending thread does next.
+#[derive(Debug, PartialEq, Eq)]
+enum Step {
+    Send,
+    Wait(Duration),
+    End,
+}
+
+/// A batch taken from the queue: the drop note, the count it carries, then the lines.
+struct Batch {
+    note: Option<LogEvent>,
+    noted: u64,
+    lines: Vec<Queued>,
 }
 
 impl Queue {
-    fn add(&mut self, event: LogEvent) {
-        self.bytes = self.bytes.saturating_add(size(&event));
-        if quiet(event.level) {
-            self.quiet = self.quiet.saturating_add(1);
-        }
-        self.events.push_back(event);
+    fn len(&self) -> usize {
+        self.loud.len().saturating_add(self.quiet.len())
     }
 
-    fn forget(&mut self, event: &LogEvent) {
-        self.bytes = self.bytes.saturating_sub(size(event));
-        if quiet(event.level) {
-            self.quiet = self.quiet.saturating_sub(1);
+    fn is_empty(&self) -> bool {
+        self.loud.is_empty() && self.quiet.is_empty()
+    }
+
+    fn add(&mut self, event: LogEvent) {
+        let queued = Queued { seq: self.next_seq, event };
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(size(&queued.event));
+        if quiet(queued.event.level) {
+            self.quiet.push_back(queued);
+        } else {
+            self.loud.push_back(queued);
+        }
+    }
+
+    /// Whether the oldest line queued is WARN or ERROR.
+    fn loud_first(&self) -> bool {
+        match (self.loud.front(), self.quiet.front()) {
+            (Some(loud), Some(quiet)) => loud.seq < quiet.seq,
+            (loud, _) => loud.is_some(),
+        }
+    }
+
+    fn oldest(&self) -> Option<&Queued> {
+        if self.loud_first() { self.loud.front() } else { self.quiet.front() }
+    }
+
+    fn take_oldest(&mut self) -> Option<Queued> {
+        let taken = if self.loud_first() { self.loud.pop_front() } else { self.quiet.pop_front() };
+        if let Some(q) = &taken {
+            self.bytes = self.bytes.saturating_sub(size(&q.event));
+        }
+        taken
+    }
+
+    /// Drops the oldest INFO or finer line, else the oldest line, counting it.
+    fn drop_one(&mut self) {
+        if let Some(gone) = self.quiet.pop_front().or_else(|| self.loud.pop_front()) {
+            self.bytes = self.bytes.saturating_sub(size(&gone.event));
+            self.dropped = self.dropped.saturating_add(1);
         }
     }
 
     /// Drops every queued INFO or finer line, counting them.
     fn drop_quiet(&mut self) {
-        let before = self.events.len();
-        self.events.retain(|e| !quiet(e.level));
-        let gone = before.saturating_sub(self.events.len());
-        self.dropped = self.dropped.saturating_add(u64::try_from(gone).unwrap_or(u64::MAX));
-        self.bytes = self.events.iter().fold(0usize, |sum, e| sum.saturating_add(size(e)));
-        self.quiet = 0;
+        let bytes = self.quiet.iter().fold(0usize, |sum, q| sum.saturating_add(size(&q.event)));
+        self.dropped = self.dropped.saturating_add(len64(self.quiet.len()));
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.quiet.clear();
+    }
+
+    /// Puts lines taken before any queued now back in front, in their order.
+    fn put_back(&mut self, lines: Vec<Queued>) {
+        for q in lines.into_iter().rev() {
+            self.bytes = self.bytes.saturating_add(size(&q.event));
+            if quiet(q.event.level) {
+                self.quiet.push_front(q);
+            } else {
+                self.loud.push_front(q);
+            }
+        }
+    }
+
+    /// Drops the oldest lines, INFO and finer first, until the queue is within `limits`.
+    fn trim(&mut self, limits: &Limits) {
+        while !self.is_empty() && (self.len() > limits.queue_events || self.bytes > limits.queue_bytes) {
+            self.drop_one();
+        }
+    }
+
+    /// The end of a pause or a retry wait still running at `now`.
+    fn held_until(&self, now: Instant) -> Option<Instant> {
+        [self.paused_until, self.retry_at].into_iter().flatten().filter(|until| *until > now).max()
+    }
+
+    fn paused(&self, now: Instant) -> bool {
+        self.paused_until.is_some_and(|until| until > now)
+    }
+
+    /// Whether a drop count goes out even with no line to carry it: while INFO lines are dropped,
+    /// at most every [`LONE_NOTE_EVERY`] unless a flush or the stop asks for it.
+    fn note_due(&self, now: Instant, now_ms: i64) -> bool {
+        self.dropped > 0
+            && (now_ms >= self.quiet_until_ms
+                || self.flushing > 0
+                || self.stopped
+                || self.lone_note_at.is_none_or(|at| now.saturating_duration_since(at) >= LONE_NOTE_EVERY))
+    }
+
+    /// The next step at `now`; `since` is when the current tick began, moved on when a tick ends
+    /// with nothing to send.
+    fn step(&self, limits: &Limits, since: &mut Instant, now: Instant, now_ms: i64) -> Step {
+        if self.closed {
+            return Step::End;
+        }
+        let waiting = !self.is_empty() || self.note_due(now, now_ms);
+        let held = self.held_until(now);
+        if self.stopped {
+            return if waiting && held.is_none() { Step::Send } else { Step::End };
+        }
+        if let Some(until) = held {
+            return Step::Wait(until.saturating_duration_since(now));
+        }
+        let mut elapsed = now.saturating_duration_since(*since);
+        if elapsed >= limits.tick {
+            if waiting {
+                return Step::Send;
+            }
+            *since = now;
+            elapsed = Duration::ZERO;
+        }
+        let full = self.len() >= limits.batch_events || self.bytes >= limits.batch_bytes;
+        if waiting && (self.urgent || self.flushing > 0 || full) {
+            return Step::Send;
+        }
+        Step::Wait(limits.tick.saturating_sub(elapsed))
     }
 }
 
@@ -150,8 +321,18 @@ fn next_day_ms(ms: i64) -> i64 {
     ms.div_euclid(DAY_MS).saturating_add(1).saturating_mul(DAY_MS)
 }
 
+/// Until when INFO and finer lines are dropped after the store refused them in a batch sent at
+/// `sent_ms`: the next UTC day, but within [`DAY_SKEW_MS`] of a midnight only that long more.
+fn quiet_until(sent_ms: i64) -> i64 {
+    if sent_ms.rem_euclid(DAY_MS) < DAY_SKEW_MS { sent_ms.saturating_add(DAY_SKEW_MS) } else { next_day_ms(sent_ms) }
+}
+
 fn size(e: &LogEvent) -> usize {
     e.line.len().saturating_add(e.target.len())
+}
+
+fn len64(n: usize) -> u64 {
+    u64::try_from(n).unwrap_or(u64::MAX)
 }
 
 fn quiet(level: Level) -> bool {
@@ -170,11 +351,19 @@ pub fn start_for_installed() -> Result<Option<Arc<Shipper>>> {
     if log_store_off(std::env::var_os(LOG_STORE_ENV).as_deref()) {
         return Ok(None);
     }
-    let sender = handle.clone();
-    let send: Deliver = Box::new(move |batch| sender.append_logs_blocking(batch).map_err(anyhow::Error::new));
+    let send = deliver_to(handle.clone());
     let shipper = Shipper::start(Some(handle), Limits::default(), secrets_from_env(std::env::vars_os()), send)?;
     *crate::sync::write(&SHIPPER) = Some(Arc::clone(&shipper));
     Ok(Some(shipper))
+}
+
+/// Delivers each batch to `handle`'s store; once its thread has stopped, fails with [`StoreStopped`].
+pub fn deliver_to(handle: StoreHandle) -> Deliver {
+    Box::new(move |batch| match handle.append_logs_blocking(batch) {
+        Ok(()) => Ok(()),
+        Err(_) if handle.is_stopped() => Err(anyhow::Error::new(StoreStopped)),
+        Err(e) => Err(anyhow::Error::new(e)),
+    })
 }
 
 /// Whether a `LOG_STORE` value keeps the logs out of the store.
@@ -242,52 +431,47 @@ impl Shipper {
         let event = LogEvent { unix_ms: now, level, target: cut(&single_line(target), TARGET_MAX), line: self.clean(raw, capped) };
         let event_size = size(&event);
         let mut q = locked(&self.queue);
+        if q.closed {
+            return;
+        }
         if quiet(level) && now < q.quiet_until_ms {
             q.dropped = q.dropped.saturating_add(1);
             return;
         }
-        while !q.events.is_empty()
-            && (q.events.len() >= self.limits.queue_events || q.bytes.saturating_add(event_size) > self.limits.queue_bytes)
-        {
-            let first_quiet = if q.quiet > 0 { q.events.iter().position(|e| quiet(e.level)) } else { None };
-            let at = match first_quiet {
-                Some(at) => at,
-                None if quiet(level) => {
-                    q.dropped = q.dropped.saturating_add(1);
-                    return;
-                }
-                None => 0,
-            };
-            if let Some(gone) = q.events.remove(at) {
-                q.forget(&gone);
+        while !q.is_empty() && (q.len() >= self.limits.queue_events || q.bytes.saturating_add(event_size) > self.limits.queue_bytes) {
+            if q.quiet.is_empty() && quiet(level) {
                 q.dropped = q.dropped.saturating_add(1);
+                return;
             }
+            q.drop_one();
         }
         q.add(event);
         q.urgent |= !quiet(level);
-        let due = q.urgent || q.events.len() >= self.limits.batch_events || q.bytes >= self.limits.batch_bytes;
+        let due = q.urgent || q.len() >= self.limits.batch_events || q.bytes >= self.limits.batch_bytes;
         drop(q);
         if due {
             self.changed.notify_all();
         }
     }
 
-    /// Asks for everything queued, dropped counts included, to go out, and waits for it up to `limit`.
+    /// Asks for everything queued, dropped counts included, to go out, and waits for it up to
+    /// `limit`; at once while the store refuses even WARN and ERROR lines.
     pub fn flush(&self, limit: Duration) {
         let started = Instant::now();
         let mut q = locked(&self.queue);
-        q.flushing = true;
+        q.flushing = q.flushing.saturating_add(1);
         self.changed.notify_all();
-        while (!q.events.is_empty() || q.sending || q.dropped > 0) && !q.stopped {
+        while (!q.is_empty() || q.sending || q.dropped > 0) && !q.stopped && !q.closed && !q.paused(Instant::now()) {
             let left = limit.saturating_sub(started.elapsed());
             if left.is_zero() {
                 break;
             }
             q = self.changed.wait_timeout(q, left).map_or_else(|e| e.into_inner().0, |(g, _)| g);
         }
+        q.flushing = q.flushing.saturating_sub(1);
     }
 
-    /// Ends the thread once the queue is empty; for tests.
+    /// Ends the thread once the queue is empty, or at once while a pause holds it; for tests.
     pub fn stop(&self) {
         locked(&self.queue).stopped = true;
         self.changed.notify_all();
@@ -300,7 +484,7 @@ impl Shipper {
 
     /// How many lines wait in the queue.
     pub fn queued(&self) -> usize {
-        locked(&self.queue).events.len()
+        locked(&self.queue).len()
     }
 
     fn add_secrets(&self, more: Vec<(String, String)>) {
@@ -313,87 +497,114 @@ impl Shipper {
         let text = String::from_utf8_lossy(raw);
         let line = single_line(text.trim_end_matches(['\n', '\r']));
         let redacted = redact(&line, &crate::sync::read(&self.secrets));
-        // A token the raw cap cut through is left out: its other part never reached redaction.
-        let kept = if capped { without_partial_token(&redacted) } else { redacted.as_str() };
-        cut(kept, MAX_LOG_LINE)
+        if capped {
+            // A token the raw cap cut through is left out: its other part never reached redaction.
+            cut_marked(without_partial_token(&redacted), MAX_LOG_LINE)
+        } else {
+            cut(&redacted, MAX_LOG_LINE)
+        }
     }
 
     fn run(&self, send: &Deliver) {
         SENDING_THREAD.with(|f| f.set(true));
-        while let Some((batch, note)) = self.next_batch() {
-            let lines = u64::try_from(batch.len()).unwrap_or(u64::MAX).saturating_sub(u64::from(note > 0));
-            let had_quiet = batch.iter().any(|e| quiet(e.level));
-            let outcome = if batch.is_empty() { Ok(()) } else { send(in_order(batch)) };
+        while let Some(Batch { note, noted, lines }) = self.next_batch() {
+            let all = len64(lines.len());
+            let quiet_lines = len64(lines.iter().filter(|l| quiet(l.event.level)).count());
+            // A mixed batch keeps its WARN and ERROR lines, should the store refuse its INFO lines.
+            let loud: Vec<Queued> = if quiet_lines > 0 && quiet_lines < all {
+                lines.iter().filter(|l| !quiet(l.event.level)).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let events: Vec<LogEvent> = note.into_iter().chain(lines.into_iter().map(|l| l.event)).collect();
+            let sent_ms = now_ms();
+            let outcome = if events.is_empty() { Ok(()) } else { send(in_order(events)) };
             let mut q = locked(&self.queue);
             q.sending = false;
-            if let Err(e) = outcome {
-                q.dropped = q.dropped.saturating_add(lines).saturating_add(note);
-                if too_large(&e) && had_quiet {
-                    q.quiet_until_ms = next_day_ms(now_ms());
+            match outcome {
+                Ok(()) => {}
+                Err(e) if e.downcast_ref::<StoreStopped>().is_some() => q.closed = true,
+                Err(e) if too_large(&e) && quiet_lines > 0 => {
+                    q.dropped = q.dropped.saturating_add(quiet_lines).saturating_add(noted);
+                    q.put_back(loud);
+                    q.quiet_until_ms = quiet_until(sent_ms);
                     q.drop_quiet();
-                } else if too_large(&e) {
-                    q.paused_until = Instant::now().checked_add(LOUD_BACKOFF);
+                    q.trim(&self.limits);
+                    q.urgent = !q.loud.is_empty();
                 }
-            }
-            if q.flushing && q.events.is_empty() && q.dropped == 0 {
-                q.flushing = false;
+                Err(e) => {
+                    q.dropped = q.dropped.saturating_add(all).saturating_add(noted);
+                    if too_large(&e) {
+                        q.paused_until = Instant::now().checked_add(LOUD_BACKOFF);
+                    } else {
+                        q.retry_at = Instant::now().checked_add(self.limits.retry);
+                    }
+                }
             }
             drop(q);
             self.changed.notify_all();
         }
     }
 
-    /// Waits until a batch is due, then takes it, with the dropped count first; also returns that count.
-    fn next_batch(&self) -> Option<(Vec<LogEvent>, u64)> {
+    /// Waits until a batch is due, then takes it, with the dropped count first.
+    fn next_batch(&self) -> Option<Batch> {
         let mut q = locked(&self.queue);
         let mut since = Instant::now();
         loop {
-            let waiting = !q.events.is_empty() || q.dropped > 0;
-            if q.stopped && !waiting {
-                return None;
+            match q.step(&self.limits, &mut since, Instant::now(), now_ms()) {
+                Step::End => return None,
+                Step::Send => break,
+                Step::Wait(wait) => {
+                    let wait = wait.max(Duration::from_millis(1));
+                    q = self.changed.wait_timeout(q, wait).map_or_else(|e| e.into_inner().0, |(g, _)| g);
+                }
             }
-            let paused = !q.stopped && q.paused_until.is_some_and(|until| Instant::now() < until);
-            let full = q.events.len() >= self.limits.batch_events || q.bytes >= self.limits.batch_bytes;
-            let due = !paused && (q.urgent || q.flushing || q.stopped || full || since.elapsed() >= self.limits.tick);
-            if due && waiting {
-                break;
-            }
-            if due {
-                q.flushing = false;
-                since = Instant::now();
-                self.changed.notify_all();
-            }
-            let wait = self.limits.tick.saturating_sub(since.elapsed()).max(Duration::from_millis(5));
-            q = self.changed.wait_timeout(q, wait).map_or_else(|e| e.into_inner().0, |(g, _)| g);
         }
         q.paused_until = None;
-        let note = q.dropped;
-        let mut batch = Vec::new();
-        let mut bytes = 0usize;
-        if note > 0 {
-            let first = q.events.front().map_or_else(now_ms, |e| e.unix_ms);
-            let message = format!("{note} log lines were dropped before they reached the store");
-            let line = serde_json::json!({ "level": "WARN", "fields": { "message": message }, "target": OWN_TARGET });
-            let event = LogEvent { unix_ms: first, level: Level::Warn, target: OWN_TARGET.to_string(), line: line.to_string() };
-            bytes = size(&event);
-            batch.push(event);
-            q.dropped = 0;
-        }
-        while let Some(front) = q.events.front() {
-            let next = size(front);
-            if batch.len() >= self.limits.batch_events || bytes.saturating_add(next) > self.limits.batch_bytes {
+        q.retry_at = None;
+        let noted = q.dropped;
+        let note = (noted > 0).then(|| drop_note(noted, q.oldest().map_or_else(now_ms, |o| o.event.unix_ms)));
+        q.dropped = 0;
+        let mut count = usize::from(note.is_some());
+        let mut bytes = note.as_ref().map_or(0, size);
+        let mut lines = Vec::new();
+        while let Some(next) = q.oldest().map(|o| size(&o.event)) {
+            if count >= self.limits.batch_events || bytes.saturating_add(next) > self.limits.batch_bytes {
                 break;
             }
-            if let Some(e) = q.events.pop_front() {
-                bytes = bytes.saturating_add(next);
-                q.forget(&e);
-                batch.push(e);
-            }
+            let Some(line) = q.take_oldest() else { break };
+            bytes = bytes.saturating_add(next);
+            count = count.saturating_add(1);
+            lines.push(line);
         }
-        q.urgent = q.events.len() > q.quiet;
+        if note.is_some() && lines.is_empty() {
+            q.lone_note_at = Some(Instant::now());
+        }
+        q.urgent = !q.loud.is_empty();
         q.sending = true;
-        Some((batch, note))
+        Some(Batch { note, noted, lines })
     }
+}
+
+/// The line that says how many lines never reached the store, shaped as the formatter's lines.
+fn drop_note(count: u64, unix_ms: i64) -> LogEvent {
+    let message = format!("{count} log lines were dropped before they reached the store");
+    let line = serde_json::json!({
+        "timestamp": timestamp(unix_ms),
+        "level": "WARN",
+        "fields": { "message": message },
+        "target": OWN_TARGET,
+    });
+    LogEvent { unix_ms, level: Level::Warn, target: OWN_TARGET.to_string(), line: line.to_string() }
+}
+
+/// A time as the formatter writes it: RFC 3339 in UTC, to the microsecond.
+fn timestamp(unix_ms: i64) -> String {
+    i128::from(unix_ms)
+        .checked_mul(1_000_000)
+        .and_then(|ns| time::OffsetDateTime::from_unix_timestamp_nanos(ns).ok())
+        .map(crate::clock::format_rfc3339_micros)
+        .unwrap_or_default()
 }
 
 /// A batch's times never go back, as the store requires, even when the clock does.
@@ -498,7 +709,10 @@ fn secret_forms(name: &str, value: &str) -> Vec<(String, String)> {
     }
     let mut forms = Vec::new();
     for v in values {
-        for form in [v.clone(), v.trim().to_string(), json_inner(&v), json_inner(v.trim())] {
+        let (whole, trimmed) = (json_inner(&v), json_inner(v.trim()));
+        // As written, inside a JSON string, and inside a JSON string that is itself logged as one.
+        let all = [json_inner(&whole), json_inner(&trimmed), whole, trimmed, v.trim().to_string(), v];
+        for form in all {
             if form.len() >= SHORT_SECRET_MIN && !forms.iter().any(|(_, f): &(String, String)| *f == form) {
                 forms.push((name.to_string(), form));
             }
@@ -521,7 +735,8 @@ fn url_holds_a_secret(value: &str) -> bool {
     authority.contains('@') || rest.contains('?') || rest.split(['/', '?', '#']).skip(1).any(|segment| segment.len() >= URL_KEY_MIN)
 }
 
-/// A URL's parts that may hold a key: its user info, long path segments and query values.
+/// A URL's parts that may hold a key: its user info and the password in it, long path segments
+/// and query values.
 fn url_secret_parts(value: &str) -> Vec<String> {
     let Some((_, rest)) = value.split_once("://") else {
         return Vec::new();
@@ -532,14 +747,17 @@ fn url_secret_parts(value: &str) -> Vec<String> {
     let authority = path.split('/').next().unwrap_or_default();
     if let Some((user_info, _)) = authority.rsplit_once('@') {
         parts.push(user_info.to_string());
+        if let Some((_, password)) = user_info.split_once(':') {
+            parts.push(password.to_string());
+        }
     }
     parts.extend(path.split('/').skip(1).filter(|s| s.len() >= URL_KEY_MIN).map(str::to_string));
     parts.extend(query.split('&').filter_map(|pair| pair.split_once('=')).map(|(_, v)| v.to_string()));
     parts
 }
 
-/// `line` with the secret values, JWTs, credentials after auth words and API-key headers, and URLs'
-/// user info and query values masked.
+/// `line` with the secret values, JWTs, credentials after auth words and credential keys, URLs'
+/// user info and query values, and query values with secret names masked.
 pub fn redact(line: &str, secrets: &[(String, String)]) -> String {
     let mut out = line.to_string();
     for (name, value) in secrets {
@@ -547,7 +765,7 @@ pub fn redact(line: &str, secrets: &[(String, String)]) -> String {
             out = out.replace(value.as_str(), &format!("<redacted {name}>"));
         }
     }
-    mask_urls(&mask_api_keys(&mask_auth(&mask_jwts(&out))))
+    mask_query_secrets(&mask_urls(&mask_keys(&mask_auth(&mask_jwts(&out)))))
 }
 
 fn token_char(b: u8) -> bool {
@@ -558,13 +776,51 @@ fn credential_char(b: u8) -> bool {
     token_char(b) || b"._~+/=".contains(&b)
 }
 
-/// The end of a run of `ok` bytes from `at`.
-fn run_end(bytes: &[u8], at: usize, ok: impl Fn(u8) -> bool) -> usize {
+/// The end of a run of `ok` bytes from `at`, at most `limit`.
+fn run_end_within(bytes: &[u8], at: usize, limit: usize, ok: impl Fn(u8) -> bool) -> usize {
     let mut end = at;
-    while bytes.get(end).is_some_and(|&b| ok(b)) {
+    while end < limit && bytes.get(end).is_some_and(|&b| ok(b)) {
         end = end.saturating_add(1);
     }
     end
+}
+
+/// The end of a run of `ok` bytes from `at`.
+fn run_end(bytes: &[u8], at: usize, ok: impl Fn(u8) -> bool) -> usize {
+    run_end_within(bytes, at, bytes.len(), ok)
+}
+
+/// The end of a credential from `at`: credential bytes, and escaped quotes (`\"`, also escaped
+/// again) with more of it after them.
+fn credential_end(bytes: &[u8], at: usize) -> usize {
+    let mut end = run_end(bytes, at, credential_char);
+    while end > at && bytes.get(end) == Some(&b'\\') {
+        let quote = run_end(bytes, end, |b| b == b'\\');
+        let next = quote.saturating_add(1);
+        if bytes.get(quote) != Some(&b'"') || !bytes.get(next).is_some_and(|&b| credential_char(b)) {
+            break;
+        }
+        end = run_end(bytes, next, credential_char);
+    }
+    end
+}
+
+/// The end of the gap from `at`: bytes of `gap` and escaped tabs (`\t`, also escaped again), and
+/// escaped quotes when `quotes`.
+fn gap_end(bytes: &[u8], at: usize, gap: &[u8], quotes: bool) -> usize {
+    let mut end = at;
+    loop {
+        end = run_end(bytes, end, |b| gap.contains(&b));
+        if bytes.get(end) != Some(&b'\\') {
+            return end;
+        }
+        let escaped = run_end(bytes, end, |b| b == b'\\');
+        match bytes.get(escaped) {
+            Some(b't') => end = escaped.saturating_add(1),
+            Some(b'"') if quotes => end = escaped.saturating_add(1),
+            _ => return end,
+        }
+    }
 }
 
 /// Joins `text`'s pieces, putting `mask` over each byte range `cuts` names (sorted, ASCII bounds);
@@ -605,40 +861,79 @@ fn mask_jwts(text: &str) -> String {
     splice(text, &cuts, "<redacted jwt>")
 }
 
-/// Cuts for the credential runs that follow each place `found` gives.
-fn credential_runs(bytes: &[u8], starts: impl Iterator<Item = usize>) -> Vec<(usize, usize)> {
-    let mut cuts: Vec<(usize, usize)> =
-        starts.filter_map(|start| Some((start, run_end(bytes, start, credential_char))).filter(|(s, e)| e > s)).collect();
-    cuts.sort_unstable();
-    cuts.dedup();
+/// Where each of `words` occurs in `haystack`, as (place, length), sorted.
+fn occurrences(haystack: &str, words: &[&str]) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = words.iter().flat_map(|w| haystack.match_indices(w).map(|(at, m)| (at, m.len()))).collect();
+    found.sort_unstable();
+    found
+}
+
+/// Cuts for the credential after each of `found`, which `start` finds after a match, if any; a
+/// match inside an earlier cut is skipped, so every byte is scanned once.
+fn credential_cuts(bytes: &[u8], found: &[(usize, usize)], start: impl Fn(usize) -> Option<usize>) -> Vec<(usize, usize)> {
+    let mut cuts = Vec::new();
+    let mut covered = 0usize;
+    for &(at, len) in found {
+        if at < covered {
+            continue;
+        }
+        let Some(from) = start(at.saturating_add(len)) else {
+            continue;
+        };
+        let end = credential_end(bytes, from);
+        if end > from {
+            cuts.push((from, end));
+            covered = end;
+        }
+    }
     cuts
 }
 
 fn mask_auth(text: &str) -> String {
     let bytes = text.as_bytes();
-    let mut starts = Vec::new();
-    for word in AUTH_WORDS {
-        let mut i = 0usize;
-        while let Some(found) = text.get(i..).and_then(|rest| rest.find(word)) {
-            let start = i.saturating_add(found).saturating_add(word.len());
-            starts.push(start);
-            i = start;
-        }
-    }
-    splice(text, &credential_runs(bytes, starts.into_iter()), "<redacted>")
+    let mut found = occurrences(&text.to_ascii_lowercase(), &AUTH_WORDS);
+    found.extend(occurrences(text, &[TOKEN_WORD]));
+    found.sort_unstable();
+    let start = |after: usize| Some(gap_end(bytes, after, AUTH_GAP, false)).filter(|start| *start > after);
+    splice(text, &credential_cuts(bytes, &found, start), MASK)
 }
 
-fn mask_api_keys(text: &str) -> String {
+fn mask_keys(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let bytes = text.as_bytes();
-    let mut starts = Vec::new();
-    let mut i = 0usize;
-    while let Some(found) = lower.get(i..).and_then(|rest| rest.find("x-api-key")) {
-        let after = i.saturating_add(found).saturating_add("x-api-key".len());
-        starts.push(run_end(bytes, after, |b| b"\"': =\\".contains(&b)));
-        i = after;
+    let found = occurrences(&lower, &CREDENTIAL_KEYS);
+    let start = |after: usize| {
+        let gap_to = gap_end(bytes, after, KEY_GAP, true);
+        // A key named in a sentence has no value: a header, a field or a query gives it one.
+        let gap = bytes.get(after..gap_to).unwrap_or_default();
+        gap.iter().any(|b| matches!(b, b':' | b'=')).then(|| after_scheme(&lower, bytes, gap_to))
+    };
+    splice(text, &credential_cuts(bytes, &found, start), MASK)
+}
+
+/// Where a value's credential starts: after its scheme word and the spaces after it, if it has one.
+fn after_scheme(lower: &str, bytes: &[u8], at: usize) -> usize {
+    for scheme in SCHEMES {
+        if lower.get(at..).is_some_and(|rest| rest.starts_with(scheme)) {
+            let word_end = at.saturating_add(scheme.len());
+            let start = run_end(bytes, word_end, |b| b == b' ' || b == b'\t');
+            if start > word_end {
+                return start;
+            }
+        }
     }
-    splice(text, &credential_runs(bytes, starts.into_iter()), "<redacted>")
+    at
+}
+
+/// The end of a URL's run or value from `at`: a byte `stop` names ends it but an earlier mask does
+/// not, so a value a key's or an auth word's mask cut into is still masked whole.
+fn url_run_end(text: &str, at: usize, stop: impl Fn(u8) -> bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut end = run_end(bytes, at, |b| !stop(b));
+    while text.get(end..).is_some_and(|rest| rest.starts_with(MASK)) {
+        end = run_end(bytes, end.saturating_add(MASK.len()), |b| !stop(b));
+    }
+    end
 }
 
 fn mask_urls(text: &str) -> String {
@@ -648,15 +943,16 @@ fn mask_urls(text: &str) -> String {
     let mut i = 0usize;
     while let Some(found) = text.get(i..).and_then(|rest| rest.find("://")) {
         let host_start = i.saturating_add(found).saturating_add(3);
-        let end = run_end(bytes, host_start, |b| !stop(b));
-        let authority_end = run_end(bytes, host_start, |b| !stop(b) && !b"/?#".contains(&b));
+        let end = url_run_end(text, host_start, stop);
+        let authority_end = run_end_within(bytes, host_start, end, |b| !b"/?#".contains(&b));
         if let Some(at) = text.get(host_start..authority_end).and_then(|a| a.rfind('@')) {
             cuts.push((host_start, host_start.saturating_add(at)));
         }
         if let Some(q) = text.get(authority_end..end).and_then(|rest| rest.find('?')) {
             let mut j = authority_end.saturating_add(q).saturating_add(1);
             while j < end {
-                let pair_end = run_end(bytes, j, |b| b != b'&' && b != b'#').min(end);
+                // Each pair ends within the URL: a search past it would cost the rest of the line.
+                let pair_end = run_end_within(bytes, j, end, |b| b != b'&' && b != b'#');
                 if let Some(eq) = text.get(j..pair_end).and_then(|pair| pair.find('=')) {
                     let value_start = j.saturating_add(eq).saturating_add(1);
                     if pair_end > value_start {
@@ -671,7 +967,32 @@ fn mask_urls(text: &str) -> String {
         }
         i = end.max(host_start);
     }
-    splice(text, &cuts, "<redacted>")
+    splice(text, &cuts, MASK)
+}
+
+/// Query values whose names hold [`QUERY_SECRET_WORDS`], also with no scheme before them
+/// (`/stream?token=…`).
+fn mask_query_secrets(text: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let bytes = text.as_bytes();
+    let stop = |b: u8| b.is_ascii_whitespace() || b"&#\"'<>\\".contains(&b);
+    let mut cuts = Vec::new();
+    let mut i = 0usize;
+    while let Some(found) = text.get(i..).and_then(|rest| rest.find(['?', '&'])) {
+        let name_start = i.saturating_add(found).saturating_add(1);
+        let name_end = run_end(bytes, name_start, |b| token_char(b) || b == b'.');
+        i = name_end;
+        let secret = lower.get(name_start..name_end).is_some_and(|name| QUERY_SECRET_WORDS.iter().any(|w| name.contains(w)));
+        if secret && bytes.get(name_end) == Some(&b'=') {
+            let value_start = name_end.saturating_add(1);
+            let value_end = url_run_end(text, value_start, stop);
+            if value_end > value_start {
+                cuts.push((value_start, value_end));
+            }
+            i = value_end;
+        }
+    }
+    splice(text, &cuts, MASK)
 }
 
 /// `text` without the credential-like run it ends in.
@@ -688,8 +1009,17 @@ fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
+    cut_marked(text, max)
+}
+
+/// At most `max` bytes ending in the mark, cut at a character boundary: the text was cut before.
+fn cut_marked(text: &str, max: usize) -> String {
     let keep = max.saturating_sub(CUT_MARK.len());
-    let end = text.char_indices().map(|(i, _)| i).take_while(|&i| i <= keep).last().unwrap_or(0);
+    let end = if text.len() <= keep {
+        text.len()
+    } else {
+        text.char_indices().map(|(i, _)| i).take_while(|&i| i <= keep).last().unwrap_or(0)
+    };
     format!("{}{CUT_MARK}", text.get(..end).unwrap_or_default())
 }
 
