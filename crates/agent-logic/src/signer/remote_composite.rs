@@ -1612,7 +1612,8 @@ mod tests {
         assert!(token.check_for("devnet", now + 365 * DAY).unwrap_err().to_string().contains("expired"));
         assert!(token.check_for("mainnet", now).unwrap_err().to_string().contains("signing-service.devnet"));
         let token = SignerToken::new(&test_signer_token("lp-01", "devnet").unwrap()).unwrap();
-        assert!(token.check_for("devnet", now).unwrap().is_some_and(|left| left <= DAY), "a day's token is always due");
+        let after_mint = crate::clock::now_secs();
+        assert!(token.check_for("devnet", after_mint).unwrap().is_some_and(|left| left <= DAY), "a day's token is always due");
         let link = SignerLink { endpoint: SignerEndpoint::Unix(PathBuf::from("/a")), token: Some(token) };
         assert!(link.check_token_for("devnet").is_ok());
         assert!(link.check_token_for("mainnet").is_err());

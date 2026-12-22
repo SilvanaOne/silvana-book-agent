@@ -1,10 +1,56 @@
 use std::time::{Duration, Instant};
 
 use agent_store::memory::MemoryStore;
-use agent_store::{Expect, LeaseName, Scope, StateKey, StoreCode};
+use agent_store::{Expect, Holder, LeaseName, Scope, StateKey, StoreCode};
 
 use super::*;
 use crate::store::{LeaseBusy, lease};
+
+/// A store whose log appends take `delay`; all else is `inner`'s.
+#[derive(Clone)]
+struct SlowLogs {
+    inner: MemoryStore,
+    delay: Duration,
+}
+
+impl StateStore for SlowLogs {
+    async fn get(&self, scope: &Scope, key: &StateKey) -> agent_store::Result<Option<Item>> {
+        self.inner.get(scope, key).await
+    }
+
+    async fn put(&self, scope: &Scope, lease: &Lease, key: &StateKey, value: &[u8], expect: &Expect) -> agent_store::Result<Version> {
+        self.inner.put(scope, lease, key, value, expect).await
+    }
+
+    async fn delete(&self, scope: &Scope, lease: &Lease, key: &StateKey, expect: &Expect) -> agent_store::Result<()> {
+        self.inner.delete(scope, lease, key, expect).await
+    }
+
+    async fn list(&self, scope: &Scope, prefix: &str) -> agent_store::Result<Vec<StateKey>> {
+        self.inner.list(scope, prefix).await
+    }
+}
+
+impl LeaseStore for SlowLogs {
+    async fn acquire(&self, scope: &Scope, name: &LeaseName, holder: &Holder, now_ms: i64, ttl_ms: i64) -> agent_store::Result<Lease> {
+        self.inner.acquire(scope, name, holder, now_ms, ttl_ms).await
+    }
+
+    async fn renew(&self, scope: &Scope, lease: &Lease, now_ms: i64, ttl_ms: i64) -> agent_store::Result<Lease> {
+        self.inner.renew(scope, lease, now_ms, ttl_ms).await
+    }
+
+    async fn release(&self, scope: &Scope, lease: &Lease) -> agent_store::Result<()> {
+        self.inner.release(scope, lease).await
+    }
+}
+
+impl LogSink for SlowLogs {
+    async fn append(&self, scope: &Scope, events: &[LogEvent]) -> agent_store::Result<()> {
+        tokio::time::sleep(self.delay).await;
+        self.inner.append(scope, events).await
+    }
+}
 
 fn scope() -> Scope {
     Scope::new("devnet", "lp-01::1220ab").unwrap()
@@ -224,5 +270,37 @@ fn a_late_write_of_an_own_key_cannot_replace_a_newer_one() {
     assert_eq!(value(&handle), None);
     handle.put_own_blocking(&key, b"5").unwrap();
     assert_eq!(value(&handle).as_deref(), Some(&b"5"[..]));
+    handle.shutdown(STOP).unwrap();
+}
+
+// A log append in flight holds up no lease release: the leases go first, the append gets the time left
+#[test]
+fn ar2_a_slow_log_append_holds_up_no_lease_release() {
+    let inner = MemoryStore::new();
+    let slow = SlowLogs { inner: inner.clone(), delay: Duration::from_secs(5) };
+    let handle = StoreHandle::start(scope(), move || Ok(slow)).unwrap();
+    std::mem::forget(handle.lease_blocking(lease::AGENT, Duration::ZERO).unwrap());
+    let appender = handle.clone();
+    let event = LogEvent { unix_ms: 1, level: agent_store::Level::Error, target: "t".into(), line: "{}".into() };
+    let in_flight = std::thread::spawn(move || appender.append_logs_blocking(vec![event]));
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let _ = handle.shutdown_with_logs(Duration::from_secs(2), Duration::from_millis(200));
+    assert!(started.elapsed() < Duration::from_millis(2_500), "{:?}", started.elapsed());
+    let next = start(&inner);
+    assert!(next.lease_blocking(lease::AGENT, Duration::ZERO).is_ok(), "released while the append still ran");
+    assert!(handle.is_stopped());
+    next.shutdown(STOP).unwrap();
+    let _ = in_flight.join();
+}
+
+#[test]
+fn appended_log_lines_reach_the_store_in_their_order() {
+    let store = MemoryStore::new();
+    let handle = start(&store);
+    let at = |unix_ms, line: &str| agent_store::LogEvent { unix_ms, level: agent_store::Level::Info, target: "t".into(), line: line.into() };
+    let batch = vec![at(1, "{\"n\":1}"), at(2, "{\"n\":2}")];
+    handle.append_logs_blocking(batch.clone()).unwrap();
+    assert_eq!(store.logs(&scope()).unwrap(), batch);
     handle.shutdown(STOP).unwrap();
 }

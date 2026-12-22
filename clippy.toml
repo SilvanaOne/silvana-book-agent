@@ -28,6 +28,7 @@ disallowed-methods = [
   { path = "std::thread::spawn", reason = "panics if the thread cannot start; use std::thread::Builder::spawn" },
   { path = "std::env::set_var", reason = "unsound once other threads run; set before the runtime starts" },
   { path = "std::env::remove_var", reason = "unsound once other threads run; remove before the runtime starts" },
+  { path = "std::env::vars", reason = "panics on a name or value that is not UTF-8; use std::env::vars_os" },
   { path = "slice::split_at", reason = "panics when out of range; use split_at_checked" },
   { path = "slice::copy_from_slice", reason = "panics on a length mismatch; use try_into or a zip" },
   # One way to make an HTTP client: it trusts the built-in certificates, not the machine's.

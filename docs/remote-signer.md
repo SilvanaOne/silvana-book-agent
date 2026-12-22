@@ -172,8 +172,46 @@ keeps the folder.
   Commands take only the leases of what they write: `control`, `counters`, `usdcx-burns`,
   `usdcx-deposits`, and `fill` for `buy` and `sell`. A lease runs 60 seconds and is renewed every
   20. If another holder takes the agent's lease, the agent exits at once with code 75.
-- **What stays on the host:** the logs. The snapshot, the session records and every other file
-  live in the store. The op-cert is read from the signer at each start and kept in memory.
+- **What stays on the host:** only the console or file logs (`LOG_DESTINATION`), which the store
+  also gets. The snapshot, the session records and every other file live in the store. The
+  op-cert is read from the signer at each start and kept in memory.
+- **Logs.** Every log line also goes to the store, as JSON with its time, level and target: at
+  once for WARN and ERROR, otherwise every second or at 10,000 lines or 900 KiB. A command's last
+  error goes there too, whatever `RUST_LOG` says; the console shows it once. A line over 64 KiB
+  is cut and ends with ` [cut]`. `LOG_STORE=off` keeps the logs on the host.
+- **What is masked** before a line is queued:
+  - the values of env variables whose names hold `JWT`, `TOKEN`, `PRIVATE_KEY`, `MNEMONIC` or
+    `SEED` (16 bytes or more), or `PASSWORD` or `SECRET` (8 bytes or more), as the env was when
+    the logs started, `ETHEREUM_RPC_URL` from the env file included when a `usdcx` command uses
+    it; `*_URL` values with user info, a query or a long path segment, and those parts on their
+    own, the password in the user info too. Each as written, inside a JSON string, and inside a
+    JSON string logged as text;
+  - JWTs; the credential after `Bearer` or `Basic` (in any case) or `Token`, past a space, a tab
+    or a colon;
+  - the values of `x-api-key`, `api-key`, `api_key`, `apikey`, `x-auth-token` and
+    `authorization` (in any case) after a `:` or `=`, past a scheme word such as `Bearer`. Here
+    and after the auth words, a quote escaped inside a value does not end it;
+  - URLs' user info and query values, and, also without a scheme (`/stream?token=…`), query
+    values whose names hold `token`, `key`, `secret`, `pass`, `pwd`, `auth`, `sig`, `jwt` or
+    `session`.
+- **The agent never waits for the store.** A full queue drops its oldest INFO, DEBUG and TRACE
+  lines first, and the next batch says how many, counting batches the store refused. After a
+  failed batch the next waits a second. The store's own transport (`h2`, `hyper`, `tower`,
+  `tonic`) adds only its WARN and ERROR lines. A stop sends what is queued first, within half its
+  time and at most 3 seconds, then releases the leases, which wait for no log line. Ctrl-C and
+  SIGTERM both stop the agent so, also during its start, from the config read on: one received
+  then ends the start before the agent runs, at once while it waits for the lease or the registry.
+- **The reference signer's log quota.** A party gets 64 MiB of logs a day of the signer's clock;
+  INFO and finer lines may fill three quarters of it.
+  - A batch the store refuses for its INFO lines keeps its WARN and ERROR lines, which go out
+    again; only the INFO and finer lines count as dropped.
+  - From then until the next UTC day after that batch was sent, the agent sends only WARN and
+    ERROR. A refusal of a batch sent within 15 minutes after a UTC midnight, which a signer whose
+    clock lags still counts to the day before, silences INFO for 15 minutes only.
+  - Meanwhile the count of dropped lines goes out with the next WARN or ERROR line, or alone at
+    most every 10 minutes and at a stop.
+  - Once the store refuses WARN and ERROR too, the agent sends nothing for a minute, then tries
+    again.
 - **Pins** come only from the config: in signer mode the agent writes no env file.
 - **Moving an agent in.** With the agent stopped, `cloud-agent store import --from <agent folder>`
   copies its state into the store, which must hold none, and reads each value back, a fill in

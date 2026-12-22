@@ -937,7 +937,7 @@ async fn watch_ctrl_c<S>(
     if !next_ctrl_c(&mut signals).await {
         return;
     }
-    warn!("Ctrl-C received, shutting down gracefully...");
+    warn!("Ctrl-C or SIGTERM received, shutting down gracefully...");
     window.begin();
     shutdown.signal();
     if let Some(ref lp) = lp_shutdown {
@@ -946,11 +946,11 @@ async fn watch_ctrl_c<S>(
     if !next_ctrl_c(&mut signals).await {
         return;
     }
-    warn!("Second Ctrl-C received: cutting the stop short and saving state; a third exits at once");
+    warn!("Second stop signal received: cutting the stop short and saving state; a third exits at once");
     window.cut_short();
     arm_exit();
     if next_ctrl_c(&mut signals).await {
-        warn!("Third Ctrl-C received, forcing immediate shutdown");
+        warn!("Third stop signal received, forcing immediate shutdown");
         exit_now();
     }
 }
@@ -970,9 +970,132 @@ where
     }
 }
 
-/// Every Ctrl-C the process receives.
+/// Every Ctrl-C or SIGTERM the process receives; with [`watch_stop_signals`] running, also those
+/// received before this call.
 fn ctrl_c_signals() -> impl tokio_stream::Stream<Item = std::io::Result<()>> {
-    futures::stream::unfold((), |()| async { Some((signal::ctrl_c().await, ())) })
+    match STOP_SIGNALS.get() {
+        Some(counted) => futures::StreamExt::left_stream(replayed(counted.clone())),
+        None => futures::StreamExt::right_stream(futures::stream::unfold((), |()| async { Some((stop_signal().await, ())) })),
+    }
+}
+
+/// The Ctrl-C and SIGTERM signals counted since [`watch_stop_signals`] ran.
+static STOP_SIGNALS: std::sync::OnceLock<tokio::sync::watch::Receiver<u64>> = std::sync::OnceLock::new();
+
+/// The listeners [`hold_stop_signals`] made, until [`watch_stop_signals`] takes them.
+static HELD_STOP_SIGNALS: std::sync::Mutex<Option<StopListeners>> = std::sync::Mutex::new(None);
+
+/// A listener for SIGTERM and one for Ctrl-C; once made, neither signal ends the process at once.
+struct StopListeners {
+    term: signal::unix::Signal,
+    interrupt: signal::unix::Signal,
+}
+
+impl StopListeners {
+    /// On the current runtime, which needs its IO driver; the listeners outlive it.
+    fn new() -> std::io::Result<Self> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(std::io::Error::other("no runtime to watch the stop signals"));
+        }
+        Ok(Self {
+            term: signal::unix::signal(signal::unix::SignalKind::terminate())?,
+            interrupt: signal::unix::signal(signal::unix::SignalKind::interrupt())?,
+        })
+    }
+}
+
+/// From now on Ctrl-C and SIGTERM no longer end the process at once: [`watch_stop_signals`], on a
+/// later runtime, counts those received meanwhile. Needs a runtime with IO; the listeners outlive it.
+pub fn hold_stop_signals() -> std::io::Result<()> {
+    let mut held = crate::sync::lock(&HELD_STOP_SIGNALS);
+    if held.is_none() && STOP_SIGNALS.get().is_none() {
+        *held = Some(StopListeners::new()?);
+    }
+    Ok(())
+}
+
+/// From now on every Ctrl-C and SIGTERM is counted, those since [`hold_stop_signals`] ran too, so one
+/// received before the agent's watcher starts still reaches it; neither ends the process at once.
+pub fn watch_stop_signals() -> std::io::Result<()> {
+    if STOP_SIGNALS.get().is_some() {
+        return Ok(());
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return Err(std::io::Error::other("no runtime to watch the stop signals"));
+    }
+    let held = crate::sync::lock(&HELD_STOP_SIGNALS).take();
+    let StopListeners { mut term, mut interrupt } = match held {
+        Some(listeners) => listeners,
+        None => StopListeners::new()?,
+    };
+    let (tx, rx) = tokio::sync::watch::channel(0u64);
+    let counting = async move {
+        loop {
+            let got = tokio::select! {
+                got = term.recv() => got,
+                got = interrupt.recv() => got,
+            };
+            if got.is_none() {
+                break;
+            }
+            tx.send_modify(|n| *n = n.saturating_add(1));
+        }
+    };
+    if crate::supervise::try_spawn("stop signals", counting).is_none() {
+        return Err(std::io::Error::other("the stop signals cannot be watched"));
+    }
+    let _ = STOP_SIGNALS.set(rx);
+    Ok(())
+}
+
+/// Whether a Ctrl-C or SIGTERM was counted since [`watch_stop_signals`] ran.
+pub fn stop_requested() -> bool {
+    STOP_SIGNALS.get().is_some_and(|counted| *counted.borrow() > 0)
+}
+
+/// `work`'s output, or `None` once a Ctrl-C or SIGTERM is counted first; without
+/// [`watch_stop_signals`], always the output.
+pub async fn unless_stopped<F: Future>(work: F) -> Option<F::Output> {
+    unless_stopped_by(STOP_SIGNALS.get().cloned(), work).await
+}
+
+async fn unless_stopped_by<F: Future>(counted: Option<tokio::sync::watch::Receiver<u64>>, work: F) -> Option<F::Output> {
+    let Some(mut counted) = counted else {
+        return Some(work.await);
+    };
+    let stopped = async move {
+        if counted.wait_for(|n| *n > 0).await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::select! {
+        biased;
+        () = stopped => None,
+        done = work => Some(done),
+    }
+}
+
+/// One item per signal `counted` holds or comes to hold, from the first.
+fn replayed(counted: tokio::sync::watch::Receiver<u64>) -> impl tokio_stream::Stream<Item = std::io::Result<()>> {
+    futures::stream::unfold((counted, 0u64), |(mut counted, seen)| async move {
+        let more = counted.wait_for(|n| *n > seen).await.is_ok();
+        more.then_some((Ok(()), (counted, seen.saturating_add(1))))
+    })
+}
+
+/// The next Ctrl-C or SIGTERM: a service manager's stop counts as a Ctrl-C. When SIGTERM cannot be
+/// watched (logged), the next Ctrl-C.
+pub async fn stop_signal() -> std::io::Result<()> {
+    match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+        Ok(mut term) => tokio::select! {
+            ctrl_c = signal::ctrl_c() => ctrl_c,
+            _ = term.recv() => Ok(()),
+        },
+        Err(e) => {
+            warn!("SIGTERM cannot be watched, so only Ctrl-C stops gracefully: {e}");
+            signal::ctrl_c().await
+        }
+    }
 }
 
 /// Run `exit` after `delay` on a plain thread, which a stuck runtime cannot hold up;
@@ -3389,6 +3512,44 @@ mod loop_tests {
         futures::stream::iter(script)
     }
 
+    // Stop signals counted before the watcher started stop the agent once it starts
+    #[tokio::test]
+    async fn ar17_stop_signals_before_the_watcher_are_replayed_to_it() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        tx.send_replace(2);
+        let (shutdown, lp, window) = (Shutdown::new(), Shutdown::new(), StopWindow::new(None));
+        let (armed, exited) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (a, e) = (Arc::clone(&armed), Arc::clone(&exited));
+        let watcher = tokio::spawn(watch_ctrl_c(
+            replayed(rx),
+            shutdown.clone(),
+            Some(lp.clone()),
+            window.clone(),
+            move || a.store(true, Ordering::SeqCst),
+            move || e.store(true, Ordering::SeqCst),
+        ));
+        tokio::time::sleep(ms(100)).await;
+        assert!(shutdown.is_shutting_down() && lp.is_shutting_down() && window.is_cut(), "both earlier signals count");
+        assert!(armed.load(Ordering::SeqCst) && !exited.load(Ordering::SeqCst));
+        tx.send_replace(3);
+        tokio::time::timeout(WAIT, watcher).await.unwrap().unwrap();
+        assert!(exited.load(Ordering::SeqCst), "a third exits at once");
+    }
+
+    // A start wait ends when a stop signal is counted; with no watch it runs on
+    #[tokio::test]
+    async fn ar17_a_start_wait_ends_at_a_stop_signal() {
+        let (tx, rx) = tokio::sync::watch::channel(0u64);
+        assert_eq!(unless_stopped_by(Some(rx.clone()), async { 5 }).await, Some(5));
+        let waiting = tokio::spawn(unless_stopped_by(Some(rx.clone()), std::future::pending::<()>()));
+        tokio::time::sleep(ms(50)).await;
+        assert!(!waiting.is_finished());
+        tx.send_replace(1);
+        assert_eq!(tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap(), None);
+        assert_eq!(unless_stopped_by(Some(rx), async { 6 }).await, None, "a signal already counted ends it at once");
+        assert_eq!(unless_stopped_by(None, async { 7 }).await, Some(7));
+    }
+
     fn unavailable() -> std::io::Result<()> {
         Err(std::io::Error::other("no signal driver"))
     }
@@ -3437,7 +3598,7 @@ mod loop_tests {
         let w = watch(vec![Ok(())], StopWindow::new(Some(ms(100)))).await;
         assert!(w.shutdown.is_shutting_down() && w.lp.is_shutting_down());
         assert!(!w.window.is_cut() && !w.armed && !w.exited);
-        assert_eq!(logs.count("Ctrl-C received, shutting down gracefully..."), 1);
+        assert_eq!(logs.count("Ctrl-C or SIGTERM received, shutting down gracefully..."), 1);
         tokio::time::sleep(ms(150)).await;
         assert_eq!(w.window.remaining(), Some(Duration::ZERO), "the window began at the Ctrl-C");
     }
@@ -3451,7 +3612,7 @@ mod loop_tests {
         assert!(w.shutdown.is_shutting_down() && w.lp.is_shutting_down() && w.window.is_cut());
         assert_eq!(w.window.remaining(), Some(Duration::ZERO));
         assert!(w.armed && !w.exited, "the exit is armed, not run");
-        let second = "Second Ctrl-C received: cutting the stop short and saving state; a third exits at once";
+        let second = "Second stop signal received: cutting the stop short and saving state; a third exits at once";
         assert_eq!(logs.count(second), 1);
 
         let w = watch(vec![Ok(()), Ok(()), Ok(())], StopWindow::new(None)).await;

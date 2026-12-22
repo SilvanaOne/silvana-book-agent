@@ -23,16 +23,16 @@ lint: ## Run clippy with the no-panic gates (deny attributes plus clippy.toml) a
 	new=$$(printf '%s\n' "$$hits" | grep -v '^$$' | LC_ALL=C sort | LC_ALL=C comm -23 - "$$tmp"); \
 	if [ -n "$$new" ]; then printf 'Unreviewed {:.N} formatting; use num::Dp on Decimal:\n%s\n' "$$new" >&2; exit 1; fi
 
-# The hash oracle is a workspace of its own (tools/hash-oracle, with its own Cargo.lock), so canton-ledger
-# from crates.io never enters this workspace's lockfile.
+# The hash oracle is a workspace of its own (tools/hash-oracle, with its own Cargo.lock, built under target/hash-oracle),
+# so canton-ledger from crates.io never enters this workspace's lockfile.
 oracle: ## Compare the agent's transaction hasher with canton-ledger's on Canton's vectors, the captured fixtures and generated transactions
-	cargo test --locked --manifest-path tools/hash-oracle/Cargo.toml
+	cargo test --locked --manifest-path tools/hash-oracle/Cargo.toml --target-dir target/hash-oracle
 
-# The transaction replay is a workspace of its own as well (tools/tx-replay, with its own Cargo.lock). CAPTURE names
+# The transaction replay is a workspace of its own as well (tools/tx-replay, built under target/tx-replay). CAPTURE names
 # capture files or directories; ARGS passes its other options (--format, --network, --json FILE, --summary FILE).
 replay: ## Replay captured transactions through the agent's verifier, all checks enforced and in the default mode, and print a table per operation type: make replay CAPTURE=<dir or files> [ARGS="--network mainnet --json out.jsonl"]
 	@test -n "$(CAPTURE)" || { echo 'Usage: make replay CAPTURE=<capture dir or files> [ARGS="--format ... --network ... --json FILE --summary FILE"]' >&2; exit 2; }
-	cargo run --locked --release --manifest-path tools/tx-replay/Cargo.toml -- $(ARGS) $(CAPTURE)
+	cargo run --locked --release --manifest-path tools/tx-replay/Cargo.toml --target-dir target/tx-replay -- $(ARGS) $(CAPTURE)
 
 # Each build prints the crate versions allowed although fresh or vulnerable; without python3 3.11 it only says so.
 ALLOWED_CRATES := scripts/ci/allowed-crates.toml

@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_store::client::{CALL_TIMEOUT, SignerStore};
-use agent_store::{Expect, Item, Lease, LeaseStore, Scope, StateKey, StateStore, StoreCode, StoreError, Version};
+use agent_store::{
+    Expect, Item, Lease, LeaseStore, LogEvent, LogSink, Scope, StateKey, StateStore, StoreCode, StoreError, Version,
+};
 use anyhow::{Result, anyhow, bail};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -52,7 +54,9 @@ enum Op {
     List(String),
     Take { name: &'static str, wait: Duration },
     Release { id: u64 },
-    Shutdown,
+    AppendLogs(Vec<LogEvent>),
+    /// Stop by `by`, the caller's deadline: the leases first, then the log appends in flight.
+    Shutdown { by: Option<Instant> },
 }
 
 enum Answer {
@@ -172,7 +176,7 @@ impl StoreHandle {
     /// Starts the thread; `connect` builds the client inside its runtime.
     pub fn start<S, F>(scope: Scope, connect: F) -> Result<Self>
     where
-        S: StateStore + LeaseStore + Clone + 'static,
+        S: StateStore + LeaseStore + LogSink + Clone + 'static,
         F: FnOnce() -> Result<S> + Send + 'static,
     {
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
@@ -304,12 +308,28 @@ impl StoreHandle {
         self.guard(name, answer)
     }
 
-    /// Releases every lease it holds and stops the thread, waiting up to `limit`; needs no runtime.
+    /// One batch of log lines, as the store's `AppendLogs` takes it.
+    pub fn append_logs_blocking(&self, events: Vec<LogEvent>) -> agent_store::Result<()> {
+        match self.ask_blocking(Op::AppendLogs(events), CALL_TIMEOUT).map_err(store_error)? {
+            Answer::Done => Ok(()),
+            _ => Err(mixed()),
+        }
+    }
+
+    /// Sends the queued log lines (half of `limit`, at most 3 s), releases every lease it holds
+    /// and stops the thread, all within `limit`; needs no runtime.
     pub fn shutdown(&self, limit: Duration) -> Result<()> {
-        let started = std::time::Instant::now();
+        let logs = limit.checked_div(2).unwrap_or_default().min(crate::store_logs::FLUSH_LIMIT);
+        self.shutdown_with_logs(limit, logs)
+    }
+
+    /// As [`Self::shutdown`], giving the queued log lines `logs` of the `limit`.
+    pub fn shutdown_with_logs(&self, limit: Duration, logs: Duration) -> Result<()> {
+        let started = Instant::now();
+        crate::store_logs::flush_before_stop(self, logs.min(limit));
         let (tx, rx) = sync_channel(1);
-        if self.tx.send((Op::Shutdown, Responder::Blocking(tx))).is_ok() {
-            let _ = rx.recv_timeout(limit);
+        if self.tx.send((Op::Shutdown { by: started.checked_add(limit) }, Responder::Blocking(tx))).is_ok() {
+            let _ = rx.recv_timeout(limit.saturating_sub(started.elapsed()));
         }
         let done = self.done.lock().unwrap_or_else(PoisonError::into_inner).take();
         match done {
@@ -318,6 +338,11 @@ impl StoreHandle {
                 .map_err(|_| anyhow!("the store's thread did not stop in time")),
             None => Ok(()),
         }
+    }
+
+    /// Whether the store's thread has stopped, so no call reaches the store any more.
+    pub fn is_stopped(&self) -> bool {
+        self.tx.is_closed()
     }
 
     fn guard(&self, name: &'static str, answer: Answer) -> Result<LeaseGuard> {
@@ -431,7 +456,7 @@ fn run<S, F>(
     ready: &SyncSender<std::result::Result<(), String>>,
     done: &SyncSender<()>,
 ) where
-    S: StateStore + LeaseStore + Clone + 'static,
+    S: StateStore + LeaseStore + LogSink + Clone + 'static,
     F: FnOnce() -> Result<S> + Send + 'static,
 {
     let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -456,45 +481,63 @@ fn run<S, F>(
 
 async fn serve<S>(store: S, scope: Scope, mut rx: mpsc::UnboundedReceiver<Request>, own: mpsc::WeakUnboundedSender<Request>)
 where
-    S: StateStore + LeaseStore + Clone + 'static,
+    S: StateStore + LeaseStore + LogSink + Clone + 'static,
 {
     let held: HeldMap<S> = Arc::new(Mutex::new(HashMap::new()));
     let next = Arc::new(AtomicU64::new(1));
     let mut releasing: Vec<JoinHandle<()>> = Vec::new();
     let mut taking: Vec<JoinHandle<()>> = Vec::new();
+    let mut appending: Vec<JoinHandle<()>> = Vec::new();
     while let Some((op, reply)) = rx.recv().await {
-        if matches!(op, Op::Shutdown) {
-            stop(releasing, taking, &held).await;
+        if let Op::Shutdown { by } = &op {
+            stop(releasing, appending, taking, &held, *by).await;
             let _ = reply.send(Ok(Answer::Done));
             return;
         }
         let take = matches!(op, Op::Take { .. });
+        let append = matches!(op, Op::AppendLogs(_));
         if let Some(task) = dispatch(op, reply, &store, &scope, &held, &next, &own) {
-            let tasks = if take { &mut taking } else { &mut releasing };
+            let tasks = if take {
+                &mut taking
+            } else if append {
+                &mut appending
+            } else {
+                &mut releasing
+            };
             tasks.retain(|task| !task.is_finished());
             tasks.push(task);
         }
     }
-    stop(releasing, taking, &held).await;
+    stop(releasing, appending, taking, &held, None).await;
 }
 
-/// The releases in flight finished, the takes in flight given up, then every lease released.
-async fn stop<S: LeaseStore + Clone + 'static>(releasing: Vec<JoinHandle<()>>, taking: Vec<JoinHandle<()>>, held: &HeldMap<S>) {
+/// The takes in flight given up, the releases in flight and every lease held released together,
+/// then the log appends in flight given the time left before `by`.
+async fn stop<S: LeaseStore + Clone + 'static>(
+    releasing: Vec<JoinHandle<()>>,
+    appending: Vec<JoinHandle<()>>,
+    taking: Vec<JoinHandle<()>>,
+    held: &HeldMap<S>,
+    by: Option<Instant>,
+) {
     for task in &taking {
         task.abort();
     }
-    finish_releases(releasing).await;
-    release_all(held).await;
+    let limit = RELEASE_LIMIT.saturating_add(MARGIN);
+    // No lease waits for a log line: when the agent's lease is lost, the process exits within 2 s.
+    futures::future::join(finish(releasing, limit), release_all(held)).await;
+    let left = by.map_or(limit, |by| by.saturating_duration_since(Instant::now()).min(limit));
+    finish(appending, left).await;
 }
 
-/// Waits, up to the release limit, for the releases still in flight, so a stop cuts none off.
-async fn finish_releases(releasing: Vec<JoinHandle<()>>) {
+/// Waits up to `limit` for the tasks still in flight, so a stop cuts none off that can finish.
+async fn finish(tasks: Vec<JoinHandle<()>>, limit: Duration) {
     let all = async {
-        for task in releasing {
+        for task in tasks {
             let _ = task.await;
         }
     };
-    let _ = tokio::time::timeout(RELEASE_LIMIT.saturating_add(MARGIN), all).await;
+    let _ = tokio::time::timeout(limit, all).await;
 }
 
 /// Releases every lease at once, all within one release limit.
@@ -567,7 +610,8 @@ async fn take_for<S>(
     let _ = reply.send(Ok(Answer::Lease { taken: Taken { id, tx, kept: false }, lost }));
 }
 
-/// Starts `op`; a release's or a take's task is returned, for a stop to wait for or give up.
+/// Starts `op`; a release's, a log append's or a take's task is returned, for a stop to wait for or
+/// give up.
 fn dispatch<S>(
     op: Op,
     reply: Responder,
@@ -578,7 +622,7 @@ fn dispatch<S>(
     own: &mpsc::WeakUnboundedSender<Request>,
 ) -> Option<JoinHandle<()>>
 where
-    S: StateStore + LeaseStore + Clone + 'static,
+    S: StateStore + LeaseStore + LogSink + Clone + 'static,
 {
     let (store, scope) = (store.clone(), scope.clone());
     match op {
@@ -603,7 +647,12 @@ where
             return crate::supervise::try_spawn("store lease", task);
         }
         Op::Release { id } => return release_later(reply, held, id),
-        Op::Shutdown => {
+        Op::AppendLogs(events) => {
+            return crate::supervise::try_spawn("store logs", async move {
+                let _ = reply.send(bounded(store.append(&scope, &events)).await.map(|()| Answer::Done));
+            });
+        }
+        Op::Shutdown { .. } => {
             let _ = reply.send(Ok(Answer::Done));
         }
     }

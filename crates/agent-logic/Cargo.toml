@@ -44,7 +44,7 @@ uuid = { version = "1", features = ["v7"] }
 zeroize = { workspace = true }
 
 [dev-dependencies]
-agent-store = { path = "../agent-store", features = ["testing", "grpc-server"] }
+agent-store = { path = "../agent-store", features = ["testing", "grpc-server", "dir"] }
 tokio-stream = { workspace = true, features = ["net"] }
 
 [features]
