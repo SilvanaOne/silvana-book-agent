@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn the_sign_helpers_use_the_override_or_the_configured_key() {
         use ed25519_dalek::Signer;
-        let seed = [11u8; 32];
+        let seed = test_keys::seed32("agent_logic.sign.configured");
         let configured = crate::secret::Secret::seal(&mut { seed }).unwrap();
         let expected = |msg: &[u8]| BASE64.encode(SigningKey::from_bytes(&seed).sign(msg).to_bytes());
         let signer = resolve_signer(Some(&configured), None).unwrap();
@@ -250,9 +250,10 @@ mod tests {
         let err = sign_multihash(&signer, &BASE64.encode([0x12u8; 32])).unwrap_err().to_string();
         assert!(err.contains("a multihash must be 34 bytes, got 32"), "{err}");
 
-        let other = bs58::encode([12u8; 32]).into_string();
+        let other_seed = test_keys::seed32("agent_logic.sign.override");
+        let other = bs58::encode(other_seed).into_string();
         let overridden = resolve_signer(Some(&configured), Some(&other)).unwrap();
-        assert_eq!(overridden.public_key().as_bytes(), &SigningKey::from_bytes(&[12u8; 32]).verifying_key().to_bytes()[..]);
+        assert_eq!(overridden.public_key().as_bytes(), &SigningKey::from_bytes(&other_seed).verifying_key().to_bytes()[..]);
         assert!(resolve_signer::<crate::secret::Secret<32>>(None, None).is_err());
     }
 

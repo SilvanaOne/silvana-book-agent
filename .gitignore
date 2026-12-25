@@ -23,3 +23,13 @@ logs
 # Docker build artifacts
 docker/release/
 
+# Local captures: their tests read them when present and skip without them.
+/crates/agent-control/tests/vectors/local/
+/crates/tx-verifier/tests/fixtures/devnet-20261124/local/
+/crates/tx-verifier/tests/fixtures/devnet-20261217/local/
+
+# What the tools write by default when run here: config, root seeds, the quote key (.env is above).
+/agent.toml
+/roots/
+/atomic-quote-key.json
+

@@ -145,10 +145,18 @@ mod tests {
     fn non_canonical_der_encodings_are_rejected() {
         let key = testkit::p384_key();
         let public = parse_p384_spki(&testkit::p384_spki(&key)).unwrap();
-        let message = b"scheme=silvana.agent.control.v1\n";
-        let signature: Signature = key.sign(message);
-        let der = signature.to_der();
+        // A signature below the length bound, so that every altered form reaches the parser.
+        let (message, der) = (0u8..64)
+            .map(|n| {
+                let message = format!("scheme=silvana.agent.control.v1\nn={n}\n").into_bytes();
+                let signature: Signature = key.sign(&message);
+                (message, signature.to_der())
+            })
+            .find(|(_, der)| der.as_bytes().len() < MAX_P384_DER_SIGNATURE)
+            .expect("a signature below the length bound");
+        let message = message.as_slice();
         let valid = der.as_bytes();
+        assert_eq!(verify_p384_der(&public, message, valid), Ok(()));
 
         // Trailing byte after valid SEQUENCE.
         let mut trailing = valid.to_vec();

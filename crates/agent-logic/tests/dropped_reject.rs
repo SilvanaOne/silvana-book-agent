@@ -71,7 +71,7 @@ fn created(proposal: SettlementProposal) -> SettlementUpdate {
 fn executor(config: &BaseConfig) -> SettlementExecutor<UnusedBackend> {
     let tracker = Arc::new(Mutex::new(OrderTracker::new(
         0,
-        Secret::seal(&mut [0u8; 32]).unwrap(),
+        Secret::seal(&mut test_keys::fresh::<32>()).unwrap(),
     )));
     SettlementExecutor::new(config, tracker, UnusedBackend).unwrap()
 }
@@ -138,7 +138,7 @@ async fn dropped_reject_leaves_the_proposal_inactive_and_retryable() {
     });
     let tracker = Arc::new(Mutex::new(OrderTracker::new(
         0,
-        Secret::seal(&mut [0u8; 32]).unwrap(),
+        Secret::seal(&mut test_keys::fresh::<32>()).unwrap(),
     )));
     tracker.lock().await.track_order(
         42,

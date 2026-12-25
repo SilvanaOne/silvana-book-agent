@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn clamped_session_jwt_stays_cached_for_five_sixths_of_actual_ttl() {
-        let key = AgentKey::Ed25519([0x44; 32]);
+        let key = AgentKey::Ed25519(test_keys::dummy::<32>("token_cache.clamped"));
         invalidate_for_key(&key);
         let cache_key = TokenCacheKey::new(
             "party::1",

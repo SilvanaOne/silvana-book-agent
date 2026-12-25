@@ -277,31 +277,34 @@ mod tests {
 
     #[test]
     fn test_seal_zeroes_input_and_roundtrips() {
-        let mut input = [7u8; 32];
+        let payload = test_keys::dummy::<32>("secret.roundtrip");
+        let mut input = payload;
         let secret: Secret<32> = Secret::seal(&mut input).unwrap();
         assert_eq!(input, [0u8; 32]);
-        assert_eq!(&*secret.expose().unwrap(), &[7u8; 32]);
+        assert_eq!(&*secret.expose().unwrap(), &payload);
     }
 
     #[test]
     fn test_clone_shares_sealed_bytes() {
-        let secret = Secret::seal(&mut [9u8; 32]).unwrap();
+        let payload = test_keys::dummy::<32>("secret.clone");
+        let secret = Secret::seal(&mut { payload }).unwrap();
         let clone = secret.clone();
         drop(secret);
-        assert_eq!(&*clone.expose().unwrap(), &[9u8; 32]);
+        assert_eq!(&*clone.expose().unwrap(), &payload);
     }
 
     #[test]
     fn test_seal_roundtrips_other_sizes() {
-        let small = Secret::seal(&mut [3u8; 16]).unwrap();
-        assert_eq!(&*small.expose().unwrap(), &[3u8; 16]);
-        let large = Secret::seal(&mut [5u8; 64]).unwrap();
-        assert_eq!(&*large.expose().unwrap(), &[5u8; 64]);
+        let (small_payload, large_payload) = (test_keys::dummy::<16>("small"), test_keys::dummy::<64>("secret.large"));
+        let small = Secret::seal(&mut { small_payload }).unwrap();
+        assert_eq!(&*small.expose().unwrap(), &small_payload);
+        let large = Secret::seal(&mut { large_payload }).unwrap();
+        assert_eq!(&*large.expose().unwrap(), &large_payload);
     }
 
     #[test]
     fn test_debug_is_redacted() {
-        let secret = Secret::seal(&mut [0xAB; 32]).unwrap();
+        let secret = Secret::seal(&mut test_keys::dummy::<32>("secret.debug")).unwrap();
         assert_eq!(format!("{secret:?}"), "Secret<32>(sealed)");
         assert_eq!(format!("{:?}", secret.expose().unwrap()), "Exposed<32>(..)");
     }
@@ -315,7 +318,8 @@ mod tests {
     // Truncated, altered or empty sealed buffers are errors, not panics
     #[test]
     fn a_corrupted_secret_does_not_open() {
-        let secret: Secret<32> = Secret::seal(&mut [1u8; 32]).unwrap();
+        let payload = test_keys::dummy::<32>("secret.corrupt");
+        let secret: Secret<32> = Secret::seal(&mut { payload }).unwrap();
         let short = with_payload(&secret, |p| p.truncate(NONCE_LEN - 1));
         assert_eq!(short.expose().unwrap_err(), SecretError::Corrupt);
         let flipped = with_payload(&secret, |p| {
@@ -325,13 +329,13 @@ mod tests {
         });
         assert_eq!(flipped.expose().unwrap_err(), SecretError::Corrupt);
         assert_eq!(Secret::<32>::corrupt_for_tests().expose().unwrap_err(), SecretError::Corrupt);
-        assert_eq!(&*secret.expose().unwrap(), &[1u8; 32]);
+        assert_eq!(&*secret.expose().unwrap(), &payload);
     }
 
     // A buffer that opens to the wrong length is rejected
     #[test]
     fn a_secret_of_another_size_does_not_open() {
-        let small: Secret<16> = Secret::seal(&mut [2u8; 16]).unwrap();
+        let small: Secret<16> = Secret::seal(&mut test_keys::dummy::<16>("16_bytes")).unwrap();
         let as_large: Secret<32> = Secret { inner: small.inner.clone() };
         assert_eq!(as_large.expose().unwrap_err(), SecretError::Corrupt);
     }
@@ -355,7 +359,7 @@ mod tests {
     // A failing random source is reported instead of panicking
     #[test]
     fn a_failing_random_source_is_an_error() {
-        assert_eq!(seal_with(&[4u8; 32], &mut FailingRng).err(), Some(SecretError::Rng));
+        assert_eq!(seal_with(&test_keys::dummy::<32>("secret.failing_rng"), &mut FailingRng).err(), Some(SecretError::Rng));
     }
 
     #[test]

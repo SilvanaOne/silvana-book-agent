@@ -464,8 +464,10 @@ There is no `--yes`, and `--dry-run` is refused. Each command gets at most one s
 - When the outcome is not known after the signature, the command is never signed again. Run the
   same `control execute` later, or let the running agent settle it.
 
-`control execute` exits 0 only when the command executed, now or earlier; any other outcome is an
-error.
+`control execute` exits 0 only when the command executed, now or earlier. It exits 3 when the
+command is or may be signed, by this run or an earlier one, and its outcome is still open: run it
+again later. Otherwise it exits 1, for example after a refusal, a wrong phrase or an error. An
+error, such as no connection or a failed start, does not show what an earlier run did.
 
 ### Receipts
 
@@ -548,6 +550,19 @@ cloud-agent control restore
 rebuilds the local copy from the rpc's log after checking every signature and policy document.
 It refuses a log that is behind the marker or differs from it, or from the local copy. Type the
 phrase it shows, `restore <seq>:<first 8 hex of the head>`, to confirm the head being restored.
+
+## Confirming over pipes
+
+A supervisor without a terminal can answer the typed confirmations of `control` commands; other
+commands still ask on the terminal. It starts `cloud-agent` with `CLOUD_AGENT_PROMPT_FDS=Q,A`, the
+numbers (3 or above) of the write end of one pipe and the read end of another. A wrong value stops
+the start with exit code 1, and no env file, stored config or child process sees or sets it.
+
+- **Question:** one line on `Q`, such as `{"phrase":"transfer 5 CC","seconds":900,"skip":false}`:
+  the exact text to type, the time limit, and whether `skip` is accepted too. Everything printed so
+  far, the question's own text included, is in the output by then; log lines may still follow.
+- **Answer:** one line of UTF-8 on `A`, at most 256 bytes with its newline. A line sent before the
+  question, any other text, the end of the pipe or no line in time confirms nothing.
 
 ## Ed25519 controller keys
 

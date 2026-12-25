@@ -225,21 +225,33 @@ pub fn verify_order_signature_with_agent_key(
 mod tests {
     use super::*;
 
+    /// The P-384 key of the ES384 token test.
+    const P384_LABEL: &str = "agent_logic.auth.tests.p384";
+
     #[test]
     fn test_generate_jwt() {
-        // Test with raw bytes (simulating decoded base58 key)
-        let private_key_bytes: [u8; 32] = [
-            0x0f, 0xe6, 0x65, 0xf7, 0xed, 0xb1, 0x93, 0xdb, 0x35, 0xcc, 0x37, 0xd7, 0xd7, 0x03,
-            0xe1, 0x2a, 0xe9, 0x4e, 0x9e, 0x1c, 0x5f, 0x5b, 0x88, 0x57, 0xae, 0x1b, 0x6a, 0xca,
-            0x00, 0x5d, 0xf1, 0x5b,
-        ];
-
-        let jwt = generate_jwt("test_party", "trader", &private_key_bytes, 3600, None)
+        let seed = test_keys::seed32("agent_logic.auth.tests.ed25519");
+        let jwt = generate_jwt("test_party", "trader", &seed, 3600, None)
             .expect("Failed to generate JWT");
 
-        assert!(jwt.contains('.'));
         let parts: Vec<&str> = jwt.split('.').collect();
         assert_eq!(parts.len(), 3);
+        let header: serde_json::Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).unwrap()).unwrap();
+        let public = SigningKey::from_bytes(&seed).verifying_key();
+        assert_eq!(header["alg"], "EdDSA");
+        assert_eq!(header["jwk"]["crv"], "Ed25519");
+        assert_eq!(header["jwk"]["x"], URL_SAFE_NO_PAD.encode(public.as_bytes()));
+        assert_eq!(claims_of(&jwt)["sub"], "test_party");
+        assert_eq!(claims_of(&jwt)["role"], "trader");
+
+        // The signature over the first two parts verifies under this key and no other.
+        let signed = format!("{}.{}", parts[0], parts[1]);
+        let sig: [u8; 64] = URL_SAFE_NO_PAD.decode(parts[2]).unwrap().try_into().unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&sig);
+        public.verify(signed.as_bytes(), &signature).unwrap();
+        let other = SigningKey::from_bytes(&test_keys::seed32("agent_logic.auth.tests.other"));
+        assert!(other.verifying_key().verify(signed.as_bytes(), &signature).is_err());
     }
 
     fn claims_of(jwt: &str) -> serde_json::Value {
@@ -249,19 +261,20 @@ mod tests {
 
     #[test]
     fn a_maximal_ttl_saturates_the_expiry() {
-        let jwt = generate_jwt("p", "trader", &[3u8; 32], u64::MAX, None).unwrap();
+        let jwt = generate_jwt("p", "trader", &test_keys::seed32("agent_logic.auth.tests.max_ttl"), u64::MAX, None).unwrap();
         assert_eq!(claims_of(&jwt)["exp"], serde_json::json!(u64::MAX));
     }
 
     #[test]
     fn optional_claims_are_added_and_the_subject_reads_back() {
+        let seed = test_keys::seed32("agent_logic.auth.tests.claims");
         let jwt =
-            generate_jwt_with_branch("p::1", "trader", &[3u8; 32], 60, Some("node"), Some("agent")).unwrap();
+            generate_jwt_with_branch("p::1", "trader", &seed, 60, Some("node"), Some("agent")).unwrap();
         let claims = claims_of(&jwt);
         assert_eq!(claims["node_name"], "node");
         assert_eq!(claims["venue_branch"], "agent");
         assert_eq!(extract_user_id_from_jwt(&jwt).unwrap(), "p::1");
-        let blank = generate_jwt_with_branch("p", "trader", &[3u8; 32], 60, None, Some("")).unwrap();
+        let blank = generate_jwt_with_branch("p", "trader", &seed, 60, None, Some("")).unwrap();
         assert!(claims_of(&blank).get("venue_branch").is_none());
         for bad in ["", "a.b", "a.b.c.d"] {
             assert!(extract_user_id_from_jwt(bad).unwrap_err().to_string().contains("expected 3 parts"));
@@ -270,10 +283,7 @@ mod tests {
 
     #[test]
     fn test_generate_jwt_for_p384_key() {
-        let mut scalar = [0u8; 48];
-        for (i, b) in scalar.iter_mut().enumerate() {
-            *b = 0x51u8.wrapping_add(i as u8);
-        }
+        let mut scalar = test_keys::p384::scalar(P384_LABEL);
         let sealed = crate::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let jwt = generate_jwt_with_branch_for_key(
             "p384::1220deadbeef",
@@ -293,6 +303,10 @@ mod tests {
         assert_eq!(header["jwk"]["crv"], "P-384");
         let sig = URL_SAFE_NO_PAD.decode(parts[2]).unwrap();
         assert_eq!(sig.len(), 96);
+        use p384::ecdsa::signature::Verifier as _;
+        let signed = format!("{}.{}", parts[0], parts[1]);
+        let p384_sig = p384::ecdsa::Signature::from_slice(&sig).unwrap();
+        test_keys::p384::signing_key(P384_LABEL).verifying_key().verify(signed.as_bytes(), &p384_sig).unwrap();
         let claims = claims_of(&jwt);
         assert_eq!(claims["sub"], "p384::1220deadbeef");
         assert_eq!(claims["node_name"], "node-1");

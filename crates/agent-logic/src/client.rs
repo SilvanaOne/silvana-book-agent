@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn interceptor_refreshes_a_token_near_expiry() {
-        let mut i = interceptor(crate::signer::resolve(&Secret::seal(&mut [3u8; 32]).unwrap()).unwrap(), 0);
+        let mut i = interceptor(crate::signer::resolve(&Secret::seal(&mut test_keys::fresh::<32>()).unwrap()).unwrap(), 0);
         let token = sent_token(&mut i);
         assert!(token.starts_with("Bearer ") && token != "Bearer previous");
         assert!(*sync::read(&i.expires_at) > 0);
@@ -1157,7 +1157,7 @@ mod tests {
     async fn interceptor_re_mints_when_the_control_head_changes() {
         use crate::control_store::ControlStore;
         use crate::control_store::testing::{TestChain, party_for};
-        let seed = [0x5c; 32];
+        let seed = test_keys::seed32("agent_logic.client.head_remint");
         let party = party_for(seed, "agent-1").unwrap();
         let mut bytes = [0u8; 8];
         let _ = rand::TryRng::try_fill_bytes(&mut rand::rngs::SysRng, &mut bytes);
@@ -1192,7 +1192,7 @@ mod tests {
 
     #[test]
     fn interceptor_does_not_thrash_on_900s_session_jwt_with_3600s_config_ttl() {
-        let mut seed = [0x91u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.client.session_margin");
         let sealed = Secret::seal(&mut seed).unwrap();
         let signer = crate::signer::resolve(&sealed).unwrap();
         let now = clock::now_secs();

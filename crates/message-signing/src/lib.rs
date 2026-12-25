@@ -2754,7 +2754,7 @@ mod tests {
 
     #[test]
     fn a_flipped_direct_only_flag_fails_verification() {
-        let private_key = [0x5au8; 32];
+        let private_key = test_keys::seed32("message_signing.direct_only");
         let public_key = SigningKey::from_bytes(&private_key).verifying_key().to_bytes();
         let canonical_for = |direct_only: bool| {
             canonical_prepare_request(
@@ -2979,9 +2979,7 @@ mod tests {
 
     #[test]
     fn test_p384_sign_verify_and_fingerprint() {
-        let mut scalar = [0u8; 48];
-        scalar[47] = 7;
-        let sk = p384::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+        let sk = test_keys::p384::signing_key("message_signing.p384_sign_verify");
         let canonical = b"msg_type=RegisterAgent\npublic_key=test\n";
 
         let sig_data = sign_canonical_p384(&sk, canonical).unwrap();
@@ -3032,36 +3030,28 @@ mod tests {
         verify_canton_hash_signature(&pub_key, &multihash, &BASE64.encode(der.as_bytes())).unwrap();
     }
 
-    // Fixed vector: the P-384 generator point (private scalar 1).
-    const P384_VECTOR_SPKI_HEX: &str = "3076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
-    const P384_VECTOR_SPKI_BASE58: &str = "7ibpTYx1z9ot4nrMLaM9CPRobmDP8MmFqfnTeHzwJgc9iwu2yDofCK5bVyVPyvC5pgY5Msk1mfoVdenHSZNKrpgcWyjiFHMVuLcUjNQwLnFNayo3bVXKp6m1oHYknvPg5UDvwc32LKioxD16ShHauYy5nPQDcFz5gmAn";
-    const P384_VECTOR_SPKI_BASE64URL: &str = "MHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEqofKIr6LBTeOscce8yCtdG4dO2KLp5uYWfdB4IJUKjhVAvJdv1UpbDpUXjhydgq3NhfeSpYmLG9dnpi_kpLcKfj0Hb0omhR86doxE7XwuMAKYLHOHX6BnXpDHXyQ6g5f";
-    const P384_VECTOR_FINGERPRINT: &str =
-        "1220aeca7e02c7f4334e27651162ad72c6f1817608c556d4ea9442d455673d798d8a";
-
     #[test]
-    fn p384_fingerprint_vector_matches_every_encoding() {
-        let from_hex = PartyPublicKey::from_hex(P384_VECTOR_SPKI_HEX).unwrap();
-        let from_base58 = PartyPublicKey::from_base58(P384_VECTOR_SPKI_BASE58).unwrap();
-        let from_base64url = PartyPublicKey::from_base64url(P384_VECTOR_SPKI_BASE64URL).unwrap();
+    fn p384_fingerprint_matches_every_encoding() {
+        let spki = test_keys::p384::spki_der("message_signing.p384_encodings");
+        let spki_hex = hex::encode(&spki);
+        let spki_base58 = bs58::encode(&spki).into_string();
+        let spki_base64url = URL_SAFE_NO_PAD.encode(&spki);
+        // Canton's fingerprint: `1220` + hex SHA-256(purpose 12 as big-endian u32 || DER SPKI).
+        let mut hasher = Sha256::new();
+        hasher.update(12u32.to_be_bytes());
+        hasher.update(&spki);
+        let fingerprint = format!("1220{}", hex::encode(hasher.finalize()));
+        let from_hex = PartyPublicKey::from_hex(&spki_hex).unwrap();
+        let from_base58 = PartyPublicKey::from_base58(&spki_base58).unwrap();
+        let from_base64url = PartyPublicKey::from_base64url(&spki_base64url).unwrap();
         for key in [&from_hex, &from_base58, &from_base64url] {
             assert_eq!(key.key_spec(), PartyKeySpec::EcP384);
-            assert_eq!(key.canton_fingerprint(), P384_VECTOR_FINGERPRINT);
+            assert_eq!(key.canton_fingerprint(), fingerprint);
         }
-        assert_eq!(from_hex.to_base58(), P384_VECTOR_SPKI_BASE58);
-        assert_eq!(from_hex.to_base64url(), P384_VECTOR_SPKI_BASE64URL);
-        assert_eq!(from_base58.to_hex(), P384_VECTOR_SPKI_HEX);
-        assert!(
-            from_hex
-                .matches_party_id(&format!("agent::{P384_VECTOR_FINGERPRINT}"))
-                .unwrap()
-        );
-
-        let mut one = [0u8; 48];
-        one[47] = 1;
-        let generator = p384::ecdsa::SigningKey::from_slice(&one).unwrap();
-        let spki = generator.verifying_key().to_public_key_der().unwrap();
-        assert_eq!(hex::encode(spki.as_bytes()), P384_VECTOR_SPKI_HEX);
+        assert_eq!(from_hex.to_base58(), spki_base58);
+        assert_eq!(from_hex.to_base64url(), spki_base64url);
+        assert_eq!(from_base58.to_hex(), spki_hex);
+        assert!(from_hex.matches_party_id(&format!("agent::{fingerprint}")).unwrap());
     }
 
     #[test]
@@ -3116,7 +3106,7 @@ mod tests {
             assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
         }
         for i in 0u8..4 {
-            let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&[i.wrapping_add(1); 32]);
+            let (pk, _sk) = test_keys::mldsa65::keypair(format!("message_signing.text_lengths.mldsa65.{i}"));
             let key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
             assert!(key.to_base58().len() <= MAX_PUBLIC_KEY_BASE58_LEN);
             assert!(key.to_base58().len() <= 2696, "got {}", key.to_base58().len());
@@ -3130,9 +3120,8 @@ mod tests {
             assert_eq!(PartyPublicKey::from_hex(&key.to_hex()).unwrap(), key);
         }
         for i in 0u32..256 {
-            let seed: [u8; 32] = Sha256::digest(i.to_be_bytes()).into();
-            let key =
-                PartyPublicKey::Ed25519(SigningKey::from_bytes(&seed).verifying_key().to_bytes());
+            let signing_key = test_keys::ed25519::signing_key(format!("message_signing.text_lengths.ed25519.{i}"));
+            let key = PartyPublicKey::Ed25519(signing_key.verifying_key().to_bytes());
             assert!(key.to_base58().len() <= 44, "{}", key.to_base58());
             assert_eq!(PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
         }
@@ -3148,11 +3137,12 @@ mod tests {
     #[test]
     fn public_key_decoders_take_one_spelling() {
         let ed = PartyPublicKey::Ed25519(
-            SigningKey::from_bytes(&[7u8; 32])
+            test_keys::ed25519::signing_key("message_signing.one_spelling")
                 .verifying_key()
                 .to_bytes(),
         );
-        let p384_key = PartyPublicKey::from_hex(P384_VECTOR_SPKI_HEX).unwrap();
+        let p384_spki = test_keys::p384::spki_der("message_signing.one_spelling.p384");
+        let p384_key = PartyPublicKey::from_hex(&hex::encode(p384_spki)).unwrap();
         for key in [&ed, &p384_key] {
             assert_eq!(&PartyPublicKey::from_base58(&key.to_base58()).unwrap(), key);
             assert_eq!(
@@ -3220,7 +3210,7 @@ mod tests {
 
     #[test]
     fn test_ml_dsa_65_sign_verify_pkcs8_and_fingerprint() {
-        let seed = [0x42u8; 32];
+        let seed = test_keys::mldsa65::seed("message_signing.mldsa65_pkcs8");
         let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
         let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
         assert_eq!(pub_key.key_spec(), PartyKeySpec::MlDsa65);
@@ -3386,7 +3376,7 @@ mod tests {
 
     #[test]
     fn looks_like_der_private_key_detects_pkcs8_sec1_and_malformed_der() {
-        let seed = [0x55u8; ML_DSA_65_SEED_LEN];
+        let seed = test_keys::dummy::<ML_DSA_65_SEED_LEN>("mldsa65_pkcs8_shape");
         let seed_der = encode_ml_dsa_65_pkcs8_seed(&seed);
         assert!(looks_like_der_private_key(&*seed_der));
 
@@ -3395,17 +3385,17 @@ mod tests {
         trailing.push(0x00);
         assert!(looks_like_der_private_key(&trailing));
 
-        // Ed25519 PKCS#8 DER
-        let ed_pkcs8 = [
+        // Ed25519 PKCS#8 DER, around stand-in bytes
+        let mut ed_pkcs8 = vec![
             0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
-            0x04, 0x20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
-            22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+            0x04, 0x20,
         ];
+        ed_pkcs8.extend_from_slice(&test_keys::dummy::<32>("ed25519_pkcs8_shape"));
         assert!(looks_like_der_private_key(&ed_pkcs8));
 
         // SEC1 ECPrivateKey DER (P-256)
         let mut sec1 = vec![0x30, 0x2e, 0x02, 0x01, 0x01, 0x04, 0x20];
-        sec1.extend_from_slice(&[0x11u8; 32]);
+        sec1.extend_from_slice(&test_keys::dummy::<32>("sec1_shape"));
         sec1.extend_from_slice(&[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a]);
         assert!(looks_like_der_private_key(&sec1));
 
@@ -3416,18 +3406,19 @@ mod tests {
         ];
         assert!(looks_like_der_private_key(&enc_pkcs8));
 
-        // Raw 32-byte and 64-byte Ed25519 keys (even starting with 0x30) must NOT match
-        let mut raw32 = [0x30u8; 32];
-        raw32[1] = 0x1e;
+        // Raw 32-byte and 64-byte Ed25519 keys (even starting with 0x30) must NOT match,
+        // nor one that reads as a SEQUENCE of 30 bytes with a SEQUENCE too long for it inside
+        let mut raw32 = test_keys::dummy::<32>("raw32_shape");
+        raw32[..4].copy_from_slice(&[0x30, 0x1e, 0x30, 0x30]);
         assert!(!looks_like_der_private_key(&raw32));
-        let mut raw64 = [0x77u8; 64];
+        let mut raw64 = test_keys::dummy::<64>("message_signing.raw64_shape");
         raw64[0] = 0x30;
         assert!(!looks_like_der_private_key(&raw64));
     }
 
     #[test]
     fn verify_persisted_fee_authorization_accepts_composite_2of2_and_rejects_tamper() {
-        let p384_sk = p384::ecdsa::SigningKey::from_bytes((&[0x31u8; 48]).into()).unwrap();
+        let p384_sk = test_keys::p384::signing_key("message_signing.persisted_fee.p384");
         let p384_pk = PartyPublicKey::EcP384(
             p384_sk
                 .verifying_key()
@@ -3437,7 +3428,7 @@ mod tests {
                 .try_into()
                 .unwrap(),
         );
-        let (ml_pk_raw, ml_sk) = ml_dsa_65::KG::keygen_from_seed(&[0x42u8; 32]);
+        let (ml_pk_raw, ml_sk) = test_keys::mldsa65::keypair("message_signing.persisted_fee.mldsa65");
         let ml_pk = PartyPublicKey::from_ml_dsa_65_raw(&ml_pk_raw.into_bytes()).unwrap();
 
         let party_id = "comp-agent::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";

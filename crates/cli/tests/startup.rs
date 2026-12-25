@@ -541,3 +541,150 @@ fn bad_retry_and_timer_settings_stop_the_agent_and_the_fill_loop() {
     }
     let _ = std::fs::remove_file(&toml);
 }
+
+/// Runs the binary as a supervisor does: descriptor 8 writes to a pipe, 9 reads from one, unless
+/// `redirects` changes them. The output's stdout is what came over 8, its stderr all the binary printed.
+#[cfg(unix)]
+fn supervised(dir: &Path, fds: &str, redirects: &str, args: &[&str]) -> Output {
+    use std::process::Stdio;
+    Command::new("/bin/sh")
+        .args(["-c", &format!("exec \"$0\" \"$@\" 8>&1 9<&0 >&2 </dev/null {redirects}")])
+        .arg(env!("CARGO_BIN_EXE_cloud-agent"))
+        .args(args)
+        .env_clear()
+        .env("CLOUD_AGENT_PROMPT_FDS", fds)
+        .current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_bad_prompt_variable_ends_the_program_before_anything_else() {
+    let dir = scratch_dir("prompt-variable");
+    let cases = [
+        ("", "", "must be Q,A"),
+        ("8", "", "must be Q,A"),
+        ("8,8", "", "must be Q,A"),
+        ("1,9", "", "must be Q,A"),
+        ("8,9", "8>&-", "descriptor 8 is not open"),
+        ("8,9", "9<&-", "descriptor 9 is not open"),
+        ("8,9", "8>regular-file", "descriptor 8 is not a pipe"),
+        ("8,9", "9</dev/null", "descriptor 9 is not a pipe"),
+        ("9,8", "", "descriptor 9 is the wrong end of its pipe"),
+    ];
+    // The version needs nothing else, and the missing config folder would be the next error.
+    let commands: [&[&str]; 2] = [&["--version"], &["--config-dir", "/nonexistent/cli-startup-agent", "info", "network"]];
+    for (fds, redirects, why) in cases {
+        for args in commands {
+            let out = supervised(&dir, fds, redirects, args);
+            assert_clean_failure(&out, why);
+            assert_eq!(out.status.code(), Some(1), "{fds:?} {redirects} {args:?}");
+            assert!(stderr(&out).starts_with("Error: CLOUD_AGENT_PROMPT_FDS"), "{}", stderr(&out));
+            assert!(out.stdout.is_empty(), "nothing is asked");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_prompt_variable_is_gone_before_an_env_file_is_read_and_none_may_set_it() {
+    let dir = scratch_dir("prompt-env-file");
+    let out = supervised(&dir, "8,9", "", &["--version"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stderr(&out), format!("cloud-agent {}\n", env!("CARGO_PKG_VERSION")), "the same output as without it");
+
+    std::fs::write(dir.join(".env"), "ORDERBOOK_GRPC_URL=http://127.0.0.1:1/fds-${CLOUD_AGENT_PROMPT_FDS}-end\n").unwrap();
+    let out = supervised(&dir, "8,9", "", &["info", "network"]);
+    assert_clean_failure(&out, "127.0.0.1:1/fds--end");
+    assert!(out.stdout.is_empty(), "nothing is asked");
+
+    std::fs::write(dir.join(".env"), "ORDERBOOK_GRPC_URL=http://127.0.0.1:1\nCLOUD_AGENT_PROMPT_FDS=8,9\n").unwrap();
+    let (out, _) = run_in(&dir, &[], &["info", "network"]);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_clean_failure(&out, "CLOUD_AGENT_PROMPT_FDS may not be set here");
+    assert!(!stderr(&out).contains("127.0.0.1:1"), "it stops before anything connects: {}", stderr(&out));
+}
+
+// Exit code 3 comes from the local book here: the rpc is unreachable
+#[test]
+fn control_execute_exits_3_only_while_a_signed_command_is_open() {
+    use agent_logic::control_store::testing::{TestChain, party_for};
+    use agent_logic::control_store::{ChainNetwork, CommandAttempt, ControlMarker, ControlStore, chain_network};
+
+    let dir = scratch_dir("control-execute");
+    let ChainNetwork::Mapped(network) = chain_network(Some("devnet")) else {
+        panic!("control runs on devnet");
+    };
+    let seed = test_keys::seed32("cli.tests.control_execute.agent");
+    let party = party_for(seed, "agent-1").unwrap();
+    let signed = "019abc00-0000-7000-8000-000000000001";
+    let unsigned = "019abc00-0000-7000-8000-000000000002";
+    let now = i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap();
+    let store = ControlStore::open(&dir, network, &party);
+    let head = tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let lock = store.lock().await.unwrap();
+        let chain = TestChain::build(seed, &party, network, 1).unwrap();
+        let head = store.append(&lock, &chain.entries, &[]).unwrap();
+        for id in [signed, unsigned] {
+            let attempt = CommandAttempt {
+                canton_command_id: format!("ctl-{id}"),
+                ledger_offset: 1,
+                started_at: now,
+                signing: false,
+                usage: Vec::new(),
+                verdict: None,
+                swap: None,
+            };
+            store
+                .update_commands(&lock, now, |book| {
+                    book.receive(id, b"a command", now + 600, now)?;
+                    book.begin(id, attempt, now)?;
+                    if id == signed { book.mark_signing(id, Vec::new(), now) } else { Ok(()) }
+                })
+                .unwrap();
+        }
+        head
+    });
+    let key = |bytes: &[u8]| bs58::encode(bytes).into_string();
+    let ledger = test_keys::ed25519::signing_key("cli.tests.control_execute.ledger").verifying_key();
+    let body = format!(
+        "ORDERBOOK_GRPC_URL={}\nCANTON_CHAIN=devnet\nDSO=dso::1220aa\nPARTY_SETTLEMENT_OPERATOR=op::1220dd\n\
+         PARTY_ORDERBOOK_FEE=fee::1220ee\nPARTY_AGENT={party}\nPARTY_AGENT_PRIVATE_KEY={}\n\
+         LEDGER_SERVICE_PUBLIC_KEY={}\nSYNCHRONIZER_ID=sync::1220cc\nNODE_NAME=test-node\nAGENT_CONTROL_HEAD={}\n",
+        refused_url(),
+        key(&seed),
+        key(ledger.as_bytes()),
+        ControlMarker { network, head },
+    );
+    let mut ahead = ControlMarker { network, head };
+    ahead.head.seq += 1;
+    let ahead = ahead.to_string();
+    std::fs::write(dir.join(".env"), body).unwrap();
+    let book = std::fs::read(store.dir().join("commands.json")).unwrap();
+    // The marker in the environment stops the start: the local log lacks the entry it names.
+    let (starts, stops): (&[(&str, &str)], &[(&str, &str)]) = (&[], &[("AGENT_CONTROL_HEAD", &ahead)]);
+    let cases = [
+        (signed, starts, 3, "is or may be signed, and its outcome is not known yet"),
+        (unsigned, starts, 1, "the rpc is unreachable"),
+        ("019abc00-0000-7000-8000-000000000003", starts, 1, "the rpc is unreachable"),
+        (signed, stops, 3, "its outcome is not known yet: refusing to start"),
+        (unsigned, stops, 1, "refusing to start"),
+    ];
+    for (id, vars, exit, text) in cases {
+        let code = format!("CMD-{id}");
+        let (out, _) = run_in(&dir, vars, &["control", "execute", "--code", &code]);
+        assert_eq!(out.status.code(), Some(exit), "{id}: {}", stderr(&out));
+        assert_clean_failure(&out, text);
+        assert_eq!(stderr(&out).contains("signed"), exit == 3, "{id}: {}", stderr(&out));
+    }
+    let after = std::fs::read(store.dir().join("commands.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(book == after, "the book is as it was");
+}

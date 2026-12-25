@@ -785,7 +785,11 @@ mod tests {
 
 #[cfg(test)]
 mod golden {
+    use ed25519_dalek::Signer as _;
+    use sha2::{Digest, Sha256};
+
     use crate::canon::values::{Hash32, Network};
+    use crate::party::{PartyId, namespace_for_key};
     use crate::policy::{DEFAULT_LINKED_RULES, PolicyDocument};
     use crate::testkit::{self, Chain, DAY, at};
 
@@ -795,39 +799,46 @@ mod golden {
         let entry = &chain.entries[0];
         let text = String::from_utf8(entry.bytes().to_vec()).unwrap();
         let head: Vec<&str> = text.lines().take(15).collect();
-        assert_eq!(
-            head,
-            [
-                "scheme=silvana.agent.control.v1",
-                "network=devnet",
-                "agent_party=agent-1::1220133628fcf469de1c1726313351f2729e6dd6f47b6c1989b76099d363754a39b6",
-                "agent_key=79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664",
-                "seq=1",
-                "prev=0000000000000000000000000000000000000000000000000000000000000000",
-                "created_at=2026-11-22T12:00:00Z",
-                "kind=link",
-                "effective_at=2026-11-22T13:00:00Z",
-                "owner_account=42",
-                "invite=true",
-                "nonce=5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
-                "expires_at=2026-11-29T12:00:00Z",
-                "commitment=fbc6bc1c6bdd1ec04b08d0fe4e163048",
-                "controllers.count=2",
-            ]
-        );
-        let descriptor = String::from_utf8(testkit::invite_descriptor().encode().unwrap()).unwrap();
+        let agent_key = testkit::agent_key();
+        let invite = testkit::invite_descriptor().encode().unwrap();
+        let digest = Sha256::digest(&invite);
+        let commitment = &digest[..16];
+        let expected: Vec<String> = vec![
+            "scheme=silvana.agent.control.v1".into(),
+            "network=devnet".into(),
+            format!("agent_party={}", testkit::agent_party()),
+            format!(
+                "agent_key={}",
+                hex::encode(agent_key.verifying_key().to_bytes())
+            ),
+            "seq=1".into(),
+            format!("prev={}", "00".repeat(32)),
+            "created_at=2026-11-22T12:00:00Z".into(),
+            "kind=link".into(),
+            "effective_at=2026-11-22T13:00:00Z".into(),
+            "owner_account=42".into(),
+            "invite=true".into(),
+            format!("nonce={}", "5a".repeat(16)),
+            "expires_at=2026-11-29T12:00:00Z".into(),
+            format!("commitment={}", hex::encode(commitment)),
+            "controllers.count=2".into(),
+        ];
+        assert_eq!(head, expected);
+        let descriptor = String::from_utf8(invite).unwrap();
         let blocks: Vec<&str> = descriptor.lines().skip(8).collect();
         let entry_blocks: Vec<&str> = text.lines().skip(15).collect();
         assert_eq!(entry_blocks, blocks);
+        // The hash and the signature, computed again from the entry bytes.
         assert_eq!(
             entry.hash().to_string(),
-            "796dd4e8a44a32f21b395c99212cc5f9a5d2e3d37c1c6ff04ce7403ffa3e25f4"
+            hex::encode(Sha256::digest(entry.bytes()))
         );
-        assert_eq!(
-            hex::encode(entry.signature()),
-            "1078467e4a17439715efe37979c072f602d67f4975651fbccea33dcabb86d06c\
-             e3e9cfbde9e1e12c449c729eba8cd6f83692887fa4c71e8e00fad33dfeab8c07"
-        );
+        let signature = agent_key.sign(entry.bytes());
+        assert_eq!(entry.signature(), signature.to_bytes().as_slice());
+        agent_key
+            .verifying_key()
+            .verify_strict(entry.bytes(), &signature)
+            .unwrap();
         let doc = PolicyDocument {
             network: Network::Devnet,
             agent_party: testkit::agent_party(),
@@ -838,10 +849,25 @@ mod golden {
             not_before: None,
             rules: DEFAULT_LINKED_RULES,
         };
-        assert_eq!(doc.encode().unwrap().len(), 1214);
+        let bytes = doc.encode().unwrap();
+        assert_eq!(bytes.len(), 1214);
         assert_eq!(
             doc.hash().unwrap().to_string(),
-            "561997890deb4585de1fc2371aae015531d8c6c6f3e7898f65d0f80132cfa411"
+            hex::encode(Sha256::digest(&bytes))
+        );
+        // A known answer over a party whose namespace hashes dummy bytes, not a key.
+        let dummy = PartyId::parse(&format!(
+            "agent-1::{}",
+            namespace_for_key(&test_keys::dummy::<32>("agent"))
+        ))
+        .unwrap();
+        let known = PolicyDocument {
+            agent_party: dummy,
+            ..doc
+        };
+        assert_eq!(
+            known.hash().unwrap().to_string(),
+            "7b910d8271735f35b4646c76802f52fee0231e406191a025a1c0dc09b180ad73"
         );
     }
 }

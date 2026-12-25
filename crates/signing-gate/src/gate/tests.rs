@@ -10,15 +10,19 @@ use crate::policy::mapper::tests::record_with_market;
 use crate::record::PolicyMode;
 
 const NOW: i64 = 1_800_000_000_000_000;
+/// The label of the ledger service's seed in these tests.
+const SERVICE: &str = "signing_gate.gate.ledger_service";
 
 type TestGate = Gate<LocalKeys, MemoryStore, RecordCaller, NoApprovals, FixedClock>;
 
+/// The sample keys the sample record names.
 fn keys(with_quote: bool) -> LocalKeys {
+    use crate::local::sample;
     let mut keys = LocalKeys::default();
-    keys.insert("op-p384", LocalKey::p384(&[11u8; 48]).unwrap());
-    keys.insert("op-mldsa65", LocalKey::mldsa65(&[12u8; 32]));
+    keys.insert("op-p384", LocalKey::p384(&[sample::OP_P384_SEED; 48]).unwrap());
+    keys.insert("op-mldsa65", LocalKey::mldsa65(&[sample::OP_MLDSA65_SEED; 32]));
     if with_quote {
-        keys.insert("quote", LocalKey::quote(&[13u8; 32]).unwrap());
+        keys.insert("quote", LocalKey::quote(&[sample::QUOTE_SEED; 32]).unwrap());
     }
     keys
 }
@@ -309,21 +313,21 @@ async fn a_refusal_is_kept_and_replayed() {
 #[tokio::test]
 async fn a_signature_by_another_key_is_never_returned() {
     let record = record_with_market();
-    let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+    let server = test_keys::ed25519::signing_key(SERVICE);
     let mut record_fee = record.clone();
     record_fee.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
     let wrong = |slot: &str| {
         let mut keys = keys(true);
         match slot {
-            "p384" => keys.insert("op-p384", LocalKey::p384(&[99u8; 48]).unwrap()),
-            "mldsa65" => keys.insert("op-mldsa65", LocalKey::mldsa65(&[99u8; 32])),
-            _ => keys.insert("quote", LocalKey::quote(&[99u8; 32]).unwrap()),
+            "p384" => keys.insert("op-p384", LocalKey::p384(&test_keys::p384::scalar("signing_gate.gate.wrong_p384")).unwrap()),
+            "mldsa65" => keys.insert("op-mldsa65", LocalKey::mldsa65(&test_keys::mldsa65::seed("signing_gate.gate.wrong_mldsa65"))),
+            _ => keys.insert("quote", LocalKey::quote(&test_keys::k256::scalar("signing_gate.gate.wrong_quote")).unwrap()),
         }
         keys
     };
     for slot in ["p384", "mldsa65"] {
         let gate = gate_with(record_fee.clone(), "", wrong(slot));
-        let (response, trace) = gate.sign(&caller(), &body(&record_fee, 1, pay_fee(&record_fee, [4u8; 32]))).await;
+        let (response, trace) = gate.sign(&caller(), &body(&record_fee, 1, pay_fee(&record_fee, test_keys::seed32(SERVICE)))).await;
         assert_eq!(code(&response), Some(RefusalCode::Internal), "{slot}: {:?}", trace.refusal);
     }
     let gate = gate_with(record.clone(), "USDCx=50", wrong("quote"));
@@ -336,14 +340,15 @@ async fn a_signature_by_another_key_is_never_returned() {
 #[tokio::test]
 async fn quotes_sign_with_the_pending_key_while_it_rotates_in() {
     let mut record = record_with_market();
+    let pending_scalar = test_keys::k256::scalar("signing_gate.gate.pending_quote");
     let pending = crate::record::QuoteKey {
         key_ref: "quote-2".into(),
-        spki: crate::local::sample::quote_spki_hex(14).unwrap(),
+        spki: LocalKey::quote(&pending_scalar).unwrap().spki_hex().unwrap(),
     };
     record.quote_key.pending = Some(pending.clone());
     record.state = PartyState::RotatingQuote;
     let mut both = keys(true);
-    both.insert("quote-2", LocalKey::quote(&[14u8; 32]).unwrap());
+    both.insert("quote-2", LocalKey::quote(&pending_scalar).unwrap());
     let gate = gate_with(record.clone(), "USDCx=50", both);
     let request = body(&record, 1, quote(&record, "n-1", ""));
     let (response, trace) = gate.sign(&caller(), &request).await;
@@ -414,10 +419,10 @@ fn pay_fee(record: &PartyRecord, server_seed: [u8; 32]) -> sign_request::Intent 
 #[tokio::test]
 async fn a_pay_fee_consent_signs_with_both_operational_keys() {
     let mut record = record_with_market();
-    let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+    let server = test_keys::ed25519::signing_key(SERVICE);
     record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
     let gate = gate(record.clone(), "");
-    let (response, trace) = gate.sign(&caller(), &body(&record, 1, pay_fee(&record, [4u8; 32]))).await;
+    let (response, trace) = gate.sign(&caller(), &body(&record, 1, pay_fee(&record, test_keys::seed32(SERVICE)))).await;
     assert!(trace.refusal.is_none(), "{:?}", trace.refusal);
     let signed = signed(&response);
     let message = bytes::canonical_message(&message_signing::canonical_pay_fee_authorization(
@@ -433,20 +438,20 @@ async fn a_pay_fee_consent_signs_with_both_operational_keys() {
     assert_eq!(signed.ptp_serial, record.ptp_serial);
     assert!(signed.secp256k1_der.is_empty() && signed.fee_p384_der.is_empty());
 
-    let forged = body(&record, 2, pay_fee(&record, [5u8; 32]));
+    let forged = body(&record, 2, pay_fee(&record, test_keys::seed32("signing_gate.gate.another_service")));
     assert_eq!(code(&gate.sign(&caller(), &forged).await.0), Some(RefusalCode::Content));
 }
 
 #[tokio::test]
 async fn a_standalone_transaction_fee_consent_needs_a_transaction_signed_lately() {
     let mut record = record_with_market();
-    let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+    let server = test_keys::ed25519::signing_key(SERVICE);
     record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
     let party = record.party().unwrap();
     let gate = gate(record.clone(), "");
     let fees_json = r#"[{"type":"agent","desc":"Agent fee","amount":"0.1"}]"#;
     let canonical = message_signing::canonical_tx_fees_authorization(&record.party_id, "tx-1", fees_json);
-    let signed = message_signing::sign_canonical(&[4u8; 32], &canonical);
+    let signed = message_signing::sign_canonical(&test_keys::seed32(SERVICE), &canonical);
     let consent = |id: u8| {
         body(
             &record,
@@ -559,11 +564,13 @@ async fn a_ceremony_is_kept_only_while_the_record_orders_it() {
     assert_eq!(kept, Some(request.request_json.clone()));
 }
 
-/// A recovery's pending pair, as the keys hold it once the old pair is gone.
+/// A recovery's pending pair, the sample's next pair, as the keys hold it once the old pair is gone.
 fn pending_keys() -> LocalKeys {
+    use crate::local::sample;
+    let pair = sample::op_pair(sample::NEXT_OP_P384_SEED, sample::NEXT_OP_MLDSA65_SEED).unwrap();
     let mut keys = LocalKeys::default();
-    keys.insert("p384-31", LocalKey::p384(&[31u8; 48]).unwrap());
-    keys.insert("mldsa65-32", LocalKey::mldsa65(&[32u8; 32]));
+    keys.insert(pair.p384_ref, LocalKey::p384(&[sample::NEXT_OP_P384_SEED; 48]).unwrap());
+    keys.insert(pair.mldsa65_ref, LocalKey::mldsa65(&[sample::NEXT_OP_MLDSA65_SEED; 32]));
     keys
 }
 
@@ -581,7 +588,7 @@ fn recovery_cert(
     first: &CeremonyRequest,
     response: &crate::record::CeremonyResponse,
 ) -> message_signing::agent_session::CompositeSessionCert {
-    use fips204::traits::{KeyGen as _, SerDes as _};
+    use fips204::traits::SerDes as _;
     use message_signing::agent_session::{CompositeSessionCert, SessionScopes};
     let op_cert_canonical = STANDARD.decode(first.op_cert_canonical_b64.as_ref().unwrap()).unwrap();
     let signature = response
@@ -595,7 +602,7 @@ fn recovery_cert(
     )
     .unwrap();
     let [op_p384, op_mldsa65] = record.op_keys.pending.as_ref().unwrap().public_keys().unwrap();
-    let (session, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&[77u8; 32]);
+    let (session, _) = test_keys::mldsa65::keypair("signing_gate.gate.recovery_session");
     let now = u64::try_from(NOW / 1_000_000).unwrap();
     CompositeSessionCert {
         network: record.network.clone(),
@@ -720,16 +727,16 @@ async fn a_recovery_signs_nothing_with_the_old_pair() {
     use crate::local::sample;
     let (mut record, first) = sample::op_recovery("lp-1").unwrap();
     record.ceremony_response = Some(sample::ceremony_response(&first).unwrap().1);
-    let server = ed25519_dalek::SigningKey::from_bytes(&[5u8; 32]);
+    let server = test_keys::ed25519::signing_key(SERVICE);
     record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
     let gate = gate_with(record.clone(), "", keys(true));
-    let (refused, trace) = gate.sign(&caller(), &body(&record, 1, pay_fee(&record, [5u8; 32]))).await;
+    let (refused, trace) = gate.sign(&caller(), &body(&record, 1, pay_fee(&record, test_keys::seed32(SERVICE)))).await;
     assert_eq!(code(&refused), Some(RefusalCode::PartyState), "{:?}", trace.refusal);
 
     let mut rotating = record.clone();
     rotating.ceremony_order = Some(crate::record::CeremonyKind::OpRotation);
     let (answer, trace) = gate_with(rotating.clone(), "", keys(true))
-        .sign(&caller(), &body(&rotating, 1, pay_fee(&rotating, [5u8; 32])))
+        .sign(&caller(), &body(&rotating, 1, pay_fee(&rotating, test_keys::seed32(SERVICE))))
         .await;
     assert!(trace.refusal.is_none(), "a plain rotation still signs with the current pair: {:?}", trace.refusal);
     assert_eq!(signed(&answer).ptp_serial, rotating.ptp_serial);

@@ -561,25 +561,26 @@ mod tests {
         synchronizer: Synchronizer,
     }
 
-    /// The first record of each captured kind; a settle expects the fees its request signs.
+    /// The first record of each captured kind, local ones when present; a settle expects the fees
+    /// its request signs.
     fn captured() -> Vec<Honest> {
         let records = [
             include_str!("../tests/fixtures/devnet-20261124/accept_dvp.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/allocate.jsonl"),
-            include_str!("../tests/fixtures/devnet-20261124/atomic_dvp_settle.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/prepay_traffic.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/propose_dvp.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/request_preapproval.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/split_cc.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/transfer_cc.jsonl"),
             include_str!("../tests/fixtures/devnet-20261124/transfer_cip56.jsonl"),
-            include_str!("../tests/fixtures/devnet-20261217/create_atomic_dvp_venue.jsonl"),
             include_str!("../tests/fixtures/devnet-20261217/issue_tickets.jsonl"),
             include_str!("../tests/fixtures/devnet-20261217/split_holdings.jsonl"),
-            include_str!("../tests/fixtures/devnet-20261217/update_venue_key.jsonl"),
         ];
+        let local = local_captures();
         records
             .iter()
+            .copied()
+            .chain(local.iter().map(|(_, body, _)| body.as_str()))
             .map(|body| {
                 let raw = &fixture_lines(body)[0];
                 Honest {
@@ -592,6 +593,11 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    /// How many local captures are absent here: each is the only record of its operation.
+    fn absent_local_kinds() -> usize {
+        LOCAL_CAPTURES.len().saturating_sub(local_captures().len())
     }
 
     /// The two subscription requests as captured: their inspectors read facts that the built
@@ -1180,7 +1186,8 @@ mod tests {
         let all: Vec<Honest> =
             honest().into_iter().filter(|h| !is_recurring(&h.expectation)).chain(captured_recurring()).collect();
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
-        assert_eq!((all.len(), names.len()), (29, 29), "{names:?}");
+        let n = 29 - absent_local_kinds();
+        assert_eq!((all.len(), names.len()), (n, n), "{names:?}");
         // PayFee is not verified, so even its own hash of its old shape is never signed
         let retired = pay_fee();
         assert!(check(&retired.tx, &retired.expectation, &retired.synchronizer).is_ok());
@@ -1281,7 +1288,8 @@ mod tests {
         all.extend([composed_batch_pay(), composed_multicall(), pay_fee()]);
         all.extend(captured_recurring());
         let names: BTreeSet<&str> = all.iter().map(|h| h.expectation.name()).collect();
-        assert_eq!((all.len(), names.len()), (30, 30), "{names:?}");
+        let n = 30 - absent_local_kinds();
+        assert_eq!((all.len(), names.len()), (n, n), "{names:?}");
         let mut checked = 0;
         for h in &all {
             let name = h.expectation.name();
@@ -1377,7 +1385,7 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 30 * 4);
+        assert_eq!(checked, n * 4);
     }
 
     /// The root exercise of `p`, when its root is one.
@@ -1593,7 +1601,7 @@ mod tests {
             );
             refused.insert(name);
         }
-        assert_eq!(refused.len(), 29);
+        assert_eq!(refused.len(), 29 - absent_local_kinds());
     }
 
     #[test]

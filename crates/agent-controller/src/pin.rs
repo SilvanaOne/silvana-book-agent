@@ -239,7 +239,8 @@ mod tests {
     fn the_pin_only_rises_and_refuses_a_shorter_or_divergent_log() {
         let dir = temp_dir("pin");
         let pins = SeenHeads::beside(&dir.join("controller.key"));
-        let mut agent = TestAgent::devnet([0x31; 32], &[0x41]).unwrap();
+        let agent_seed = test_keys::seed32("agent_controller.pin.agent");
+        let mut agent = TestAgent::devnet(agent_seed, &[0x41]).unwrap();
         let short = agent.verified_log().unwrap();
         assert_eq!(pins.check(&short).unwrap(), PinCheck::New);
         agent.add_ed25519(0x42, "read", 0).unwrap();
@@ -261,7 +262,7 @@ mod tests {
             Some(long.head())
         );
         // Another chain with the same party and length diverges.
-        let mut fork = TestAgent::devnet([0x31; 32], &[0x41]).unwrap();
+        let mut fork = TestAgent::devnet(agent_seed, &[0x41]).unwrap();
         fork.add_ed25519(0x43, "read", 0).unwrap();
         let forked = fork.verified_log().unwrap();
         assert_eq!(

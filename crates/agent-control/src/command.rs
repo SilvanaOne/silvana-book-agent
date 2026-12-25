@@ -855,7 +855,7 @@ mod tests {
     fn party(hint: &str, key: u8) -> PartyId {
         PartyId::parse(&format!(
             "{hint}::{}",
-            crate::party::namespace_for_key(&[key; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>(&format!("party.{key}")))
         ))
         .unwrap()
     }
@@ -2189,7 +2189,11 @@ mod tests {
     #[test]
     fn a_burn_request_names_exactly_the_commands_burn() {
         let destination = EthAddress::parse("0x52908400098527886e0f7030069857d2e4169ee7").unwrap();
-        let command = command_of(burn_of("10.5", destination));
+        // The spelled-out party's request id has letters, so its upper case is another text.
+        let command = Command {
+            agent_party: spelled_party(),
+            ..command_of(burn_of("10.5", destination))
+        };
         let to = destination.to_string();
         let request = command.usdcx_request_id();
         for same in ["10.5", "10.50", "10.500000", "010.5"] {

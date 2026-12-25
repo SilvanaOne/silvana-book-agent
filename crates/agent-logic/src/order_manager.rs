@@ -3822,7 +3822,7 @@ mod grid_plan_tests {
         config.orderbook_grpc_url = url;
         config.markets = markets;
         let client = OrderbookClient::lazy_for_tests(&config).unwrap();
-        let tracker = OrderTracker::new(0, Secret::seal(&mut [7u8; 32]).unwrap());
+        let tracker = OrderTracker::new(0, Secret::seal(&mut test_keys::fresh::<32>()).unwrap());
         OrderManager::new(config, client, Arc::new(Mutex::new(tracker)))
     }
 
@@ -4481,7 +4481,7 @@ mod strategy_visit_tests {
         }
         config.markets = markets;
         let client = OrderbookClient::lazy_for_tests(&config).unwrap();
-        let tracker = OrderTracker::new(0, Secret::seal(&mut [7u8; 32]).unwrap());
+        let tracker = OrderTracker::new(0, Secret::seal(&mut test_keys::fresh::<32>()).unwrap());
         let mut om = OrderManager::new(config, client, Arc::new(Mutex::new(tracker)));
         om.tick_sizes.insert(ID.to_string(), 1e-7);
         om.stub_min_base = Some(None);

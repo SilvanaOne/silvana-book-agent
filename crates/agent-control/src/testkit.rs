@@ -1,4 +1,7 @@
-//! Deterministic keys, controllers and WebAuthn assertions for the unit tests.
+//! Keys, controllers and WebAuthn assertions for the unit tests. Keys come from test-keys,
+//! made anew in every run; only the golden vectors use fixed keys, through `with_vector_keys`.
+
+use std::cell::Cell;
 
 use ::p256::ecdsa::signature::Signer as _;
 use ::p256::ecdsa::{Signature, SigningKey as P256SigningKey};
@@ -29,13 +32,55 @@ use crate::state::{ControlState, PolicyDocuments, replay};
 pub(crate) const RP_ID: &str = "silvana.link";
 pub(crate) const ORIGIN: &str = "https://app.silvana.link";
 
-/// 32 bytes counting up from `start`.
-pub(crate) fn seed(start: u8) -> [u8; 32] {
-    let mut out = [0u8; 32];
+thread_local! {
+    static VECTOR_KEYS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `f` with the fixed keys the golden vectors were made from. Only vectors.rs calls it.
+pub(crate) fn with_vector_keys<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            VECTOR_KEYS.with(|on| on.set(self.0));
+        }
+    }
+    let _restore = Restore(VECTOR_KEYS.with(|on| on.replace(true)));
+    f()
+}
+
+fn vector_keys() -> bool {
+    VECTOR_KEYS.with(Cell::get)
+}
+
+/// The golden vectors' fixed seed of `start`: 32 bytes counting up from it. Vectors only.
+pub(crate) fn vector_seed(start: u8) -> [u8; 32] {
+    counting(start)
+}
+
+/// The golden vectors' fixed P-384 scalar of `start`: 48 bytes counting up from it. Vectors only.
+pub(crate) fn vector_p384_scalar(start: u8) -> [u8; 48] {
+    counting(start)
+}
+
+fn counting<const N: usize>(start: u8) -> [u8; N] {
+    let mut out = [0u8; N];
     for (i, b) in out.iter_mut().enumerate() {
         *b = start.wrapping_add(i as u8);
     }
     out
+}
+
+fn label(kind: &str, start: u8) -> String {
+    format!("agent_control.testkit.{kind}.{start:02x}")
+}
+
+/// The seed of `start`: this run's, from test-keys, or the fixed one inside `with_vector_keys`.
+pub(crate) fn seed(start: u8) -> [u8; 32] {
+    if vector_keys() {
+        vector_seed(start)
+    } else {
+        test_keys::seed32(label("seed", start))
+    }
 }
 
 pub(crate) fn ed_key(start: u8) -> ed25519_dalek::SigningKey {
@@ -52,7 +97,11 @@ pub(crate) fn agent_party() -> PartyId {
 }
 
 pub(crate) fn p256_key_from(start: u8) -> P256SigningKey {
-    P256SigningKey::from_slice(&seed(start)).unwrap()
+    if vector_keys() {
+        P256SigningKey::from_slice(&vector_seed(start)).unwrap()
+    } else {
+        test_keys::p256::signing_key(label("seed", start))
+    }
 }
 
 pub(crate) fn p256_key() -> P256SigningKey {
@@ -77,11 +126,11 @@ pub(crate) fn high_s(signature: &Signature) -> Signature {
 }
 
 pub(crate) fn p384_key_from(start: u8) -> P384SigningKey {
-    let mut scalar = [0u8; 48];
-    for (i, b) in scalar.iter_mut().enumerate() {
-        *b = start.wrapping_add(i as u8);
+    if vector_keys() {
+        P384SigningKey::from_slice(&vector_p384_scalar(start)).unwrap()
+    } else {
+        test_keys::p384::signing_key(label("p384", start))
     }
-    P384SigningKey::from_slice(&scalar).unwrap()
 }
 
 pub(crate) fn p384_key() -> P384SigningKey {

@@ -871,7 +871,7 @@ mod settle_tests {
 
     fn prepared() -> Result<Prepared> {
         let channel = tonic::transport::Endpoint::from_shared(refused_url()).unwrap().connect_lazy();
-        let key = agent_logic::secret::Secret::seal(&mut [7u8; 32]).unwrap();
+        let key = agent_logic::secret::Secret::seal(&mut test_keys::seed32("cloud_agent.accept_settle.party")).unwrap();
         let client = DAppProviderClient::from_channel(channel, "p", "agent", &key, 60, None, &[0u8; 32]).unwrap();
         Ok(Prepared {
             client,

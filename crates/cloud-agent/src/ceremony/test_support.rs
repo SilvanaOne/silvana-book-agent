@@ -13,7 +13,7 @@ pub(crate) fn first_entry(record: &PartyRecord, made: i64) -> (Vec<u8>, agent_co
     let at = |secs| UtcTime::from_unix_secs(secs).unwrap();
     let party = PartyId::parse(&record.party_id).unwrap();
     let key: [u8; 32] = URL_SAFE_NO_PAD
-        .decode(message_signing::sign_canonical(&[0x31; 32], b"").public_key_b64url)
+        .decode(message_signing::sign_canonical(&test_keys::seed32("cloud_agent.ceremony.controller"), b"").public_key_b64url)
         .unwrap()
         .try_into()
         .unwrap();

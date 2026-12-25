@@ -166,7 +166,10 @@ keeps the folder.
 - **The start.** The agent reads its env values and `agent.toml` from the store, and they replace
   the env file's values as `--env-file` does. The config must set `CANTON_CHAIN` and
   `PARTY_AGENT`, which name the agent's place in the store. It may not set
-  `AGENT_CONTROL_HEAD`: the store keeps that marker, and the agent raises it there.
+  `AGENT_CONTROL_HEAD`: the store keeps that marker, and the agent raises it there. Nor may it hold
+  a private key or set what only the host gives: `SIGNER_MODE`, `SIGNER_ENDPOINT`, `SIGNER_SOCKET`,
+  `SIGNER_JWT`, `AGENT_STORE` and `CLOUD_AGENT_PROMPT_FDS`
+  ([control.md](control.md#confirming-over-pipes)).
 - **Leases in place of lock files.** The agent holds the `agent` lease while it runs. A second
   agent waits up to 90 seconds for it, then exits, so that its service manager starts it again.
   Commands take only the leases of what they write: `control`, `counters`, `usdcx-burns`,

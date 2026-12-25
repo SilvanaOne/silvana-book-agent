@@ -553,7 +553,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn policies_are_settled_first_then_commands_go_out_oldest_first() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0x64; 32], &rpc, "poller-order");
+        let mut agent = TestAgent::temp(&rpc, "poller-order");
         agent.linked(&rpc, 1).await;
         let (ctx, client) = context(&agent).await;
         let paused = Rules {
@@ -618,7 +618,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn with_auto_accept_off_policies_wait_and_nothing_is_signed() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0x65; 32], &rpc, "poller-manual");
+        let mut agent = TestAgent::temp(&rpc, "poller-manual");
         agent.config.control.auto_accept_policies = false;
         agent.linked(&rpc, 1).await;
         let (ctx, client) = context(&agent).await;
@@ -672,7 +672,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn no_command_runs_in_a_round_whose_listed_policy_is_not_settled() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0x15; 32], &rpc, "poller-held");
+        let mut agent = TestAgent::temp(&rpc, "poller-held");
         agent.config.control.auto_accept_policies = false;
         agent.linked(&rpc, 1).await;
         let (ctx, client) = context(&agent).await;
@@ -731,7 +731,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unlinked_agent_is_never_touched() {
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0x66; 32], &rpc, "poller-unlinked");
+        let agent = TestAgent::temp(&rpc, "poller-unlinked");
         let (ctx, client) = context(&agent).await;
         assert!(!reread(&ctx).await.unwrap());
         let listing = ListPendingControlResponse {
@@ -757,7 +757,7 @@ mod tests {
             party("traffic", "f"),
         );
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0x67; 32], &rpc, "poller-pins");
+        let mut agent = TestAgent::temp(&rpc, "poller-pins");
         agent.config.party_fee = Some(kept.clone());
         let (ctx, _) = context(&agent).await;
         assert!(!reread(&ctx).await.unwrap());

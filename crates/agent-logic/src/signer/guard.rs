@@ -571,7 +571,7 @@ mod tests {
         .unwrap();
 
         let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
-        let controller_key = ed25519_dalek::SigningKey::from_bytes(&[0x31; 32])
+        let controller_key = test_keys::ed25519::signing_key("agent_logic.guard.rotation_controller")
             .verifying_key()
             .to_bytes();
         let controller = ControllerDescriptor::new(
@@ -637,7 +637,7 @@ mod tests {
         );
 
         // Unrelated foreign key keeps the existing error
-        let foreign_key = AgentKey::Ed25519([0x99; 32]);
+        let foreign_key = AgentKey::Ed25519(test_keys::ed25519::signing_key("agent_logic.guard.foreign_agent").verifying_key().to_bytes());
         let foreign_err = view_from(&store, foreign_key, stored, None)
             .unwrap_err()
             .to_string();
@@ -661,7 +661,7 @@ mod tests {
         .unwrap();
         let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
         let controller = ControllerDescriptor::new(
-            ControllerKey::Ed25519(ed25519_dalek::SigningKey::from_bytes(&[0x32; 32]).verifying_key().to_bytes()),
+            ControllerKey::Ed25519(test_keys::ed25519::signing_key("agent_logic.guard.recovery_controller").verifying_key().to_bytes()),
             Label::parse("Controller").unwrap(),
             CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
         )

@@ -1485,7 +1485,9 @@ mod tests {
         use orderbook_proto::orderbook::PendingCommand;
         use tx_verifier::VerifyMode;
 
-        const SEED: [u8; 32] = [0x5c; 32];
+        fn seed() -> [u8; 32] {
+            test_keys::seed32("cloud_agent.control.intent.directed_agent")
+        }
 
         fn now() -> UtcTime {
             UtcTime::from_unix_secs(agent_logic::clock::now_secs_i64()).unwrap()
@@ -1493,10 +1495,10 @@ mod tests {
 
         /// A linked state (with an accepted policy of `rules`) and a 10 CC transfer to bob it allows.
         fn case(rules: Option<Rules>) -> (PartyId, ControlState, PendingCommand) {
-            let party = party_for(SEED, "agent-1").unwrap();
+            let party = party_for(seed(), "agent-1").unwrap();
             let chain = match rules {
-                Some(rules) => accepting(SEED, &party, rules).0,
-                None => TestChain::build(SEED, &party, Network::Devnet, 1).unwrap(),
+                Some(rules) => accepting(seed(), &party, rules).0,
+                None => TestChain::build(seed(), &party, Network::Devnet, 1).unwrap(),
             };
             let op = CommandOp::TransferCc {
                 receiver: PartyId::parse(&fixture::bob()).unwrap(),
@@ -1699,10 +1701,10 @@ mod tests {
 
         /// A linked state (with an accepted policy of `rules`) and `op`, signed by its controller.
         fn case_of(rules: Option<Rules>, op: CommandOp) -> (PartyId, ControlState, PendingCommand) {
-            let party = party_for(SEED, "agent-1").unwrap();
+            let party = party_for(seed(), "agent-1").unwrap();
             let chain = match rules {
-                Some(rules) => accepting(SEED, &party, rules).0,
-                None => TestChain::build(SEED, &party, Network::Devnet, 1).unwrap(),
+                Some(rules) => accepting(seed(), &party, rules).0,
+                None => TestChain::build(seed(), &party, Network::Devnet, 1).unwrap(),
             };
             let item = signed_command(&party, op, now(), 600, chain.state.head().unwrap());
             (party, chain.state, item)

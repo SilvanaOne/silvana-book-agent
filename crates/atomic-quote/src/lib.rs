@@ -557,7 +557,7 @@ mod tests {
 
     #[test]
     fn keyfile_from_short_scalar_is_padded() {
-        let short = "01".repeat(24);
+        let short = hex::encode(test_keys::bytes::<24>("atomic_quote.short_scalar"));
         let kf = keyfile_from_scalar(&short).unwrap();
         assert_eq!(kf.priv_scalar_hex.len(), 64);
         assert_eq!(kf.priv_scalar_hex, format!("{}{short}", "0".repeat(16)));
@@ -569,9 +569,9 @@ mod tests {
         assert!(keyfile_from_scalar(&"01".repeat(10)).is_err());
     }
 
-    /// Test RNG: `try_fill_bytes` fails or yields `byte`.
+    /// Test RNG: `try_fill_bytes` fails or yields `fill`, repeated.
     struct TestRng {
-        byte: Option<u8>,
+        fill: Option<Vec<u8>>,
     }
 
     impl rand::TryRng for TestRng {
@@ -588,9 +588,11 @@ mod tests {
             Ok(u64::from_le_bytes(b))
         }
         fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-            match self.byte {
-                Some(b) => {
-                    dest.fill(b);
+            match &self.fill {
+                Some(fill) => {
+                    for (to, from) in dest.iter_mut().zip(fill.iter().cycle()) {
+                        *to = *from;
+                    }
                     Ok(())
                 }
                 None => Err(std::io::Error::other("no entropy")),
@@ -601,7 +603,7 @@ mod tests {
 
     #[test]
     fn gen_keypair_reports_rng_failure() {
-        let mut rng = TestRng { byte: None };
+        let mut rng = TestRng { fill: None };
         let err = gen_keypair_with(&mut rng).err().expect("must fail");
         assert!(err.to_string().contains("random source failed"), "{err}");
     }
@@ -610,7 +612,7 @@ mod tests {
     fn gen_keypair_gives_up_on_invalid_scalars() {
         // all-zero and all-0xff (>= group order) are not valid scalars
         for byte in [0x00u8, 0xff] {
-            let mut rng = TestRng { byte: Some(byte) };
+            let mut rng = TestRng { fill: Some(vec![byte]) };
             let err = gen_keypair_with(&mut rng).err().expect("must fail");
             assert!(err.to_string().contains("valid secp256k1 scalar"), "{err}");
         }
@@ -618,9 +620,10 @@ mod tests {
 
     #[test]
     fn gen_keypair_uses_the_drawn_scalar() {
-        let mut rng = TestRng { byte: Some(0x11) };
+        let drawn = test_keys::k256::scalar("atomic_quote.drawn_scalar");
+        let mut rng = TestRng { fill: Some(drawn.to_vec()) };
         let kf = gen_keypair_with(&mut rng).unwrap();
-        assert_eq!(kf.priv_scalar_hex, "11".repeat(32));
+        assert_eq!(kf.priv_scalar_hex, hex::encode(drawn));
         assert_eq!(keyfile_from_scalar(&kf.priv_scalar_hex).unwrap().pub_spki_hex, kf.pub_spki_hex);
         let msg = "msg_type=silvana.atomic-dvp.quote.v3\nlp=lp\n";
         let sig = sign_quote(&kf.priv_scalar_hex, msg).unwrap();

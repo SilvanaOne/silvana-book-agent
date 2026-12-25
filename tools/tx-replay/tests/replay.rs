@@ -26,6 +26,48 @@ fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/tx-verifier/tests/fixtures")
 }
 
+/// Captures kept out of git, in a `local/` folder beside the others: folder, file, operation
+/// and record count. The tests skip their records, with a note, where they are absent.
+const LOCAL_CAPTURES: [(&str, &str, &str, usize); 3] = [
+    ("devnet-20261124", "atomic_dvp_settle", "AtomicDvpSettle", 5),
+    (
+        "devnet-20261217",
+        "create_atomic_dvp_venue",
+        "CreateAtomicDvpVenue",
+        1,
+    ),
+    ("devnet-20261217", "update_venue_key", "UpdateVenueKey", 2),
+];
+
+/// The operations and record counts of the local captures present here.
+fn local_captures() -> Vec<(&'static str, usize)> {
+    LOCAL_CAPTURES
+        .into_iter()
+        .filter(|(dir, file, _, _)| {
+            let path = fixtures()
+                .join(dir)
+                .join("local")
+                .join(format!("{file}.jsonl"));
+            let present = path.is_file();
+            if !present {
+                eprintln!(
+                    "skipped: no local capture of {file} here; local captures are kept out of git"
+                );
+            }
+            present
+        })
+        .map(|(_, _, operation, records)| (operation, records))
+        .collect()
+}
+
+/// The records of the local capture of `operation` present here, else 0.
+fn local_records(local: &[(&str, usize)], operation: &str) -> usize {
+    local
+        .iter()
+        .find(|(op, _)| *op == operation)
+        .map_or(0, |(_, records)| *records)
+}
+
 /// Every record under the fixtures directory, and what the walk skipped.
 fn fixture_records() -> (Vec<Record>, input::Walked) {
     let mut records = Vec::new();
@@ -51,8 +93,16 @@ fn fixture_line(file: &str, line: usize) -> Map<String, Value> {
 /// Every record of the captured fixtures (the ones with a request), as JSON objects.
 fn captured_lines() -> Vec<(String, Map<String, Value>)> {
     let mut lines = Vec::new();
+    let mut folders = Vec::new();
     for dir in ["devnet-20261124", "devnet-20261217"] {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(fixtures().join(dir))
+        folders.push(fixtures().join(dir));
+        let local = fixtures().join(dir).join("local");
+        if local.is_dir() {
+            folders.push(local);
+        }
+    }
+    for folder in folders {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&folder)
             .expect("fixture directory")
             .map(|e| e.expect("entry").path())
             .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
@@ -156,8 +206,9 @@ fn rebuilt(record: &Record) -> Rebuilt {
 
 #[test]
 fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
+    let local = local_captures();
     let (records, walked) = fixture_records();
-    assert_eq!(walked.files, 16, "{walked:?}");
+    assert_eq!(walked.files, 13 + local.len(), "{walked:?}");
     // The pins file holds no transaction
     assert_eq!(walked.skipped.len(), 1, "{:?}", walked.skipped);
     assert!(
@@ -193,11 +244,9 @@ fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
 
     // (records, field would-refuse) per type; every record's hash matches, and nothing is
     // refused for its structure, not rebuilt, or found by the package pass
-    let expected = BTreeMap::from([
+    let mut expected = BTreeMap::from([
         ("AcceptDvp", (2, 0)),
         ("Allocate", (7, 0)),
-        ("AtomicDvpSettle", (5, 5)),
-        ("CreateAtomicDvpVenue", (1, 0)),
         ("IssueTickets", (1, 0)),
         ("PrepayTraffic", (2, 0)),
         ("ProposeDvp", (2, 0)),
@@ -208,8 +257,17 @@ fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
         ("SplitHoldings", (1, 0)),
         ("TransferCc", (2, 0)),
         ("TransferCip56", (5, 0)),
-        ("UpdateVenueKey", (2, 0)),
     ]);
+    // Each fee of a settle fixture would be refused (see the next test)
+    let settles = local_records(&local, "AtomicDvpSettle");
+    for &(operation, records) in &local {
+        let would_refuse = if operation == "AtomicDvpSettle" {
+            records
+        } else {
+            0
+        };
+        expected.insert(operation, (records, would_refuse));
+    }
     let got: BTreeMap<&str, (usize, usize)> = summary
         .rows
         .iter()
@@ -226,17 +284,23 @@ fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
         );
         assert_eq!(clean, (row.records, 0, 0, 0, 0), "{op}");
     }
-    assert_eq!(summary.records(), 34);
+    let total = 26 + local.iter().map(|(_, records)| records).sum::<usize>();
+    assert_eq!(summary.records(), total);
     assert!(summary.bad.is_empty());
 
     let markdown = summary.markdown();
-    for row in [
-        "| AcceptDvp | enforce | 2 | 2 | 0 | 0 | 0 | 0 | 0 |",
-        "| AtomicDvpSettle | observe | 5 | 5 | 0 | 5 | 0 | 0 | 0 |",
-        "| TransferCip56 | observe | 5 | 5 | 0 | 0 | 0 | 0 | 0 |",
-        "| **Total** |  | 34 | 34 | 0 | 5 | 0 | 0 | 0 |",
-    ] {
-        assert!(markdown.contains(row), "{row}\n{markdown}");
+    let mut rows = vec![
+        "| AcceptDvp | enforce | 2 | 2 | 0 | 0 | 0 | 0 | 0 |".to_string(),
+        "| TransferCip56 | observe | 5 | 5 | 0 | 0 | 0 | 0 | 0 |".to_string(),
+        format!("| **Total** |  | {total} | {total} | 0 | {settles} | 0 | 0 | 0 |"),
+    ];
+    if settles > 0 {
+        rows.push(format!(
+            "| AtomicDvpSettle | observe | {settles} | {settles} | 0 | {settles} | 0 | 0 | 0 |"
+        ));
+    }
+    for row in &rows {
+        assert!(markdown.contains(row.as_str()), "{row}\n{markdown}");
     }
 }
 
@@ -245,6 +309,7 @@ fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
 /// Rebuilt from the same records' requests, which carry the signed fees, they verify clean.
 #[test]
 fn the_settle_fixtures_expect_no_signed_fee_and_their_requests_carry_them() {
+    let expected = local_records(&local_captures(), "AtomicDvpSettle");
     let (records, _) = fixture_records();
     let settles: Vec<&Record> = records
         .iter()
@@ -254,7 +319,7 @@ fn the_settle_fixtures_expect_no_signed_fee_and_their_requests_carry_them() {
                 .is_some_and(|e| e.name() == "AtomicDvpSettle")
         })
         .collect();
-    assert_eq!(settles.len(), 5);
+    assert_eq!(settles.len(), expected);
     for r in settles {
         let Some(OperationExpectation::AtomicDvpSettle { expected_fees, .. }) = &r.expectation
         else {
@@ -531,17 +596,18 @@ fn ledger_service_records_rebuild_from_the_fixture_requests() {
             (rebuilt, source) => panic!("{name}: {rebuilt:?} but {source:?}"),
         }
     }
-    let rebuilt_expected = BTreeMap::from([
-        ("AtomicDvpSettle".to_string(), 5),
-        ("CreateAtomicDvpVenue".to_string(), 1),
+    let mut rebuilt_expected = BTreeMap::from([
         ("IssueTickets".to_string(), 1),
         ("RequestPreapproval".to_string(), 1),
         ("SplitCc".to_string(), 1),
         ("SplitHoldings".to_string(), 1),
         ("TransferCc".to_string(), 2),
         ("TransferCip56".to_string(), 1),
-        ("UpdateVenueKey".to_string(), 2),
     ]);
+    // Every local capture's records rebuild
+    for (operation, records) in local_captures() {
+        rebuilt_expected.insert(operation.to_string(), records);
+    }
     // A directed token transfer's expected command id is in its controller command alone
     let not_rebuilt_expected = BTreeMap::from([
         ("AcceptDvp".to_string(), 2),

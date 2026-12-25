@@ -137,20 +137,22 @@ impl SignerToken {
     }
 }
 
-/// The seed the test tokens are minted from; a test signer's ring is made from it.
+/// The seed the test tokens are minted from, new in each run; a test signer's ring is made from it.
 #[cfg(any(test, feature = "testkit"))]
-pub const TEST_TOKEN_SEED: [u8; 32] = [7; 32];
+pub fn test_token_seed() -> [u8; 32] {
+    test_keys::seed32("agent_logic.signer.test_token_ring")
+}
 /// The ring and host role of the test tokens.
 #[cfg(any(test, feature = "testkit"))]
 pub const TEST_TOKEN_RING: &str = "test-ring";
 #[cfg(any(test, feature = "testkit"))]
 pub const TEST_HOST_ROLE: &str = "lp-host-01";
 
-/// A day's token for `lp` on `network`, from [`TEST_TOKEN_SEED`].
+/// A day's token for `lp` on `network`, from [`test_token_seed`].
 #[cfg(any(test, feature = "testkit"))]
 pub fn test_signer_token(lp: &str, network: &str) -> Result<String> {
     agent_store::token::mint(
-        &TEST_TOKEN_SEED,
+        &test_token_seed(),
         &agent_store::token::Mint {
             ring_id: TEST_TOKEN_RING,
             token_id: lp,
@@ -1606,7 +1608,7 @@ mod tests {
             issued_at: now,
             ttl_secs: 365 * DAY,
         };
-        let token = SignerToken::new(&agent_store::token::mint(&TEST_TOKEN_SEED, &year).unwrap()).unwrap();
+        let token = SignerToken::new(&agent_store::token::mint(&test_token_seed(), &year).unwrap()).unwrap();
         assert_eq!(token.check_for("devnet", now).unwrap(), None);
         assert_eq!(token.check_for("devnet", now + 340 * DAY).unwrap(), Some(25 * DAY), "due for renewal within 30 days");
         assert!(token.check_for("devnet", now + 365 * DAY).unwrap_err().to_string().contains("expired"));

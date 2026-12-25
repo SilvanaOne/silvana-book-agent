@@ -11,6 +11,7 @@ use agent_control::{
     ReceiptOutcome, UtcTime, controller_id_for,
 };
 use agent_logic::control_store::CommandRecord;
+use agent_logic::control_store::testing::controller_seed;
 use anyhow::Context;
 use base64::Engine;
 use ed25519_dalek::SigningKey;
@@ -1012,9 +1013,9 @@ impl CommandRpc for Receipts {
 }
 
 /// A linked agent with a pinned fee party, the fixture's DSO and its synchronizer.
-async fn agent(seed: u8, tag: &str, rules: Option<Rules>) -> (FakeRpc, TestAgent) {
+async fn agent(tag: &str, rules: Option<Rules>) -> (FakeRpc, TestAgent) {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([seed; 32], &rpc, tag);
+    let mut agent = TestAgent::temp(&rpc, tag);
     agent.config.dso_party = fixture::dso();
     agent.config.synchronizer_id = SYNC.into();
     agent.config.party_fee = Some(fees());
@@ -1465,7 +1466,7 @@ fn the_furthest_miss_names_the_failure() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quote_sized_swap_of_cc_settles_once_with_a_v2_receipt() {
-    let (_rpc, agent) = agent(0xc1, "swap-cc", None).await;
+    let (_rpc, agent) = agent("swap-cc", None).await;
     let ctx = agent.context().await;
     // Sell 20 CC for at least 9.5 TOK, at most 0.5 CC fee; the LP signs the CC digits exactly.
     let o = order(cc(), "20", tok(), "9.5", "0.5");
@@ -1554,7 +1555,7 @@ async fn a_quote_sized_swap_of_cc_settles_once_with_a_v2_receipt() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn selling_the_base_settles_by_quantity() {
-    let (_rpc, agent) = agent(0xc2, "swap-tok", None).await;
+    let (_rpc, agent) = agent("swap-tok", None).await;
     let ctx = agent.context().await;
     let o = order(tok(), "12.5", cc(), "24", "0");
     let (mut ledger, counts) = desk(
@@ -1593,7 +1594,7 @@ async fn selling_the_base_settles_by_quantity() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_rewrite_of_the_settle_is_refused_with_zero_signatures() {
-    let (_rpc, agent) = agent(0xc3, "swap-drills", None).await;
+    let (_rpc, agent) = agent("swap-drills", None).await;
     let ctx = agent.context().await;
     let me = agent.party.to_string();
     let content = failed(CommandFailure::ContentRefused);
@@ -1765,7 +1766,7 @@ async fn every_rewrite_of_the_settle_is_refused_with_zero_signatures() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forged_inexact_or_short_quotes_get_no_signature() {
-    let (_rpc, agent) = agent(0xc4, "swap-quotes", None).await;
+    let (_rpc, agent) = agent("swap-quotes", None).await;
     let ctx = agent.context().await;
     let o = order(tok(), "12.5", cc(), "24", "0");
     // A forged envelope fails H14 at every accept.
@@ -1829,7 +1830,7 @@ async fn forged_inexact_or_short_quotes_get_no_signature() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_price_guard_drops_deviating_quotes_first_and_checks_again_at_signing() {
-    let (_rpc, agent) = agent(0xc5, "swap-guard", None).await;
+    let (_rpc, agent) = agent("swap-guard", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     // Selling 20 CC: q-fee pays more TOK, but with its 3 CC fee it costs 2.19 CC per TOK against a mid of 2.
@@ -1902,7 +1903,7 @@ async fn the_price_guard_drops_deviating_quotes_first_and_checks_again_at_signin
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_zero_bound_turns_the_guard_off() {
-    let (_rpc, mut agent) = agent(0xc6, "swap-noguard", None).await;
+    let (_rpc, mut agent) = agent("swap-noguard", None).await;
     agent.config.control.swap_max_deviation_bps = 0;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
@@ -1921,7 +1922,7 @@ async fn a_zero_bound_turns_the_guard_off() {
 }
 
 fn signer() -> agent_control::ControllerId {
-    let key = SigningKey::from_bytes(&[CONTROLLER; 32]);
+    let key = SigningKey::from_bytes(&controller_seed(CONTROLLER));
     controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes())
 }
 
@@ -1938,7 +1939,7 @@ async fn the_scope_names_the_lps_asked_and_the_one_the_settle_may_pay() {
         scopes: vec![scope],
         ..DEFAULT_LINKED_RULES
     };
-    let (_rpc, agent) = agent(0xc7, "swap-scope", Some(rules)).await;
+    let (_rpc, agent) = agent("swap-scope", Some(rules)).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2012,7 +2013,7 @@ async fn a_package_outside_the_rules_refuses_the_swap_unsigned() {
         },
         ..DEFAULT_LINKED_RULES
     };
-    let (_rpc, agent) = agent(0xc8, "swap-packages", Some(rules)).await;
+    let (_rpc, agent) = agent("swap-packages", Some(rules)).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2033,7 +2034,7 @@ async fn a_package_outside_the_rules_refuses_the_swap_unsigned() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_swap_is_only_reconciled_and_never_signed_again() {
-    let (_rpc, agent) = agent(0xc9, "swap-recover", None).await;
+    let (_rpc, agent) = agent("swap-recover", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     for end in [End::Ambiguous, End::Duplicate] {
@@ -2103,7 +2104,7 @@ async fn a_signed_swap_is_only_reconciled_and_never_signed_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_swap_taking_quotes_elsewhere_is_left_alone_until_it_expires() {
-    let (_rpc, agent) = agent(0xca, "swap-elsewhere", None).await;
+    let (_rpc, agent) = agent("swap-elsewhere", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2236,7 +2237,7 @@ async fn dry_run_refuses_control_execute_before_anything_is_recorded() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_execute_shows_the_swap_and_takes_its_typed_phrase() {
-    let (_rpc, agent) = agent(0xcb, "swap-execute", None).await;
+    let (_rpc, agent) = agent("swap-execute", None).await;
     let ctx = agent.context().await;
     let o = order(cc(), "20", tok(), "9.5", "0.5");
     let item = item(&agent, &o);
@@ -2292,10 +2293,12 @@ async fn control_execute_shows_the_swap_and_takes_its_typed_phrase() {
 // ---- the agent's own atomic client, on a ledger-service over the wire ----
 
 /// The key the wire ledger-service signs its answers with.
-const WIRE_SEED: [u8; 32] = [0x5e; 32];
+fn wire_seed() -> [u8; 32] {
+    test_keys::seed32("cloud_agent.control.swap.wire_ledger_service")
+}
 
 fn wire_signature(canonical: &[u8]) -> AtomicMessageSignature {
-    let sig = message_signing::sign_canonical(&WIRE_SEED, canonical);
+    let sig = message_signing::sign_canonical(&wire_seed(), canonical);
     AtomicMessageSignature {
         signature: sig.signature_b64,
         public_key: sig.public_key_b64url,
@@ -2498,7 +2501,7 @@ async fn over_the_wire(
     let channel = tonic::transport::Channel::from_shared(url)
         .unwrap()
         .connect_lazy();
-    let server_key = SigningKey::from_bytes(&WIRE_SEED)
+    let server_key = SigningKey::from_bytes(&wire_seed())
         .verifying_key()
         .to_bytes();
     let client = AtomicProviderClient::for_tests(
@@ -2514,7 +2517,7 @@ async fn over_the_wire(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_agents_atomic_client_signs_a_directed_settle_once_and_only_after_its_binding() {
-    let (_rpc, agent) = agent(0xcc, "swap-wire", None).await;
+    let (_rpc, agent) = agent("swap-wire", None).await;
     let ctx = agent.context().await;
     let content = failed(CommandFailure::ContentRefused);
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2599,7 +2602,7 @@ async fn the_agents_atomic_client_signs_a_directed_settle_once_and_only_after_it
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_narrowing_that_falls_due_before_the_signature_refuses_the_swap_unsigned() {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([0xcd; 32], &rpc, "swap-narrowed");
+    let mut agent = TestAgent::temp(&rpc, "swap-narrowed");
     agent.config.dso_party = fixture::dso();
     agent.config.synchronizer_id = SYNC.into();
     agent.config.party_fee = Some(fees());
@@ -2656,7 +2659,7 @@ async fn a_narrowing_that_falls_due_before_the_signature_refuses_the_swap_unsign
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_4103_at_the_settle_syncs_the_log_and_the_swap_runs_once_more() {
-    let (_rpc, agent) = agent(0xce, "swap-repair", None).await;
+    let (_rpc, agent) = agent("swap-repair", None).await;
     let ctx = agent.context().await;
     let o = order(tok(), "12.5", cc(), "24", "0");
     let (mut ledger, counts) = desk(
@@ -2689,7 +2692,7 @@ async fn a_4103_at_the_settle_syncs_the_log_and_the_swap_runs_once_more() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reference_gone_stale_while_the_quotes_arrive_takes_no_quote() {
-    let (_rpc, agent) = agent(0xcf, "swap-stale", None).await;
+    let (_rpc, agent) = agent("swap-stale", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2714,7 +2717,7 @@ async fn a_reference_gone_stale_while_the_quotes_arrive_takes_no_quote() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_reference_two_minutes_old_passes_at_the_default_age() {
-    let (_rpc, mut agent) = agent(0xd5, "swap-age", None).await;
+    let (_rpc, mut agent) = agent("swap-age", None).await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
     let quotes = vec![info("q1", &lp(), "12.5", "25", None)];
@@ -2767,7 +2770,7 @@ async fn the_rounds_keep_their_gap_and_stop_at_the_accept_limit() {
         (PACE.gap, PACE.max_accepts, PACE.tail_secs),
         (Duration::from_secs(10), 5, 120)
     );
-    let (_rpc, agent) = agent(0xd0, "swap-pace", None).await;
+    let (_rpc, agent) = agent("swap-pace", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2808,7 +2811,7 @@ async fn the_rounds_keep_their_gap_and_stop_at_the_accept_limit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quote_id_no_receipt_can_carry_is_never_accepted_or_signed() {
-    let (_rpc, agent) = agent(0xdf, "swap-quote-id", None).await;
+    let (_rpc, agent) = agent("swap-quote-id", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let o = order(tok(), "12.5", cc(), "24", "0");
@@ -2878,7 +2881,7 @@ fn rewrite_quote_id(commands: &std::path::Path, id: &str, quote_id: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_executed_swap_without_its_v2_result_stays_executing_and_never_gets_a_v1_receipt() {
-    let (_rpc, agent) = agent(0xde, "swap-withheld", None).await;
+    let (_rpc, agent) = agent("swap-withheld", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let commands = agent
@@ -2975,7 +2978,7 @@ async fn an_executed_swap_without_its_v2_result_stays_executing_and_never_gets_a
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_withheld_swap_counts_its_uses_once_at_the_attempts_time() {
-    let (_rpc, agent) = agent(0xe0, "swap-withheld-once", None).await;
+    let (_rpc, agent) = agent("swap-withheld-once", None).await;
     let ctx = agent.context().await;
     let receipts = Receipts::default();
     let commands = agent

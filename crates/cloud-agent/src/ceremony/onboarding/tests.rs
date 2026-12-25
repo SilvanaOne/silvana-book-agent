@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
-use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, test_signer_token, test_token_seed};
 use agent_logic::signer::{SignerEndpoint, SignerLink, SignerToken};
 use agent_store::token::{Revocations, Ring};
 use local_operational_signer::tokens::TokenRules;
 use local_operational_signer::{Config, admin, serve};
 use orderbook_proto::ledger::{OnboardingStatus, PreparedTopologyTx};
-use signing_gate::local::sample;
+use signing_gate::local::{LocalKey, sample};
 use signing_gate::policy::tickets::TicketThresholds;
 use signing_gate::record::{PartyRecord, document_sha256};
 use tokio::sync::oneshot;
@@ -21,7 +21,21 @@ use super::*;
 const HOST: &str = "PAR::silvana::1220aaaa";
 const PARTICIPANT: &str = "silvana::1220aaaa";
 
-/// A reference signer on a thread of its own, holding the sample keys and `record`.
+/// Labels of the operational pair and the quote key the signer holds, made for each run.
+const OP_P384: &str = "cloud_agent.ceremony.onboarding_op_p384";
+const OP_MLDSA65: &str = "cloud_agent.ceremony.onboarding_op_mldsa65";
+const QUOTE: &str = "cloud_agent.ceremony.onboarding_quote";
+
+/// `record` naming this run's operational pair and quote key in place of the sample ones.
+fn with_run_keys(mut record: PartyRecord) -> PartyRecord {
+    let spki = |key: LocalKey| key.spki_hex().unwrap();
+    record.op_keys.current.p384_spki = spki(LocalKey::p384(&test_keys::p384::scalar(OP_P384)).unwrap());
+    record.op_keys.current.mldsa65_spki = spki(LocalKey::mldsa65(&test_keys::mldsa65::seed(OP_MLDSA65)));
+    record.quote_key.current.spki = spki(LocalKey::quote(&test_keys::k256::scalar(QUOTE)).unwrap());
+    record
+}
+
+/// A reference signer on a thread of its own, holding this run's keys and `record`.
 struct Signer {
     dir: PathBuf,
     record: PathBuf,
@@ -47,11 +61,12 @@ impl Signer {
         for folder in [dir.clone(), dir.join("records"), dir.join("records/ceremonies"), dir.join("keys"), dir.join("ceremonies")] {
             private_dir(&folder);
         }
-        write_key(&dir.join("keys"), "op-p384", "p384", &[sample::OP_P384_SEED; 48]);
-        write_key(&dir.join("keys"), "op-mldsa65", "mldsa65", &[sample::OP_MLDSA65_SEED; 32]);
-        write_key(&dir.join("keys"), "quote", "secp256k1", &[sample::QUOTE_SEED; 32]);
+        let (keys, op) = (dir.join("keys"), &record.op_keys.current);
+        write_key(&keys, &op.p384_ref, "p384", &test_keys::p384::scalar(OP_P384));
+        write_key(&keys, &op.mldsa65_ref, "mldsa65", &test_keys::mldsa65::seed(OP_MLDSA65));
+        write_key(&keys, &record.quote_key.current.key_ref, "secp256k1", &test_keys::k256::scalar(QUOTE));
         let path = admin::write_new_record(&dir.join("records"), record).unwrap();
-        let ring = Ring::parse(&agent_store::token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+        let ring = Ring::parse(&agent_store::token::ring_entry(&test_token_seed(), TEST_TOKEN_RING).unwrap()).unwrap();
         let config = Config {
             socket: dir.join("s.sock"),
             records: dir.join("records"),
@@ -156,7 +171,8 @@ impl Ledger for Fake {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_closed() {
-    let (mut record, _) = sample::verified_onboarding("lp-1").unwrap();
+    let (record, _) = sample::verified_onboarding("lp-1").unwrap();
+    let mut record = with_run_keys(record);
     record.hosting.hosts.clear();
     let hosting = Hosting {
         hosts: vec![signing_gate::record::Host { participant_uid: PARTICIPANT.into(), permission: 2, onboarding: false }],
@@ -263,7 +279,8 @@ fn hostings_are_the_same_in_any_order() {
 async fn the_evidence_is_kept_under_the_control_lease_in_the_agents_store() {
     use agent_logic::control_store::{ControlStore, PendingInviteLink};
     use agent_logic::store::{MemoryStore, Scope, StoreHandle};
-    let party = agent_logic::control_store::testing::party_for([0x4e; 32], "agent-1").unwrap();
+    let seed = test_keys::seed32("cloud_agent.ceremony.evidence_party");
+    let party = agent_logic::control_store::testing::party_for(seed, "agent-1").unwrap();
     let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &MemoryStore::new()).unwrap();
     let store = ControlStore::in_store(handle, agent_control::Network::Devnet, &party);
     let evidence = RegisterEvidence {

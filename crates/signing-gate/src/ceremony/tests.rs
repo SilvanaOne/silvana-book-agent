@@ -11,6 +11,22 @@ fn next_roots() -> RootKeys {
     sample::root_pair(sample::NEXT_ROOT_P384_SEED, sample::NEXT_ROOT_MLDSA65_SEED).unwrap()
 }
 
+/// The P-384 DER and ML-DSA-65 signatures over `message` by roots no record names.
+fn other_roots_signature(message: &[u8]) -> (String, String) {
+    use fips204::traits::Signer as _;
+    use p384::ecdsa::signature::Signer as _;
+    let p384_key = test_keys::p384::signing_key("signing_gate.ceremony.other_root_p384");
+    let der: p384::ecdsa::Signature = p384_key.try_sign(message).unwrap();
+    let (_, mldsa65_key) = test_keys::mldsa65::keypair("signing_gate.ceremony.other_root_mldsa65");
+    let signature = mldsa65_key.try_sign(message, &[]).unwrap();
+    (STANDARD.encode(der.to_der().as_bytes()), STANDARD.encode(signature))
+}
+
+/// The SPKI in hex of a P-384 key no record names.
+fn other_op_p384_spki() -> String {
+    hex::encode(test_keys::p384::spki_der("signing_gate.ceremony.other_op_p384"))
+}
+
 #[test]
 fn an_op_rotation_closes_into_the_pending_pair() {
     let (record, request) = sample::verified_op_rotation("lp-1").unwrap();
@@ -44,8 +60,7 @@ fn a_response_must_answer_its_request_and_cover_all_of_it() {
     assert!(check_response(&json, &other).is_err(), "another request");
 
     let mut forged = response.clone();
-    let (p384_der_b64, mldsa65_b64) =
-        sample::root_signature(51, 52, &signables(&request).unwrap()[0].message).unwrap();
+    let (p384_der_b64, mldsa65_b64) = other_roots_signature(&signables(&request).unwrap()[0].message);
     forged.signatures[0].p384_der_b64 = p384_der_b64;
     forged.signatures[0].mldsa65_b64 = mldsa65_b64;
     assert!(check_response(&json, &forged).is_err(), "other roots");
@@ -81,7 +96,7 @@ fn a_request_must_be_the_ceremony_the_record_orders() {
     assert!(check_against_record(&elsewhere, &record).is_err(), "another party");
 
     let mut other_pair = request.clone();
-    other_pair.keys.new_op_p384_spki = Some(sample::p384_spki_hex(61).unwrap());
+    other_pair.keys.new_op_p384_spki = Some(other_op_p384_spki());
     assert!(check_against_record(&other_pair, &record).is_err(), "another pending pair");
 
     let mut no_pair = request.clone();
@@ -563,7 +578,7 @@ fn a_recovery_s_first_stage_carries_only_the_new_pair_s_op_cert() {
     rotation.ceremony_order = Some(CeremonyKind::OpRotation);
     assert!(check_against_record(&request, &rotation).is_err(), "an op rotation is ordered");
     let mut other = request.clone();
-    other.keys.new_op_p384_spki = Some(sample::p384_spki_hex(61).unwrap());
+    other.keys.new_op_p384_spki = Some(other_op_p384_spki());
     assert!(check_against_record(&other, &record).is_err(), "another pending pair");
 }
 

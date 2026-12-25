@@ -1,4 +1,4 @@
-//! Real browser assertions from tests/vectors/webauthn-captured.json, when the file exists.
+//! Real browser assertions from tests/vectors/local/webauthn-captured.json, when the file exists.
 //! Each one must verify exactly as the synthetic vectors do.
 
 use std::path::PathBuf;
@@ -130,19 +130,23 @@ fn check(capture: &Value) {
 
 #[test]
 fn captured_browser_assertions_verify() {
-    let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/webauthn-captured.json");
-    let Ok(file) = std::fs::read_to_string(&path) else {
-        eprintln!(
-            "skipped: {} is absent; capture it with the WebAuthn capture page",
-            path.display()
-        );
-        return;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/vectors/local/webauthn-captured.json");
+    let file = match std::fs::read_to_string(&path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "skipped: {} is absent; capture it with the WebAuthn capture page",
+                path.display()
+            );
+            return;
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
     };
     let file: Value = serde_json::from_str(&file).expect("webauthn-captured.json is JSON");
     assert_eq!(file["schema"], SCHEMA);
     let captures = file["captures"].as_array().expect("captures");
-    assert!(!captures.is_empty(), "no captures");
+    assert!(captures.len() >= 2, "{} captures", captures.len());
     for capture in captures {
         check(capture);
     }

@@ -745,6 +745,8 @@ impl ValidatedRemoteP384 {
 enum SignerBackend {
     Local(SealedPartyKey),
     RemoteP384(Arc<ValidatedRemoteP384>),
+    /// No key: [`AgentSigner::anonymous`].
+    Anonymous,
 }
 
 impl SignerBackend {
@@ -752,6 +754,7 @@ impl SignerBackend {
         match self {
             Self::Local(key) => key.key_spec(),
             Self::RemoteP384(_) => PartyKeySpec::EcP384,
+            Self::Anonymous => PartyKeySpec::Ed25519,
         }
     }
 }
@@ -763,6 +766,7 @@ fn use_backend(
 ) -> Result<Opened> {
     match backend {
         SignerBackend::Local(key) => use_key(key, sign),
+        SignerBackend::Anonymous => Err(anyhow!("signing refused: this signer holds no key")),
         SignerBackend::RemoteP384(remote) => {
             use p384::ecdsa::signature::Verifier as _;
 
@@ -830,12 +834,12 @@ impl AgentSigner {
         resolve_remote_p384_with(remote, &ControlEnv::from_process())
     }
 
-    /// The all-zero key of clients that send no authorization; never registered.
+    /// A signer with no key, for clients that send no authorization: every signature is refused.
+    /// Its public key is the identity point, which no seed gives.
     pub fn anonymous() -> Result<Self> {
-        let key = SealedPartyKey::seal_ed25519(&mut [0u8; 32])?;
-        let public_key = use_key(&key, None)?.public_key;
+        let public_key = AgentKey::Ed25519(ed25519_dalek::VerifyingKey::default().to_bytes());
         Ok(Self {
-            backend: SignerBackend::Local(key),
+            backend: SignerBackend::Anonymous,
             public_key: public_key.clone(),
             guard: Arc::new(ControlGuard::unlinked(public_key)),
         })
@@ -2228,11 +2232,9 @@ mod tests {
     use super::*;
     use crate::secret::Secret;
 
-    const SEED: [u8; 32] = [
-        0x0f, 0xe6, 0x65, 0xf7, 0xed, 0xb1, 0x93, 0xdb, 0x35, 0xcc, 0x37, 0xd7, 0xd7, 0x03, 0xe1,
-        0x2a, 0xe9, 0x4e, 0x9e, 0x1c, 0x5f, 0x5b, 0x88, 0x57, 0xae, 0x1b, 0x6a, 0xca, 0x00, 0x5d,
-        0xf1, 0x5b,
-    ];
+    /// The key of the tests that compare the signer with the code it replaced, made at run time.
+    static SEED: std::sync::LazyLock<[u8; 32]> =
+        std::sync::LazyLock::new(|| test_keys::seed32("agent_logic.signer.tests.seed"));
 
     fn signer_for(seed: [u8; 32]) -> AgentSigner {
         resolve(&Secret::seal(&mut { seed }).unwrap()).unwrap()
@@ -2373,7 +2375,7 @@ mod tests {
 
     #[tokio::test]
     async fn unlinked_signer_reproduces_todays_bytes() {
-        let signer = signer_for(SEED);
+        let signer = signer_for(*SEED);
         let auth = unrestricted(&signer).await;
 
         // JWTs, with and without the optional claims, and through the auth.rs wrappers.
@@ -2560,7 +2562,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_transaction_requires_32_non_zero_bytes() {
-        let signer = signer_for([21u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.tx_hash_non_zero"));
         let auth = unrestricted(&signer).await;
         let err = TxHash::for_tests([0u8; 32]).unwrap_err().to_string();
         assert!(err.contains("32 non-zero bytes"), "{err}");
@@ -2580,7 +2582,7 @@ mod tests {
 
     #[tokio::test]
     async fn requests_are_an_allowlist_and_never_fee_authorizations() {
-        let signer = signer_for([22u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.request_allowlist"));
         let fee_canonicals = [
             message_signing::canonical_tx_fees_authorization("p", "tx-1", "[]"),
             message_signing::canonical_pay_fee_authorization("p", "s1", "p1", "dvp", "[]"),
@@ -2643,7 +2645,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_onboarding_multihash_is_34_bytes_of_sha256_multihash() {
-        let signer = signer_for([23u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.onboarding_multihash"));
         for len in [0usize, 2, 32, 33, 35, 64] {
             let mut bytes = vec![0x12u8; len];
             if let Some(length) = bytes.get_mut(1) {
@@ -2682,7 +2684,7 @@ mod tests {
 
     #[tokio::test]
     async fn raw_cli_refuses_what_other_intents_sign() {
-        let signer = signer_for([25u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.raw_cli"));
         let env = ControlEnv { control_dir: Some(temp_base("raw-cli").into_os_string()), ..ControlEnv::default() };
         let control = b"scheme=silvana.agent.control.v1\nnetwork=devnet\n".to_vec();
         let jwt_input = jwt::signing_input(&signer.public_key(), &JwtRequest { sub: "a::1220ab", role: "agent", ttl_secs: 60, node_name: None, venue_branch: None }, 1).unwrap();
@@ -2709,7 +2711,7 @@ mod tests {
     #[tokio::test]
     async fn raw_cli_is_refused_when_the_default_control_dir_holds_this_keys_store() {
         // A shell without the agent's env: no marker, no chain, so the guard reads unlinked.
-        let seed = [0x26u8; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.raw_cli_store");
         let (base, store, _) = stored_chain(seed, 1, "raw-cli-store").await;
         let signer = signer_with(seed, ControlGuard::unlinked(public(seed)));
         let env = ControlEnv { control_dir: Some(base.clone().into_os_string()), ..ControlEnv::default() };
@@ -2726,7 +2728,7 @@ mod tests {
         mainnet.record_pending(&lock, &chain.push(&link).unwrap(), None, 1).unwrap();
         drop(lock);
         assert!(signer.sign_raw_cli_with(b"hello", &env).unwrap_err().to_string().contains("control store"));
-        let other = signer_for([0x27u8; 32]);
+        let other = signer_for(test_keys::seed32("agent_logic.signer.tests.raw_cli_store_other"));
         assert!(other.sign_raw_cli_with(b"hello", &env).is_ok());
         // No control directory at all: nothing to find.
         assert!(signer.sign_raw_cli_with(b"hello", &ControlEnv::default()).is_ok());
@@ -2734,12 +2736,12 @@ mod tests {
 
     #[tokio::test]
     async fn jwt_and_order_intents_sign_only_their_own_shape() {
-        let signer = signer_for([24u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.jwt_shape"));
         for input in [&b"abc"[..], b"a.b.c", b"e30.e30"] {
             assert!(signer.guard().check(&SigningIntent::Jwt(input)).is_err());
         }
         // A token carrying another key's jwk is refused.
-        let other = signer_for([25u8; 32]);
+        let other = signer_for(test_keys::seed32("agent_logic.signer.tests.jwt_shape_other"));
         let req = JwtRequest {
             sub: "p",
             role: "agent",
@@ -2768,8 +2770,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_authorization_works_only_with_its_own_guard() {
-        let signer = signer_for([26u8; 32]);
-        let other = signer_for([27u8; 32]);
+        let signer = signer_for(test_keys::seed32("agent_logic.signer.tests.authorization_own"));
+        let other = signer_for(test_keys::seed32("agent_logic.signer.tests.authorization_other"));
         let foreign = unrestricted(&other).await;
         assert!(foreign.is_unrestricted());
         let err = signer
@@ -2787,13 +2789,14 @@ mod tests {
 
     #[test]
     fn one_guard_per_key_and_install_refuses_another() {
-        let a = signer_for([28u8; 32]);
-        let b = signer_for([28u8; 32]);
+        let seed = test_keys::seed32("agent_logic.signer.tests.one_guard_per_key");
+        let a = signer_for(seed);
+        let b = signer_for(seed);
         assert!(Arc::ptr_eq(a.guard(), b.guard()));
         assert!(install(Arc::clone(a.guard())).is_ok());
         let err = install(Arc::new(ControlGuard::unlinked(a.public_key()))).unwrap_err();
         assert!(err.to_string().contains("already installed"), "{err}");
-        let fresh = Arc::new(ControlGuard::unlinked([0xEEu8; 32]));
+        let fresh = Arc::new(ControlGuard::unlinked(public(test_keys::seed32("agent_logic.signer.tests.fresh_guard"))));
         assert!(install(Arc::clone(&fresh)).is_ok());
         assert!(!fresh.is_linked() && !fresh.strict());
     }
@@ -2811,16 +2814,39 @@ mod tests {
             .err()
             .unwrap();
         assert!(err.to_string().contains("not a request"), "{err}");
-        let from_b58 = AgentSigner::from_private_key(&bs58::encode(SEED).into_string()).unwrap();
-        assert_eq!(from_b58.public_key(), signer_for(SEED).public_key());
+        let from_b58 = AgentSigner::from_private_key(&bs58::encode(*SEED).into_string()).unwrap();
+        assert_eq!(from_b58.public_key(), signer_for(*SEED).public_key());
+    }
+
+    #[tokio::test]
+    async fn the_anonymous_signer_holds_no_key_and_signs_nothing() {
+        let anonymous = AgentSigner::anonymous().unwrap();
+        assert_eq!(anonymous.public_key(), AgentKey::Ed25519(ed25519_dalek::VerifyingKey::default().to_bytes()));
+        assert_eq!(anonymous.key_spec(), PartyKeySpec::Ed25519);
+        assert!(!anonymous.is_remote() && !anonymous.has_root_private_keys());
+        let refused = |err: Option<anyhow::Error>| {
+            let err = format!("{:#}", err.unwrap());
+            assert!(err.contains("holds no key"), "{err}");
+        };
+        refused(anonymous.sign_raw_cli(b"hello").err());
+        refused(anonymous.sign_request(&request_canonicals()[0].1).err());
+        refused(anonymous.sign_onboarding_multihash(&multihash(7)).err());
+        let req = JwtRequest { sub: "p::1220ab", role: "agent", ttl_secs: 60, node_name: None, venue_branch: None };
+        refused(anonymous.sign_jwt(&req).err());
+        let order = OrderToSign { market_id: "CC-USDC", order_type: "bid", price: "1.0", quantity: "1.0", nonce: 1 };
+        refused(anonymous.sign_order(&order).err());
+        let auth = unrestricted(&anonymous).await;
+        let hash = TxHash::for_tests(test_keys::dummy::<32>("tx_hash")).unwrap();
+        refused(anonymous.sign_transaction(&auth, &hash).err());
     }
 
     #[tokio::test]
     async fn the_quote_signer_signs_only_its_own_quote() {
         let kf = atomic_quote::gen_keypair().unwrap();
         let key = AtomicQuoteKey::from_scalar_hex(&kf.priv_scalar_hex).unwrap();
-        let quote = resolve_quote(&key, &Secret::seal(&mut [29u8; 32]).unwrap()).unwrap();
-        assert!(Arc::ptr_eq(quote.guard(), signer_for([29u8; 32]).guard()));
+        let agent_seed = test_keys::seed32("agent_logic.signer.tests.quote_agent");
+        let quote = resolve_quote(&key, &Secret::seal(&mut { agent_seed }).unwrap()).unwrap();
+        assert!(Arc::ptr_eq(quote.guard(), signer_for(agent_seed).guard()));
         let fields = |nonce| atomic_quote::CanonicalQuoteFields {
             lp: "lp::1220aa",
             provider: "provider::1220bb",
@@ -2919,7 +2945,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_linked_guard_refuses_every_bypass() {
-        let (signer, _, chain) = linked_signer([0x60; 32], 2, "bypass").await;
+        let (signer, _, chain) = linked_signer(test_keys::seed32("agent_logic.signer.tests.bypass"), 2, "bypass").await;
         let guard = signer.guard();
         assert!(guard.is_linked() && guard.strict());
         assert_eq!(guard.head(), chain.state.head());
@@ -2945,7 +2971,7 @@ mod tests {
             CodeSource, Hash32, HeadClaim, Receipt, ReceiptOutcome, ReceiptSubject, UtcTime,
             verify_ed25519_strict,
         };
-        let seed = [0x6a; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.receipt");
         let (signer, _, chain) = linked_signer(seed, 1, "receipt").await;
         let at = UtcTime::from_unix_secs(1_795_000_600).unwrap();
         let claim = HeadClaim::for_state(&chain.state, at);
@@ -2970,16 +2996,17 @@ mod tests {
         verify_ed25519_strict(&public(seed), &receipt.encode().unwrap(), &signature).unwrap();
         let ahead = Receipt { log_seq: 2, ..receipt.clone() };
         assert!(signer.sign_receipt(&ahead).unwrap_err().to_string().contains("beyond the accepted head"));
-        let foreign = Receipt { agent_key: AgentKey::Ed25519(public([0x6b; 32])), ..receipt.clone() };
+        let foreign = Receipt { agent_key: AgentKey::Ed25519(public(test_keys::seed32("agent_logic.signer.tests.receipt_foreign"))), ..receipt.clone() };
         assert!(signer.sign_receipt(&foreign).is_err());
         // An unlinked agent claims only an empty log and signs no receipt.
-        let unlinked = signer_for([0x6c; 32]);
+        let unlinked_seed = test_keys::seed32("agent_logic.signer.tests.receipt_unlinked");
+        let unlinked = signer_for(unlinked_seed);
         let mut empty = HeadClaim::for_state(&chain.state, at);
-        empty.agent_key = AgentKey::Ed25519(public([0x6c; 32]));
+        empty.agent_key = AgentKey::Ed25519(public(unlinked_seed));
         assert!(unlinked.sign_head_claim(&empty).is_err());
         empty.head = None;
         assert!(unlinked.sign_head_claim(&empty).is_ok());
-        let theirs = Receipt { agent_key: AgentKey::Ed25519(public([0x6c; 32])), ..receipt };
+        let theirs = Receipt { agent_key: AgentKey::Ed25519(public(unlinked_seed)), ..receipt };
         assert!(unlinked.sign_receipt(&theirs).unwrap_err().to_string().contains("only a linked agent"));
     }
 
@@ -2989,7 +3016,7 @@ mod tests {
             Amount, AnyReceipt, Hash32, PartyId, Receipt, ReceiptOutcome, ReceiptSubject, SwapReceipt, SwapResult,
             Token, UtcTime, Uuid7, verify_ed25519_strict,
         };
-        let seed = [0x6d; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.receipt_v2");
         let (signer, _, chain) = linked_signer(seed, 1, "receipt-v2").await;
         let at = UtcTime::from_unix_secs(1_795_000_600).unwrap();
         let receipt = Receipt {
@@ -3028,7 +3055,7 @@ mod tests {
         let not_executed = AnyReceipt::V2(SwapReceipt { receipt: refused, result: result.clone() });
         assert!(signer.sign_any_receipt(&not_executed).unwrap_err().to_string().contains("does not encode"));
         // Another agent's v2 receipt is refused by the guard.
-        let foreign = SwapReceipt { receipt: Receipt { agent_key: AgentKey::Ed25519(public([0x6e; 32])), ..receipt }, result };
+        let foreign = SwapReceipt { receipt: Receipt { agent_key: AgentKey::Ed25519(public(test_keys::seed32("agent_logic.signer.tests.receipt_v2_foreign"))), ..receipt }, result };
         let err = signer.sign_any_receipt(&AnyReceipt::V2(foreign)).unwrap_err();
         assert!(err.to_string().contains("another agent"), "{err}");
     }
@@ -3040,7 +3067,7 @@ mod tests {
             ReceiptOutcome, ReceiptSubject, Token, UtcTime, Uuid7, burn_request_id,
             verify_ed25519_strict,
         };
-        let seed = [0x6f; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.receipt_v3");
         let (signer, _, chain) = linked_signer(seed, 1, "receipt-v3").await;
         let id = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8057").unwrap();
         let party = chain.state.agent_party().clone();
@@ -3092,7 +3119,7 @@ mod tests {
         // Another agent's v3 receipt is refused by the guard.
         let foreign = BurnReceipt {
             receipt: Receipt {
-                agent_key: AgentKey::Ed25519(public([0x70; 32])),
+                agent_key: AgentKey::Ed25519(public(test_keys::seed32("agent_logic.signer.tests.receipt_v3_foreign"))),
                 ..receipt
             },
             result,
@@ -3105,15 +3132,16 @@ mod tests {
 
     #[tokio::test]
     async fn jwt_head_claims_only_when_linked() {
-        let unlinked = signer_for([0x61; 32]);
-        let party = party_for([0x61; 32], "agent-1").unwrap();
+        let unlinked_seed = test_keys::seed32("agent_logic.signer.tests.jwt_head_unlinked");
+        let unlinked = signer_for(unlinked_seed);
+        let party = party_for(unlinked_seed, "agent-1").unwrap();
         let req = JwtRequest { sub: party.as_str(), role: "agent", ttl_secs: 3600, node_name: None, venue_branch: None };
         let (token, head) = unlinked.sign_jwt_with_head(&req).unwrap();
         assert_eq!(head, None);
         let claims = claims_of(&token);
         assert!(claims.get("ctl_seq").is_none() && claims.get("ctl_head").is_none(), "{claims}");
 
-        let (linked, _, chain) = linked_signer([0x62; 32], 2, "jwt").await;
+        let (linked, _, chain) = linked_signer(test_keys::seed32("agent_logic.signer.tests.jwt_head_linked"), 2, "jwt").await;
         let party = chain.state.agent_party().clone();
         let req = JwtRequest { sub: party.as_str(), ..req };
         let (token, head) = linked.sign_jwt_with_head(&req).unwrap();
@@ -3160,7 +3188,7 @@ mod tests {
     async fn an_append_token_claims_only_a_head_the_store_holds() {
         use agent_control::Hash32;
         // Unlinked: the recorded pending first entry is the one head it may claim.
-        let seed = [0x63; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.append_unlinked");
         let party = party_for(seed, "agent-1").unwrap();
         let base = temp_base("append-token");
         let store = ControlStore::open(&base, Network::Devnet, &party);
@@ -3196,14 +3224,15 @@ mod tests {
         let other = JwtRequest { sub: "someone::1220ab", ..req };
         let err = unlinked.sign_control_jwt_for_head(&other, &store, &lock, &head).unwrap_err();
         assert!(err.to_string().contains("own party"), "{err}");
-        let foreign = ControlStore::open(&temp_base("foreign"), Network::Devnet, &party_for([0x64; 32], "agent-1").unwrap());
+        let foreign = ControlStore::open(&temp_base("foreign"), Network::Devnet, &party_for(test_keys::seed32("agent_logic.signer.tests.append_foreign"), "agent-1").unwrap());
         let foreign_lock = foreign.lock().await.unwrap();
         let err = unlinked.sign_control_jwt_for_head(&req, &foreign, &foreign_lock, &head).unwrap_err();
         assert!(err.to_string().contains("another key"), "{err}");
         drop(lock);
 
         // Linked: any entry of the log, or the recorded pending next one.
-        let (linked, store, mut chain) = linked_signer([0x65; 32], 2, "append-linked").await;
+        let linked_seed = test_keys::seed32("agent_logic.signer.tests.append_linked");
+        let (linked, store, mut chain) = linked_signer(linked_seed, 2, "append-linked").await;
         let party = chain.state.agent_party().clone();
         let req = JwtRequest { sub: party.as_str(), ..req };
         let lock = store.lock().await.unwrap();
@@ -3222,7 +3251,7 @@ mod tests {
         let (token, head) = linked.sign_control_jwt(&req, Network::Devnet).unwrap();
         assert_eq!(head, chain.state.head());
         assert_eq!(claims_of(&token)["ctl_seq"].as_u64(), Some(2), "other tokens claim the accepted head");
-        let (_, copy, _) = stored_chain([0x65; 32], 2, "append-copy").await;
+        let (_, copy, _) = stored_chain(linked_seed, 2, "append-copy").await;
         let copy_lock = copy.lock().await.unwrap();
         let err = linked.sign_control_jwt_for_head(&req, &copy, &copy_lock, &ahead).unwrap_err();
         assert!(err.to_string().contains("not the one in force"), "{err}");
@@ -3230,7 +3259,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_control_jwt_for_head_uses_active_mldsa65_session_with_zero_party_sigs() {
-        let (linked, store, chain) = linked_signer([0x67; 32], 2, "append-session").await;
+        let (linked, store, chain) = linked_signer(test_keys::seed32("agent_logic.signer.tests.append_session"), 2, "append-session").await;
         let party = chain.state.agent_party().clone();
         let key = linked.public_key();
         SessionManager::clear_for_tests(&key);
@@ -3320,7 +3349,7 @@ mod tests {
 
     #[tokio::test]
     async fn reload_moves_forward_only() {
-        let seed = [0x63; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.reload");
         let (signer, store, mut chain) = linked_signer(seed, 1, "reload").await;
         let guard = Arc::clone(signer.guard());
         let first = guard.head().unwrap();
@@ -3356,7 +3385,7 @@ mod tests {
         assert!(guard.is_linked() && guard.strict());
 
         // An unlinked guard links from a store and then follows it.
-        let seed = [0x64; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.reload_relink");
         let (_, store, _) = stored_chain(seed, 2, "relink").await;
         let unlinked = ControlGuard::unlinked(public(seed));
         assert_eq!(unlinked.reload().await.unwrap(), Reload::Unchanged);
@@ -3369,7 +3398,7 @@ mod tests {
 
     #[tokio::test]
     async fn discovery_moves_an_earlier_versions_store_into_the_agent_folder() {
-        let seed = [0xe7; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_legacy");
         let party = party_for(seed, "agent-1").unwrap();
         let root = temp_base("legacy");
         let legacy = root.join("home/.silvana-agent/devnet").join(party.as_str().replace("::", "__"));
@@ -3416,7 +3445,7 @@ mod tests {
         let key_of = |seed: [u8; 32]| Secret::seal(&mut { seed }).unwrap();
 
         // At the marker: linked.
-        let seed = [0x65; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_at_marker");
         let (base, store, chain) = stored_chain(seed, 2, "at-marker").await;
         let env = env_for(&base, &store, Some(marker_of(&chain)));
         let signer = resolve_with(&key_of(seed), &env).unwrap();
@@ -3424,7 +3453,7 @@ mod tests {
         assert_eq!(signer.guard().head(), chain.state.head());
 
         // The control dir deleted: refused.
-        let seed = [0x66; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_deleted");
         let (base, store, chain) = stored_chain(seed, 1, "deleted").await;
         let env = env_for(&base, &store, Some(marker_of(&chain)));
         std::fs::remove_dir_all(store.dir()).unwrap();
@@ -3436,7 +3465,7 @@ mod tests {
         assert!(installed(&public(seed)).is_none(), "a refusal installs nothing");
 
         // The store behind the marker, or diverging from it: refused.
-        let seed = [0x67; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_behind");
         let (base, store, mut chain) = stored_chain(seed, 1, "behind").await;
         let add = chain.add_pending(0x72).unwrap();
         chain.push(&add).unwrap();
@@ -3459,27 +3488,27 @@ mod tests {
         assert!(resolve_with(&key_of(seed), &env).is_err());
 
         // No marker and no store: unlinked, as today.
-        let seed = [0x68; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_none");
         let base = temp_base("none");
         let env = ControlEnv { control_dir: Some(base.into_os_string()), chain: Some("devnet".into()), ..ControlEnv::default() };
         assert!(!resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
 
         // No marker but a stored log: linked.
-        let seed = [0x69; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_no_marker");
         let (base, store, _) = stored_chain(seed, 1, "no-marker").await;
         let env = env_for(&base, &store, None);
         assert!(resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
 
         // The marker of another PARTY_AGENT key does not cover this one.
-        let seed = [0x6a; 32];
-        let (base, store, _) = stored_chain([0x6b; 32], 1, "other-key").await;
+        let seed = test_keys::seed32("agent_logic.signer.tests.discovery_other_key");
+        let (base, store, _) = stored_chain(test_keys::seed32("agent_logic.signer.tests.discovery_other_store"), 1, "other-key").await;
         let env = ControlEnv { marker: Some(format!("devnet:1:{}", agent_control::Hash32([1; 32]))), ..env_for(&base, &store, None) };
         assert!(!resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
     }
 
     #[tokio::test]
     async fn control_entries_are_signed_in_full_and_only_after_the_head() {
-        let seed = [0x6c; 32];
+        let seed = test_keys::seed32("agent_logic.signer.tests.entries");
         let party = party_for(seed, "agent-1").unwrap();
         let mut chain = TestChain::new(seed, &party, Network::Devnet).unwrap();
         let unlinked = signer_with(seed, ControlGuard::unlinked(public(seed)));
@@ -3490,10 +3519,11 @@ mod tests {
         let err = unlinked.sign_control_entry(&add).unwrap_err();
         assert!(err.to_string().contains("only the first control entry"), "{err}");
         // Another key's entry is refused.
-        let stranger = signer_with([0x6d; 32], ControlGuard::unlinked(public([0x6d; 32])));
+        let stranger_seed = test_keys::seed32("agent_logic.signer.tests.entries_stranger");
+        let stranger = signer_with(stranger_seed, ControlGuard::unlinked(public(stranger_seed)));
         assert!(stranger.sign_control_entry(&link).is_err());
 
-        let (linked, _, mut chain) = linked_signer([0x6e; 32], 1, "entries").await;
+        let (linked, _, mut chain) = linked_signer(test_keys::seed32("agent_logic.signer.tests.entries_linked"), 1, "entries").await;
         let next = chain.add_pending(0x74).unwrap();
         assert!(linked.sign_control_entry(&next).is_ok());
         chain.push(&next).unwrap();
@@ -3623,7 +3653,7 @@ mod tests {
             }
         }
 
-        let sk = p384::ecdsa::SigningKey::from_slice(&[0x66u8; 48]).unwrap();
+        let sk = test_keys::p384::signing_key("agent_logic.signer.tests.remote_p384");
         let spki: [u8; message_signing::P384_SPKI_LEN] = sk
             .verifying_key()
             .to_public_key_der()
@@ -3709,7 +3739,7 @@ mod tests {
         ));
 
         // 5. A misconfigured remote KMS key signing with a different scalar than spki_der is rejected.
-        let wrong_sk = p384::ecdsa::SigningKey::from_slice(&[0x77u8; 48]).unwrap();
+        let wrong_sk = test_keys::p384::signing_key("agent_logic.signer.tests.remote_p384_wrong");
         let mismatched = Arc::new(MockKmsP384 {
             sk: wrong_sk,
             spki,
@@ -3762,7 +3792,7 @@ mod tests {
             }
         }
 
-        let sk = p384::ecdsa::SigningKey::from_slice(&[0x56u8; 48]).unwrap();
+        let sk = test_keys::p384::signing_key("agent_logic.signer.tests.remote_p384_runtime");
         let spki: [u8; message_signing::P384_SPKI_LEN] = sk
             .verifying_key()
             .to_public_key_der()
@@ -3812,7 +3842,7 @@ mod tests {
             }
         }
 
-        let sk = p384::ecdsa::SigningKey::from_slice(&[0x57u8; 48]).unwrap();
+        let sk = test_keys::p384::signing_key("agent_logic.signer.tests.remote_p384_queue");
         let spki: [u8; message_signing::P384_SPKI_LEN] = sk
             .verifying_key()
             .to_public_key_der()
@@ -3864,7 +3894,7 @@ mod tests {
 
     #[test]
     fn raw_cli_refuses_agent_session_documents() {
-        let mut seed = [0x91u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.signer.tests.raw_cli_session_documents");
         let key = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
         let signer = resolve_with(&key, &ControlEnv::default()).unwrap();
         let err = signer
@@ -3875,7 +3905,7 @@ mod tests {
 
     #[tokio::test]
     async fn session_delegates_jwt_request_and_order_while_fee_consent_and_tx_stay_on_party_key() {
-        let mut seed = [0x92u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.signer.tests.session_delegates");
         let key = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
         let signer = resolve_with(&key, &ControlEnv::default()).unwrap();
         let party_id = format!("lp-sess::{}", signer.party_public_key().canton_fingerprint());

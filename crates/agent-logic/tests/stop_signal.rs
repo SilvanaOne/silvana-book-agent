@@ -12,7 +12,8 @@ fn turn() -> MutexGuard<'static, ()> {
 
 fn send_sigterm() {
     let pid = std::process::id().to_string();
-    let sent = std::process::Command::new("kill").args(["-TERM", pid.as_str()]).status().unwrap();
+    // The shell's own kill: a slim image has no program of that name.
+    let sent = std::process::Command::new("/bin/sh").args(["-c", "kill -TERM \"$0\"", pid.as_str()]).status().unwrap();
     assert!(sent.success());
 }
 

@@ -285,8 +285,11 @@ impl RootSeed {
 mod tests {
     use super::*;
 
+    const P384_LABEL: &str = "agent_logic.root_seed.p384";
+    const MLDSA65_LABEL: &str = "agent_logic.root_seed.mldsa65";
+
     fn fixed() -> Zeroizing<[u8; SEED_RECORD_LEN]> {
-        assemble(&[7u8; 48], &[9u8; 32]).unwrap()
+        assemble(&test_keys::p384::scalar(P384_LABEL), &test_keys::mldsa65::seed(MLDSA65_LABEL)).unwrap()
     }
 
     #[test]
@@ -294,10 +297,10 @@ mod tests {
         let record = fixed();
         assert_eq!(record.get(..4), Some(MAGIC.as_slice()));
         let root = RootSeed::open(&record).unwrap();
-        let p384 = p384::ecdsa::SigningKey::from_slice(&[7u8; 48]).unwrap();
+        let p384 = test_keys::p384::signing_key(P384_LABEL);
         let spki = p384::pkcs8::EncodePublicKey::to_public_key_der(p384.verifying_key()).unwrap();
         assert_eq!(root.p384_spki().as_slice(), spki.as_bytes());
-        let (pk, _) = <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&[9u8; 32]);
+        let (pk, _) = <fips204::ml_dsa_65::KG as fips204::traits::KeyGen>::keygen_from_seed(&test_keys::mldsa65::seed(MLDSA65_LABEL));
         let mldsa65 = PartyPublicKey::from_ml_dsa_65_raw(&fips204::traits::SerDes::into_bytes(pk)).unwrap();
         assert_eq!(root.public_keys()[1], mldsa65);
         assert!(root.namespace().unwrap().starts_with("1220"));
@@ -350,14 +353,17 @@ mod tests {
         magic[3] = b'2';
         assert!(RootSeed::open(&magic).is_err());
         assert!(record_from_hex("00").is_err());
-        let zero = assemble(&[0u8; 48], &[1u8; 32]).unwrap();
+        let zero = assemble(&[0u8; 48], &test_keys::mldsa65::seed("agent_logic.root_seed.zero_scalar")).unwrap();
         assert!(RootSeed::open(&zero).is_err());
 
         let sheet: Vec<String> = sheet_lines(&record).iter().map(|l| l.to_string()).collect();
         let mut typo = sheet.clone();
-        let mut chars: Vec<char> = typo[4].chars().collect();
-        chars[4] = if chars[4] == '0' { '1' } else { '0' };
-        typo[4] = chars.into_iter().collect();
+        // One changed digit in 256 keeps the line's one-byte check, so the test takes one that breaks it.
+        typo[4] = "0123456789abcdef"
+            .chars()
+            .map(|digit| format!("{}{digit}{}", &sheet[4][..4], &sheet[4][5..]))
+            .find(|line| sheet_line(line).is_err())
+            .unwrap();
         let err = record_from_sheet(&typo.join("\n")).unwrap_err().to_string();
         assert!(err.contains("line 5"), "{err}");
         let short = sheet[..10].join("\n");

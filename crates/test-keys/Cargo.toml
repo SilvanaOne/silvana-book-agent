@@ -1,0 +1,30 @@
+[package]
+name = "test-keys"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish = false
+description = "Keys for tests, made at run time from one seed per process"
+
+[features]
+# Typed keys of each algorithm, from the same labelled bytes.
+ed25519 = ["dep:ed25519-dalek"]
+mldsa65 = ["dep:fips204"]
+p256 = ["dep:p256"]
+p384 = ["dep:p384"]
+k256 = ["dep:k256"]
+
+[dependencies]
+hex.workspace = true
+rand.workspace = true
+sha2.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
+fips204 = { workspace = true, optional = true }
+k256 = { version = "0.14", features = ["ecdsa"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
+p384 = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The unit tests cover every typed helper.
+test-keys = { path = ".", features = ["ed25519", "mldsa65", "p256", "p384", "k256"] }

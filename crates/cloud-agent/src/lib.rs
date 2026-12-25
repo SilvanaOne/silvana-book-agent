@@ -5646,7 +5646,7 @@ mod onboarding_invite_tests {
         let dir = std::env::temp_dir().join(format!("onboard-store-{}", agent_logic::clock::now_micros_i64()));
         std::fs::create_dir_all(&dir).unwrap();
         let env_file = dir.join(".env");
-        let party = agent_logic::control_store::testing::party_for([0x4e; 32], "agent-1").unwrap();
+        let party = agent_logic::control_store::testing::party_for(test_keys::seed32("cloud_agent.onboarding.store_agent"), "agent-1").unwrap();
         let mut config = BaseConfig::test_minimal().unwrap();
         config.party_id = party.to_string();
         config.canton_chain = Some("devnet".into());
@@ -5686,10 +5686,10 @@ mod onboarding_invite_tests {
         let dir = std::env::temp_dir().join(format!("onboard-link-{}", agent_logic::clock::now_micros_i64()));
         std::fs::create_dir_all(&dir).unwrap();
         let env_file = dir.join(".env");
-        let seed = [0x4d; 32];
+        let seed = test_keys::seed32("cloud_agent.onboarding.link_agent");
         let key = agent_logic::secret::Zeroizing::new(bs58::encode(seed).into_string());
         let party = agent_logic::control_store::testing::party_for(seed, "agent-1").unwrap();
-        let ledger = bs58::encode([9u8; 32]).into_string();
+        let ledger = bs58::encode(test_keys::ed25519::signing_key("cloud_agent.onboarding.ledger_service").verifying_key().to_bytes()).into_string();
         let (fee, traffic) = (format!("fee::1220{}", "a".repeat(64)), format!("traffic::1220{}", "b".repeat(64)));
         let traffic_fee = format!("traffic-fee::1220{}", "c".repeat(64));
         std::fs::write(
@@ -9068,7 +9068,7 @@ mod daemon_tests {
         let channel = agent_logic::transport::endpoint("http://127.0.0.1:1", opts)
             .unwrap()
             .connect_lazy();
-        let key = agent_logic::secret::Secret::seal(&mut [7u8; 32]).unwrap();
+        let key = agent_logic::secret::Secret::seal(&mut test_keys::seed32("cloud_agent.balance_client.party")).unwrap();
         let client = DAppProviderClient::from_channel(channel, "p", "agent", &key, 3600, None, &[0u8; 32]).unwrap();
         let provider = CloudBalanceProvider { client: TokioMutex::new(client) };
         let _held = provider.client.lock().await;
@@ -10143,9 +10143,12 @@ mod onboard_key_tests {
     #[test]
     fn info_party_reads_a_base58_public_key_of_either_type() {
         let mut short = 0;
-        for i in 0..=255u8 {
-            let seed: [u8; 32] =
-                core::array::from_fn(|j| i.wrapping_mul(31).wrapping_add(u8::try_from(j).unwrap()));
+        // About one key in eighteen has a 43-character Base58 form: keys are drawn until one has.
+        for i in 0..4096u32 {
+            if i >= 256 && short > 0 {
+                break;
+            }
+            let seed = test_keys::seed32(format!("cloud_agent.info_party.key_{i}"));
             let signer = agent_logic::signer::AgentSigner::from_private_key(
                 &bs58::encode(seed).into_string(),
             )
@@ -10160,9 +10163,9 @@ mod onboard_key_tests {
             );
         }
         assert!(short > 0, "some keys have 43-character Base58");
-        let spki_b58 = "7ibpTYx1z9ot4nrMLaM9CPRobmDP8MmFqfnTeHzwJgc9iwu2yDofCK5bVyVPyvC5pgY5Msk1mfoVdenHSZNKrpgcWyjiFHMVuLcUjNQwLnFNayo3bVXKp6m1oHYknvPg5UDvwc32LKioxD16ShHauYy5nPQDcFz5gmAn";
-        let spki_hex = "3076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
-        assert_eq!(public_key_hex_from_base58(spki_b58).unwrap(), spki_hex);
+        let spki = test_keys::p384::spki_der("cloud_agent.info_party.p384");
+        let (spki_b58, spki_hex) = (bs58::encode(&spki).into_string(), hex::encode(&spki));
+        assert_eq!(public_key_hex_from_base58(&spki_b58).unwrap(), spki_hex);
         assert_eq!(spki_hex.len(), 240);
         let err = public_key_hex_from_base58("not-base58!").unwrap_err();
         assert!(
@@ -11616,7 +11619,7 @@ mod onboarding_resilience_tests {
         assert_eq!(out.capacity(), expected_cap);
         assert_eq!(out.as_str(), "A=1\nB=2\nPARTY_AGENT_PRIVATE_KEY=secret_value_without_newline\n");
 
-        let party = agent_logic::control_store::testing::party_for([0x5a; 32], "agent-p").unwrap();
+        let party = agent_logic::control_store::testing::party_for(test_keys::seed32("cloud_agent.pending_invite.agent"), "agent-p").unwrap();
         let store = agent_logic::control_store::ControlStore::open(
             &dir,
             agent_control::Network::Devnet,
@@ -12190,7 +12193,6 @@ mod onboarding_resilience_tests {
     fn format_party_info_i3_1_dotenv_party_only_blank_key_and_base64url_ed25519_disambiguation() {
         use std::collections::HashMap;
         use message_signing::PartyKeySpec;
-        use sha2::{Digest as _, Sha256};
 
         let (ed_priv, ed_pub) =
             agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::Ed25519).unwrap();
@@ -12284,8 +12286,8 @@ mod onboarding_resilience_tests {
         //    using the party's 1220<64-hex> namespace when PARTY_AGENT_PRIVATE_KEY is absent.
         let mut found = None;
         for i in 0u32..50_000 {
-            let digest: [u8; 32] = Sha256::digest(i.to_le_bytes()).into();
-            let Ok(b64_pk) = message_signing::PartyPublicKey::from_bytes(&digest) else {
+            let candidate = test_keys::seed32(format!("cloud_agent.party_info.two_readings_{i}"));
+            let Ok(b64_pk) = message_signing::PartyPublicKey::from_bytes(&candidate) else {
                 continue;
             };
             let b64url = b64_pk.to_base64url();
@@ -12298,7 +12300,7 @@ mod onboarding_resilience_tests {
             }
         }
         let (colliding_str, b64_pk, b58_pk) =
-            found.expect("deterministic 43-char Base64URL/Base58 Ed25519 collision");
+            found.expect("a 43-char text that is an Ed25519 key in Base64URL and in Base58");
 
         // Matching Base64URL namespace selects the Base64URL-decoded key
         let party_b64 = format!("alice::{}", b64_pk.canton_fingerprint());

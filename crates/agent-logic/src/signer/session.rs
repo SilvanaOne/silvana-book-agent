@@ -1641,6 +1641,7 @@ impl SessionManager {
     /// test harnesses) so offline/stub unit tests that do not serve `AgentSessionService`
     /// skip session registration unless `SILVANA_AGENT_AUTH_MODE` is explicitly overridden
     /// or a session is activated. Hidden from docs — never use outside tests.
+    #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     pub fn mark_test_minimal_key(key: &AgentKey) {
         let slot = slot_for(key);
@@ -1961,7 +1962,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotation_task_survives_first_shutdown_and_respawns_after_all_stop() {
-        let mut seed = [0x77u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.rotation");
         let party_id = crate::control_store::testing::party_for(seed, "rot")
             .unwrap()
             .to_string();
@@ -2046,7 +2047,7 @@ mod tests {
 
     #[tokio::test]
     async fn weak_shutdown_watcher_deduplicates_and_prunes_dropped_handles() {
-        let mut seed = [0x78u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.watchers");
         let sealed = Secret::seal(&mut seed).unwrap();
         let signer = crate::signer::resolve(&sealed).unwrap();
         let key = signer.public_key();
@@ -2068,7 +2069,7 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_cooldown_suppresses_repeated_attempts_in_auto_mode() {
-        let mut seed = [0x79u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.cooldown");
         let party_id = crate::control_store::testing::party_for(seed, "cool")
             .unwrap()
             .to_string();
@@ -2101,7 +2102,7 @@ mod tests {
     async fn default_auth_mode_is_session_and_refuses_legacy_fallback_after_failed_open() {
         assert_eq!(AuthMode::default(), AuthMode::Session);
 
-        let mut seed = [0x7au8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.strict_session");
         let party_id = crate::control_store::testing::party_for(seed, "strict-session")
             .unwrap()
             .to_string();
@@ -2266,7 +2267,7 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
 
-        let mut seed = [0x82u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.remint");
         let party_id = crate::control_store::testing::party_for(seed, "remint")
             .unwrap()
             .to_string();
@@ -2458,7 +2459,7 @@ mod tests {
                 .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
         );
 
-        let mut seed = [0x83u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.archive_reopen");
         let party_id = crate::control_store::testing::party_for(seed, "archive-reopen")
             .unwrap()
             .to_string();
@@ -2553,6 +2554,14 @@ mod tests {
         SessionManager::clear_for_tests(&key);
     }
 
+    fn composite_p384_scalar(tag: u8) -> [u8; 48] {
+        test_keys::p384::scalar(format!("agent_logic.session.composite_p384.{tag}"))
+    }
+
+    fn composite_mldsa_seed(tag: u8) -> [u8; 32] {
+        test_keys::mldsa65::seed(format!("agent_logic.session.composite_mldsa65.{tag}"))
+    }
+
     fn test_composite_spkis(
         tag: u8,
     ) -> (
@@ -2561,8 +2570,8 @@ mod tests {
         [u8; message_signing::P384_SPKI_LEN],
         [u8; message_signing::ML_DSA_65_SPKI_LEN],
     ) {
-        let mut p384_scalar = [tag; 48];
-        let mut mldsa_seed = [tag; 32];
+        let mut p384_scalar = composite_p384_scalar(tag);
+        let mut mldsa_seed = composite_mldsa_seed(tag);
         let p384_pk = crate::config::derive_party_public_key(
             &crate::secret::SealedPartyKey::seal_p384(&mut p384_scalar).unwrap(),
         )
@@ -2729,7 +2738,7 @@ mod tests {
         assert_eq!(kept.op_cert_canonical_b64, b_old.op_cert_canonical_b64);
 
         // Non-composite AgentKey also refuses reload.
-        let non_comp = AgentKey::Ed25519([0x44; 32]);
+        let non_comp = AgentKey::Ed25519(test_keys::dummy::<32>("session.non_composite"));
         assert!(
             !SessionManager::reload_composite_op_cert_from_disk(&slot, &non_comp).unwrap(),
             "non-composite AgentKey must ignore composite op-cert reload"
@@ -2745,7 +2754,7 @@ mod tests {
         clear_composite_op_cert(&key);
         assert!(SessionManager::composite_op_cert(&key).is_none());
 
-        let unknown = AgentKey::Ed25519([0x45; 32]);
+        let unknown = AgentKey::Ed25519(test_keys::dummy::<32>("session.unknown_op_cert"));
         SessionManager::clear_for_tests(&unknown);
         clear_composite_op_cert(&unknown);
         assert!(crate::sync::read(&SESSIONS).get(&unknown).is_none());
@@ -2756,7 +2765,7 @@ mod tests {
 
     #[test]
     fn composite_op_cert_lookup_and_registration_do_not_enable_session_fallback_refusal() {
-        let key = AgentKey::Ed25519([0x78; 32]);
+        let key = AgentKey::Ed25519(test_keys::dummy::<32>("session.lookup_only"));
         SessionManager::clear_for_tests(&key);
 
         // Read-only lookup must not allocate a slot in SESSIONS.
@@ -2859,7 +2868,7 @@ mod tests {
         clear_composite_op_cert_path(&key);
         assert!(SessionManager::composite_op_cert_path(&key).is_none());
 
-        let unknown = AgentKey::Ed25519([0x59; 32]);
+        let unknown = AgentKey::Ed25519(test_keys::dummy::<32>("session.unknown_op_cert"));
         SessionManager::clear_for_tests(&unknown);
         assert!(SessionManager::composite_op_cert_path(&unknown).is_none());
         clear_composite_op_cert_path(&unknown);
@@ -2875,8 +2884,8 @@ mod tests {
         let (op1_p384, op1_mldsa, _, _) = test_composite_spkis(0x62);
         let (op2_p384, op2_mldsa, _, _) = test_composite_spkis(0x63);
 
-        let mut op1_p384_scalar = [0x62u8; 48];
-        let mut op1_mldsa_seed = [0x62u8; 32];
+        let mut op1_p384_scalar = composite_p384_scalar(0x62);
+        let mut op1_mldsa_seed = composite_mldsa_seed(0x62);
         let sealed =
             crate::secret::SealedPartyKey::from_composite(crate::secret::CompositeSealedKey {
                 op_p384: crate::secret::Secret::seal(&mut op1_p384_scalar).unwrap(),
@@ -2945,7 +2954,7 @@ mod tests {
     fn an_order_whose_session_record_cannot_be_read_is_neither_valid_nor_invalid() {
         use crate::signer::{OrderSignature, OrderToSign};
         use crate::store::{MemoryStore, Scope, StoreHandle};
-        let mut seed = [0x85u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.store_unavailable");
         let party_id = crate::control_store::testing::party_for(seed, "store-unavailable").unwrap().to_string();
         let sealed = Secret::seal(&mut seed).unwrap();
         let signer = crate::signer::resolve(&sealed).unwrap();
@@ -2973,7 +2982,7 @@ mod tests {
     #[test]
     fn session_records_in_the_store_are_written_once_found_and_pruned() {
         use crate::store::{MemoryStore, Scope, StoreHandle};
-        let mut seed = [0x84u8; 32];
+        let mut seed = test_keys::seed32("agent_logic.session.store_archive");
         let party_id = crate::control_store::testing::party_for(seed, "store-archive").unwrap().to_string();
         let sealed = Secret::seal(&mut seed).unwrap();
         let signer = crate::signer::resolve(&sealed).unwrap();

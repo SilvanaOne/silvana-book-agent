@@ -467,12 +467,14 @@ pub(crate) mod tests {
         CommandScope, ControllerProof, ControllerType, DEFAULT_LINKED_RULES, Network, PartyId,
         PolicyDocument, controller_id_for,
     };
-    use agent_logic::control_store::testing::TestChain;
+    use agent_logic::control_store::testing::{TestChain, controller_seed};
     use ed25519_dalek::Signer;
 
     /// The controller seed of the test chains' link.
     pub(crate) const LINKED: u8 = 0x21;
-    const SEED: [u8; 32] = [0x5a; 32];
+    fn agent_seed() -> [u8; 32] {
+        test_keys::seed32("cloud_agent.control.policy_accept.agent")
+    }
 
     pub(crate) fn now() -> UtcTime {
         UtcTime::from_unix_secs(agent_logic::clock::now_secs_i64()).unwrap()
@@ -500,7 +502,7 @@ pub(crate) mod tests {
         }
         .encode()
         .unwrap();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[signer; 32]);
+        let key = ed25519_dalek::SigningKey::from_bytes(&controller_seed(signer));
         let id = controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes());
         let proof = ControllerProof::Ed25519 {
             signature: key.sign(&document).to_bytes(),
@@ -526,8 +528,8 @@ pub(crate) mod tests {
 
     #[test]
     fn the_verdict_follows_the_submission_rules_909_included() {
-        let party = agent_logic::control_store::testing::party_for(SEED, "agent-1").unwrap();
-        let chain = TestChain::build(SEED, &party, Network::Devnet, 1).unwrap();
+        let party = agent_logic::control_store::testing::party_for(agent_seed(), "agent-1").unwrap();
+        let chain = TestChain::build(agent_seed(), &party, Network::Devnet, 1).unwrap();
         let state = &chain.state;
         let at = chain.created_at.checked_add_secs(7200).unwrap();
         let ok = first(&party, DEFAULT_LINKED_RULES, at);
@@ -591,7 +593,7 @@ pub(crate) mod tests {
         ));
 
         // A scope naming a controller the log never recorded is refused (909), which replay does not check.
-        let unknown = controller_id_for(ControllerType::Ed25519, &[0x77; 32]);
+        let unknown = controller_id_for(ControllerType::Ed25519, &test_keys::dummy::<32>("unknown_controller"));
         let scoped = Rules {
             scopes: vec![CommandScope {
                 controller: unknown,
@@ -679,13 +681,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A linked agent; each test takes its own seed, since a key's guard is process-wide.
-    async fn linked_agent(
-        rpc: &FakeRpc,
-        seed: u8,
-        tag: &str,
-    ) -> (TestAgent, ControlContext, ControlRpc) {
-        let mut agent = TestAgent::new([seed; 32], rpc, tag);
+    /// A linked agent; each test takes its own tag, since a key's guard is process-wide.
+    async fn linked_agent(rpc: &FakeRpc, tag: &str) -> (TestAgent, ControlContext, ControlRpc) {
+        let mut agent = TestAgent::temp(rpc, tag);
         agent.linked(rpc, 1).await;
         let ctx = agent.context().await;
         let client = ControlRpc::connect(&ctx.config).await.unwrap();
@@ -695,7 +693,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_valid_policy_is_accepted_into_the_log_and_the_marker() {
         let rpc = FakeRpc::start().await;
-        let (agent, ctx, client) = linked_agent(&rpc, 0x61, "accept-auto").await;
+        let (agent, ctx, client) = linked_agent(&rpc, "accept-auto").await;
         let policy = first(
             &agent.party,
             Rules {
@@ -750,7 +748,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_invalid_policy_gets_the_agents_signed_refusal() {
         let rpc = FakeRpc::start().await;
-        let (agent, ctx, client) = linked_agent(&rpc, 0x62, "accept-refuse").await;
+        let (agent, ctx, client) = linked_agent(&rpc, "accept-refuse").await;
         let stale = candidate(
             &agent.party,
             1,
@@ -804,7 +802,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_cli_needs_the_typed_phrase_and_takes_yes_only_when_nothing_widens() {
         let rpc = FakeRpc::start().await;
-        let (agent, ctx, client) = linked_agent(&rpc, 0x63, "accept-cli").await;
+        let (agent, ctx, client) = linked_agent(&rpc, "accept-cli").await;
         let narrow = first(
             &agent.party,
             Rules {
@@ -879,8 +877,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn controller_sign_prints_the_packages_and_scopes_widenings() {
-        let party = agent_logic::control_store::testing::party_for(SEED, "agent-1").unwrap();
-        let key = ed25519_dalek::SigningKey::from_bytes(&[LINKED; 32]);
+        let party = agent_logic::control_store::testing::party_for(agent_seed(), "agent-1").unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&controller_seed(LINKED));
         let direct = controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes());
         let scope = |commands| CommandScope {
             controller: direct,
@@ -926,7 +924,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_listed_policy_must_hash_to_its_name() {
-        let party = agent_logic::control_store::testing::party_for(SEED, "agent-1").unwrap();
+        let party = agent_logic::control_store::testing::party_for(agent_seed(), "agent-1").unwrap();
         let policy = first(&party, DEFAULT_LINKED_RULES, now());
         let item = PendingPolicy {
             policy_hash: policy.hash.to_string(),

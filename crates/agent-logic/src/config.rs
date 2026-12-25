@@ -363,22 +363,12 @@ impl std::fmt::Debug for AtomicQuoteKey {
 }
 
 impl BaseConfig {
-    /// Minimal config for unit tests. Only the fields a test actually reads
-    /// matter; everything else is a zero/empty placeholder. Centralized here so
-    /// adding a `BaseConfig` field breaks one place, not every executor test.
-    /// `pub` (not `cfg(test)`) so dependent crates' test modules (cloud-agent's
-    /// rfq_v2 tests) can build a state harness; hidden from docs — never use
-    /// outside tests.
+    /// Minimal config for unit tests, with a new key on each call; only the fields a test reads
+    /// matter. Other crates' tests reach it through the `testkit` feature.
+    #[cfg(any(test, feature = "testkit"))]
     #[doc(hidden)]
     pub fn test_minimal() -> Result<Self> {
-        static NEXT_TEST_KEY_ID: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_TEST_KEY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let [b0, b1, b2, b3, b4, b5, b6, b7] = id.to_le_bytes();
-        let mut seed = [
-            b0, b1, b2, b3, b4, b5, b6, b7, b't', b'e', b's', b't', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        ];
+        let mut seed = test_keys::fresh::<32>();
         let verifying = ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()
             .to_bytes();
@@ -3979,11 +3969,25 @@ mod tests {
         );
     }
 
+    /// Base58 of the seed and public key of the Ed25519 key of `label`, the form PARTY_AGENT_PRIVATE_KEY takes.
+    fn base58_keypair(label: &str) -> String {
+        bs58::encode(test_keys::ed25519::signing_key(label).to_keypair_bytes()).into_string()
+    }
+
+    /// `1220` and the hex of SHA-256 over the purpose 12 as four big-endian bytes, then the key.
+    fn expected_namespace(public_key: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(12u32.to_be_bytes());
+        hash.update(public_key);
+        format!("1220{}", hex::encode(hash.finalize()))
+    }
+
     #[test]
     fn test_decode_private_key() {
-        let base58 = "EB92Q6V2a78t9ppqMuKLppyfzFgyYJciQEVHZKnXAhjEwVpx9aMbQN84SR4ceo3mbLUxQF7TLzaEujaTJnS7eRF";
-        let bytes = decode_private_key(base58).unwrap();
-        assert_eq!(bytes.len(), 32);
+        let label = "agent_logic.config.tests.decode_private_key";
+        let bytes = decode_private_key(&base58_keypair(label)).unwrap();
+        assert_eq!(bytes, test_keys::ed25519::signing_key(label).to_bytes());
     }
 
     #[test]
@@ -4434,22 +4438,19 @@ name = "LP test"
     /// is only touched from one thread; every scenario runs sequentially.
     #[test]
     fn a_party_is_matched_against_its_own_public_key() {
-        // Real devnet pair: the namespace is SHA256(0x0000000C || public key).
-        let public_key: [u8; 32] =
-            hex::decode("9895938290240e991e06356233ff0694fb3cb90e89443fd95f54048e64c2621f")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let party = "99a24d3a73eb9a1c::1220dda5272ceb983cf00699447d878078c1df7dcdf1c64955e444b7483df3e8384b";
-        assert_eq!(party_matches_public_key(party, &public_key), Some(true));
+        // The expected namespace is computed in the test, apart from the code that checks it.
+        let public_key = test_keys::ed25519::signing_key("agent_logic.config.tests.party_match").verifying_key().to_bytes();
+        let party = format!("agent-1::{}", expected_namespace(&public_key));
+        assert_eq!(party_matches_public_key(&party, &public_key), Some(true));
 
-        let other = "bridge-1::12200c73731c0c8d94327e71e966ca6ff356732c3298797e5eb73eece523582c46dd";
-        assert_eq!(party_matches_public_key(other, &public_key), Some(false));
+        let other_key = test_keys::ed25519::signing_key("agent_logic.config.tests.party_match_other").verifying_key().to_bytes();
+        let other = format!("bridge-1::{}", expected_namespace(&other_key));
+        assert_eq!(party_matches_public_key(&other, &public_key), Some(false));
     }
 
     #[test]
     fn a_party_without_a_derivable_namespace_is_not_judged() {
-        let key = [0u8; 32];
+        let key = test_keys::dummy::<32>("public_key");
         assert_eq!(party_matches_public_key("lp::1220bb", &key), None);
         assert_eq!(party_matches_public_key("no-namespace", &key), None);
         assert_eq!(party_matches_public_key("lp::abcd", &key), None);
@@ -4549,16 +4550,13 @@ name = "LP test"
 
     #[test]
     fn require_party_matches_key_accepts_only_a_match() {
-        let public_key: [u8; 32] =
-            hex::decode("9895938290240e991e06356233ff0694fb3cb90e89443fd95f54048e64c2621f")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let party = "99a24d3a73eb9a1c::1220dda5272ceb983cf00699447d878078c1df7dcdf1c64955e444b7483df3e8384b";
-        assert!(require_party_matches_key(party, &public_key).is_ok());
+        let public_key = test_keys::ed25519::signing_key("agent_logic.config.tests.require_match").verifying_key().to_bytes();
+        let party = format!("agent-1::{}", expected_namespace(&public_key));
+        assert!(require_party_matches_key(&party, &public_key).is_ok());
         assert_eq!(party.split("::").nth(1), Some(key_namespace(&public_key).as_str()));
-        let other = "bridge-1::12200c73731c0c8d94327e71e966ca6ff356732c3298797e5eb73eece523582c46dd";
-        let err = require_party_matches_key(other, &public_key).unwrap_err().to_string();
+        let other_key = test_keys::ed25519::signing_key("agent_logic.config.tests.require_match_other").verifying_key().to_bytes();
+        let other = format!("bridge-1::{}", expected_namespace(&other_key));
+        let err = require_party_matches_key(&other, &public_key).unwrap_err().to_string();
         assert!(err.contains("does not belong to this key"), "{err}");
         for unjudged in ["lp::1220bb", "no-namespace", "lp::abcd", ""] {
             let err = require_party_matches_key(unjudged, &public_key).unwrap_err().to_string();
@@ -4580,7 +4578,7 @@ name = "LP test"
         set("PARTY_AGENT", "lp::1220bb");
         set(
             "PARTY_AGENT_PRIVATE_KEY",
-            "EB92Q6V2a78t9ppqMuKLppyfzFgyYJciQEVHZKnXAhjEwVpx9aMbQN84SR4ceo3mbLUxQF7TLzaEujaTJnS7eRF",
+            &base58_keypair("agent_logic.config.tests.env_party"),
         );
         set("ORDERBOOK_GRPC_URL", "https://example.test:443");
         set("SYNCHRONIZER_ID", "sync::1220cc");
@@ -4588,7 +4586,7 @@ name = "LP test"
         set("NODE_NAME", "test-node");
         set(
             "LEDGER_SERVICE_PUBLIC_KEY",
-            &bs58::encode([7u8; 32]).into_string(),
+            &bs58::encode(test_keys::ed25519::signing_key("agent_logic.config.tests.env_ledger_service").verifying_key().to_bytes()).into_string(),
         );
         for k in [
             "RFQ_V2_ENABLED",
@@ -4992,26 +4990,29 @@ max_quantity = "0"
 
     #[test]
     fn keys_of_the_wrong_length_are_errors() {
-        let short = bs58::encode([1u8; 31]).into_string();
+        let short = bs58::encode(test_keys::dummy::<31>("short_key")).into_string();
         let err = decode_public_key(&short).unwrap_err().to_string();
         assert_eq!(err, "Public key must be exactly 32 bytes, got 31");
-        assert!(decode_public_key(&bs58::encode([1u8; 33]).into_string()).is_err());
-        assert_eq!(decode_public_key(&bs58::encode([5u8; 32]).into_string()).unwrap(), [5u8; 32]);
+        assert!(decode_public_key(&bs58::encode(test_keys::dummy::<33>("long_key")).into_string()).is_err());
+        let key = test_keys::ed25519::signing_key("agent_logic.config.tests.wrong_lengths");
+        let public_key = key.verifying_key().to_bytes();
+        assert_eq!(decode_public_key(&bs58::encode(public_key).into_string()).unwrap(), public_key);
         let err = decode_private_key(&short).unwrap_err().to_string();
         assert_eq!(err, "Private key too short: expected at least 32 bytes, got 31");
-        let mut keypair = [9u8; 64];
-        keypair[..32].copy_from_slice(&[4u8; 32]);
-        assert_eq!(decode_private_key(&bs58::encode(keypair).into_string()).unwrap(), [4u8; 32]);
+        assert_eq!(decode_private_key(&base58_keypair("agent_logic.config.tests.wrong_lengths")).unwrap(), key.to_bytes());
+        // Only the first 32 bytes are the seed; the rest need not be its public key.
+        let longer = [key.to_bytes(), test_keys::dummy::<32>("rest_of_a_key")].concat();
+        assert_eq!(decode_private_key(&bs58::encode(longer).into_string()).unwrap(), key.to_bytes());
     }
 
     #[test]
     fn test_quote_key_from_short_scalar_hex() {
-        let short = "01".repeat(24);
+        let short = hex::encode(test_keys::bytes::<24>("agent_logic.config.tests.short_quote_scalar"));
         let key = AtomicQuoteKey::from_scalar_hex(&short).unwrap();
         assert_eq!(key.scalar_hex().unwrap().len(), 64);
         assert!(key.scalar_hex().unwrap().starts_with(&"0".repeat(16)));
         assert!(key.scalar_hex().unwrap().ends_with(&short));
-        assert!(AtomicQuoteKey::from_scalar_hex(&"01".repeat(10)).is_err());
+        assert!(AtomicQuoteKey::from_scalar_hex(&hex::encode(test_keys::dummy::<10>("10"))).is_err());
     }
 
     // A quote key that cannot be opened is an error, not a panic
@@ -5215,8 +5216,9 @@ max_slip_bps = 15
         let config = BaseConfig::test_minimal().unwrap();
         assert!(config.strategies.is_empty());
         assert!(config.strategy_for("CC-USDC").is_grid());
-        let key = bs58::encode([7u8; 32]).into_string();
-        let ledger = bs58::encode([9u8; 32]).into_string();
+        let key = bs58::encode(test_keys::seed32("agent_logic.config.strategy_table_tests.party")).into_string();
+        let ledger = test_keys::ed25519::signing_key("agent_logic.config.strategy_table_tests.ledger_service");
+        let ledger = bs58::encode(ledger.verifying_key().to_bytes()).into_string();
         let config = BaseConfig::for_party("p::1220", &key, "http://x", "s", "o", "d", "n", &ledger).unwrap();
         assert!(config.strategies.is_empty());
         assert!(config.strategy_for("CC-USDC").is_grid());
@@ -5237,7 +5239,7 @@ mod control_token_tests {
     #[test]
     fn control_tokens_name_the_control_services_of_canton_chain_and_others_name_none() {
         let mut config = BaseConfig::test_minimal().unwrap();
-        config.private_key = SealedPartyKey::seal_ed25519(&mut [0xd3u8; 32]).unwrap();
+        config.private_key = SealedPartyKey::seal_ed25519(&mut test_keys::seed32("agent_logic.config.control_token_tests.party")).unwrap();
         for (chain, aud) in [("devnet", "silvana.agent.control.devnet"), ("mainnet", "silvana.agent.control.mainnet")] {
             config.canton_chain = Some(chain.into());
             let (token, _) = config.control_jwt().unwrap();
@@ -5776,7 +5778,7 @@ mod control_section_tests {
             assert_eq!(derive_party_public_key(&sealed).unwrap(), expected_pub);
         }
 
-        let seed = [0x42u8; 32];
+        let seed = test_keys::seed32("agent_logic.config.tests.base58_ed25519");
         let ed_b58 = bs58::encode(seed).into_string();
         let sealed_ed = decode_party_private_key(&ed_b58).unwrap();
         assert_eq!(sealed_ed.key_spec(), message_signing::PartyKeySpec::Ed25519);
@@ -5787,14 +5789,14 @@ mod control_section_tests {
         let mut der =
             hex::decode("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420")
                 .unwrap();
-        der.extend_from_slice(&[0x11; 32]);
+        der.extend_from_slice(&test_keys::p256::scalar("agent_logic.config.tests.p256_pkcs8"));
         der
     }
 
     /// The shape of an encrypted PKCS#8 key: PBES2 identifier and 40 opaque bytes.
     fn encrypted_pkcs8() -> Vec<u8> {
         let mut der = hex::decode("3037300b06092a864886f70d01050d0428").unwrap();
-        der.extend_from_slice(&[0x5a; 40]);
+        der.extend_from_slice(&test_keys::dummy::<40>("encrypted_pkcs8"));
         der
     }
 
@@ -5839,9 +5841,10 @@ mod control_section_tests {
     #[test]
     fn a_sec1_pem_key_and_a_base58_pkcs8_key_are_p384() {
         use p384::pkcs8::{EncodePrivateKey, LineEnding};
-        let sk = p384::SecretKey::from_slice(&[0x07; 48]).unwrap();
+        let scalar = test_keys::p384::scalar("agent_logic.config.tests.sec1_and_base58_p384");
+        let sk = p384::SecretKey::from_slice(&scalar).unwrap();
         let expected =
-            derive_party_public_key(&SealedPartyKey::seal_p384(&mut [0x07; 48]).unwrap()).unwrap();
+            derive_party_public_key(&SealedPartyKey::seal_p384(&mut { scalar }).unwrap()).unwrap();
         let sec1 = sk.to_sec1_pem(LineEnding::LF).unwrap();
         let b58 = bs58::encode(sk.to_pkcs8_der().unwrap().as_bytes()).into_string();
         for encoded in [sec1.to_string(), b58] {
@@ -5855,7 +5858,7 @@ mod control_section_tests {
     fn odd_ed25519_key_lengths_are_kept_with_a_warning() {
         let logs = crate::test_logs::LogBuf::default();
         let _guard = logs.capture(tracing::Level::WARN);
-        let seed = [0x21u8; 32];
+        let seed = test_keys::seed32("agent_logic.config.tests.odd_lengths");
         let public = *ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()
             .as_bytes();
@@ -5872,16 +5875,17 @@ mod control_section_tests {
         assert_eq!(decode(&[seed, public].concat()), expected);
         assert_eq!(logs.count("private key:"), 0);
         // 48 bytes: the first 32 are the seed.
-        assert_eq!(decode(&[&seed[..], &[0x99; 16]].concat()), expected);
+        assert_eq!(decode(&[&seed[..], &test_keys::dummy::<16>("tail")[..]].concat()), expected);
         assert_eq!(
             logs.count("a 48-byte Base58 Ed25519 key; only its first 32 bytes are used"),
             1
         );
         // 64 bytes whose second half is another key.
-        assert_eq!(decode(&[seed, [0x33; 32]].concat()), expected);
+        let another = test_keys::ed25519::signing_key("agent_logic.config.tests.odd_lengths_other").verifying_key().to_bytes();
+        assert_eq!(decode(&[seed, another].concat()), expected);
         assert_eq!(logs.count("does not match its seed; the seed is used"), 1);
         assert_eq!(logs.count(&hex::encode(seed)), 0);
-        let short = decode_party_private_key(&bs58::encode([0x21u8; 31]).into_string())
+        let short = decode_party_private_key(&bs58::encode(test_keys::dummy::<31>("short_key")).into_string())
             .err()
             .unwrap();
         assert!(short.to_string().contains("got 31 bytes"), "{short}");
@@ -5892,7 +5896,7 @@ mod control_section_tests {
         use base64::{Engine, engine::general_purpose::STANDARD};
         use p384::pkcs8::EncodePrivateKey;
 
-        let sk = p384::SecretKey::from_slice(&[0x42u8; 48]).unwrap();
+        let sk = p384::SecretKey::from_slice(&test_keys::p384::scalar("agent_logic.config.tests.wrapped_p384")).unwrap();
         let expected = derive_party_public_key(&seal_p384_secret(&sk).unwrap()).unwrap();
 
         // 76-column line-wrapped Base64 PKCS#8 DER decodes cleanly.
@@ -5916,9 +5920,9 @@ mod control_section_tests {
             assert_eq!(derive_party_public_key(&sealed).unwrap(), expected);
         }
 
-        // Non-P-384 SEC1 ECPrivateKey DER (32-byte scalar + P-256 OID) is rejected, not Ed25519.
+        // Non-P-384 SEC1 ECPrivateKey DER (32-byte scalar + secp256k1 OID) is rejected, not Ed25519.
         let mut wrong_sec1 = vec![0x30, 0x2e, 0x02, 0x01, 0x01, 0x04, 0x20];
-        wrong_sec1.extend_from_slice(&[0x11u8; 32]);
+        wrong_sec1.extend_from_slice(&test_keys::seed32("agent_logic.config.tests.wrong_curve_sec1"));
         wrong_sec1.extend_from_slice(&[0xa0, 0x07, 0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x0a]);
         for encoded in [
             STANDARD.encode(&wrong_sec1),
@@ -5935,7 +5939,7 @@ mod control_section_tests {
         // Malformed Base58/Base64 ML-DSA-65 PKCS#8 DER (extra trailing byte) must be refused,
         // never silently sliced as a 32-byte Ed25519 seed.
         let mut malformed_mldsa =
-            message_signing::encode_ml_dsa_65_pkcs8_seed(&[0x33u8; 32]).to_vec();
+            message_signing::encode_ml_dsa_65_pkcs8_seed(&test_keys::mldsa65::seed("agent_logic.config.tests.malformed_mldsa")).to_vec();
         malformed_mldsa.push(0x00);
         for encoded in [
             STANDARD.encode(&malformed_mldsa),
@@ -5950,7 +5954,7 @@ mod control_section_tests {
     fn decode_private_key_rejects_asn1_der_keys() {
         use p384::pkcs8::EncodePrivateKey;
 
-        let seed = [0x55u8; 32];
+        let seed = test_keys::seed32("agent_logic.config.tests.der_refused_ed25519");
         assert_eq!(
             decode_private_key(&bs58::encode(seed).into_string()).unwrap(),
             seed
@@ -5963,11 +5967,11 @@ mod control_section_tests {
             seed
         );
 
-        let p384_der = p384::SecretKey::from_slice(&[0x42u8; 48])
+        let p384_der = p384::SecretKey::from_slice(&test_keys::p384::scalar("agent_logic.config.tests.der_refused_p384"))
             .unwrap()
             .to_pkcs8_der()
             .unwrap();
-        let mldsa_der = message_signing::encode_ml_dsa_65_pkcs8_seed(&[0x33u8; 32]);
+        let mldsa_der = message_signing::encode_ml_dsa_65_pkcs8_seed(&test_keys::mldsa65::seed("agent_logic.config.tests.der_refused_mldsa"));
         for der in [p384_der.as_bytes(), mldsa_der.as_slice()] {
             let err = decode_private_key(&bs58::encode(der).into_string())
                 .expect_err("DER key must not be sliced as Ed25519 seed");
@@ -5985,7 +5989,7 @@ mod control_section_tests {
         use p384::pkcs8::EncodePrivateKey;
 
         // 1. Ed25519 (raw 32-byte + 44-byte RFC 8410 SPKI DER)
-        let ed_seed = [0x17u8; 32];
+        let ed_seed = test_keys::seed32("agent_logic.config.tests.public_key_env_ed25519");
         let ed_raw = *ed25519_dalek::SigningKey::from_bytes(&ed_seed)
             .verifying_key()
             .as_bytes();
@@ -5995,13 +5999,14 @@ mod control_section_tests {
         ed_spki.extend_from_slice(&ed_raw);
 
         // 2. P-384 (120-byte SPKI DER)
-        let p384_sk = p384::SecretKey::from_slice(&[0x29u8; 48]).unwrap();
+        let p384_sk = p384::SecretKey::from_slice(&test_keys::p384::scalar("agent_logic.config.tests.public_key_env_p384")).unwrap();
         let p384_expected = derive_party_public_key(&seal_p384_secret(&p384_sk).unwrap()).unwrap();
         let p384_spki = p384_expected.as_bytes().to_vec();
 
         // 3. ML-DSA-65 (1974-byte SPKI DER)
+        let mldsa_seed = test_keys::mldsa65::seed("agent_logic.config.tests.public_key_env_mldsa");
         let mldsa_expected = derive_party_public_key(
-            &SealedPartyKey::seal_ml_dsa_65_seed(&mut [0x3bu8; 32]).unwrap(),
+            &SealedPartyKey::seal_ml_dsa_65_seed(&mut { mldsa_seed }).unwrap(),
         )
         .unwrap();
         let mldsa_spki = mldsa_expected.as_bytes().to_vec();
@@ -6096,7 +6101,7 @@ mod control_section_tests {
             .to_string();
         let mldsa_priv_pem = format!(
             "-----BEGIN PRIVATE KEY-----\\n{}\\n-----END PRIVATE KEY-----",
-            STANDARD.encode(message_signing::encode_ml_dsa_65_pkcs8_seed(&[0x3bu8; 32]))
+            STANDARD.encode(message_signing::encode_ml_dsa_65_pkcs8_seed(&mldsa_seed))
         );
         let ed_priv_pem = format!(
             "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
@@ -6143,9 +6148,10 @@ mod control_section_tests {
             crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::EcP384).unwrap();
         let (_, other_mldsa_pub) =
             crate::sign::generate_keypair_for_spec(message_signing::PartyKeySpec::MlDsa65).unwrap();
-        let single_ed_priv = bs58::encode([0x44u8; 32]).into_string();
+        let single_ed_seed = test_keys::seed32("agent_logic.config.tests.composite_single_ed25519");
+        let single_ed_priv = bs58::encode(single_ed_seed).into_string();
         let single_ed_pub = bs58::encode(
-            ed25519_dalek::SigningKey::from_bytes(&[0x44u8; 32])
+            ed25519_dalek::SigningKey::from_bytes(&single_ed_seed)
                 .verifying_key()
                 .as_bytes(),
         )

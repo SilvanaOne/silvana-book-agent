@@ -28,7 +28,8 @@
 #          - the working tree has no uncommitted or untracked files, no files marked
 #            assume-unchanged or skip-worktree, no ignored files in crates/, proto/,
 #            examples/buy_cc/ or .cargo/, and no ignored *.rs, *.proto or *.toml files
-#            outside target/ (the gates would read them, but CI's checkout lacks them);
+#            outside target/ (the gates would read them, but CI's checkout lacks them); the
+#            local captures may stay, since their tests skip without them;
 #          - no .cargo folder or file (in any letter case), no submodule and no .gitmodules file
 #            is tracked (CI would read that cargo config; its checkout fetches no submodules);
 #          - cargo metadata --locked --offline passes;
@@ -43,6 +44,8 @@
 #            cargo test --workspace --locked;
 #          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then crates.py check, which refuses
 #            any crate version that is under 7 days old or vulnerable and missing from allowed-crates.toml;
+#          - scripts/ci/keys.py lists fixed keys that scripts/ci/keys-allowed.toml does not allow; it only
+#            reports, and never stops the release;
 #          - after git fetch origin main, HEAD is on origin/main with the same files;
 #          - v<version> is not on origin (git ls-remote), is not a local tag, and
 #            is above the newest vX.Y.Z tag on origin;
@@ -581,7 +584,9 @@ pathspec_git() {
 	env -u GIT_LITERAL_PATHSPECS -u GIT_GLOB_PATHSPECS -u GIT_NOGLOB_PATHSPECS -u GIT_ICASE_PATHSPECS git "$@"
 }
 # Ignored files are not in git status either, and CI's checkout lacks them, but cargo, include_str! and the tests can read them.
-if ! ignored=$(pathspec_git ls-files -o -i --exclude-standard -- crates proto examples/buy_cc ':(icase).cargo' '*.rs' '*.proto' '*.toml' ':(exclude)target' ':(exclude,glob)**/.DS_Store'); then
+# The local captures are the exception: their tests read them when present and skip without them.
+if ! ignored=$(pathspec_git ls-files -o -i --exclude-standard -- crates proto examples/buy_cc ':(icase).cargo' '*.rs' '*.proto' '*.toml' ':(exclude)target' ':(exclude,glob)**/.DS_Store' \
+	':(exclude,glob)crates/agent-control/tests/vectors/local/*.json' ':(exclude,glob)crates/tx-verifier/tests/fixtures/devnet-*/local/*.jsonl'); then
 	cannot "Cannot check: git ls-files -o -i --exclude-standard failed."
 fi
 if [ -n "$ignored" ]; then
@@ -809,6 +814,11 @@ case $gate_rc in
 		"Fix that, then run make release-check again."
 	;;
 esac
+# The key scan only reports: its findings and exit code never stop the release.
+say "Scanning $sc for keys (scripts/ci/keys.py, report only)."
+python3 -I scripts/ci/keys.py
+keys_rc=$?
+[ "$keys_rc" = 0 ] || say "The key scan stopped with exit code $keys_rc (see above); it only reports, so the checks go on."
 after=$(git status --porcelain --untracked-files=all) || cannot "Cannot check: git status failed."
 head_after=$(git rev-parse --verify -q HEAD) || head_after=
 if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then

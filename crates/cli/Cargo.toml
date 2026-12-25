@@ -23,3 +23,10 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 anyhow.workspace = true
 rpassword = { workspace = true }
+
+[dev-dependencies]
+# The test config builders of agent-logic.
+agent-logic = { path = "../agent-logic", features = ["testkit"] }
+# A key made at run time, in the text form a key prompt reads.
+bs58.workspace = true
+test-keys = { path = "../test-keys", features = ["ed25519"] }

@@ -1,4 +1,4 @@
-.PHONY: help lint oracle replay build-arm build-x86 build-mac build-all update allow bump release-check release delete
+.PHONY: help lint oracle replay build-arm build-x86 build-mac build-all update allow keys bump release-check release delete
 
 .DEFAULT_GOAL := help
 
@@ -43,6 +43,10 @@ update: ## Update every crate in Cargo.lock to its newest compatible version tha
 
 allow: ## Print the crates allowed although fresh or vulnerable, or allow one: make allow FRESH=name@1.2.3 REASON="why" (or VULNERABLE=name@1.2.3)
 	@python3 -I scripts/ci/crates.py allow --fresh "$$FRESH" --vulnerable "$$VULNERABLE" --reason "$$REASON" --edit-policies $(ALLOWED_CRATES) deny.toml:Cargo.toml
+
+keys: ## Self-test the key scan, then list the fixed keys in what git would add that scripts/ci/keys-allowed.toml does not allow (report only; scripts/ci/keys.py --history counts them in every commit)
+	@python3 -I scripts/ci/keys.py --self-test
+	@python3 -I scripts/ci/keys.py
 
 build-arm: ## Build cloud-agent for Ubuntu Linux ARM64 (aarch64) using Docker
 	@$(PRINT_ALLOWED)

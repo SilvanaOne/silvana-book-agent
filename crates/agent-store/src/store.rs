@@ -22,13 +22,15 @@ impl std::fmt::Debug for AgentConfig {
     }
 }
 
-/// Env names a config may not set: the host gives the signer's link, and the signer holds the keys.
-pub const RESERVED_ENV: [&str; 11] = [
+/// Env names a config may not set: the host gives the signer's link and the prompt pipes, and the
+/// signer holds the keys.
+pub const RESERVED_ENV: [&str; 12] = [
     "SIGNER_MODE",
     "SIGNER_ENDPOINT",
     "SIGNER_SOCKET",
     "SIGNER_JWT",
     "AGENT_STORE",
+    "CLOUD_AGENT_PROMPT_FDS",
     "PARTY_AGENT_PRIVATE_KEY",
     "PARTY_AGENT_OP_P384_PRIVATE_KEY",
     "PARTY_AGENT_OP_MLDSA65_PRIVATE_KEY",

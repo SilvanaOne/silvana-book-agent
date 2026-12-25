@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, test_signer_token, test_token_seed};
+use agent_store::testing::TestRing;
 use agent_store::token::{self, Revocations, Ring};
 use hyper_util::rt::TokioIo;
 use local_operational_signer::keys::{self, KeyKind};
@@ -38,7 +39,7 @@ fn bearer(mut request: tonic::Request<()>) -> Result<tonic::Request<()>, tonic::
 
 /// The test ring, devnet and the test host role.
 fn token_rules() -> TokenRules {
-    let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+    let ring = Ring::parse(&token::ring_entry(&test_token_seed(), TEST_TOKEN_RING).unwrap()).unwrap();
     TokenRules::new(ring, Revocations::default(), Network::Devnet, TEST_HOST_ROLE).unwrap()
 }
 
@@ -426,14 +427,14 @@ async fn every_call_needs_a_token_from_the_ring_for_this_host_and_the_records_lp
     assert_eq!(plain.get_keys(f.keys_request()).await.unwrap_err().code(), tonic::Code::Unauthenticated, "no token");
     for (token, why) in [
         ("0123456789abcdef".repeat(4), "a random string"),
-        (mint(&[8; 32], "lp-01", TEST_HOST_ROLE, "devnet"), "another seed"),
-        (mint(&TEST_TOKEN_SEED, "lp-01", "lp-host-02", "devnet"), "another host role"),
-        (mint(&TEST_TOKEN_SEED, "lp-01", TEST_HOST_ROLE, "mainnet"), "another network"),
-        (mint(&TEST_TOKEN_SEED, "lp-09", TEST_HOST_ROLE, "devnet"), "a revoked token"),
+        (mint(&TestRing::new("other").seed(), "lp-01", TEST_HOST_ROLE, "devnet"), "another seed"),
+        (mint(&test_token_seed(), "lp-01", "lp-host-02", "devnet"), "another host role"),
+        (mint(&test_token_seed(), "lp-01", TEST_HOST_ROLE, "mainnet"), "another network"),
+        (mint(&test_token_seed(), "lp-09", TEST_HOST_ROLE, "devnet"), "a revoked token"),
     ] {
         assert_eq!(plain.get_keys(with(&token)).await.unwrap_err().code(), tonic::Code::Unauthenticated, "{why}");
     }
-    let other_lp = mint(&TEST_TOKEN_SEED, "lp-02", TEST_HOST_ROLE, "devnet");
+    let other_lp = mint(&test_token_seed(), "lp-02", TEST_HOST_ROLE, "devnet");
     assert_eq!(plain.get_keys(with(&other_lp)).await.unwrap_err().code(), tonic::Code::PermissionDenied, "another LP's record");
     assert!(plain.get_keys(with(&TOKEN)).await.is_ok(), "the record's own LP");
     let _ = stop.send(());

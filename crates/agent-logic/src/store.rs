@@ -27,6 +27,9 @@ pub use handle::{EXPORTED, IMPORT_INCOMPLETE, LeaseGuard, StoreHandle, lease_for
 /// `disk` or `signer`; unset, `signer` when the signer link has a token.
 pub const AGENT_STORE_ENV: &str = "AGENT_STORE";
 
+/// `Q,A`: the pipes a control command's typed confirmations go over instead of the terminal.
+pub const PROMPT_FDS_ENV: &str = "CLOUD_AGENT_PROMPT_FDS";
+
 /// One lease per lock file the agent and its commands take today.
 pub mod lease {
     /// The agent itself (agent.lock): one per party.
@@ -114,9 +117,10 @@ impl StoreMode {
     }
 }
 
-/// Variables the store's config may not set: the host gives them, and they choose the signer and
-/// the store.
-const HOST_KEYS: [&str; 5] = ["SIGNER_MODE", SIGNER_ENDPOINT_ENV, "SIGNER_SOCKET", SIGNER_JWT_ENV, AGENT_STORE_ENV];
+/// Variables the store's config may not set: the host gives them, and they choose the signer, the
+/// store and who answers a confirmation.
+const HOST_KEYS: [&str; 6] =
+    ["SIGNER_MODE", SIGNER_ENDPOINT_ENV, "SIGNER_SOCKET", SIGNER_JWT_ENV, AGENT_STORE_ENV, PROMPT_FDS_ENV];
 
 /// A config value from the store, zeroized on drop and never printed.
 pub struct EnvValue(Zeroizing<String>);

@@ -989,7 +989,8 @@ pub enum ControlCommands {
         #[command(subcommand)]
         command: PolicyCommands,
     },
-    /// Execute a pending direct command after the typed confirmation
+    /// Execute a pending direct command after the typed confirmation; exits 3 when the command is or
+    /// may be signed and its outcome is still open: run it again later
     Execute {
         /// The code from the Agent page: CMD-<command id>
         #[arg(long)]
@@ -1078,7 +1079,7 @@ pub fn refuse_dry_run(options: &ControlOptions, command: &ControlCommands) -> Re
     }
 }
 
-/// Runs one `control` command on the terminal.
+/// Runs one `control` command on the terminal, or with the pipes given in its place.
 pub async fn run_control(config: BaseConfig, options: ControlOptions, command: ControlCommands) -> Result<()> {
     refuse_dry_run(&options, &command)?;
     let mut env = ControlEnv::from_process();
@@ -1086,7 +1087,7 @@ pub async fn run_control(config: BaseConfig, options: ControlOptions, command: C
         env.control_dir = Some(dir.clone().into_os_string());
     }
     let mut out = std::io::stdout();
-    run_control_with(config, &env, options.env_file, command, &prompt::Terminal, &mut out).await
+    run_control_with(config, &env, options.env_file, command, prompt::prompter(), &mut out).await
 }
 
 async fn connect(config: &BaseConfig) -> Result<ControlRpc> {
@@ -1151,6 +1152,25 @@ fn attach_root_keys_file(
     Ok(())
 }
 
+/// `control execute`, from its start to its exit status.
+async fn execute(
+    config: BaseConfig,
+    env: &ControlEnv,
+    env_file: Option<PathBuf>,
+    prompter: &dyn prompt::Prompter,
+    out: &mut dyn Write,
+    code: &str,
+) -> Result<()> {
+    let ctx = ControlContext::open(config, env, env_file).await?;
+    let rpc = connect(&ctx.config).await?;
+    // Control commands do not attach, so the directed transaction gets the agent's
+    // signing settings here: without its synchronizer, nothing would be signed.
+    install_signing_settings(SigningSettings::from_config(&ctx.config));
+    let mut ledger = commands::LazyLedger::new(ctx.config.clone());
+    let handled = Box::pin(commands::run_execute(&ctx, &rpc, &mut ledger, prompter, out, code)).await?;
+    commands::exit_status(&handled)
+}
+
 /// [`run_control`] with explicit settings, answers and output.
 pub async fn run_control_with(
     mut config: BaseConfig,
@@ -1164,6 +1184,12 @@ pub async fn run_control_with(
         let ctx = ControlContext::open_for_restore(config, env, env_file)?;
         let rpc = connect(&ctx.config).await?;
         return Box::pin(sync::run_restore(&ctx, &rpc, prompter, out)).await;
+    }
+    if let ControlCommands::Execute { code } = &command {
+        // Found first: the start can fail too while an earlier run's signed command is open.
+        let (.., store) = ControlContext::parts(&config, &control_env(&config, env.clone()))?;
+        let ran = Box::pin(execute(config, env, env_file, prompter, out, code)).await;
+        return ran.map_err(|e| commands::still_open(&store, code, e));
     }
     if let ControlCommands::Link {
         root_keys_file: Some(ref path),
@@ -1196,15 +1222,6 @@ pub async fn run_control_with(
             Box::pin(policy_accept::run_accept(&ctx, &rpc, prompter, out, hash.as_deref(), yes))
                 .await
                 .map(|_| ())
-        }
-        ControlCommands::Execute { code } => {
-            let rpc = connect(&ctx.config).await?;
-            // Control commands do not attach, so the directed transaction gets the agent's
-            // signing settings here: without its synchronizer, nothing would be signed.
-            install_signing_settings(SigningSettings::from_config(&ctx.config));
-            let mut ledger = commands::LazyLedger::new(ctx.config.clone());
-            let handled = Box::pin(commands::run_execute(&ctx, &rpc, &mut ledger, prompter, out, &code)).await?;
-            commands::exit_status(&handled)
         }
         ControlCommands::Commands => {
             let rpc = connect(&ctx.config).await?;
@@ -1264,6 +1281,7 @@ pub async fn run_control_with(
             Box::pin(sync::run_discard_pending(&ctx, &rpc, prompter, out)).await
         }
         ControlCommands::Restore => bail!("internal: restore is handled above"),
+        ControlCommands::Execute { .. } => bail!("internal: execute is handled above"),
     }
 }
 
@@ -1375,7 +1393,7 @@ mod r4_tests {
         assert!(err.contains("does not exist"), "{err}");
 
         // Single-key agent rejects --root-keys-file
-        let mut ed = SealedPartyKey::seal_ed25519(&mut [0x11; 32]).unwrap();
+        let mut ed = SealedPartyKey::seal_ed25519(&mut test_keys::seed32("cloud_agent.control.single_key_agent")).unwrap();
         let err = attach_root_keys_file(&mut ed, &good_file)
             .unwrap_err()
             .to_string();

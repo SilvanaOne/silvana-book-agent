@@ -12,6 +12,7 @@ use crate::gate::{Claim, GateStore, KeyBackend, Reserved};
 use crate::policy::{Usage, UsageSnapshot};
 use crate::record::PartyRecord;
 
+#[cfg(any(test, feature = "testkit"))]
 pub mod sample;
 
 /// One key a local backend signs with.

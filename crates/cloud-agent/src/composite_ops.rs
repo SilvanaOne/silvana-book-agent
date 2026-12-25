@@ -7855,8 +7855,9 @@ mod tests {
         }
     }
 
+    /// Stand-in operational keys: the change only shows their fingerprints.
     fn op_keys() -> [PartyPublicKey; 2] {
-        [PartyPublicKey::Ed25519([1; 32]), PartyPublicKey::Ed25519([2; 32])]
+        [PartyPublicKey::Ed25519(test_keys::dummy::<32>("op_p384")), PartyPublicKey::Ed25519(test_keys::dummy::<32>("op_mldsa"))]
     }
 
     #[test]
@@ -10472,13 +10473,14 @@ mod tests {
             normalize_ledger_service_pk_arg("   \t\n "),
             "11111111111111111111111111111111"
         );
-        let valid_b58 = bs58::encode([0x42u8; 32]).into_string();
+        let ledger_key = test_keys::ed25519::signing_key("cloud_agent.composite_ops.ledger_service").verifying_key().to_bytes();
+        let valid_b58 = bs58::encode(ledger_key).into_string();
         assert_eq!(
             normalize_ledger_service_pk_arg(&format!("  {valid_b58}  ")),
             valid_b58.as_str()
         );
 
-        let mut seed = [0x11u8; 32];
+        let mut seed = test_keys::seed32("cloud_agent.composite_ops.sealed_party");
         let sealed = SealedPartyKey::seal_ed25519(&mut seed).unwrap();
         let cfg_empty = BaseConfig::for_sealed_party(
             "comp-test::1220aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -10504,7 +10506,7 @@ mod tests {
             normalize_ledger_service_pk_arg(&format!(" {valid_b58}\n")),
         )
         .unwrap();
-        assert_eq!(cfg_real.ledger_service_public_key, [0x42u8; 32]);
+        assert_eq!(cfg_real.ledger_service_public_key, ledger_key);
     }
 
     #[tokio::test]
@@ -10550,7 +10552,7 @@ mod tests {
 
         // Once a local linked control store exists, rotation is allowed without the flag
         let now = agent_control::UtcTime::from_unix_secs(1_700_000_000).unwrap();
-        let ctrl_pk = ed25519_dalek::SigningKey::from_bytes(&[0x52; 32])
+        let ctrl_pk = test_keys::ed25519::signing_key("cloud_agent.composite_ops.owner_controller")
             .verifying_key()
             .to_bytes();
         let controller = agent_control::ControllerDescriptor::new(

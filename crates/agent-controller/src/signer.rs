@@ -255,25 +255,30 @@ mod tests {
         path
     }
 
+    fn seed(name: &str) -> [u8; 32] {
+        test_keys::seed32(format!("agent_controller.signer.{name}"))
+    }
+
     #[test]
     fn a_keygen_file_loads_and_states_its_key() {
-        let signer = ControllerSigner::from_seed(&[7; 32]);
+        let key_seed = seed("load");
+        let signer = ControllerSigner::from_seed(&key_seed);
         let path = temp_file("load", &signer.key_file_text(), 0o600);
         let loaded = ControllerSigner::load(&path).unwrap();
         assert_eq!(loaded.public_key(), signer.public_key());
         assert_eq!(loaded.controller_id(), signer.controller_id());
         let debug = format!("{loaded:?}");
         assert!(
-            !debug.contains(&hex::encode([7u8; 32])) && debug.contains(&signer.fingerprint()),
+            !debug.contains(&hex::encode(key_seed)) && debug.contains(&signer.fingerprint()),
             "{debug}"
         );
     }
 
     #[test]
     fn the_key_file_refusals() {
-        let signer = ControllerSigner::from_seed(&[8; 32]);
+        let signer = ControllerSigner::from_seed(&seed("refused"));
         let good = signer.key_file_text().to_string();
-        let other = ControllerSigner::from_seed(&[9; 32]);
+        let other = ControllerSigner::from_seed(&seed("refused_other"));
         let cases: Vec<(String, u32, &str)> = vec![
             (good.clone(), 0o644, "other users"),
             (good.clone(), 0o640, "other users"),
@@ -319,8 +324,8 @@ mod tests {
 
     #[test]
     fn a_read_session_for_another_controller_is_not_signed() {
-        let signer = ControllerSigner::from_seed(&[10; 32]);
-        let other = ControllerSigner::from_seed(&[11; 32]);
+        let signer = ControllerSigner::from_seed(&seed("reader"));
+        let other = ControllerSigner::from_seed(&seed("reader_other"));
         let request = crate::testkit::read_session_for(*other.controller_id()).unwrap();
         let err = signer.sign_read_session(&request).unwrap_err().to_string();
         assert!(err.contains("names controller"), "{err}");

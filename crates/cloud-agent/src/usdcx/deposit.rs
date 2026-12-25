@@ -2492,8 +2492,8 @@ mod tests {
 
     #[test]
     fn a_signed_deposit_stays_within_the_gas_shown() {
-        use super::super::eth::{FeeCaps, parse_private_key, sign_checked};
-        let key = parse_private_key(&hex::encode(alloy_primitives::keccak256(b"gas budget"))).unwrap();
+        use super::super::eth::{FeeCaps, sign_checked};
+        let key = test_keys::k256::signing_key("cloud_agent.usdcx.gas_budget");
         let caps = FeeCaps { max_fee: 1_000, priority: 1_000 };
         let signed = |max_fee: u128| {
             let tx = alloy_consensus::TxEip1559 {

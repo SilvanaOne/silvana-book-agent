@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, test_signer_token, test_token_seed};
 use agent_store::client::SignerStore;
 use agent_store::dir::party_folder;
-use agent_store::testing::{Caps, Ground, conformance};
+use agent_store::testing::{Caps, Ground, TestRing, conformance};
 use agent_store::token::{self, Revocations, Ring};
 use agent_store::{ConfigSource, Holder, LeaseName, LeaseStore, Scope, StateStore, StoreCode};
 use hyper_util::rt::TokioIo;
@@ -105,7 +105,7 @@ impl Fixture {
     }
 
     async fn start(&self) -> (oneshot::Sender<()>, SignerStore) {
-        let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+        let ring = Ring::parse(&token::ring_entry(&test_token_seed(), TEST_TOKEN_RING).unwrap()).unwrap();
         let config = Config {
             socket: self.socket(),
             records: self.records(),
@@ -165,14 +165,14 @@ async fn other_tokens_parties_and_networks_are_refused_and_the_config_is_the_adm
     assert_eq!(store.get(&f.scope(), &key).await.unwrap(), None, "the record's own LP");
     for (token, why) in [
         ("0123456789abcdef".repeat(4), "a random string"),
-        (mint(&[8; 32], "lp-01", TEST_HOST_ROLE), "another seed"),
-        (mint(&TEST_TOKEN_SEED, "lp-01", "lp-host-02"), "another host role"),
+        (mint(&TestRing::new("other").seed(), "lp-01", TEST_HOST_ROLE), "another seed"),
+        (mint(&test_token_seed(), "lp-01", "lp-host-02"), "another host role"),
     ] {
         let other = f.client(&token);
         assert_eq!(other.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Unauthenticated, "{why}");
         assert_eq!(other.own_config().await.unwrap_err().code(), StoreCode::Unauthenticated, "{why}");
     }
-    let other_lp = f.client(&mint(&TEST_TOKEN_SEED, "lp-02", TEST_HOST_ROLE));
+    let other_lp = f.client(&mint(&test_token_seed(), "lp-02", TEST_HOST_ROLE));
     assert_eq!(other_lp.get(&f.scope(), &key).await.unwrap_err().code(), StoreCode::Denied, "another LP's party");
     assert_eq!(other_lp.own_config().await.unwrap_err().code(), StoreCode::Denied, "no record names lp-02");
     let stranger = Scope::new("devnet", &format!("stranger::1220{}", "a".repeat(64))).unwrap();
@@ -214,7 +214,7 @@ fn admin_made(f: &Fixture, lp: &str) -> (PartyRecord, PathBuf) {
     fs::write(&root_pub, json.to_string()).unwrap();
     let party = |tag: char| format!("{tag}{tag}::1220{}", tag.to_string().repeat(64));
     let server_env = f.dir.join("server.env");
-    let ledger = bs58::encode([5u8; 32]).into_string();
+    let ledger = bs58::encode(test_keys::dummy::<32>("agent_store.ledger_key")).into_string();
     fs::write(
         &server_env,
         format!(
@@ -254,7 +254,7 @@ async fn a_record_new_makes_is_served_to_its_lps_token_with_the_config_put_in_th
     fs::remove_file(f.records().join("lp-01.json")).unwrap();
     let (record, _) = admin_made(&f, "lp-08");
     let (stop, _) = f.start().await;
-    let own = f.client(&mint(&TEST_TOKEN_SEED, "lp-08", TEST_HOST_ROLE));
+    let own = f.client(&mint(&test_token_seed(), "lp-08", TEST_HOST_ROLE));
     let config = own.own_config().await.unwrap();
     let value = |name: &str| config.env.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
     assert_eq!(value("PARTY_AGENT"), Some(record.party_id.clone()), "the token finds the record's party");
@@ -262,7 +262,7 @@ async fn a_record_new_makes_is_served_to_its_lps_token_with_the_config_put_in_th
     let key = agent_store::StateKey::new("agent-state.json").unwrap();
     assert_eq!(own.get(&scope, &key).await.unwrap(), None);
     for lp in ["lp-01", "lp-09"] {
-        let other = f.client(&mint(&TEST_TOKEN_SEED, lp, TEST_HOST_ROLE));
+        let other = f.client(&mint(&test_token_seed(), lp, TEST_HOST_ROLE));
         assert_eq!(other.own_config().await.unwrap_err().code(), StoreCode::Denied, "{lp}");
         assert_eq!(other.get(&scope, &key).await.unwrap_err().code(), StoreCode::Denied, "{lp}");
     }
@@ -275,7 +275,7 @@ fn the_ring_file_is_read_only_while_the_signer_alone_may_write_it() {
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let file = dir.join("ring");
-    fs::write(&file, format!("# the test ring\n\n{}\n", token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap())).unwrap();
+    fs::write(&file, format!("# the test ring\n\n{}\n", token::ring_entry(&test_token_seed(), TEST_TOKEN_RING).unwrap())).unwrap();
     set_mode(&file, 0o644);
     let owner = fs::metadata(&file).unwrap().uid();
     assert_eq!(read_ring(&file, owner).unwrap().ids().collect::<Vec<_>>(), [TEST_TOKEN_RING]);

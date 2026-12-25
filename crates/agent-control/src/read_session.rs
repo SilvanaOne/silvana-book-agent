@@ -490,8 +490,13 @@ mod tests {
             "signer_lacks_read"
         );
         let mut stranger = f.request(&[0], now, 600);
-        stranger.agents =
-            vec![PartyId::parse(&format!("nobody::{}", namespace_for_key(&[9; 32]))).unwrap()];
+        stranger.agents = vec![
+            PartyId::parse(&format!(
+                "nobody::{}",
+                namespace_for_key(&test_keys::dummy::<32>("party.9"))
+            ))
+            .unwrap(),
+        ];
         assert_eq!(name(&stranger, now), "unknown_agent");
         let mut mainnet = f.request(&[0], now, 600);
         mainnet.network = Network::Mainnet;
@@ -584,7 +589,11 @@ mod tests {
             now.checked_add_secs(60).unwrap(),
             (0..65u8)
                 .map(|i| {
-                    PartyId::parse(&format!("a{i:02}::{}", namespace_for_key(&[i; 32]))).unwrap()
+                    PartyId::parse(&format!(
+                        "a{i:02}::{}",
+                        namespace_for_key(&test_keys::dummy::<32>(&format!("party.{i}")))
+                    ))
+                    .unwrap()
                 })
                 .collect(),
         );

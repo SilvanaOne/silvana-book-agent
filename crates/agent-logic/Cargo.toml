@@ -42,11 +42,16 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"
 uuid = { version = "1", features = ["v7"] }
 zeroize = { workspace = true }
+# Keys of the testkit, made at run time.
+test-keys = { path = "../test-keys", features = ["ed25519"], optional = true }
 
 [dev-dependencies]
+# The testkit items, for the integration tests of this crate.
+agent-logic = { path = ".", features = ["testkit"] }
 agent-store = { path = "../agent-store", features = ["testing", "grpc-server", "dir"] }
+test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384"] }
 tokio-stream = { workspace = true, features = ["net"] }
 
 [features]
-# Deterministic control logs, and a store in memory, for tests of dependent crates.
-testkit = ["agent-store/testing"]
+# Control logs with keys made at run time, and a store in memory, for tests of dependent crates.
+testkit = ["agent-store/testing", "dep:test-keys"]

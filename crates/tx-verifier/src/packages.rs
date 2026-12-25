@@ -1051,8 +1051,8 @@ mod tests {
         )
     }
 
-    /// Every captured record of the fixtures; the offers were moved onto DevNet's parties and
-    /// synchronizer when they were captured.
+    /// Every captured record of the fixtures, local ones when present; the offers were moved onto
+    /// DevNet's parties and synchronizer when they were captured.
     fn fixtures() -> Vec<(String, PreparedTransaction, OperationExpectation)> {
         let files = [
             (
@@ -1062,10 +1062,6 @@ mod tests {
             (
                 "allocate",
                 include_str!("../tests/fixtures/devnet-20261124/allocate.jsonl"),
-            ),
-            (
-                "atomic_dvp_settle",
-                include_str!("../tests/fixtures/devnet-20261124/atomic_dvp_settle.jsonl"),
             ),
             (
                 "prepay_traffic",
@@ -1092,10 +1088,6 @@ mod tests {
                 include_str!("../tests/fixtures/devnet-20261124/transfer_cip56.jsonl"),
             ),
             (
-                "create_atomic_dvp_venue",
-                include_str!("../tests/fixtures/devnet-20261217/create_atomic_dvp_venue.jsonl"),
-            ),
-            (
                 "issue_tickets",
                 include_str!("../tests/fixtures/devnet-20261217/issue_tickets.jsonl"),
             ),
@@ -1104,16 +1096,16 @@ mod tests {
                 include_str!("../tests/fixtures/devnet-20261217/split_holdings.jsonl"),
             ),
             (
-                "update_venue_key",
-                include_str!("../tests/fixtures/devnet-20261217/update_venue_key.jsonl"),
-            ),
-            (
                 "transfer_offers",
                 include_str!("../tests/fixtures/offers/transfer_offers.jsonl"),
             ),
         ];
+        let local = crate::test_support::local_captures();
         let mut all = Vec::new();
-        for (name, body) in files {
+        for (name, body) in files
+            .into_iter()
+            .chain(local.iter().map(|(name, body, _)| (*name, body.as_str())))
+        {
             for (i, raw) in records(body).iter().enumerate() {
                 let (p, exp) = decoded(raw);
                 all.push((format!("{name}[{i}]"), p, exp));
@@ -1585,7 +1577,9 @@ mod tests {
     #[test]
     fn every_captured_fixture_passes_with_no_finding() {
         let all = fixtures();
-        assert_eq!(all.len(), 32);
+        let local = crate::test_support::local_captures();
+        let expected = local.iter().fold(24, |n, (_, _, records)| n + records);
+        assert_eq!(all.len(), expected);
         for (name, p, exp) in &all {
             let report = check(p, exp, &devnet(), &PackagePolicy::default());
             assert!(report.checked, "{name}");

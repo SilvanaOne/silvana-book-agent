@@ -935,12 +935,7 @@ mod tests {
     use orderbook_proto::orderbook::OrderType;
 
     fn test_private_key() -> [u8; 32] {
-        [
-            0x0f, 0xe6, 0x65, 0xf7, 0xed, 0xb1, 0x93, 0xdb,
-            0x35, 0xcc, 0x37, 0xd7, 0xd7, 0x03, 0xe1, 0x2a,
-            0xe9, 0x4e, 0x9e, 0x1c, 0x5f, 0x5b, 0x88, 0x57,
-            0xae, 0x1b, 0x6a, 0xca, 0x00, 0x5d, 0xf1, 0x5b,
-        ]
+        test_keys::seed32("agent_logic.order_tracker.tests.party")
     }
 
     fn make_proposal(buyer: &str, seller: &str, base_qty: &str, bid_order_id: u64, offer_order_id: u64) -> SettlementProposal {
@@ -1113,7 +1108,7 @@ mod tests {
         })).unwrap();
 
         // Use a different key to sign
-        let wrong_key: [u8; 32] = [0xAA; 32];
+        let wrong_key = test_keys::seed32("agent_logic.order_tracker.tests.wrong_key");
         let bad_signature = sign_order_data(&wrong_key, &signed_data);
 
         tracker.track_order(42, "BTC-USD", OrderType::Bid as i32, "100.50", "1.0", nonce, &bad_signature, &signed_data);
@@ -1561,7 +1556,7 @@ mod tests {
     }
 
     fn fills_tracker() -> OrderTracker {
-        let mut tracker = OrderTracker::new(0, crate::secret::Secret::seal(&mut [5u8; 32]).unwrap());
+        let mut tracker = OrderTracker::new(0, crate::secret::Secret::seal(&mut test_keys::seed32("agent_logic.order_tracker.tests.fills")).unwrap());
         tracker.track_order(1, "HTEST-USDC", OrderType::Bid as i32, "0.0016", "10000", 1, "sig", b"d");
         tracker.track_order(2, "HTEST-USDC", OrderType::Offer as i32, "0.0017", "10000", 2, "sig", b"d");
         tracker.track_order(3, "CC-USDC", OrderType::Bid as i32, "0.15", "100", 3, "sig", b"d");

@@ -292,7 +292,7 @@ mod tests {
     fn party(hint: &str, key: u8) -> PartyId {
         PartyId::parse(&format!(
             "{hint}::{}",
-            crate::party::namespace_for_key(&[key; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>(&format!("party.{key}")))
         ))
         .unwrap()
     }

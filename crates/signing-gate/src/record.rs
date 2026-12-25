@@ -913,8 +913,10 @@ pub(crate) mod tests {
 
     use super::*;
 
-    pub(crate) fn mldsa65_spki_hex(seed: u8) -> String {
-        crate::local::sample::mldsa65_spki_hex(seed).unwrap()
+    /// The ML-DSA-65 SPKI in hex of the key of `name`, made for this run.
+    pub(crate) fn mldsa65_spki_hex(name: &str) -> String {
+        let seed = test_keys::mldsa65::seed(format!("signing_gate.record.{name}"));
+        crate::local::LocalKey::mldsa65(&seed).spki_hex().unwrap()
     }
 
     pub(crate) fn sample_record() -> PartyRecord {
@@ -947,7 +949,7 @@ pub(crate) mod tests {
         assert!(order.check().is_err());
 
         let mut swapped = sample_record();
-        swapped.op_keys.current.p384_spki = mldsa65_spki_hex(1);
+        swapped.op_keys.current.p384_spki = mldsa65_spki_hex("swapped");
         assert!(swapped.check().is_err());
     }
 
@@ -987,7 +989,7 @@ pub(crate) mod tests {
         let mut record = sample_record();
         let pending = QuoteKey {
             key_ref: "quote-2".into(),
-            spki: atomic_quote::keyfile_from_scalar(&hex::encode([14u8; 32]))
+            spki: atomic_quote::keyfile_from_scalar(&hex::encode(test_keys::k256::scalar("signing_gate.record.pending_quote")))
                 .unwrap()
                 .pub_spki_hex,
         };

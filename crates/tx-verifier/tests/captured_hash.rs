@@ -8,10 +8,10 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use common::Captured;
 use tx_verifier::{HashCheck, RefusalKind, VerifyMode, VerifySetting};
 
-/// Every kind with captured records: one `<kind>.jsonl` per fixture directory.
+/// Every kind with captured records: one `<kind>.jsonl` per folder of records.
 fn kinds() -> BTreeSet<String> {
-    let entries = common::FIXTURE_DIRS
-        .iter()
+    let entries = common::record_dirs()
+        .into_iter()
         .flat_map(|dir| std::fs::read_dir(dir).expect("fixtures directory"));
     entries
         .map(|entry| entry.expect("fixture entry").path())
@@ -25,9 +25,11 @@ fn kinds() -> BTreeSet<String> {
         .collect()
 }
 
-/// Every captured record.
+/// Every captured record; a local capture that is absent here is named in a note.
 fn records() -> Vec<Captured> {
-    let records: Vec<Captured> = kinds()
+    let mut all = kinds();
+    all.extend(common::LOCAL_CAPTURES.iter().map(|(kind, _)| kind.to_string()));
+    let records: Vec<Captured> = all
         .iter()
         .flat_map(|kind| common::load(kind))
         .map(|mut c| {
@@ -40,7 +42,9 @@ fn records() -> Vec<Captured> {
             c
         })
         .collect();
-    assert!(records.len() >= 29, "{} records", records.len());
+    let local = common::local_captures_present();
+    let least = local.iter().fold(21, |n, (_, count)| n + count);
+    assert!(records.len() >= least, "{} records", records.len());
     records
 }
 
@@ -66,7 +70,8 @@ fn default_and_forced() -> [VerifyMode; 2] {
 
 #[test]
 fn every_captured_record_is_signed_with_its_own_hash() {
-    assert!(kinds().len() >= 13, "{:?}", kinds());
+    let least = 10 + common::local_captures_present().len();
+    assert!(kinds().len() >= least, "{:?}", kinds());
     for c in records() {
         // As a default agent verifies it, and as `--force` would after a field check's refusal
         for mode in default_and_forced() {

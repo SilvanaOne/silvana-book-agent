@@ -36,8 +36,8 @@ use agent_control::{
 };
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::{
-    CommandAttempt, CommandBook, CommandEnd, CommandRecord, CommandStatus, CommandUsage,
-    CommandVerdict, ControlLock, ControlStore, SpendRecord, StoredReceipt,
+    COMMANDS_FILE, CommandAttempt, CommandBook, CommandEnd, CommandRecord, CommandStatus,
+    CommandUsage, CommandVerdict, ControlLock, ControlStore, SpendRecord, StoredReceipt,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::Engine;
@@ -584,6 +584,16 @@ async fn locked_state(ctx: &ControlContext) -> Result<(ControlLock, ControlState
 /// The command's record, read under `lock`.
 fn record_of(store: &ControlStore, lock: &ControlLock, id: &str) -> Result<Option<CommandRecord>> {
     Ok(store.commands(lock)?.get(id).cloned())
+}
+
+/// The command's record without the lock, which another run may hold: a save replaces the file.
+fn recorded(store: &ControlStore, id: &Uuid7) -> Result<Option<CommandRecord>> {
+    let Some(bytes) = store.read_raw(COMMANDS_FILE)? else {
+        return Ok(None);
+    };
+    let book: CommandBook = serde_json::from_slice(&bytes)
+        .with_context(|| format!("{COMMANDS_FILE} is not a valid control file"))?;
+    Ok(book.get(id.as_str()).cloned())
 }
 
 /// What an executed command's receipt carries beyond v1.
@@ -1975,7 +1985,8 @@ fn status_text(status: CommandStatus) -> &'static str {
     }
 }
 
-/// The exit of `control execute`: anything but an execution is an error.
+/// The exit of `control execute`: anything but an execution is an error, and a pending one (exit
+/// code 3) while a signed command is open.
 pub fn exit_status(handled: &Handled) -> Result<()> {
     match handled {
         Handled::Executed { .. }
@@ -1987,10 +1998,44 @@ pub fn exit_status(handled: &Handled) -> Result<()> {
             bail!("the command was refused: {name} (code {code})")
         }
         Handled::Failed { code, name, .. } => bail!("the command failed: {name} (code {code})"),
-        Handled::Unsettled(_) => bail!("the command's outcome is not known yet"),
+        // A swap that another run has signed is still executing.
+        Handled::Unsettled(_)
+        | Handled::Settled {
+            status: CommandStatus::Executing,
+            ..
+        } => Err(crate::pending("the command's outcome is not known yet")),
         Handled::NotYet(why) => bail!("nothing was signed: {why}"),
         Handled::Waiting => bail!("the command was not run"),
         Handled::Settled { status, .. } => bail!("the command was {} before", status_text(*status)),
+    }
+}
+
+/// The pending error of a `control execute` that ended in `err` while its command may be signed.
+fn may_be_open(id: &Uuid7, err: &anyhow::Error) -> anyhow::Error {
+    crate::pending(format!(
+        "command {CODE_PREFIX}{id} is or may be signed, and its outcome is not known yet: {err:#}"
+    ))
+}
+
+/// `err` of a `control execute` as pending when the local book holds the command signed and open,
+/// or cannot be read.
+pub fn still_open(store: &ControlStore, code: &str, err: anyhow::Error) -> anyhow::Error {
+    if crate::is_pending(&err) {
+        return err;
+    }
+    // Nothing is signed under a code that names no command.
+    let Ok(id) = parse_code(code) else {
+        return err;
+    };
+    match recorded(store, &id) {
+        Ok(Some(r)) if r.status == CommandStatus::Executing && r.may_be_signed() => {
+            may_be_open(&id, &err)
+        }
+        Ok(_) => err,
+        Err(e) => may_be_open(
+            &id,
+            &err.context(format!("its record cannot be read ({e:#})")),
+        ),
     }
 }
 
@@ -2034,7 +2079,12 @@ pub async fn run_execute(
             Admission::Ready(ready) => {
                 ready.write_summary(out);
                 confirm_typed(prompter, out, &ready.phrase(), Yes::Refused).await?;
-                dispatch(&mut exec, *ready).await?
+                dispatch(&mut exec, *ready).await.map_err(|e| {
+                    // Final only where the book shows that nothing was signed.
+                    let unsigned = recorded(&ctx.store, &id)
+                        .is_ok_and(|record| !record.is_some_and(|r| r.may_be_signed()));
+                    if unsigned { e } else { may_be_open(&id, &e) }
+                })?
             }
         },
     };

@@ -3770,10 +3770,7 @@ mod tests {
     #[tokio::test]
     async fn the_dvp_proposal_lookup_is_bounded_by_its_deadline() {
         let ledger = FakeLedger::start(Fake::Stall).await;
-        let mut seed = [
-            0xf1, 0x11, 0x10, 0x09, 0xde, 0xad, 0x11, 0x0e, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
-        ];
+        let mut seed = test_keys::seed32("cloud_agent.fill_loop.dvp_lookup_agent");
         let vk = ed25519_dalek::SigningKey::from_bytes(&seed)
             .verifying_key()
             .to_bytes();

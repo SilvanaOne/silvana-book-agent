@@ -1372,20 +1372,35 @@ mod tests {
 
     // ---- Local key handling. ----
 
-    /// The address of [`test_key`], as alloy's signer gave it.
-    const TEST_ADDRESS: &str = "0x7Ea80c47AdEF054DEB99fb7cb33A56e676b3015d";
+    /// The label of the signer tests' key, which each run makes anew.
+    const SIGNER: &str = "cloud_agent.usdcx.eth_signer";
 
-    /// A throwaway key derived at run time (no key literal in the source).
+    /// That key in the hex form a signer is given.
     fn test_key() -> String {
-        hex::encode(keccak256(b"usdcx test signer"))
+        hex::encode(test_keys::k256::scalar(SIGNER))
+    }
+
+    /// The address of a public key, apart from the code under test: the last 20 bytes of the
+    /// keccak-256 of its uncompressed point's x and y.
+    fn address_from(key: &k256::ecdsa::VerifyingKey) -> Address {
+        let point = key.to_sec1_point(false);
+        let (tag, xy) = point.as_bytes().split_first().unwrap();
+        assert_eq!((*tag, xy.len()), (4, 64), "an uncompressed point");
+        Address::from_slice(&keccak256(xy)[12..])
+    }
+
+    /// The address of [`test_key`].
+    fn test_address() -> Address {
+        address_from(test_keys::k256::signing_key(SIGNER).verifying_key())
     }
 
     #[test]
     fn private_key_forms_and_errors() {
         let key = test_key();
         for form in [key.clone(), format!("0x{key}"), format!("  0x{key}\n")] {
-            let address = address_of(&parse_private_key(&form).unwrap()).unwrap();
-            assert_eq!(address.to_string(), TEST_ADDRESS);
+            let parsed = parse_private_key(&form).unwrap();
+            assert_eq!(parsed.verifying_key(), test_keys::k256::signing_key(SIGNER).verifying_key());
+            assert_eq!(address_of(&parsed).unwrap(), test_address());
         }
         let bad = [
             key[..62].to_string(),       // 31 bytes: never zero-padded
@@ -1466,7 +1481,7 @@ mod tests {
     async fn signs_locally_with_monotonic_nonces() {
         let (chain, asserter) = mocked();
         let signer = chain.signer(&test_key()).await.unwrap();
-        assert_eq!(signer.from().to_string(), TEST_ADDRESS);
+        assert_eq!(signer.from(), test_address());
         let input = deposit_calldata(&MAINNET, U256::from(AMOUNT_UNITS), PARTY);
 
         // pending nonce, gas estimate, fee history
@@ -1511,44 +1526,74 @@ mod tests {
         assert!(asserter.read_q().is_empty());
     }
 
-    /// Transaction hashes recorded from alloy's signer (1.7, 1.8) for the same keys, calls and
-    /// node answers. A hash covers every signed byte.
+    /// The RLP of an integer: its big-endian bytes without leading zeros.
+    fn rlp_int(bytes: &[u8]) -> Vec<u8> {
+        let zeros = bytes.iter().take_while(|b| **b == 0).count();
+        rlp_string(&bytes[zeros..])
+    }
+
+    fn rlp_string(bytes: &[u8]) -> Vec<u8> {
+        match bytes {
+            [byte] if *byte < 0x80 => vec![*byte],
+            _ => [rlp_head(0x80, bytes.len()), bytes.to_vec()].concat(),
+        }
+    }
+
+    fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+        let body = items.concat();
+        [rlp_head(0xc0, body.len()), body].concat()
+    }
+
+    /// What RLP puts before the `len` bytes of a string (0x80) or a list (0xc0).
+    fn rlp_head(kind: u8, len: usize) -> Vec<u8> {
+        if len < 56 {
+            return vec![kind + u8::try_from(len).unwrap()];
+        }
+        let len: Vec<u8> = len.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
+        [vec![kind + 55 + u8::try_from(len.len()).unwrap()], len].concat()
+    }
+
+    /// Each signed transaction is EIP-1559's encoding, written out here, of the fields asked for,
+    /// and its signature, over the hash of that encoding, recovers to the key's address.
     #[tokio::test]
-    async fn signed_transactions_match_alloys() {
+    async fn signed_transactions_match_an_encoding_written_here() {
+        use k256::ecdsa::{RecoveryId, Signature as Ecdsa, VerifyingKey};
         let tips = |tips: &[u128]| Some(tips.iter().map(|t| vec![*t]).collect::<Vec<_>>());
         let history = |base_fee: u128, reward| FeeHistory {
             base_fee_per_gas: vec![base_fee; 11],
             reward,
             ..Default::default()
         };
-        let recorded = [
+        // (network, key, pending nonce, gas estimate), the fee history, and what they give:
+        // the gas limit, the max fee and the priority fee.
+        let cases = [
             (
                 (&MAINNET, 0u64, 0u64, 21_000u64),
                 history(10_000_000_000, tips(&[1_000_000_000; 10])),
-                "0x6621bc86f5a7b6d9d238c215ad45ba8e2626016d57e9c3afed2ead4fb57181e4",
+                (25_200u64, 21_000_000_000u128, 1_000_000_000u128),
             ),
             (
                 (&MAINNET, 3, 128, 126_789),
                 history(30_000_000_001, tips(&[3, 1, 2])),
-                "0xc29fa308e7f9304a04e94a822289f19e71173b9af4824018548d2bb2a3265d93",
+                (152_146, 60_000_000_004, 2),
             ),
             (
                 (&TESTNET, 1, 1, 100_000),
                 history(7, tips(&[0; 10])),
-                "0x1c5185f7527cea85c095402a071cd41b07f9444b4380deda7766787af46ad69a",
+                (120_000, 15, 1),
             ),
             (
                 (&TESTNET, 4, 4_294_967_299, 800_000),
                 history(55_000_000_000, None),
-                "0xea499a218b7b7f20dcce6afc0ba9ff45a78caffc93f521a318f1c30671375cce",
+                (960_000, 110_000_000_001, 1),
             ),
         ];
-        for ((net, index, nonce, gas), fees, hash) in recorded {
+        for ((net, index, nonce, gas), fees, (gas_limit, max_fee, tip)) in cases {
             let asserter = Asserter::new();
             let provider = Provider::new(RpcClient::mocked(asserter.clone()));
             let chain = AlloyChain::from_provider(net, provider);
-            let key = hex::encode(keccak256(format!("usdcx vector key {index}")));
-            let signer = chain.signer(&key).await.unwrap();
+            let key = test_keys::k256::signing_key(format!("cloud_agent.usdcx.eth_tx_{index}"));
+            let signer = chain.signer(&hex::encode(key.to_bytes())).await.unwrap();
             asserter.push_success(&U64::from(nonce));
             asserter.push_success(&U64::from(gas));
             asserter.push_success(&fees);
@@ -1558,9 +1603,41 @@ mod tests {
             } else {
                 (net.xreserve, deposit_calldata(net, value, PARTY))
             };
-            let tx = signer.sign_call(addr(to), input).await.unwrap();
-            assert_eq!(tx.hash.to_string(), hash, "key {index}");
-            assert_eq!(tx.hash, keccak256(tx.raw()));
+            let tx = signer.sign_call(addr(to), input.clone()).await.unwrap();
+
+            assert_eq!(tx.nonce, nonce, "key {index}");
+            assert_eq!(tx.max_cost, U256::from(gas_limit) * U256::from(max_fee));
+
+            let mut fields = vec![
+                rlp_int(&net.eth_chain_id.to_be_bytes()),
+                rlp_int(&nonce.to_be_bytes()),
+                rlp_int(&tip.to_be_bytes()),
+                rlp_int(&max_fee.to_be_bytes()),
+                rlp_int(&gas_limit.to_be_bytes()),
+                rlp_string(addr(to).as_slice()),
+                rlp_int(&[]),
+                rlp_string(&input),
+                rlp_list(&[]),
+            ];
+            let typed = |fields: &[Vec<u8>]| [vec![0x02], rlp_list(fields)].concat();
+            let prehash = keccak256(typed(&fields));
+            // Only r, s and the parity are read with alloy: the bytes compared below hold them too.
+            let signed = TxEip1559::eip2718_decode(&mut &tx.raw()[..]).unwrap();
+            let signature = signed.signature();
+            let (r, s) = (signature.r().to_be_bytes::<32>(), signature.s().to_be_bytes::<32>());
+            fields.extend([rlp_int(&[signature.v().into()]), rlp_int(&r), rlp_int(&s)]);
+            assert_eq!(hex::encode(tx.raw()), hex::encode(typed(&fields)), "key {index}");
+            assert_eq!(tx.hash, keccak256(typed(&fields)), "key {index}");
+
+            let ecdsa = Ecdsa::from_scalars(r, s).unwrap();
+            assert_eq!(ecdsa.normalize_s(), ecdsa, "key {index}: s is low");
+            let parity = RecoveryId::new(signature.v(), false);
+            let recovered = VerifyingKey::recover_from_prehash(prehash.as_slice(), &ecdsa, parity);
+            let recovered = recovered.unwrap();
+            assert_eq!(&recovered, key.verifying_key(), "key {index}");
+            assert_eq!(address_from(&recovered), signer.from(), "key {index}");
+            let again = sign(&key, signed.tx().clone());
+            assert_eq!(again, (tx.hash, tx.raw().clone()), "key {index}: signed again");
         }
     }
 

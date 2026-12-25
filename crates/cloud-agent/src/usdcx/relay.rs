@@ -896,7 +896,11 @@ mod tests {
         "agent-1::1220b8a7c5e0f6a1d4b3c2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a7b6c5d4e3f2a1b0c9";
     const DEPOSITOR: Address = Address::repeat_byte(0x11);
     const TX: B256 = B256::repeat_byte(0x22);
-    const KEY: &str = "0x4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318";
+
+    /// The signer's key, made anew for each run, as an operator gives it: 0x and 64 hex digits.
+    fn signer_key() -> String {
+        format!("0x{}", hex::encode(test_keys::k256::scalar("cloud_agent.usdcx.relay_signer")))
+    }
 
     #[derive(Default)]
     struct Fake {
@@ -1367,12 +1371,12 @@ mod tests {
         })
         .await;
         tokio::time::pause();
-        let signer = chain.signer(KEY).await.unwrap();
+        let signer = chain.signer(&signer_key()).await.unwrap();
         let usdc = addr(MAINNET.usdc);
         let input = approve_calldata(&MAINNET, U256::from(1u64));
         let first = signer.sign_call(usdc, input.clone()).await.unwrap();
         // Signing is deterministic: the same transaction signed directly gives the same bytes.
-        let key = parse_private_key(KEY).unwrap();
+        let key = parse_private_key(&signer_key()).unwrap();
         let expected = TxEip1559 {
             chain_id: 1,
             nonce: 7,
@@ -1396,7 +1400,7 @@ mod tests {
         signer.reuse_nonces(vec![7]);
         let again = signer.sign_call(usdc, approve_calldata(&MAINNET, U256::from(3u64))).await.unwrap();
         assert_eq!(again.nonce, 7);
-        let key = parse_private_key(KEY).unwrap();
+        let key = parse_private_key(&signer_key()).unwrap();
         let shown = RelaySigner {
             api: chain.api.clone(),
             from: address_of(&key).unwrap(),
@@ -1406,7 +1410,7 @@ mod tests {
             reuse: Mutex::new(Vec::new()),
             last_nonce: Mutex::new(None),
         };
-        assert!(!format!("{shown:?}").contains("4c0883a6"));
+        assert!(!format!("{shown:?}").contains(&signer_key()[2..18]));
     }
 
     #[tokio::test]
@@ -1416,7 +1420,7 @@ mod tests {
             ..Default::default()
         })
         .await;
-        let signer = chain.signer(KEY).await.unwrap();
+        let signer = chain.signer(&signer_key()).await.unwrap();
         let err = signer.sign_call(addr(MAINNET.usdc), Bytes::from_static(&[1, 2])).await.unwrap_err();
         assert!(format!("{err:#}").contains("4203"), "{err:#}");
         assert_eq!(api.with(|f| f.estimate_calls), 1);
@@ -1492,7 +1496,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-            let signer = chain.signer(KEY).await.unwrap();
+            let signer = chain.signer(&signer_key()).await.unwrap();
             match signer.sign_call(usdc, Bytes::from_static(&[1])).await {
                 Ok(tx) => assert!(ok && tx.nonce == pending),
                 Err(e) => assert!(!ok && format!("{e:#}").contains("nothing was signed"), "{e:#}"),
@@ -1519,7 +1523,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-            let signer = chain.signer(KEY).await.unwrap();
+            let signer = chain.signer(&signer_key()).await.unwrap();
             let err = signer.sign_call(usdc, Bytes::from_static(&[1])).await.unwrap_err();
             assert!(format!("{err:#}").contains(text), "{err:#}");
             assert!(api.with(|f| f.sent.is_empty()));
@@ -1558,7 +1562,7 @@ mod tests {
                 ..Default::default()
             })
             .await;
-            let signer = chain.signer(KEY).await.unwrap();
+            let signer = chain.signer(&signer_key()).await.unwrap();
             let result = signer.sign_call(addr(MAINNET.usdc), Bytes::from_static(&[1])).await;
             assert_eq!((result.is_ok(), api.with(|f| f.estimate_calls)), (signed, calls));
             if calls == 3 && !signed {

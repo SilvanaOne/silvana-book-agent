@@ -845,6 +845,9 @@ mod tests {
     use crate::request::REQUEST_ID_LEN;
     use ed25519_dalek::Signer as _;
 
+    /// The label of the ledger service's seed in these tests.
+    const SERVICE: &str = "signing_gate.recompute.ledger_service";
+
     fn parsed(record: &PartyRecord, intent: Intent) -> ParsedRequest {
         ParsedRequest {
             request_id: [1u8; REQUEST_ID_LEN],
@@ -945,7 +948,7 @@ mod tests {
     #[test]
     fn a_pay_fee_consent_needs_the_ledger_service_signature() {
         let mut record = quote_record();
-        let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+        let server = test_keys::ed25519::signing_key(SERVICE);
         record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
         let party = record.party().unwrap();
         let env = env_for(&record, &party);
@@ -956,7 +959,7 @@ mod tests {
             "processing",
             "[]",
         );
-        let signed = message_signing::sign_canonical(&[4u8; 32], &canonical);
+        let signed = message_signing::sign_canonical(&test_keys::seed32(SERVICE), &canonical);
         assert_eq!(signed.signing_scheme, SIGNING_SCHEME);
         let consent = proto::FeeConsentIntent {
             kind: "PayFeeAuthorization".into(),
@@ -1010,12 +1013,12 @@ mod tests {
     #[test]
     fn a_transaction_s_fee_consent_needs_the_ledger_service_signature() {
         let mut record = quote_record();
-        let server = ed25519_dalek::SigningKey::from_bytes(&[4u8; 32]);
+        let server = test_keys::ed25519::signing_key(SERVICE);
         record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
         let party = record.party().unwrap();
         let env = env_for(&record, &party);
         let canonical = message_signing::canonical_tx_fees_authorization(party.as_str(), "tx-1", "[]");
-        let signed = message_signing::sign_canonical(&[4u8; 32], &canonical);
+        let signed = message_signing::sign_canonical(&test_keys::seed32(SERVICE), &canonical);
         let consent = proto::FeeConsentIntent {
             kind: "TxFeesAuthorization".into(),
             transaction_id: "tx-1".into(),

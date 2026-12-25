@@ -20,15 +20,14 @@ fn load() -> anyhow::Result<BaseConfig> {
 fn bad_poll_and_cooldown_values_stop_the_config_load() {
     set("DSO", "dso::1220aa");
     set("PARTY_AGENT", "lp::1220bb");
-    set(
-        "PARTY_AGENT_PRIVATE_KEY",
-        "EB92Q6V2a78t9ppqMuKLppyfzFgyYJciQEVHZKnXAhjEwVpx9aMbQN84SR4ceo3mbLUxQF7TLzaEujaTJnS7eRF",
-    );
+    let party = test_keys::ed25519::signing_key("agent_logic.startup_env.party");
+    set("PARTY_AGENT_PRIVATE_KEY", &bs58::encode(party.to_keypair_bytes()).into_string());
     set("ORDERBOOK_GRPC_URL", "https://example.test:443");
     set("SYNCHRONIZER_ID", "sync::1220cc");
     set("PARTY_SETTLEMENT_OPERATOR", "op::1220dd");
     set("NODE_NAME", "test-node");
-    set("LEDGER_SERVICE_PUBLIC_KEY", &bs58::encode([7u8; 32]).into_string());
+    let ledger = test_keys::ed25519::signing_key("agent_logic.startup_env.ledger_service");
+    set("LEDGER_SERVICE_PUBLIC_KEY", &bs58::encode(ledger.verifying_key().to_bytes()).into_string());
     load().expect("the base environment loads");
 
     for (k, v) in [

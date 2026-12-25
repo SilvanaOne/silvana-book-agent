@@ -348,13 +348,23 @@ pub fn verify(token: &str, ring: &Ring, revoked: &Revocations, audience: &str, n
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestRing;
 
-    const SEED: [u8; 32] = [7; 32];
     const NOW: u64 = 1_800_000_000;
+
+    /// The seed of the ring the tests' tokens are signed under.
+    fn seed() -> [u8; 32] {
+        TestRing::new("devnet_v1").seed()
+    }
+
+    /// A seed no ring here pins.
+    fn other_seed() -> [u8; 32] {
+        TestRing::new("other").seed()
+    }
 
     fn minted(lp: &str, host: &str, network: &str, ttl_secs: u64) -> String {
         mint(
-            &SEED,
+            &seed(),
             &Mint {
                 ring_id: "lp-devnet-v1",
                 token_id: "lp-01-1",
@@ -369,7 +379,7 @@ mod tests {
     }
 
     fn ring() -> Ring {
-        Ring::parse(&ring_entry(&SEED, "lp-devnet-v1").unwrap()).unwrap()
+        Ring::parse(&ring_entry(&seed(), "lp-devnet-v1").unwrap()).unwrap()
     }
 
     fn check(token: &str, revoked: &Revocations, now: u64) -> Result<Verified> {
@@ -412,9 +422,9 @@ mod tests {
         assert!(check(&token, &by_sub, NOW).is_err(), "revoked LP");
         let other = Revocations::parse("lp-devnet-v1.lp-02-1", "lp-02").unwrap();
         assert!(check(&token, &other, NOW).is_ok(), "others' revocations");
-        let other_ring = Ring::parse(&ring_entry(&[8; 32], "lp-devnet-v1").unwrap()).unwrap();
+        let other_ring = Ring::parse(&ring_entry(&other_seed(), "lp-devnet-v1").unwrap()).unwrap();
         assert!(verify(&token, &other_ring, &none, &audience("devnet"), NOW).is_err(), "another seed");
-        let renamed_ring = Ring::parse(&ring_entry(&SEED, "lp-devnet-v2").unwrap()).unwrap();
+        let renamed_ring = Ring::parse(&ring_entry(&seed(), "lp-devnet-v2").unwrap()).unwrap();
         assert!(verify(&token, &renamed_ring, &none, &audience("devnet"), NOW).is_err(), "unknown ring");
     }
 
@@ -449,11 +459,11 @@ mod tests {
             ..forged_claims
         };
         let input = format!("{}.{}", parts[0], URL_SAFE_NO_PAD.encode(serde_json::to_vec(&service_role).unwrap()));
-        let (_, key) = ml_dsa_65::KG::keygen_from_seed(&SEED);
+        let (_, key) = ml_dsa_65::KG::keygen_from_seed(&seed());
         let resigned = format!("{input}.{}", URL_SAFE_NO_PAD.encode(key.try_sign(input.as_bytes(), &[]).unwrap()));
         assert!(check(&resigned, &none, NOW).is_err(), "a service token, even well signed");
 
-        let (own_public, own_private) = ml_dsa_65::KG::keygen_from_seed(&[9; 32]);
+        let (own_public, own_private) = ml_dsa_65::KG::keygen_from_seed(&test_keys::seed32("agent_store.token.own_key"));
         let header = Header {
             alg: ALG.into(),
             typ: TYP.into(),
@@ -486,7 +496,7 @@ mod tests {
             issued_at: NOW,
             ttl_secs: 86_400,
         };
-        assert!(mint(&SEED, &base).is_ok());
+        assert!(mint(&seed(), &base).is_ok());
         for bad in [
             Mint { ring_id: "a.b", ..base.clone() },
             Mint { token_id: "", ..base.clone() },
@@ -498,7 +508,7 @@ mod tests {
             Mint { ttl_secs: MAX_TTL_SECS + 1, ..base.clone() },
             Mint { issued_at: u64::MAX, ..base.clone() },
         ] {
-            assert!(mint(&SEED, &bad).is_err(), "{bad:?}");
+            assert!(mint(&seed(), &bad).is_err(), "{bad:?}");
         }
     }
 
@@ -533,8 +543,8 @@ mod tests {
 
     #[test]
     fn rings_and_revocations_parse_strictly() {
-        let entry = ring_entry(&SEED, "lp-devnet-v1").unwrap();
-        let two = format!("{entry}, {}", ring_entry(&[8; 32], "lp-devnet-v2").unwrap());
+        let entry = ring_entry(&seed(), "lp-devnet-v1").unwrap();
+        let two = format!("{entry}, {}", ring_entry(&other_seed(), "lp-devnet-v2").unwrap());
         assert_eq!(Ring::parse(&two).unwrap().ids().collect::<Vec<_>>(), ["lp-devnet-v1", "lp-devnet-v2"]);
         for bad in ["", "lp-devnet-v1", "lp-devnet-v1=AAAA", &format!("{entry},{entry}"), &format!("a.b={}", "A".repeat(2603))] {
             assert!(Ring::parse(bad).is_err(), "{}", bad.len());
@@ -563,4 +573,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_test_ring_keeps_its_seed_by_name_and_checks_only_its_own_tokens() {
+        let (ring, other) = (TestRing::new("devnet_v1"), TestRing::new("other"));
+        assert_eq!(ring.seed(), TestRing::new("devnet_v1").seed());
+        assert_ne!(ring.seed(), other.seed());
+        assert_eq!(ring.entry("lp-devnet-v1").unwrap(), ring_entry(&seed(), "lp-devnet-v1").unwrap());
+        let token = Mint {
+            ring_id: "lp-devnet-v1",
+            token_id: "t1",
+            lp: "lp-01",
+            host_role: "lp-host-01",
+            network: "devnet",
+            issued_at: NOW,
+            ttl_secs: 86_400,
+        };
+        let minted = ring.mint(&token).unwrap();
+        let none = Revocations::default();
+        assert!(verify(&minted, &ring.ring("lp-devnet-v1").unwrap(), &none, &audience("devnet"), NOW).is_ok());
+        assert!(verify(&minted, &other.ring("lp-devnet-v1").unwrap(), &none, &audience("devnet"), NOW).is_err());
+    }
 }

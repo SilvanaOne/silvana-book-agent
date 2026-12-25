@@ -394,3 +394,40 @@ async fn bulk<S: StateStore + LeaseStore>(c: &Case<'_>, store: &S) -> Check {
     refused("list past the limit", store.list(s, &c.prefix()).await, StoreCode::TooLarge)?;
     ok("release", store.release(s, &l).await)
 }
+
+/// A token ring's seed for tests: one name gives one seed within a process, and another in every run.
+#[cfg(feature = "token")]
+#[derive(Clone)]
+pub struct TestRing {
+    seed: [u8; 32],
+}
+
+#[cfg(feature = "token")]
+impl TestRing {
+    /// The seed of the test ring `name`.
+    pub fn new(name: &str) -> Self {
+        Self {
+            seed: test_keys::seed32(format!("agent_store.testing.test_ring.{name}")),
+        }
+    }
+
+    /// The seed, for code that takes one.
+    pub fn seed(&self) -> [u8; 32] {
+        self.seed
+    }
+
+    /// The entry `<ring>=<pin>` that checks this seed's tokens as ring `ring_id`.
+    pub fn entry(&self, ring_id: &str) -> anyhow::Result<String> {
+        crate::token::ring_entry(&self.seed, ring_id)
+    }
+
+    /// A ring of this seed alone, as ring `ring_id`.
+    pub fn ring(&self, ring_id: &str) -> anyhow::Result<crate::token::Ring> {
+        crate::token::Ring::parse(&self.entry(ring_id)?)
+    }
+
+    /// A token this seed signs.
+    pub fn mint(&self, token: &crate::token::Mint<'_>) -> anyhow::Result<String> {
+        crate::token::mint(&self.seed, token)
+    }
+}

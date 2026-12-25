@@ -60,7 +60,7 @@ mod tests {
 
     #[test]
     fn der_and_p1363_round_trip_and_reject_malformed_input() {
-        let sk = p384::ecdsa::SigningKey::from_slice(&[0x44; 48]).unwrap();
+        let sk = test_keys::p384::signing_key("agent_logic.remote.p384_round_trip");
         let sig: p384::ecdsa::Signature = sk.sign(b"kms-seam-round-trip");
         let der = sig.to_der();
         let fixed = der_p384_to_p1363(der.as_bytes()).unwrap();

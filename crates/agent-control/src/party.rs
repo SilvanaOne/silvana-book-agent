@@ -621,17 +621,11 @@ mod tests {
     }
 
     #[test]
-    fn p384_namespace_matches_the_fixed_vector() {
-        // SPKI of the P-384 generator (scalar 1); the namespace was computed independently.
-        let spki = hex::decode(concat!(
-            "3076301006072a8648ce3d020106052b8104002203620004",
-            "aa87ca22be8b05378eb1c71ef320ad746e1d3b62",
-            "8ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
-            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd",
-            "289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
-        ))
-        .unwrap();
-        let expected = "1220aeca7e02c7f4334e27651162ad72c6f1817608c556d4ea9442d455673d798d8a";
+    fn p384_namespace_is_the_canton_fingerprint_of_the_spki() {
+        let spki = testkit::p384_spki(&testkit::p384_key());
+        let mut preimage = vec![0u8, 0, 0, 12];
+        preimage.extend_from_slice(&spki);
+        let expected = format!("1220{}", hex::encode(Sha256::digest(&preimage)));
         assert_eq!(namespace_for_key(&spki), expected);
         let key = AgentKey::from_bytes(&spki).unwrap();
         assert!(key.is_p384());
