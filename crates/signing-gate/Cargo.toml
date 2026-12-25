@@ -9,6 +9,8 @@ description = "The checks run before a party's operational or quote key signs"
 [features]
 # Keys and a store in memory, for the reference signer.
 local = []
+# Sample keys, records and ceremonies, for tests in any crate.
+testkit = ["local"]
 
 [dependencies]
 agent-control = { path = "../agent-control", features = ["facts"] }
@@ -32,4 +34,5 @@ tx-verifier = { path = "../tx-verifier" }
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+test-keys = { path = "../test-keys", features = ["ed25519", "k256", "mldsa65", "p384"] }
 tokio = { workspace = true, features = ["test-util"] }

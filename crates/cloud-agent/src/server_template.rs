@@ -244,7 +244,7 @@ mod tests {
 
     /// What the operator alone sets: the agent's identity and keys, the network it signs on,
     /// its endpoints, signer, folders, files and logging, and anything else the agent reads.
-    const OPERATORS: [&str; 30] = [
+    const OPERATORS: [&str; 31] = [
         NETWORK_ENV,
         "ETHEREUM_RPC_URL",
         CONTROL_DIR_ENV,
@@ -262,6 +262,7 @@ mod tests {
         "ATOMIC_QUOTE_KEY_FILE",
         "SIGNER_MODE",
         "SIGNER_SOCKET",
+        "CLOUD_AGENT_PROMPT_FDS",
         "SILVANA_AGENT_AUTH_MODE",
         "SILVANA_CAPTURE_DIR",
         "AGENT_TOML_FILES",

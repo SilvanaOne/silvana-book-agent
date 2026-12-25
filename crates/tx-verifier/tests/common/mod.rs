@@ -15,6 +15,31 @@ pub const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/
 /// Every directory of captured records; one kind's records may span several.
 pub const FIXTURE_DIRS: [&str; 2] = [FIXTURES, concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/devnet-20261217")];
 
+/// Captures kept out of git, in a `local/` folder beside the others, and their record counts.
+/// Their tests skip them, with a note, on a machine that does not have them.
+pub const LOCAL_CAPTURES: [(&str, usize); 3] =
+    [("atomic_dvp_settle", 5), ("create_atomic_dvp_venue", 1), ("update_venue_key", 2)];
+
+/// Every folder of captured records: each fixture directory, then its `local/` folder when present.
+pub fn record_dirs() -> Vec<String> {
+    let mut dirs = Vec::new();
+    for dir in FIXTURE_DIRS {
+        dirs.push(dir.to_string());
+        let local = format!("{dir}/local");
+        if std::path::Path::new(&local).is_dir() {
+            dirs.push(local);
+        }
+    }
+    dirs
+}
+
+/// The local captures present here, with their record counts.
+pub fn local_captures_present() -> Vec<(&'static str, usize)> {
+    let dirs = record_dirs();
+    let present = |kind: &str| dirs.iter().any(|dir| std::path::Path::new(&format!("{dir}/{kind}.jsonl")).is_file());
+    LOCAL_CAPTURES.into_iter().filter(|(kind, _)| present(kind)).collect()
+}
+
 /// The logical synchronizer every captured record runs on.
 pub const SYNCHRONIZER: &str = "global-domain::1220be58c29e65de40bf273be1dc2b266d43a9a002ea5b18955aeef7aac881bb471a";
 
@@ -33,11 +58,11 @@ fn fixture_sources_are_neutral_labels() {
         rest.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     };
     let mut labels = std::collections::HashSet::new();
-    let entries = FIXTURE_DIRS.iter().flat_map(|dir| std::fs::read_dir(dir).expect("fixtures directory"));
+    let entries = record_dirs().into_iter().flat_map(|dir| std::fs::read_dir(dir).expect("fixtures directory"));
     for entry in entries {
         let path = entry.expect("fixture entry").path();
-        // A Finder .DS_Store is not a record
-        if path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == ".DS_Store") {
+        // A Finder .DS_Store is not a record, and the local/ folder is walked on its own
+        if path.is_dir() || path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n == ".DS_Store") {
             continue;
         }
         let text = std::fs::read_to_string(&path).expect("fixture text");
@@ -102,16 +127,25 @@ fn bytes(line: &serde_json::Value, key: &str, at: &str) -> Vec<u8> {
         .unwrap_or_else(|e| panic!("{at}: {key} is not base64: {e}"))
 }
 
-/// Every record of `kind`, one per line of `<kind>.jsonl` in each fixture directory.
+/// Every record of `kind`, one per line of `<kind>.jsonl` in each folder of records. A local
+/// capture that is absent here gives no records, with a note.
 pub fn load(kind: &str) -> Vec<Captured> {
     let mut records = Vec::new();
-    for dir in FIXTURE_DIRS {
+    for dir in record_dirs() {
         let path = format!("{dir}/{kind}.jsonl");
         match std::fs::read_to_string(&path) {
             Ok(body) => records.extend(parse(kind, &body)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("{path}: {e}"),
         }
+    }
+    if let Some((_, count)) = LOCAL_CAPTURES.iter().find(|(local, _)| *local == kind) {
+        if records.is_empty() {
+            eprintln!("skipped: no local capture of {kind} here; local captures are kept out of git");
+        } else {
+            assert_eq!(records.len(), *count, "the local capture of {kind}");
+        }
+        return records;
     }
     assert!(!records.is_empty(), "no records of {kind}");
     records

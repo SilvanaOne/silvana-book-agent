@@ -3940,6 +3940,11 @@ mod tests {
     use super::*;
     use super::test_grpc::RawCodec;
 
+    /// A tracker that signs with a key new to this run.
+    fn test_tracker(start_time_ms: u64) -> OrderTracker {
+        OrderTracker::new(start_time_ms, crate::secret::Secret::seal(&mut test_keys::fresh::<32>()).unwrap())
+    }
+
     /// Backend stub — none of its methods are exercised by the stream-update
     /// terminal-path tests below (they only touch tracker + liquidity state).
     struct MockBackend;
@@ -3995,7 +4000,7 @@ mod tests {
         assert!(lm.fee_capacity().await.unwrap() < Decimal::from(100));
 
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         exec.set_liquidity_manager(lm.clone());
         exec.active_settlements
@@ -4303,7 +4308,7 @@ mod tests {
     async fn test_per_counterparty_cap() {
         let mut config = BaseConfig::test_minimal().unwrap();
         config.max_pending_per_counterparty = 2;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
 
         // Two active settlements with counterparty "cp-x" (we are the seller,
@@ -4411,7 +4416,7 @@ mod tests {
     async fn test_rfq_v2_only_never_adopts_and_stays_retryable() {
         let mut config = BaseConfig::test_minimal().unwrap();
         config.rfq_v2_only = true;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         let quoted = Arc::new(Mutex::new(vec![QuotedTrade {
             market_id: String::new(),
@@ -4442,7 +4447,7 @@ mod tests {
     async fn test_rfq_v2_only_branch_precedes_restore_and_no_reject() {
         let mut config = BaseConfig::test_minimal().unwrap();
         config.rfq_v2_only = true;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
 
         // Case A: restored settlement order (state restore) — would re-adopt.
@@ -4476,7 +4481,7 @@ mod tests {
     async fn test_adoption_defers_reservation_until_counterparty_commits() {
         let config = BaseConfig::test_minimal().unwrap();
         let lm = ready_lm().await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         exec.set_liquidity_manager(lm.clone());
         let quoted = Arc::new(Mutex::new(vec![QuotedTrade {
@@ -4540,7 +4545,7 @@ mod tests {
         lm.update_prepaid(Decimal::from(1000), std::time::Instant::now()).await;
         lm.update_token_balance("USDCx", Decimal::from(1000)).await; // exactly the leg
         lm.update_cc_usd_rate(Decimal::from_str("0.10").unwrap()).await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         tracker
             .lock()
             .await
@@ -4568,7 +4573,7 @@ mod tests {
     async fn test_collect_results_releases_orphaned_reservation() {
         let config = BaseConfig::test_minimal().unwrap();
         let lm = ready_lm().await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         exec.set_liquidity_manager(lm.clone());
 
@@ -4615,7 +4620,7 @@ mod tests {
         lm.update_token_balance("USDCx", Decimal::from(500)).await; // < the 1000 leg
         lm.update_cc_usd_rate(Decimal::from_str("0.10").unwrap()).await;
 
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [7u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         tracker
             .lock()
             .await
@@ -4651,7 +4656,7 @@ mod tests {
     #[tokio::test]
     async fn test_thread_utilization_partitions_active_set() {
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
 
         // active: a1 (in-progress + stale backoff entry), a2 (runnable/waiting)
@@ -4687,7 +4692,7 @@ mod tests {
     fn executor_with_active(threads: usize, pids: &[&str]) -> SettlementExecutor<MockBackend> {
         let mut config = BaseConfig::test_minimal().unwrap();
         config.settlement_thread_count = threads;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         for pid in pids {
             exec.active_settlements
@@ -4833,7 +4838,7 @@ mod tests {
     async fn test_placement_in_flight_proposal_held_then_adopted() {
         use orderbook_proto::orderbook::{OrderMatch, OrderType};
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
 
         let mut proposal = test_proposal("p-grid");
@@ -4887,7 +4892,7 @@ mod tests {
     async fn test_dropped_user_order_reject_leaves_nothing_active() {
         use orderbook_proto::orderbook::OrderMatch;
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         // The server answers without the order: a definitive verdict
         exec.stub_orders = Some(Vec::new());
@@ -5129,7 +5134,7 @@ mod tests {
             if let Some(p) = prepaid {
                 lm.update_prepaid(Decimal::from(p), std::time::Instant::now()).await;
             }
-            let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+            let tracker = Arc::new(Mutex::new(test_tracker(0)));
             let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
             exec.set_liquidity_manager(lm.clone());
             exec.set_quoted_rfq_trades(Arc::new(Mutex::new(vec![QuotedTrade {
@@ -5226,7 +5231,7 @@ mod tests {
         lm.update_cc_usd_rate(Decimal::from_str("0.075").unwrap()).await;
         let polled = Instant::now().checked_sub(Duration::from_secs(121)).unwrap();
         lm.update_prepaid(Decimal::from(94), polled).await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         exec.set_liquidity_manager(lm.clone());
         let mut p1 = our_sale("p1");
@@ -5285,7 +5290,7 @@ mod tests {
             lm.update_token_balance("USDCx", Decimal::from(5000)).await;
             lm.update_cc_usd_rate(rate).await;
             lm.update_prepaid(prepaid, std::time::Instant::now()).await;
-            let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+            let tracker = Arc::new(Mutex::new(test_tracker(0)));
             tracker.lock().await.record_settlement_order("p1", 0, Decimal::from(1000));
             let mut p1 = our_sale("p1");
             p1.dvp_processing_fee_seller = "0.3".to_string();
@@ -5375,7 +5380,7 @@ mod tests {
     async fn test_the_adoption_gate_notes_the_market_fee() {
         let config = BaseConfig::test_minimal().unwrap();
         let lm = ready_lm().await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         exec.set_liquidity_manager(lm.clone());
         let mut p1 = our_sale("p1");
@@ -5391,7 +5396,7 @@ mod tests {
     #[tokio::test]
     async fn test_held_proposal_backs_off_poll_refeeds() {
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         // No balances yet: every proposal is held
         let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
@@ -5485,7 +5490,7 @@ mod tests {
         let mut config = BaseConfig::test_minimal().unwrap();
         config.cc_token_id = Some("CCY".to_string());
         config.max_pending_per_counterparty = 1000;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
         lm.update_prepaid(Decimal::from(1000), Instant::now()).await;
@@ -5726,7 +5731,7 @@ mod tests {
     async fn test_failed_user_order_lookup_is_held_with_backoff() {
         use orderbook_proto::orderbook::OrderMatch;
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         let mut proposal = our_sale("p-user");
         proposal.market_id = "USDCx-CCY".to_string();
@@ -5757,7 +5762,7 @@ mod tests {
     async fn test_hold_survives_a_lookup_cut_short_by_a_timeout() {
         use orderbook_proto::orderbook::OrderMatch;
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         let mut proposal = our_sale("p-user");
         proposal.market_id = "USDCx-CCY".to_string();
@@ -5787,7 +5792,7 @@ mod tests {
     async fn test_order_booked_by_a_failed_submit_is_adopted() {
         use orderbook_proto::orderbook::{Order, OrderMatch, OrderStatus, OrderType};
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
 
         // The submit fails at the transport, so the order id never comes back
@@ -5848,7 +5853,7 @@ mod tests {
         use orderbook_proto::ledger::TokenBalance;
         use orderbook_proto::orderbook::{Order, OrderMatch, OrderStatus, OrderType};
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
 
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -5926,7 +5931,7 @@ mod tests {
     #[tokio::test]
     async fn test_implausible_amounts_are_rejected_without_panic() {
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         let lm = LiquidityManager::new(5.0, 1.1, 4.0, 12.0, 1.0);
         lm.update_cc_balance(Decimal::from(100)).await;
@@ -5968,7 +5973,7 @@ mod tests {
         use crate::state::{SavedSettlementOrder, SavedTrackedOrder};
         use orderbook_proto::orderbook::OrderType;
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         let lm = ready_lm().await;
         exec.set_liquidity_manager(lm.clone());
@@ -6014,7 +6019,7 @@ mod tests {
     #[tokio::test]
     async fn an_accepted_settlement_claims_its_funds_until_it_reserves() {
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         let lm = ready_lm().await;
         exec.set_liquidity_manager(lm.clone());
@@ -6046,7 +6051,7 @@ mod tests {
     async fn an_order_book_settlement_claims_its_funds_for_its_allocate_window() {
         use orderbook_proto::orderbook::{OrderMatch, OrderType};
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [3u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         let lm = ready_lm().await;
         exec.set_liquidity_manager(lm.clone());
@@ -6078,7 +6083,7 @@ mod tests {
         use crate::state::{SavedSettlementOrder, SavedTrackedOrder};
         use orderbook_proto::orderbook::OrderType;
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker.clone(), MockBackend).unwrap();
         let lm = ready_lm().await;
         exec.set_liquidity_manager(lm.clone());
@@ -6123,7 +6128,7 @@ mod tests {
         lm.update_token_balance("USDCx", Decimal::from(5000)).await;
         lm.update_cc_usd_rate(Decimal::from_str("0.0000000001").unwrap()).await;
         lm.update_prepaid(Decimal::MAX, std::time::Instant::now()).await;
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         tracker.lock().await.record_settlement_order("p1", 0, Decimal::from(1000));
         let mut proposal = test_proposal("p1");
         proposal.dvp_processing_fee_seller = "100000000000000000".to_string();
@@ -6177,7 +6182,7 @@ mod tests {
     async fn test_sync_runs_only_while_a_cid_is_missing() {
         let calls = Arc::new(AtomicUsize::new(0));
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, SyncCounter(Arc::clone(&calls))).unwrap();
         let syncs = || calls.load(Ordering::SeqCst);
 
@@ -6223,7 +6228,7 @@ mod tests {
     }
 
     fn plain_executor(config: &BaseConfig) -> Result<SettlementExecutor<MockBackend>> {
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         SettlementExecutor::new(config, tracker, MockBackend)
     }
 
@@ -6691,10 +6696,7 @@ mod tests {
         state: SettlementState,
         until_done: bool,
     ) -> Advanced {
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(
-            0,
-            crate::secret::Secret::seal(&mut [0u8; 32]).unwrap(),
-        )));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         tracker
             .lock()
             .await
@@ -7075,7 +7077,7 @@ mod tests {
     }
 
     fn empty_tracker() -> Arc<Mutex<OrderTracker>> {
-        Arc::new(Mutex::new(OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap())))
+        Arc::new(Mutex::new(test_tracker(0)))
     }
 
     /// The adoption records after adopting `proposal` on the no-reject path.
@@ -7350,7 +7352,7 @@ mod tests {
     /// reserved settlement of 4 on it for each of `ids`.
     async fn restored_tracker(ids: &[&str]) -> Arc<Mutex<OrderTracker>> {
         use orderbook_proto::orderbook::OrderType;
-        let mut saved = OrderTracker::new(0, crate::secret::Secret::seal(&mut [0u8; 32]).unwrap());
+        let mut saved = test_tracker(0);
         saved.track_order(7, "M-1", OrderType::Bid as i32, "2", "100", 7, "sig", b"d");
         for id in ids {
             saved.record_settlement_order(id, 7, Decimal::from(4));
@@ -7730,10 +7732,7 @@ mod tests {
     #[tokio::test]
     async fn expired_quoted_trades_are_evicted_before_verification() {
         let config = BaseConfig::test_minimal().unwrap();
-        let tracker = Arc::new(Mutex::new(OrderTracker::new(
-            0,
-            crate::secret::Secret::seal(&mut [0u8; 32]).unwrap(),
-        )));
+        let tracker = Arc::new(Mutex::new(test_tracker(0)));
         let mut exec = SettlementExecutor::new(&config, tracker, MockBackend).unwrap();
         let expired = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
         let live = Instant::now().checked_add(Duration::from_secs(60)).unwrap();

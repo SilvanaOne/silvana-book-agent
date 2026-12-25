@@ -1055,7 +1055,11 @@ mod tests {
     use agent_controller::testkit::{FakeRpc, TestAgent, controller_id, key_file, party_for};
     use clap::Parser;
 
-    const AGENT: [u8; 32] = [0x91; 32];
+    /// This run's seed of the party `label` in these tests.
+    fn key_seed(label: &str) -> [u8; 32] {
+        test_keys::seed32(format!("cloud_agent.control.controller.online.{label}"))
+    }
+
     const KEY: u8 = 0xa1;
 
     #[derive(clap::Parser)]
@@ -1073,7 +1077,7 @@ mod tests {
 
     async fn env(seeds: &[(u8, &str)]) -> Env {
         let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
-        let agent = TestAgent::linked(AGENT, Network::Devnet, seeds).unwrap();
+        let agent = TestAgent::linked(key_seed("agent"), Network::Devnet, seeds).unwrap();
         rpc.publish(&agent);
         let key = key_file("cli", KEY).unwrap();
         let options = ControllerOptions {
@@ -1219,8 +1223,8 @@ mod tests {
     async fn a_scope_with_pairs_and_lps_is_signed_into_the_policy() {
         let env = env(&[(KEY, "policy,direct,read"), (0xa2, "direct")]).await;
         let direct = controller_id(0xa2);
-        let lp = party_for([0x92; 32], "lp-1").unwrap();
-        let usdc_admin = party_for([0x93; 32], "registry").unwrap();
+        let lp = party_for(key_seed("scope_lp"), "lp-1").unwrap();
+        let usdc_admin = party_for(key_seed("scope_registry"), "registry").unwrap();
         let pair = format!("cc,USDCx@{usdc_admin},0.2,1000");
         let (result, text) = env
             .run(
@@ -1286,7 +1290,7 @@ mod tests {
     #[tokio::test]
     async fn a_command_needs_its_phrase_and_never_takes_yes() {
         let env = env(&[(KEY, "policy,direct,read")]).await;
-        let to = party_for([0x94; 32], "bob").unwrap();
+        let to = party_for(key_seed("phrase_bob"), "bob").unwrap();
         let words = [
             "command",
             "transfer-cc",
@@ -1349,8 +1353,8 @@ mod tests {
     #[tokio::test]
     async fn a_swap_and_a_token_transfer_are_drafted_with_explicit_instruments() {
         let env = env(&[(KEY, "policy,direct,read")]).await;
-        let admin = party_for([0x95; 32], "registry").unwrap();
-        let dso = party_for([0x96; 32], "DSO").unwrap();
+        let admin = party_for(key_seed("drafted_registry"), "registry").unwrap();
+        let dso = party_for(key_seed("drafted_dso"), "DSO").unwrap();
         let (result, text) = env
             .run(
                 &[
@@ -1376,7 +1380,7 @@ mod tests {
             .await;
         result.unwrap();
         assert!(text.contains("operation: swap"), "{text}");
-        let to = party_for([0x97; 32], "bob").unwrap();
+        let to = party_for(key_seed("drafted_bob"), "bob").unwrap();
         let (result, _) = env
             .run(
                 &[
@@ -1447,7 +1451,7 @@ mod tests {
     async fn wait_exits_pending_while_no_receipt_arrives() {
         let mut env = env(&[(KEY, "policy,direct,read")]).await;
         env.options.wait = SHORT_WAIT;
-        let to = party_for([0x98; 32], "bob").unwrap();
+        let to = party_for(key_seed("wait_bob"), "bob").unwrap();
         let (result, _) = env
             .run(
                 &[
@@ -1500,7 +1504,7 @@ mod tests {
         let mut env = env(&[(KEY, "policy,direct,read")]).await;
         env.options.wait = SHORT_WAIT;
         env.rpc.state().lose_submit_answers = true;
-        let to = party_for([0x9a; 32], "bob").unwrap();
+        let to = party_for(key_seed("lost_answer_bob"), "bob").unwrap();
         let words = [
             "command",
             "transfer-cc",
@@ -1545,13 +1549,14 @@ mod tests {
         assert!(!super::super::is_pending(&result.unwrap_err()));
     }
 
-    /// Submits a transfer, with `--wait` when `wait`; returns the result and the stored command.
+    /// Submits a transfer to the party of `recipient`, with `--wait` when `wait`; returns the
+    /// result and the stored command.
     async fn submit_transfer(
         env: &Env,
-        seed: u8,
+        recipient: u8,
         wait: bool,
     ) -> (Result<()>, orderbook_proto::orderbook::ControlCommandView) {
-        let to = party_for([seed; 32], "bob").unwrap();
+        let to = party_for(key_seed(&format!("recipient_{recipient}")), "bob").unwrap();
         let mut words = vec![
             "command",
             "transfer-cc",
@@ -1699,9 +1704,9 @@ mod tests {
         env.options.wait = SHORT_WAIT;
         // The rpc serves other bytes under the submitted id, with the agent's genuine receipt.
         let same =
-            TestAgent::linked(AGENT, Network::Devnet, &[(KEY, "policy,direct,read")]).unwrap();
+            TestAgent::linked(key_seed("agent"), Network::Devnet, &[(KEY, "policy,direct,read")]).unwrap();
         env.rpc.state().substitute = Some(same);
-        let to = party_for([0x9e; 32], "bob").unwrap();
+        let to = party_for(key_seed("receipt_bob"), "bob").unwrap();
         let words = [
             "command",
             "transfer-cc",
@@ -1743,7 +1748,7 @@ mod tests {
         // The agent accepts it and its log holds that.
         env.rpc.state().claimed_policy_status = None;
         let same =
-            TestAgent::linked(AGENT, Network::Devnet, &[(KEY, "policy,direct,read")]).unwrap();
+            TestAgent::linked(key_seed("agent"), Network::Devnet, &[(KEY, "policy,direct,read")]).unwrap();
         let agent = std::mem::replace(&mut env.agent, same);
         env.rpc.state().acceptor = Some(agent);
         let (result, text) = env.run(&set("3400"), &["sign policy v1"]).await;
@@ -1793,7 +1798,7 @@ mod tests {
             text.contains("Dry run: nothing was signed or sent"),
             "{text}"
         );
-        let to = party_for([0x99; 32], "bob").unwrap();
+        let to = party_for(key_seed("dry_run_bob"), "bob").unwrap();
         let (result, _) = env
             .run(
                 &[

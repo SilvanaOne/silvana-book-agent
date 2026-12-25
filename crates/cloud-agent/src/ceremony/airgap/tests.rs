@@ -119,10 +119,14 @@ async fn a_typed_sheet_restores_its_pair() {
     let public = init_root(&dir.join("a"), false, false, &Scripted::none(), &mut out).await.unwrap();
     let lines = sheet_of(&out);
     let mut typed: Vec<String> = lines.clone();
-    let mut mistyped = lines.get(2).unwrap().clone().into_bytes();
-    let digit = mistyped.get_mut(4).unwrap();
-    *digit = if *digit == b'0' { b'1' } else { b'0' };
-    typed.insert(2, String::from_utf8(mistyped).unwrap());
+    // One changed digit in 256 keeps the line's one-byte check, so the test takes one that breaks it.
+    let third = lines.get(2).unwrap();
+    let mistyped = "0123456789abcdef"
+        .chars()
+        .map(|digit| format!("{}{digit}{}", &third[..4], &third[5..]))
+        .find(|line| root_seed::sheet_line(line).is_err())
+        .unwrap();
+    typed.insert(2, mistyped);
     typed.insert(5, lines.get(6).unwrap().clone());
 
     let mut out = Vec::new();
@@ -300,7 +304,9 @@ async fn a_bundle_must_be_signed_by_the_named_roots() {
 
 #[test]
 fn the_second_check_refuses_a_signature_over_other_bytes() {
-    let record = root_seed::assemble(&[sample::ROOT_P384_SEED; 48], &[sample::ROOT_MLDSA65_SEED; 32]).unwrap();
+    let scalar = test_keys::p384::scalar("cloud_agent.ceremony.airgap_root_p384");
+    let seed = test_keys::mldsa65::seed("cloud_agent.ceremony.airgap_root_mldsa65");
+    let record = root_seed::assemble(&scalar, &seed).unwrap();
     let root = RootSeed::open(&record).unwrap();
     let (p384, mldsa65) = root.sign(b"signed bytes").unwrap();
     cross_check(&root, b"signed bytes", &p384, &mldsa65).unwrap();

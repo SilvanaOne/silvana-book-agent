@@ -115,14 +115,11 @@ pub fn verify_quote(spki_hex: &str, canonical: &str, der: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fips204::traits::{KeyGen as _, Signer as _};
+    use fips204::traits::Signer as _;
 
+    /// Not a key: μ only hashes these bytes.
     fn synthetic_public_key() -> [u8; ML_DSA_65_RAW_PK_LEN] {
-        let mut pk = [0u8; ML_DSA_65_RAW_PK_LEN];
-        for (i, b) in pk.iter_mut().enumerate() {
-            *b = ((i * 7 + 3) % 256) as u8;
-        }
-        pk
+        test_keys::dummy("signing_gate.bytes.mu_public_key")
     }
 
     #[test]
@@ -131,18 +128,18 @@ mod tests {
         let cases: [(&[u8], &str); 3] = [
             (
                 b"",
-                "3e42f6e87e8ae2a20f4164109acf194a7c91a3139c8a30dc58c1e3badd8c85c23ff0598403c25419453a802e3c43101e24b44ca07666d22cfa28412c886fea03",
+                "21db4fea1e098ec8ea0071895153759c89da13711e52af267ba4b91510373653233393b1f8b626ad32195dcb1244cc9de026c0648d48726fb8bc2497f65b6d6a",
             ),
             (
                 b"abc",
-                "254dfa92d16686049f8d20dc9e7a34e19e6467b14cb08c71d33ebeff3ce4b164cdbcb1ba473d1a70a56392112e306304b8f39c5e6b5c22bf2500998ead6c5407",
+                "dc083cc4a6879ac33075051936b3c9c0b57dcdb643382e77ed75e16e81b91c62b9d742ef16e1297102c8602fdba1d3a34b2a5a713527cb217c1158de754368ed",
             ),
             (
                 &[
                     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
                     23, 24, 25, 26, 27, 28, 29, 30, 31,
                 ],
-                "360c5878f2cf8813e97af013140b2d13e22f535abf281bd446c295c590025e48327e5f2cd44825f01311d2aa307d32300fd161125b44997af0456be8cf32279d",
+                "9e4bedfb7996edbe6f5bf44cca52c7ca0e55cda55ec12f54280cd9fbf35b7c997bb4746e93762dad1a6a6e80e071a8db0d938eb2924cd1e29c63204af9c90dab",
             ),
         ];
         for (message, expected) in cases {
@@ -152,11 +149,12 @@ mod tests {
 
     #[test]
     fn mu_from_spki_uses_the_raw_key() {
-        let (pk, _) = fips204::ml_dsa_65::KG::keygen_from_seed(&[7u8; 32]);
+        let (pk, _) = test_keys::mldsa65::keypair("signing_gate.bytes.mu_from_spki");
         let raw = pk.into_bytes();
         let spki = PartyPublicKey::from_ml_dsa_65_raw(&raw).unwrap();
         assert_eq!(mldsa65_mu(&spki, b"m").unwrap(), mldsa65_mu_raw(&raw, b"m"));
-        assert!(mldsa65_mu(&PartyPublicKey::Ed25519([1u8; 32]), b"m").is_err());
+        let not_mldsa65 = PartyPublicKey::Ed25519(test_keys::dummy("bytes.not_mldsa65"));
+        assert!(mldsa65_mu(&not_mldsa65, b"m").is_err());
     }
 
     #[test]
@@ -171,7 +169,7 @@ mod tests {
     fn a_p384_digest_signature_verifies_over_the_message() {
         use p384::ecdsa::signature::hazmat::PrehashSigner as _;
         use p384::pkcs8::EncodePublicKey as _;
-        let key = p384::ecdsa::SigningKey::from_slice(&[9u8; 48]).unwrap();
+        let key = test_keys::p384::signing_key("signing_gate.bytes.p384_digest");
         let spki: [u8; 120] = key
             .verifying_key()
             .to_public_key_der()
@@ -188,7 +186,7 @@ mod tests {
 
     #[test]
     fn mldsa65_signatures_verify_only_over_their_message() {
-        let (pk, sk) = fips204::ml_dsa_65::KG::keygen_from_seed(&[3u8; 32]);
+        let (pk, sk) = test_keys::mldsa65::keypair("signing_gate.bytes.mldsa65_verify");
         let public = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
         let sig = sk.try_sign(b"hash", &[]).unwrap();
         verify_mldsa65(&public, b"hash", &sig).unwrap();
@@ -199,8 +197,9 @@ mod tests {
     #[test]
     fn quote_signatures_are_normalised_to_low_s() {
         use k256::ecdsa::signature::hazmat::PrehashSigner as _;
-        let key = k256::ecdsa::SigningKey::from_slice(&[5u8; 32]).unwrap();
-        let spki = atomic_quote::keyfile_from_scalar(&hex::encode([5u8; 32]))
+        let scalar = test_keys::k256::scalar("signing_gate.bytes.quote_low_s");
+        let key = k256::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+        let spki = atomic_quote::keyfile_from_scalar(&hex::encode(scalar))
             .unwrap()
             .pub_spki_hex;
         let canonical = "msg_type=silvana.atomic-dvp.quote.v3\n";

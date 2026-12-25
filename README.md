@@ -829,7 +829,7 @@ Progress is saved to `agent-state.json` in the working directory, and each round
 | `control link --code <LNK-…>` / `control add` / `control remove` / `control capabilities`     | Link the agent with a link code, and change its controllers. The Agent page makes no link code for an existing agent yet: a new agent links during `onboard` with an `AGT-<invite>-<link>` code |
 | `control show [--offline] [--json]`                                                           | Controllers, pending changes, policy, log head, marker  |
 | `control policy show [--pending]` / `control policy accept [--hash <H>]`                      | Show the policy; accept a pending one                   |
-| `control commands` / `control execute --code CMD-<id>`                                        | List the pending direct commands; run one               |
+| `control commands` / `control execute --code CMD-<id>`                                        | List the pending direct commands; run one (it exits 3 while a signed one has an open outcome) |
 | `control sync` / `control restore` / `control discard-pending`                                | Keep the local control log and the rpc's copy in step   |
 | `controller keygen --dir <DIR>` / `controller sign --key <FILE> --network <NET> …`            | Ed25519 controller key: create it, sign a document (offline) |
 | `controller status` / `log` / `holdings` / `traffic` / `activity` / `ledger` / `packages` / `commands` | Read a linked agent with an Ed25519 controller key |

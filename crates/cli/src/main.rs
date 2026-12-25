@@ -445,6 +445,8 @@ fn log_last_error(text: &str) {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: first in main; no thread has started, and the process was given these pipes to own.
+    unsafe { cloud_agent::control::prompt::take_pipes() }?;
     agent_logic::memory::configure_allocator();
     let mut cli = Cli::parse();
     if let Commands::Airgap { command } = cli.command {
@@ -1960,8 +1962,10 @@ mod tests {
     use std::collections::VecDeque;
     use std::time::Instant;
 
-    const KEY: &str =
-        "EB92Q6V2a78t9ppqMuKLppyfzFgyYJciQEVHZKnXAhjEwVpx9aMbQN84SR4ceo3mbLUxQF7TLzaEujaTJnS7eRF";
+    /// A key made at run time, in the Base58 form the key prompt reads.
+    static KEY: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        bs58::encode(test_keys::ed25519::signing_key("cli.tests.prompt_key").to_keypair_bytes()).into_string()
+    });
 
     fn reader(inputs: Vec<std::io::Result<String>>) -> impl FnMut() -> std::io::Result<String> {
         let mut queue: VecDeque<_> = inputs.into();
@@ -1970,8 +1974,8 @@ mod tests {
 
     #[test]
     fn test_read_key_retries_once() {
-        let key = read_key_with_retry(reader(vec![Ok("garbage".into()), Ok(KEY.into())])).unwrap();
-        assert_eq!(&*key, KEY);
+        let key = read_key_with_retry(reader(vec![Ok("garbage".into()), Ok(KEY.clone())])).unwrap();
+        assert_eq!(*key, *KEY);
     }
 
     #[test]
@@ -1983,8 +1987,8 @@ mod tests {
 
     #[test]
     fn test_read_key_trims_input() {
-        let key = read_key_with_retry(reader(vec![Ok(format!("  {KEY}\n"))])).unwrap();
-        assert_eq!(&*key, KEY);
+        let key = read_key_with_retry(reader(vec![Ok(format!("  {}\n", *KEY))])).unwrap();
+        assert_eq!(*key, *KEY);
     }
 
     #[test]
@@ -2006,7 +2010,7 @@ mod tests {
 
     fn unanswered() -> Result<Zeroizing<String>> {
         std::thread::sleep(Duration::from_secs(3));
-        Ok(Zeroizing::new(KEY.to_string()))
+        Ok(Zeroizing::new(KEY.clone()))
     }
 
     // The prompt used to time out with the terminal left without echo or line editing
@@ -2037,11 +2041,11 @@ mod tests {
         let (ran, restore) = hook(true);
         let key = read_key_within(
             Duration::from_secs(5),
-            || read_key_with_retry(reader(vec![Ok(KEY.into())])),
+            || read_key_with_retry(reader(vec![Ok(KEY.clone())])),
             restore,
         )
         .unwrap();
-        assert_eq!(&*key, KEY);
+        assert_eq!(*key, *KEY);
         assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "an answered prompt restores itself");
         let (ran, restore) = hook(true);
         let err = read_key_within(
@@ -2970,8 +2974,9 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let env_path = dir.join(".env");
-        std::fs::write(&env_path, "PARTY_AGENT_PUBLIC_KEY=11111111111111111111111111111111\n")
-            .unwrap();
+        let public_key = test_keys::ed25519::signing_key("cli.tests.env_public_key").verifying_key();
+        let env_body = format!("PARTY_AGENT_PUBLIC_KEY={}\n", bs58::encode(public_key.to_bytes()).into_string());
+        std::fs::write(&env_path, env_body).unwrap();
         let env_str = env_path.to_str().unwrap();
         let cli = parse(&[
             "--env-file",
@@ -3177,12 +3182,12 @@ mod tests {
                 &|k| env_map.get(k).cloned(),
                 || {
                     prompted = true;
-                    Ok(Zeroizing::new(KEY.to_string()))
+                    Ok(Zeroizing::new(KEY.clone()))
                 },
             )
             .unwrap();
             assert!(prompted, "expected prompt for single-key spec {spec}");
-            assert_eq!(overrides.private_key.as_deref().map(String::as_str), Some(KEY));
+            assert_eq!(overrides.private_key.as_deref().map(String::as_str), Some(KEY.as_str()));
         }
     }
 }

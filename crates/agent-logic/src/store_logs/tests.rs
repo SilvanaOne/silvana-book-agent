@@ -334,9 +334,12 @@ fn a4_a_refused_batch_of_warnings_pauses_the_sender() {
 
 #[test]
 fn redaction_masks_secret_env_values_jwts_bearer_values_and_url_secrets() {
+    let party_key = hex::encode(test_keys::dummy::<16>("party_key"));
+    let rpc_key = hex::encode(test_keys::fresh::<16>());
+    let rpc_url = format!("https://mainnet.example.io/v3/{rpc_key}");
     let vars = [
-        ("PARTY_AGENT_PRIVATE_KEY", "0123456789abcdef0123456789abcdef"),
-        ("ETHEREUM_RPC_URL", "https://mainnet.example.io/v3/9aa3d95b3bc440fa88ea12eaa4456161"),
+        ("PARTY_AGENT_PRIVATE_KEY", party_key.as_str()),
+        ("ETHEREUM_RPC_URL", rpc_url.as_str()),
         ("API_SECRET", "abc\"defghijklmnopqrs"),
         ("SHORT_TOKEN", "abc"),
         ("AGENT_NAME", "a-long-but-public-agent-name"),
@@ -345,7 +348,7 @@ fn redaction_masks_secret_env_values_jwts_bearer_values_and_url_secrets() {
     let line = serde_json::json!({ "message": format!("key {} via {} with {} named {} abc", vars[0].1, vars[1].1, vars[2].1, vars[4].1) }).to_string();
     let out = redact(&line, &secrets);
     assert!(out.contains("<redacted PARTY_AGENT_PRIVATE_KEY>") && !out.contains(vars[0].1), "{out}");
-    assert!(out.contains("<redacted ETHEREUM_RPC_URL>") && !out.contains("9aa3d95b"), "{out}");
+    assert!(out.contains("<redacted ETHEREUM_RPC_URL>") && !out.contains(&rpc_key[..8]), "{out}");
     assert!(out.contains("<redacted API_SECRET>") && !out.contains("defghijklmnopqrs"), "the JSON-escaped form too: {out}");
     assert!(out.contains(vars[4].1), "a value no secret name marks stays: {out}");
     assert!(out.contains(" abc"), "a short value is no secret: {out}");
@@ -406,9 +409,10 @@ fn a7_a_secret_added_after_the_start_is_masked() {
     let (send, _got) = collecting();
     let shipper = Shipper::start(None, slow(), Vec::new(), send).unwrap();
     let _guard = ShipperGuard::install(&shipper);
-    add_secret("ETHEREUM_RPC_URL", "https://node.example/v3/9aa3d95b3bc440fa88ea12eaa4456161");
-    let line = shipper.clean(br#"{"message":"node at node.example/v3/9aa3d95b3bc440fa88ea12eaa4456161 is slow"}"#, false);
-    assert!(!line.contains("9aa3d95b") && line.contains("<redacted ETHEREUM_RPC_URL>"), "a key in the path, without the scheme: {line}");
+    let rpc_key = hex::encode(test_keys::fresh::<16>());
+    add_secret("ETHEREUM_RPC_URL", &format!("https://node.example/v3/{rpc_key}"));
+    let line = shipper.clean(format!(r#"{{"message":"node at node.example/v3/{rpc_key} is slow"}}"#).as_bytes(), false);
+    assert!(!line.contains(&rpc_key[..8]) && line.contains("<redacted ETHEREUM_RPC_URL>"), "a key in the path, without the scheme: {line}");
     shipper.stop();
 }
 

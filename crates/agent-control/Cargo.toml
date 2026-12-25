@@ -26,5 +26,6 @@ facts = ["dep:tx-verifier"]
 [dev-dependencies]
 curve25519-dalek = "5.1"
 prost.workspace = true
+test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384"] }
 # The facts binding's unit tests also run without the feature.
 tx-verifier = { path = "../tx-verifier" }

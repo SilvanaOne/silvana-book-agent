@@ -21,16 +21,18 @@ sha2.workspace = true
 tokio = { workspace = true }
 tonic = { workspace = true }
 zeroize = { workspace = true }
-# The fake rpc of the testkit.
+# The fake rpc and the keys of the testkit.
 base64 = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
+test-keys = { path = "../test-keys", features = ["ed25519", "p256"], optional = true }
 tokio-stream = { workspace = true, features = ["net"], optional = true }
 
 [features]
 # A fake rpc and test agents, for this crate's tests and its users' tests.
-testkit = ["dep:base64", "dep:prost", "dep:tokio-stream"]
+testkit = ["dep:base64", "dep:prost", "dep:test-keys", "dep:tokio-stream"]
 
 [dev-dependencies]
 base64.workspace = true
 prost.workspace = true
+test-keys = { path = "../test-keys", features = ["ed25519", "p256"] }
 tokio-stream = { workspace = true, features = ["net"] }

@@ -160,7 +160,8 @@ fn market(text: &str) -> Result<Market> {
     };
     let market = Market {
         market_id: (*id).to_owned(),
-        pair_name: format!("{base_id}/{quote_id}"),
+        // The agent names a market's venue after the market's id.
+        pair_name: (*id).to_owned(),
         base: Instrument { admin: (*base_admin).to_owned(), id: (*base_id).to_owned() },
         quote: Instrument { admin: (*quote_admin).to_owned(), id: (*quote_id).to_owned() },
     };
@@ -445,10 +446,10 @@ mod tests {
         let dso = format!("DSO::1220{}", "c".repeat(64));
         let usdc = format!("test-token-1::1220{}", "e".repeat(64));
         let parsed = market(&format!("CC-USDC,{dso},Amulet,{usdc},USDC")).unwrap();
-        assert_eq!(parsed.pair_name, "Amulet/USDC");
+        assert_eq!((parsed.market_id.as_str(), parsed.pair_name.as_str()), ("CC-USDC", "CC-USDC"));
         assert!(market("CC-USDC,x,Amulet").is_err());
         assert!(ledger_key("not base58 0OIl").is_err());
-        let raw = bs58::encode([7u8; 32]).into_string();
-        assert_eq!(ledger_key(&raw).unwrap(), hex::encode([7u8; 32]));
+        let stand_in = test_keys::dummy::<32>("admin.ledger_key");
+        assert_eq!(ledger_key(&bs58::encode(stand_in).into_string()).unwrap(), hex::encode(stand_in));
     }
 }

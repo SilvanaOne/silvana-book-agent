@@ -34,15 +34,17 @@ fn temp_base(tag: &str) -> PathBuf {
     dir
 }
 
-/// An agent of `seed` with a store holding the first `stored` of `built` chain entries.
+/// An agent with this run's key for `tag` and a store holding the first `stored` of `built` chain entries.
 struct Agent {
+    seed: [u8; 32],
     config: BaseConfig,
     base: PathBuf,
     store: ControlStore,
     chain: TestChain,
 }
 
-async fn agent(seed: [u8; 32], built: usize, stored: usize, tag: &str) -> Agent {
+async fn agent(built: usize, stored: usize, tag: &str) -> Agent {
+    let seed = test_keys::seed32(format!("cloud_agent.control.tests.agent.{tag}"));
     let party = party_for(seed, "agent-1").unwrap();
     let mut config = BaseConfig::test_minimal().unwrap();
     let vk = ed25519_dalek::SigningKey::from_bytes(&seed)
@@ -61,7 +63,7 @@ async fn agent(seed: [u8; 32], built: usize, stored: usize, tag: &str) -> Agent 
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries[..stored], &[]).unwrap();
     }
-    Agent { config, base, store, chain }
+    Agent { seed, config, base, store, chain }
 }
 
 impl Agent {
@@ -89,7 +91,7 @@ async fn refusal(a: &Agent, opts: AttachOptions, env: &ControlEnv, source: &Fake
 
 #[tokio::test]
 async fn drill_marker_set_and_control_dir_deleted() {
-    let a = agent([0x81; 32], 1, 1, "deleted").await;
+    let a = agent(1, 1, "deleted").await;
     let env = a.env(Some(a.head(1)));
     std::fs::remove_dir_all(a.store.dir()).unwrap();
     for source in [remote(&a.chain.entries), Fake::Unreachable, remote(&[])] {
@@ -100,7 +102,7 @@ async fn drill_marker_set_and_control_dir_deleted() {
 
 #[tokio::test]
 async fn drill_marker_set_and_rpc_unavailable() {
-    let a = agent([0x82; 32], 1, 1, "unavailable").await;
+    let a = agent(1, 1, "unavailable").await;
     let err = refusal(&a, DAEMON, &a.env(Some(a.head(1))), &Fake::Unreachable).await;
     assert!(err.contains("cannot be read") && err.contains("Unavailable"), "{err}");
     // The real rpc client classifies a refused connection the same way.
@@ -118,7 +120,7 @@ async fn drill_marker_set_and_rpc_unavailable() {
 
 #[tokio::test]
 async fn drill_marker_set_and_store_behind_it() {
-    let a = agent([0x83; 32], 2, 1, "behind").await;
+    let a = agent(2, 1, "behind").await;
     let err = refusal(&a, DAEMON, &a.env(Some(a.head(2))), &remote(&a.chain.entries)).await;
     assert!(err.contains("behind the linked marker"), "{err}");
     // An unmapped or missing network is refused while the marker is set.
@@ -130,10 +132,10 @@ async fn drill_marker_set_and_store_behind_it() {
 
 #[tokio::test]
 async fn an_rpc_refusal_stops_startup_only_with_the_marker() {
-    let unlinked = agent([0x84; 32], 1, 0, "refused-unlinked").await;
+    let unlinked = agent(1, 0, "refused-unlinked").await;
     let guard = attach_with(&unlinked.config, DAEMON, &unlinked.env(None), &Fake::Refused).await.unwrap();
     assert!(!guard.is_linked(), "a refusal without the marker continues unlinked");
-    let linked = agent([0x8b; 32], 1, 1, "refused-linked").await;
+    let linked = agent(1, 1, "refused-linked").await;
     let guard = attach_with(&linked.config, DAEMON, &linked.env(None), &Fake::Refused).await.unwrap();
     assert!(guard.is_linked(), "without the marker the local log is kept");
     let err = refusal(&linked, DAEMON, &linked.env(Some(linked.head(1))), &Fake::Refused).await;
@@ -142,11 +144,11 @@ async fn an_rpc_refusal_stops_startup_only_with_the_marker() {
 
 #[tokio::test]
 async fn a_remote_log_without_a_local_copy_needs_a_restore() {
-    let a = agent([0x85; 32], 2, 0, "restore").await;
+    let a = agent(2, 0, "restore").await;
     let err = refusal(&a, DAEMON, &a.env(None), &remote(&a.chain.entries)).await;
     assert!(err.contains("control restore"), "{err}");
     // A remote log that does not verify under this key is only a warning without the marker.
-    let other = agent([0x8c; 32], 1, 0, "foreign").await;
+    let other = agent(1, 0, "foreign").await;
     let guard = attach_with(&a.config, DAEMON, &a.env(None), &remote(&other.chain.entries)).await.unwrap();
     assert!(!guard.is_linked());
     let mut bad = a.chain.entries[0].bytes().to_vec();
@@ -160,7 +162,7 @@ async fn a_remote_log_without_a_local_copy_needs_a_restore() {
 async fn without_the_marker_every_probe_failure_continues_unlinked() {
     use super::test_support::FakeRpc;
     let fake = FakeRpc::start().await;
-    let mut a = agent([0x8d; 32], 1, 0, "probe-statuses").await;
+    let mut a = agent(1, 0, "probe-statuses").await;
     a.config.orderbook_grpc_url = fake.url.clone();
     let statuses = [
         tonic::Status::permission_denied("request refused (code 4081)"),
@@ -180,7 +182,7 @@ async fn without_the_marker_every_probe_failure_continues_unlinked() {
     let err = format!("{:#}", attach_with(&a.config, DAEMON, &a.env(None), &RpcLogSource).await.unwrap_err());
     assert!(err.contains("cloud-agent control restore"), "{err}");
     // With the marker, a refusal or an unreadable log stops startup.
-    let linked = agent([0x8e; 32], 1, 1, "probe-marker").await;
+    let linked = agent(1, 1, "probe-marker").await;
     let mut config = linked.config.clone();
     config.orderbook_grpc_url = fake.url.clone();
     fake.state().log_failure = Some(tonic::Status::permission_denied("request refused (code 4081)"));
@@ -193,7 +195,7 @@ async fn without_the_marker_every_probe_failure_continues_unlinked() {
 
 #[tokio::test]
 async fn an_unlinked_agent_without_marker_or_store_starts_as_today() {
-    let a = agent([0x86; 32], 1, 0, "unlinked").await;
+    let a = agent(1, 0, "unlinked").await;
     for source in [Fake::Unreachable, remote(&[])] {
         let opts = AttachOptions { purpose: Purpose::Agent, force: true, no_reject: true };
         let guard = attach_with(&a.config, opts, &a.env(None), &source).await.unwrap();
@@ -205,7 +207,7 @@ async fn an_unlinked_agent_without_marker_or_store_starts_as_today() {
 
 #[tokio::test]
 async fn a_linked_agent_compares_its_log_with_the_rpc() {
-    let a = agent([0x87; 32], 3, 2, "compare").await;
+    let a = agent(3, 2, "compare").await;
     let env = a.env(Some(a.head(2)));
     for ok in [remote(&a.chain.entries[..2]), remote(&a.chain.entries[..1]), remote(&[])] {
         attach_with(&a.config, DAEMON, &env, &ok).await.unwrap();
@@ -213,7 +215,7 @@ async fn a_linked_agent_compares_its_log_with_the_rpc() {
     let err = refusal(&a, DAEMON, &env, &remote(&a.chain.entries)).await;
     assert!(err.contains("ahead of the local copy"), "{err}");
     // Another entry at seq 2, signed by the same key, is a fork.
-    let mut fork = TestChain::new([0x87; 32], a.store.party(), Network::Devnet).unwrap();
+    let mut fork = TestChain::new(a.seed, a.store.party(), Network::Devnet).unwrap();
     fork.created_at = fork.created_at.checked_add_secs(3600).unwrap();
     let link = fork.link_pending(0x21).unwrap();
     fork.push(&link).unwrap();
@@ -224,7 +226,7 @@ async fn a_linked_agent_compares_its_log_with_the_rpc() {
 
 #[tokio::test]
 async fn a_linked_agent_refuses_force_no_reject_and_sign() {
-    let a = agent([0x88; 32], 1, 1, "bypass").await;
+    let a = agent(1, 1, "bypass").await;
     let env = a.env(Some(a.head(1)));
     let source = remote(&a.chain.entries);
     let cases = [
@@ -244,7 +246,7 @@ async fn a_linked_agent_refuses_force_no_reject_and_sign() {
 
 #[tokio::test]
 async fn an_accepted_entry_is_appended_and_marked() {
-    let mut a = agent([0x8a; 32], 1, 1, "mark").await;
+    let mut a = agent(1, 1, "mark").await;
     let env = a.env(Some(a.head(1)));
     let guard = attach_with(&a.config, DAEMON, &env, &remote(&a.chain.entries)).await.unwrap();
     let signer = agent_logic::signer::resolve_with(&a.config.private_key, &env).unwrap();
@@ -292,7 +294,7 @@ fn tampered(entries: &[agent_control::SignedEntry], seq: u64, drop_it: bool) -> 
 
 #[tokio::test]
 async fn drill_a_broken_remote_with_the_marker_starts_and_points_to_sync() {
-    let a = agent([0x90; 32], 3, 3, "broken-start").await;
+    let a = agent(3, 3, "broken-start").await;
     let env = a.env(Some(a.head(3)));
     for drop_it in [false, true] {
         let source = Fake::Log(tampered(&a.chain.entries, 2, drop_it));
@@ -319,9 +321,9 @@ async fn drill_a_broken_remote_with_the_marker_starts_and_points_to_sync() {
 
 #[tokio::test]
 async fn a_validly_signed_divergent_row_past_a_broken_one_stops_startup() {
-    let a = agent([0x91; 32], 3, 3, "fork-past-broken").await;
+    let a = agent(3, 3, "fork-past-broken").await;
     let env = a.env(Some(a.head(3)));
-    let mut fork = TestChain::build([0x91; 32], a.store.party(), Network::Devnet, 2).unwrap();
+    let mut fork = TestChain::build(a.seed, a.store.party(), Network::Devnet, 2).unwrap();
     fork.created_at = fork.created_at.checked_add_secs(3600).unwrap();
     let third = fork.add_pending(0x99).unwrap();
     let third = fork.push(&third).unwrap();
@@ -340,7 +342,7 @@ async fn a_validly_signed_divergent_row_past_a_broken_one_stops_startup() {
 #[tokio::test]
 async fn the_marker_in_the_store_is_only_raised() {
     use agent_logic::store::{MemoryStore, Scope, StateKey, StoreHandle, lease};
-    let a = agent([0x93; 32], 3, 3, "raise-only-store").await;
+    let a = agent(3, 3, "raise-only-store").await;
     let handle = StoreHandle::in_memory(Scope::new("devnet", "party::1").unwrap(), &MemoryStore::new()).unwrap();
     assert!(record_marker_in(&handle, Network::Devnet, a.head(2)).is_err(), "not without the control lease");
     let control = handle.lease_blocking(lease::CONTROL, std::time::Duration::ZERO).unwrap();
@@ -360,7 +362,7 @@ async fn the_marker_in_the_store_is_only_raised() {
 
 #[tokio::test]
 async fn the_marker_is_only_raised() {
-    let a = agent([0x92; 32], 3, 3, "raise-only").await;
+    let a = agent(3, 3, "raise-only").await;
     let env_file = a.base.join(".env");
     std::fs::write(&env_file, "PARTY_AGENT=x\n").unwrap();
     record_marker(&env_file, Network::Devnet, a.head(2)).unwrap();
@@ -634,4 +636,12 @@ fn a_process_that_installed_no_settings_signs_nothing_and_installed_ones_sign() 
     config.verify.mode = agent_logic::config::VerifyModeSetting::Enforce;
     slot.install(SigningSettings::from_config(&config));
     assert_eq!(slot.get_or(production_uninstalled).verify, tx_verifier::VerifySetting::Enforce);
+}
+
+#[test]
+fn the_help_of_execute_names_the_exit_code_of_an_open_outcome() {
+    let mut control = <ControlCommands as clap::Subcommand>::augment_subcommands(clap::Command::new("control"));
+    let help = control.find_subcommand_mut("execute").unwrap().render_long_help().to_string();
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(help.contains("exits 3 when the command is or may be signed and its outcome is still open"), "{help}");
 }

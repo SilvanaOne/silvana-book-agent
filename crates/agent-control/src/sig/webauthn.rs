@@ -546,7 +546,12 @@ mod tests {
 
     #[test]
     fn invalid_signature_encoding() {
-        let mut case = Case::new();
+        // A signature below the length bound, so that one with a trailing byte reaches the parser.
+        let mut case = (0u32..64)
+            .map(|counter| Case::with(SYNCED, counter, b"", None))
+            .find(|case| case.assertion.signature.len() < MAX_DER_SIGNATURE)
+            .expect("a signature below the length bound");
+        assert!(case.verify().is_ok());
         let good = case.assertion.signature.clone();
         for bad in [
             vec![0x30, 0x00],
@@ -563,7 +568,7 @@ mod tests {
     #[test]
     fn bad_signature() {
         let mut case = Case::new();
-        let other = ::p256::ecdsa::SigningKey::from_slice(&testkit::seed(0x61)).unwrap();
+        let other = testkit::p256_key_from(0x61);
         case.assertion.signature = testkit::sign_webauthn(
             &other,
             &case.assertion.authenticator_data,

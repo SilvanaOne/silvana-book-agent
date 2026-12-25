@@ -10,12 +10,14 @@ use agent_control::{
     HeadRef, Network, PolicyDocument, Receipt, ReceiptOutcome, ReceiptSubject, Rules, Text,
     controller_id_for,
 };
-use agent_logic::control_store::testing::TestChain;
+use agent_logic::control_store::testing::{TestChain, controller_seed};
+use agent_logic::control_store::{ControlMarker, MARKER_ENV};
 use ed25519_dalek::{Signer, SigningKey};
 use orderbook_proto::orderbook::ListPendingControlResponse;
 use rust_decimal::Decimal;
 
 use super::*;
+use crate::control::ControlCommands;
 use crate::control::poller::{self, Memo};
 use crate::control::prompt::Scripted;
 use crate::control::test_support::{FakeRpc, TestAgent};
@@ -718,7 +720,7 @@ pub(crate) fn signed_command(
         summary: Text::parse("drill").unwrap(),
     };
     let bytes = command.encode().unwrap();
-    let key = SigningKey::from_bytes(&[CONTROLLER; 32]);
+    let key = SigningKey::from_bytes(&controller_seed(CONTROLLER));
     let controller = controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes());
     let proof = ProofEnvelope::new(
         controller,
@@ -995,9 +997,9 @@ impl DirectedLedger for FakeLedger {
 }
 
 /// A linked test agent whose DSO is the fixture's.
-async fn linked(seed: u8, tag: &str) -> (FakeRpc, TestAgent) {
+async fn linked(tag: &str) -> (FakeRpc, TestAgent) {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([seed; 32], &rpc, tag);
+    let mut agent = TestAgent::temp(&rpc, tag);
     agent.config.dso_party = fixture::dso();
     agent.linked(&rpc, 1).await;
     (rpc, agent)
@@ -1016,7 +1018,7 @@ fn code(item: &PendingCommand) -> String {
 // Executed but not counted: it stays executing, and the next round counts it once
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_executed_command_whose_use_is_not_counted_stays_executing_until_it_is() {
-    let (_rpc, agent) = linked(0x9d, "exec-uncounted").await;
+    let (_rpc, agent) = linked("exec-uncounted").await;
     let ctx = agent.context().await;
     let item = command_item(&agent, transfer_cc(&fixture::bob(), "10"), now(), 600, agent.head().unwrap());
     let receipts = Receipts::listing(vec![item.clone()]);
@@ -1031,7 +1033,9 @@ async fn an_executed_command_whose_use_is_not_counted_stays_executing_until_it_i
     );
     let mut out = Vec::new();
     let first = run_execute(&ctx, receipts.as_ref(), &mut ledger, &Scripted::new(["transfer 10 CC"]), &mut out, &code(&item)).await;
-    assert!(first.is_err(), "{first:?}");
+    let first = first.unwrap_err();
+    assert!(crate::is_pending(&first), "signed and not finished: {first:#}");
+    assert!(format!("{first:#}").contains("its use was not counted"), "{first:#}");
     assert_eq!(record(&agent, &item.command_id).await.unwrap().status, CommandStatus::Executing);
     std::fs::remove_file(&counters).unwrap();
     ledger.found = Some("update-1".into());
@@ -1044,9 +1048,174 @@ async fn an_executed_command_whose_use_is_not_counted_stays_executing_until_it_i
     assert_eq!(own, 1, "{spends:?}");
 }
 
+#[test]
+fn control_execute_is_pending_only_while_a_signed_command_is_open() {
+    let settled = |status| Handled::Settled {
+        status,
+        delivered: true,
+    };
+    let executed = Handled::Executed {
+        update_id: "update-1".into(),
+        delivered: false,
+    };
+    for handled in [executed, settled(CommandStatus::Executed)] {
+        assert!(exit_status(&handled).is_ok(), "{handled:?}");
+    }
+    for handled in [
+        Handled::Unsettled("not on the ledger yet".into()),
+        settled(CommandStatus::Executing),
+    ] {
+        let err = exit_status(&handled).unwrap_err();
+        assert!(crate::is_pending(&err), "{handled:?}: {err:#}");
+        assert!(err.to_string().contains("outcome is not known yet"), "{err}");
+    }
+    let (code, name, delivered) = (1409, "submit_failed", true);
+    for handled in [
+        Handled::Refused { code, name, delivered },
+        Handled::Failed { code, name, delivered },
+        Handled::Waiting,
+        Handled::NotYet("the ledger end is unknown".into()),
+        settled(CommandStatus::Received),
+        settled(CommandStatus::Refused),
+        settled(CommandStatus::Failed),
+    ] {
+        let err = exit_status(&handled).unwrap_err();
+        assert!(!crate::is_pending(&err), "{handled:?}: {err:#}");
+    }
+}
+
+/// Keeps `item` in the agent's book as begun, and as signed when `signed`.
+async fn begun(agent: &TestAgent, item: &PendingCommand, signed: bool) {
+    let id = item.command_id.as_str();
+    let at = now().unix_secs();
+    let attempt = CommandAttempt {
+        canton_command_id: format!("ctl-{id}"),
+        ledger_offset: 40,
+        started_at: at,
+        signing: false,
+        usage: Vec::new(),
+        verdict: None,
+        swap: None,
+    };
+    let store = agent.store();
+    let lock = store.lock().await.unwrap();
+    store
+        .update_commands(&lock, at, |book| {
+            book.receive(id, &item.command, at.saturating_add(600), at)?;
+            book.begin(id, attempt, at)?;
+            if signed { book.mark_signing(id, Vec::new(), at) } else { Ok(()) }
+        })
+        .unwrap();
+}
+
+/// `control execute` of each item ends in an error that names `why`: a pending one for those
+/// given with `true`.
+async fn execute_fails(agent: &TestAgent, items: &[(&PendingCommand, bool)], why: &str) {
+    for (item, pending) in items {
+        let (ended, _) = agent.run(ControlCommands::Execute { code: code(item) }, &[]).await;
+        let err = ended.unwrap_err();
+        let text = format!("{err:#}");
+        assert_eq!(crate::is_pending(&err), *pending, "{text}");
+        assert_eq!(text.contains("is or may be signed, and its outcome is not known yet"), *pending, "{text}");
+        assert!(text.contains(why), "{why:?} is not in: {text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_later_execute_stays_pending_while_the_signed_command_is_open_whatever_stops_it() {
+    let (rpc, mut agent) = linked("exec-later").await;
+    let head = agent.head().unwrap();
+    let item = |how_much: &str| command_item(&agent, transfer_cc(&fixture::bob(), how_much), now(), 600, head);
+    let (signed, unsigned, unknown) = (item("1"), item("2"), item("3"));
+    begun(&agent, &signed, true).await;
+    begun(&agent, &unsigned, false).await;
+    let execute = |item: &PendingCommand| ControlCommands::Execute { code: code(item) };
+
+    // The rpc answers and the ledger does not: the signed one stays open, the other fails.
+    let (ended, shown) = agent.run(execute(&signed), &[]).await;
+    let err = ended.unwrap_err();
+    assert!(crate::is_pending(&err), "{err:#}");
+    assert!(shown.contains("Signed; the outcome is not known yet"), "{shown}");
+    let (ended, _) = agent.run(execute(&unknown), &[]).await;
+    let err = ended.unwrap_err();
+    assert!(!crate::is_pending(&err) && err.to_string().contains("is not pending for this agent"), "{err:#}");
+
+    // No rpc: only the local book tells them apart.
+    drop(rpc);
+    agent.config.orderbook_grpc_url = "http://127.0.0.1:1".into();
+    let told_apart = [(&signed, true), (&unsigned, false), (&unknown, false)];
+    execute_fails(&agent, &told_apart, "the rpc is unreachable").await;
+
+    // A book that cannot be read rules out no command, only a code that names none.
+    let book = agent.store().dir().join(COMMANDS_FILE);
+    let kept = std::fs::read(&book).unwrap();
+    std::fs::write(&book, "not json").unwrap();
+    let any = [(&signed, true), (&unsigned, true), (&unknown, true)];
+    execute_fails(&agent, &any, "its record cannot be read (commands.json is not a valid control file").await;
+    let (ended, _) = agent.run(ControlCommands::Execute { code: "CMD-1".into() }, &[]).await;
+    assert!(!crate::is_pending(&ended.unwrap_err()), "a code that names no command");
+    std::fs::write(&book, kept).unwrap();
+
+    // The start itself fails: the local log lacks the entry that the marker names.
+    let ahead = ControlMarker { network: Network::Devnet, head: HeadRef { seq: 2, ..head } };
+    crate::upsert_env_value(&agent.env_file, MARKER_ENV, &ahead.to_string()).unwrap();
+    execute_fails(&agent, &told_apart, "refusing to start: the control store (head seq 1) is behind").await;
+    assert_eq!(record(&agent, &signed.command_id).await.unwrap().status, CommandStatus::Executing);
+}
+
+// The paused clock runs out the wait for the lock
+#[tokio::test(start_paused = true)]
+async fn an_execute_that_finds_the_store_locked_is_pending_only_for_the_signed_command() {
+    let (_rpc, agent) = linked("exec-locked").await;
+    let head = agent.head().unwrap();
+    let item = |how_much: &str| command_item(&agent, transfer_cc(&fixture::bob(), how_much), now(), 600, head);
+    let (signed, unsigned) = (item("1"), item("2"));
+    begun(&agent, &signed, true).await;
+    begun(&agent, &unsigned, false).await;
+    let lock = agent.store().lock().await.unwrap();
+    execute_fails(&agent, &[(&signed, true), (&unsigned, false)], "another process holds").await;
+    drop(lock);
+}
+
+/// Types the phrase, after `0` ran.
+struct Meanwhile<F>(F);
+
+#[async_trait::async_trait]
+impl<F: Fn() + Send + Sync> Prompter for Meanwhile<F> {
+    fn interactive(&self) -> bool {
+        true
+    }
+    async fn line(&self, _: Duration) -> Result<Option<String>> {
+        (self.0)();
+        Ok(Some("transfer 10 CC".into()))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_error_before_the_signature_is_pending_only_when_the_book_cannot_tell() {
+    use agent_logic::control_store::LOG_FILE;
+    for (tag, spoiled, pending) in [
+        ("exec-spoiled-log", LOG_FILE, false),
+        ("exec-spoiled-book", COMMANDS_FILE, true),
+    ] {
+        let (_rpc, agent) = linked(tag).await;
+        let ctx = agent.context().await;
+        let item = command_item(&agent, transfer_cc(&fixture::bob(), "10"), now(), 600, agent.head().unwrap());
+        let receipts = Receipts::listing(vec![item.clone()]);
+        let counts = Arc::new(Counts::default());
+        let mut ledger = FakeLedger::new(&agent, honest(|_| {}, None), End::Executed("never"), &counts);
+        let file = agent.store().dir().join(spoiled);
+        let spoil = Meanwhile(|| std::fs::write(&file, "not json").unwrap());
+        let ran = run_execute(&ctx, receipts.as_ref(), &mut ledger, &spoil, &mut Vec::new(), &code(&item)).await;
+        let err = ran.unwrap_err();
+        assert_eq!(crate::is_pending(&err), pending, "{spoiled}: {err:#}");
+        assert_eq!(counts.get(), (0, 0), "{spoiled}: nothing was signed");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_directed_cc_transfer_executes_once_and_a_replay_only_reposts_its_receipt() {
-    let (_rpc, agent) = linked(0x71, "exec-cc").await;
+    let (_rpc, agent) = linked("exec-cc").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -1157,7 +1326,7 @@ async fn a_directed_cc_transfer_executes_once_and_a_replay_only_reposts_its_rece
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_directed_token_transfer_executes_without_a_prompt_in_the_daemon() {
-    let (_rpc, agent) = linked(0x72, "exec-token").await;
+    let (_rpc, agent) = linked("exec-token").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -1206,7 +1375,7 @@ async fn a_directed_token_transfer_executes_without_a_prompt_in_the_daemon() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stale_head_and_an_expired_command_are_refused_with_signed_receipts_even_while_waiting() {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([0x73; 32], &rpc, "exec-stale");
+    let mut agent = TestAgent::temp(&rpc, "exec-stale");
     agent.config.dso_party = fixture::dso();
     agent.linked(&rpc, 2).await;
     let ctx = agent.context().await;
@@ -1287,7 +1456,7 @@ pub(crate) fn accepting(seed: [u8; 32], party: &PartyId, rules: Rules) -> (TestC
     }
     .encode()
     .unwrap();
-    let key = SigningKey::from_bytes(&[CONTROLLER; 32]);
+    let key = SigningKey::from_bytes(&controller_seed(CONTROLLER));
     let controller = controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes());
     let envelope = ProofEnvelope::new(
         controller,
@@ -1316,7 +1485,7 @@ pub(crate) fn accepting_then(
     chain.created_at = now().checked_add_secs(-4 * 3600).unwrap();
     let link = chain.link_pending(CONTROLLER).unwrap();
     chain.push(&link).unwrap();
-    let key = SigningKey::from_bytes(&[CONTROLLER; 32]);
+    let key = SigningKey::from_bytes(&controller_seed(CONTROLLER));
     let controller = controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes());
     let mut documents = Vec::new();
     for (version, rules, hold) in [(1, first, None), (2, second, Some(not_before))] {
@@ -1356,7 +1525,7 @@ pub(crate) fn accepting_then(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_over_cap_transfer_is_refused_before_any_signature() {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([0x74; 32], &rpc, "exec-cap");
+    let mut agent = TestAgent::temp(&rpc, "exec-cap");
     agent.config.dso_party = fixture::dso();
     let mut rules = DEFAULT_LINKED_RULES;
     rules.transfers.per_transfer.items = vec![LimitItem {
@@ -1427,7 +1596,7 @@ async fn an_over_cap_transfer_is_refused_before_any_signature() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn substituted_content_a_second_root_an_extra_outflow_and_another_command_id_are_refused_unsigned()
  {
-    let (_rpc, agent) = linked(0x75, "exec-drills").await;
+    let (_rpc, agent) = linked("exec-drills").await;
     let ctx = agent.context().await;
     let failure = agent_control::CommandFailure::ContentRefused;
     let (bob, eve) = (fixture::bob(), fixture::eve());
@@ -1513,7 +1682,7 @@ async fn substituted_content_a_second_root_an_extra_outflow_and_another_command_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_crash_after_signing_reconciles_without_a_second_signature() {
-    let (_rpc, agent) = linked(0x76, "exec-crash").await;
+    let (_rpc, agent) = linked("exec-crash").await;
     let item = command_item(
         &agent,
         transfer_cc(&fixture::bob(), "3"),
@@ -1578,7 +1747,7 @@ async fn a_crash_after_signing_reconciles_without_a_second_signature() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_attempt_stopped_before_its_signature_fails_at_once_and_a_signed_one_after_its_grace() {
-    let (_rpc, agent) = linked(0x77, "exec-open").await;
+    let (_rpc, agent) = linked("exec-open").await;
     let ctx = agent.context().await;
     let at = now().unix_secs();
     let attempt = |id: &str| CommandAttempt {
@@ -1683,7 +1852,7 @@ async fn an_attempt_stopped_before_its_signature_fails_at_once_and_a_signed_one_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_poller_executes_only_with_auto_execute_and_always_refuses_what_cannot_run() {
-    let (rpc, mut agent) = linked(0x78, "exec-poller").await;
+    let (rpc, mut agent) = linked("exec-poller").await;
     agent.config.control.auto_execute_commands = false;
     let off = Arc::new(agent.context().await);
     let client = ControlRpc::connect(&off.config).await.unwrap();
@@ -1755,7 +1924,7 @@ async fn the_poller_executes_only_with_auto_execute_and_always_refuses_what_cann
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_burn_and_a_swap_wait_and_run_only_through_their_desks() {
-    let (_rpc, agent) = linked(0x79, "exec-kinds").await;
+    let (_rpc, agent) = linked("exec-kinds").await;
     let ctx = agent.context().await;
     let cc = canton_coin_of(&ctx.config).unwrap();
     let usdc = InstrumentRef {
@@ -1837,7 +2006,7 @@ async fn a_burn_and_a_swap_wait_and_run_only_through_their_desks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ledger_codes_are_answered_or_retried_as_c13_says() {
-    let (_rpc, agent) = linked(0x7a, "exec-codes").await;
+    let (_rpc, agent) = linked("exec-codes").await;
     let ctx = agent.context().await;
     // 4123: a signed refusal, relayed from the ledger-service.
     let item = command_item(
@@ -1917,7 +2086,7 @@ async fn ledger_codes_are_answered_or_retried_as_c13_says() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_receipt_the_rpc_did_not_take_is_kept_and_posted_again() {
-    let (_rpc, agent) = linked(0x7b, "exec-repost").await;
+    let (_rpc, agent) = linked("exec-repost").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -1995,7 +2164,7 @@ async fn a_receipt_the_rpc_did_not_take_is_kept_and_posted_again() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn control_commands_lists_what_is_pending_and_what_is_open() {
-    let (_rpc, agent) = linked(0x7c, "exec-list").await;
+    let (_rpc, agent) = linked("exec-list").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -2022,7 +2191,7 @@ async fn control_commands_lists_what_is_pending_and_what_is_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_confirmation_signs_nothing_and_leaves_the_command_received() {
-    let (_rpc, agent) = linked(0x7d, "exec-confirm").await;
+    let (_rpc, agent) = linked("exec-confirm").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -2109,7 +2278,7 @@ fn spend_records_round_trip_and_others_are_skipped() {
 
 /// The test chains' controller, scoped to `commands` only.
 fn scoped_to(commands: Vec<agent_control::CommandKind>) -> Rules {
-    let key = SigningKey::from_bytes(&[CONTROLLER; 32]);
+    let key = SigningKey::from_bytes(&controller_seed(CONTROLLER));
     Rules {
         scopes: vec![agent_control::CommandScope {
             controller: controller_id_for(ControllerType::Ed25519, &key.verifying_key().to_bytes()),
@@ -2124,7 +2293,7 @@ fn scoped_to(commands: Vec<agent_control::CommandKind>) -> Rules {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_narrowing_due_before_the_signature_and_an_out_of_scope_listing_are_refused_unsigned() {
     let rpc = FakeRpc::start().await;
-    let mut agent = TestAgent::new([0x7e; 32], &rpc, "exec-narrowed");
+    let mut agent = TestAgent::temp(&rpc, "exec-narrowed");
     agent.config.dso_party = fixture::dso();
     let swaps_only = scoped_to(vec![agent_control::CommandKind::Swap]);
     let due = now().checked_add_secs(300).unwrap();
@@ -2205,7 +2374,7 @@ async fn a_narrowing_due_before_the_signature_and_an_out_of_scope_listing_are_re
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_ledger_refusal_after_the_signature_becomes_its_refused_receipt_after_the_grace() {
-    let (_rpc, agent) = linked(0x7f, "exec-late-refusal").await;
+    let (_rpc, agent) = linked("exec-late-refusal").await;
     let ctx = agent.context().await;
     for code in [4119u16, 4105] {
         let item = command_item(
@@ -2283,7 +2452,7 @@ async fn a_ledger_refusal_after_the_signature_becomes_its_refused_receipt_after_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_4103_syncs_the_log_and_a_4106_mints_a_new_token_then_the_command_runs_once_more() {
-    let (_rpc, agent) = linked(0x6a, "exec-repair").await;
+    let (_rpc, agent) = linked("exec-repair").await;
     let ctx = agent.context().await;
     for (code, syncs, remints) in [(4103u16, 1u32, 0u32), (4106, 0, 1)] {
         let item = command_item(
@@ -2364,7 +2533,7 @@ async fn a_4103_syncs_the_log_and_a_4106_mints_a_new_token_then_the_command_runs
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_daemon_posts_its_receipt_through_the_rpcs_checks() {
-    let (rpc, mut agent) = linked(0x6b, "exec-post").await;
+    let (rpc, mut agent) = linked("exec-post").await;
     agent.config.control.auto_execute_commands = true;
     let ctx = Arc::new(agent.context().await);
     let client = ControlRpc::connect(&ctx.config).await.unwrap();
@@ -2420,7 +2589,7 @@ async fn the_daemon_posts_its_receipt_through_the_rpcs_checks() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refusal_in_a_second_run_never_settles_an_attempt_another_run_signed() {
-    let (_rpc, agent) = linked(0x13, "exec-two-runs").await;
+    let (_rpc, agent) = linked("exec-two-runs").await;
     let ctx = agent.context().await;
     let item = command_item(
         &agent,
@@ -2538,7 +2707,7 @@ impl DirectedLedger for Scanner {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_scan_resumes_where_it_stopped_until_the_signed_attempt_settles() {
-    let (_rpc, agent) = linked(0x14, "exec-resume").await;
+    let (_rpc, agent) = linked("exec-resume").await;
     let ctx = agent.context().await;
     let at = now().unix_secs();
     let item = command_item(
@@ -2623,7 +2792,7 @@ async fn a_cut_scan_resumes_where_it_stopped_until_the_signed_attempt_settles() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signed_attempt_whose_outcome_stays_unknown_past_the_grace_is_alerted_once() {
-    let (_rpc, agent) = linked(0x19, "exec-unknown").await;
+    let (_rpc, agent) = linked("exec-unknown").await;
     let ctx = agent.context().await;
     let at = now().unix_secs();
     let mut ids = Vec::new();
@@ -2808,7 +2977,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_directed_burn_executes_once_with_a_v3_receipt_and_a_replay_only_reposts_it() {
-        let (_rpc, agent) = linked(0xd6, "burn-exec").await;
+        let (_rpc, agent) = linked("burn-exec").await;
         let ctx = agent.context().await;
         let item = command_item(&agent, burn("10.5"), now(), 600, agent.head().unwrap());
         let request_id = request_of(&item);
@@ -2927,7 +3096,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_crash_after_signing_reconciles_a_burn_without_a_second_signature() {
-        let (_rpc, agent) = linked(0xd7, "burn-crash").await;
+        let (_rpc, agent) = linked("burn-crash").await;
         let item = command_item(&agent, burn("3"), now(), 600, agent.head().unwrap());
         let request_id = request_of(&item);
         let receipts = Receipts::listing(vec![item.clone()]);
@@ -2986,7 +3155,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_burn_is_settled_by_a_later_round_from_the_ledger_or_the_bridge() {
-        let (_rpc, agent) = linked(0xd8, "burn-later").await;
+        let (_rpc, agent) = linked("burn-later").await;
         let ctx = agent.context().await;
         let receipts = Receipts::listing(vec![]);
         let counts = Arc::new(BurnCounts::default());
@@ -3082,7 +3251,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_bridges_terms_fail_a_burn_unsigned_with_their_codes() {
-        let (_rpc, agent) = linked(0xd9, "burn-terms").await;
+        let (_rpc, agent) = linked("burn-terms").await;
         let ctx = agent.context().await;
         type Setup = fn(&mut BurnLedger);
         let cases: Vec<(&str, &str, CommandFailure, Setup, u32)> = vec![
@@ -3257,13 +3426,13 @@ mod burns {
             amount: amount("5"),
         }];
         let cases = [
-            (0xda, none, ReasonCode::DestinationNotAllowed),
-            (0xf5, off, ReasonCode::UsdcxDisabled),
-            (0xf6, capped, ReasonCode::PerOperationCap),
+            ("none", none, ReasonCode::DestinationNotAllowed),
+            ("off", off, ReasonCode::UsdcxDisabled),
+            ("capped", capped, ReasonCode::PerOperationCap),
         ];
-        for (seed, rules, reason) in cases {
+        for (name, rules, reason) in cases {
             let rpc = FakeRpc::start().await;
-            let mut agent = TestAgent::new([seed; 32], &rpc, "burn-rules");
+            let mut agent = TestAgent::temp(&rpc, &format!("burn-rules-{name}"));
             agent.config.dso_party = fixture::dso();
             let (chain, document) = accepting(agent.seed, &agent.party, rules);
             agent.linked_chain(&rpc, chain, &[document]).await;
@@ -3294,7 +3463,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_burn_the_bridge_already_holds_is_reconciled_never_signed() {
-        let (_rpc, agent) = linked(0xf7, "burn-held").await;
+        let (_rpc, agent) = linked("burn-held").await;
         let ctx = agent.context().await;
         let item = command_item(&agent, burn("6"), now(), 600, agent.head().unwrap());
         let request_id = request_of(&item);
@@ -3327,7 +3496,7 @@ mod burns {
     /// burn the bridge sees still executes it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_burn_the_burn_log_lacks_is_never_failed_from_the_bridge() {
-        let (_rpc, agent) = linked(0xf9, "burn-unlogged").await;
+        let (_rpc, agent) = linked("burn-unlogged").await;
         let ctx = agent.context().await;
         let item = command_item(&agent, burn("6"), now(), 600, agent.head().unwrap());
         let request_id = request_of(&item);
@@ -3378,7 +3547,7 @@ mod burns {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_burn_that_moves_anything_else_is_refused_unsigned_and_records_nothing() {
-        let (_rpc, agent) = linked(0xf8, "burn-content").await;
+        let (_rpc, agent) = linked("burn-content").await;
         let ctx = agent.context().await;
         let failure = CommandFailure::ContentRefused;
         let eve = fixture::eve();

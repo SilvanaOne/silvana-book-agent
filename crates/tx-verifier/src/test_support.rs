@@ -385,3 +385,44 @@ pub(crate) fn batch_pay_expectation() -> crate::OperationExpectation {
         dso_party: None,
     }
 }
+
+/// Captured records kept out of git, in a `local/` folder beside the others: kind, folder and
+/// record count. Their tests skip them, with a note, on a machine that does not have them.
+pub(crate) const LOCAL_CAPTURES: [(&str, &str, usize); 3] = [
+    ("atomic_dvp_settle", "devnet-20261124", 5),
+    ("create_atomic_dvp_venue", "devnet-20261217", 1),
+    ("update_venue_key", "devnet-20261217", 2),
+];
+
+/// The local capture of `kind` with its record count, or None, with a note, when it is absent.
+pub(crate) fn local_capture(kind: &str) -> Option<(String, usize)> {
+    let Some((_, dir, records)) = LOCAL_CAPTURES.iter().find(|(k, _, _)| *k == kind) else {
+        panic!("{kind} is not a local capture");
+    };
+    let path = format!(
+        "{}/tests/fixtures/{dir}/local/{kind}.jsonl",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    match std::fs::read_to_string(&path) {
+        Ok(body) => Some((body, *records)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("skipped: {path} is absent; local captures are kept out of git");
+            None
+        }
+        Err(e) => panic!("{path}: {e}"),
+    }
+}
+
+/// Every local capture present on this machine, read once: kind, text and record count.
+pub(crate) fn local_captures() -> &'static [(&'static str, String, usize)] {
+    static LOADED: std::sync::OnceLock<Vec<(&'static str, String, usize)>> =
+        std::sync::OnceLock::new();
+    LOADED.get_or_init(|| {
+        LOCAL_CAPTURES
+            .iter()
+            .filter_map(|(kind, _, _)| {
+                local_capture(kind).map(|(body, records)| (*kind, body, records))
+            })
+            .collect()
+    })
+}

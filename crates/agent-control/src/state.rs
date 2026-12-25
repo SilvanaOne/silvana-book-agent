@@ -1522,7 +1522,7 @@ mod tests {
         let mut wrong_party = testkit::policy_doc(&chain.state, 2, now, DEFAULT_LINKED_RULES);
         wrong_party.agent_party = crate::party::PartyId::parse(&format!(
             "other::{}",
-            crate::party::namespace_for_key(&[7; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.7"))
         ))
         .unwrap();
         for (doc, expected) in [

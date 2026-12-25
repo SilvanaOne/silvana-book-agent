@@ -14,6 +14,7 @@ members = [
     "crates/signing-gate",
     "crates/local-operational-signer",
     "crates/agent-store",
+    "crates/test-keys",
     "examples/buy_cc",
 ]
 default-members = [
@@ -30,10 +31,11 @@ default-members = [
     "crates/signing-gate",
     "crates/local-operational-signer",
     "crates/agent-store",
+    "crates/test-keys",
 ]
 
 [workspace.package]
-version = "0.8.1"
+version = "0.8.2"
 edition = "2024"
 authors = ["DFST"]
 license = "Apache-2.0"

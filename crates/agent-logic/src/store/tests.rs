@@ -201,7 +201,8 @@ async fn signer_mode_starts_from_its_config_its_scope_and_its_marker() {
 }
 
 #[test]
-fn the_store_s_config_may_not_redirect_the_signer_or_hold_keys() {
+fn the_store_s_config_may_not_redirect_the_signer_answer_a_confirmation_or_hold_keys() {
+    assert!(HOST_KEYS.contains(&PROMPT_FDS_ENV));
     for name in HOST_KEYS.iter().chain(PRIVATE_KEY_ENV_VARS.iter()) {
         assert!(agent_store::RESERVED_ENV.contains(name), "{name} is refused by the agent but not by the stores");
         let config = AgentConfig {

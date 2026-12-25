@@ -82,13 +82,16 @@ usdcx = ["dep:alloy-consensus", "dep:alloy-json-rpc", "dep:alloy-primitives", "d
 # `test-util` (not part of tokio's "full") gives tests a pausable clock, so the
 # DvpProposal GC gate's 15-minute timeout is reachable without waiting for it.
 tokio = { workspace = true, features = ["test-util"] }
-# Prepared-transaction fixtures and deterministic control logs.
+# Prepared-transaction fixtures and control logs.
 prost = { workspace = true }
 agent-logic = { path = "../agent-logic", features = ["testkit"] }
 agent-controller = { path = "../agent-controller", features = ["testkit"] }
 # Sample keys, records and ceremonies.
-signing-gate = { path = "../signing-gate", features = ["local"] }
+signing-gate = { path = "../signing-gate", features = ["testkit"] }
 # The reference signer, run in a test, and its tokens.
 local-operational-signer = { path = "../local-operational-signer" }
 agent-store = { path = "../agent-store", features = ["token"] }
 p384 = { workspace = true }
+# Keys made at run time, a WebAuthn key among them.
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384", "k256"] }

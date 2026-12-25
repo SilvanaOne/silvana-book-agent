@@ -18,3 +18,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rand.workspace = true
+test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p384"] }

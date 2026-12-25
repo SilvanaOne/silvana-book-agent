@@ -233,7 +233,11 @@ mod tests {
             "d".repeat(61)
         );
         assert_eq!(host.len(), 253);
-        let party = format!("{}::{}", "h".repeat(185), namespace_for_key(&[7; 32]));
+        let party = format!(
+            "{}::{}",
+            "h".repeat(185),
+            namespace_for_key(&test_keys::dummy::<32>("party.7"))
+        );
         let long = ControllerChallenge {
             network: Network::Mainnet,
             rpc: RpId::parse(&host).unwrap(),
@@ -395,8 +399,11 @@ mod tests {
                 "{secs}"
             );
         }
-        let other_party =
-            PartyId::parse(&format!("agent-2::{}", namespace_for_key(&[9; 32]))).unwrap();
+        let other_party = PartyId::parse(&format!(
+            "agent-2::{}",
+            namespace_for_key(&test_keys::dummy::<32>("party.9"))
+        ))
+        .unwrap();
         let cases = [
             (
                 ExpectedChallenge {

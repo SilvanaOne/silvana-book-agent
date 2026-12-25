@@ -1072,7 +1072,7 @@ mod tests {
         .unwrap();
 
         let now = UtcTime::from_unix_secs(1_700_000_000).unwrap();
-        let ctrl_pk = ed25519_dalek::SigningKey::from_bytes(&[0x41; 32])
+        let ctrl_pk = test_keys::ed25519::signing_key("cloud_agent.control.sync.owner_controller")
             .verifying_key()
             .to_bytes();
         let controller = ControllerDescriptor::new(

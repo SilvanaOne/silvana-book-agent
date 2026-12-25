@@ -1544,16 +1544,25 @@ mod tests {
     }
 
     fn sample_p384_key() -> PartyPublicKey {
-        use p384::pkcs8::EncodePublicKey;
-        let sk = p384::SecretKey::from_slice(&[0x22; 48]).unwrap();
-        let spki: [u8; message_signing::P384_SPKI_LEN] = sk
-            .public_key()
-            .to_public_key_der()
-            .unwrap()
-            .as_bytes()
-            .try_into()
-            .unwrap();
-        PartyPublicKey::EcP384(spki)
+        p384_key("root1_p384")
+    }
+
+    /// The P-384 key of `name`, made for this run.
+    fn p384_key(name: &str) -> PartyPublicKey {
+        let spki = test_keys::p384::spki_der(format!("signing_gate.topology.{name}"));
+        PartyPublicKey::EcP384(spki.try_into().unwrap())
+    }
+
+    /// Not a key: these tests only compare and hash the bytes of an Ed25519 key.
+    fn ed25519_stand_in(name: &str) -> PartyPublicKey {
+        PartyPublicKey::Ed25519(test_keys::dummy(&format!("topology.{name}")))
+    }
+
+    /// Not a key: a P-384 SPKI header around stand-in bytes, for tests that only compare and hash them.
+    fn p384_stand_in(name: &str) -> PartyPublicKey {
+        let mut spki = message_signing::P384_SPKI_PREFIX.to_vec();
+        spki.extend_from_slice(&test_keys::dummy::<96>(&format!("signing_gate.topology.{name}")));
+        PartyPublicKey::EcP384(spki.try_into().unwrap())
     }
 
     fn valid_v30_self_signed_p2p(key: &PartyPublicKey) -> (String, Vec<Vec<u8>>) {
@@ -1669,7 +1678,7 @@ mod tests {
         assert_eq!(SIGNING_KEY_SPEC_ED25519, 1);
         assert_eq!(SIGNING_KEY_SPEC_EC_P384, 3);
 
-        let ed = PartyPublicKey::Ed25519([0x11; 32]);
+        let ed = ed25519_stand_in("ed25519_ours");
         let p384_key = sample_p384_key();
 
         for key in [&ed, &p384_key] {
@@ -1772,25 +1781,24 @@ mod tests {
     #[test]
     fn known_answer_v30_and_v31_wire_fixtures_and_multihashes_verify() {
         const ED_V30_PARTY: &str =
-            "agent::12200205734e0ef4afadcf3873cafbb4b8954912a4eb6c11123340ab170e4302e477";
-        const ED_V30_TX_HEX: &str = "0ab201080110011aab014aa8010a4b6167656e743a3a313232303032303537333465306566346166616463663338373363616662623462383935343931326134656236633131313233333430616231373065343330326534373710011a1a0a165041523a3a73696c76616e613a3a31323230616263641002323b0a3710041a2c302a300506032b657003210011111111111111111111111111111111111111111111111111111111111111112a0301050430011001101e";
+            "agent::12200c9e5f9efad24c942de9d4dba1ecd32d25158914739ba8d23f1dcfb908595501";
+        const ED_V30_TX_HEX: &str = "0ab201080110011aab014aa8010a4b6167656e743a3a313232303063396535663965666164323463393432646539643464626131656364333264323531353839313437333962613864323366316463666239303835393535303110011a1a0a165041523a3a73696c76616e613a3a31323230616263641002323b0a3710041a2c302a300506032b657003210064756d6d793a746f706f6c6f67792e6b61745f656432353531392f64756d6d792a0301050430011001101e";
         const ED_V30_MH_HEX: &str =
-            "12209fa9ac18387560e277407b3894855c407af2f3312534ad71756fb1a39907dad6";
-        const ED_V31_TX_HEX: &str = "0ab401080110011aad014aaa010a4b6167656e743a3a313232303032303537333465306566346166616463663338373363616662623462383935343931326134656236633131313233333430616231373065343330326534373710011a1c0a165041523a3a73696c76616e613a3a313232306162636410021804223b0a3710041a2c302a300506032b657003210011111111111111111111111111111111111111111111111111111111111111112a0301050430011001101f";
+            "122084698390df0e610835402f9fa2c839c0db13bf187596d3e8786a4bf57df3f5ad";
+        const ED_V31_TX_HEX: &str = "0ab401080110011aad014aaa010a4b6167656e743a3a313232303063396535663965666164323463393432646539643464626131656364333264323531353839313437333962613864323366316463666239303835393535303110011a1c0a165041523a3a73696c76616e613a3a313232306162636410021804223b0a3710041a2c302a300506032b657003210064756d6d793a746f706f6c6f67792e6b61745f656432353531392f64756d6d792a0301050430011001101f";
         const ED_V31_MH_HEX: &str =
-            "12203e85e34289ba5e2ae1f022e5a1b7bb8a6729edfd9a16e8c2d9c7d1c71ad08790";
-        const P384_SPKI_HEX: &str = "3076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f";
+            "1220bd2ebc18f10e5c6a4880f1f1f01636ef9587965f49a1bce682c48cdf027087e8";
         const P384_PARTY: &str =
-            "agent::1220aeca7e02c7f4334e27651162ad72c6f1817608c556d4ea9442d455673d798d8a";
-        const P384_V30_TX_HEX: &str = "0a8002080110011af9014af6010a4b6167656e743a3a313232306165636137653032633766343333346532373635313136326164373263366631383137363038633535366434656139343432643435353637336437393864386110011a1a0a165041523a3a73696c76616e613a3a313232306162636410023288010a830110041a783076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f2a0301050430031001101e";
+            "agent::1220fa42e43bea9dea864e87afd0c018d4cf7875ed401148b59bc8ed09bacf1fcf91";
+        const P384_V30_TX_HEX: &str = "0a8002080110011af9014af6010a4b6167656e743a3a313232306661343265343362656139646561383634653837616664306330313864346366373837356564343031313438623539626338656430396261636631666366393110011a1a0a165041523a3a73696c76616e613a3a313232306162636410023288010a830110041a783076301006072a8648ce3d020106052b810400220362000464756d6d793a7369676e696e675f676174652e746f706f6c6f67792e6b61745f703338342f64756d6d793a7369676e696e675f676174652e746f706f6c6f67792e6b61745f703338342f64756d6d793a7369676e696e675f676174652e746f702a0301050430031001101e";
         const P384_V30_MH_HEX: &str =
-            "1220f0ad50b2343a908275f03ae614d72994501b22f338e7bf68cf6f3f2684cc345a";
-        const P384_V31_TX_HEX: &str = "0a8202080110011afb014af8010a4b6167656e743a3a313232306165636137653032633766343333346532373635313136326164373263366631383137363038633535366434656139343432643435353637336437393864386110011a1c0a165041523a3a73696c76616e613a3a3132323061626364100218042288010a830110041a783076301006072a8648ce3d020106052b8104002203620004aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab73617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f2a0301050430031001101f";
+            "1220d142bbc94d531eccb52b3ee83ad6c28ec9ad1336cc02c41fca49d7f5843d9034";
+        const P384_V31_TX_HEX: &str = "0a8202080110011afb014af8010a4b6167656e743a3a313232306661343265343362656139646561383634653837616664306330313864346366373837356564343031313438623539626338656430396261636631666366393110011a1c0a165041523a3a73696c76616e613a3a3132323061626364100218042288010a830110041a783076301006072a8648ce3d020106052b810400220362000464756d6d793a7369676e696e675f676174652e746f706f6c6f67792e6b61745f703338342f64756d6d793a7369676e696e675f676174652e746f706f6c6f67792e6b61745f703338342f64756d6d793a7369676e696e675f676174652e746f702a0301050430031001101f";
         const P384_V31_MH_HEX: &str =
-            "12200d847f90135f63aacb79cbab0ac8847d45cc8eecf22b5d39728b597fe6e0f20c";
+            "1220e6e259bb4b4d53fd0ec304ea564122e48fad62909d675f3f5ecb478c5c0a52c2";
 
-        let ed_key = PartyPublicKey::Ed25519([0x11; 32]);
-        let p384_key = PartyPublicKey::from_hex(P384_SPKI_HEX).unwrap();
+        let ed_key = ed25519_stand_in("kat_ed25519");
+        let p384_key = p384_stand_in("kat_p384");
 
         for (ver, key, party, tx_hex, mh_hex) in [
             (30u8, &ed_key, ED_V30_PARTY, ED_V30_TX_HEX, ED_V30_MH_HEX),
@@ -1812,8 +1820,9 @@ mod tests {
 
     #[test]
     fn mismatched_multihash_foreign_key_or_bad_usage_state_is_refused() {
-        let our_key = PartyPublicKey::Ed25519([0x11; 32]);
-        let other_key = PartyPublicKey::Ed25519([0x99; 32]);
+        let our_key = ed25519_stand_in("ed25519_ours");
+        let other_key = ed25519_stand_in("ed25519_other");
+        assert_ne!(our_key, other_key, "a stranger's key");
         let (party_id, txs) = valid_legacy_3tx_v30(&our_key);
         let mut bad_mh = compute_multi_transaction_hash(&txs).unwrap();
         bad_mh[5] ^= 0xFF;
@@ -2136,17 +2145,16 @@ mod tests {
         assert!(err.to_string().contains("versioned topology wrapper"), "{err}");
     }
 
-    fn sample_ml_dsa_65_key(seed_byte: u8) -> PartyPublicKey {
-        use fips204::ml_dsa_65;
-        use fips204::traits::{KeyGen, SerDes};
-        let (pk, _sk) = ml_dsa_65::KG::keygen_from_seed(&[seed_byte; 32]);
+    fn sample_ml_dsa_65_key(name: &str) -> PartyPublicKey {
+        use fips204::traits::SerDes;
+        let (pk, _sk) = test_keys::mldsa65::keypair(format!("signing_gate.topology.{name}"));
         PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap()
     }
 
     #[test]
     fn ml_dsa_65_v30_v31_and_legacy_3tx_topology_verify_and_reject_tamper() {
-        let our_key = sample_ml_dsa_65_key(0x55);
-        let other_key = sample_ml_dsa_65_key(0x66);
+        let our_key = sample_ml_dsa_65_key("mldsa65_ours");
+        let other_key = sample_ml_dsa_65_key("mldsa65_other");
 
         for (party_id, txs) in [
             valid_v30_self_signed_p2p(&our_key),
@@ -2185,20 +2193,9 @@ mod tests {
         assert_eq!(HOSTING_STATE_ACTIVE, 4);
 
         let r1_p384 = sample_p384_key();
-        let r1_mldsa = sample_ml_dsa_65_key(0x11);
-        let op1_p384 = {
-            use p384::pkcs8::EncodePublicKey;
-            let sk = p384::SecretKey::from_slice(&[0x33; 48]).unwrap();
-            PartyPublicKey::EcP384(
-                sk.public_key()
-                    .to_public_key_der()
-                    .unwrap()
-                    .as_bytes()
-                    .try_into()
-                    .unwrap(),
-            )
-        };
-        let op1_mldsa = sample_ml_dsa_65_key(0x22);
+        let r1_mldsa = sample_ml_dsa_65_key("root1_mldsa65");
+        let op1_p384 = p384_key("op1_p384");
+        let op1_mldsa = sample_ml_dsa_65_key("op1_mldsa65");
         let roots = [r1_p384.clone(), r1_mldsa.clone()];
         let ops = [op1_p384.clone(), op1_mldsa.clone()];
         let fp0 = roots[0].canton_fingerprint();
@@ -2309,7 +2306,7 @@ mod tests {
         .is_err());
 
         // Operational rotation (serial=2) and hosting update (serial=3) verify.
-        let op2_mldsa = sample_ml_dsa_65_key(0x44);
+        let op2_mldsa = sample_ml_dsa_65_key("op2_mldsa65");
         let new_ops = [op1_p384, op2_mldsa];
         let (op_rot_bytes, op_rot_hash) = make_composite_p2p(
             &party_id,
@@ -2376,7 +2373,7 @@ mod tests {
         assert_eq!(update.hosts[1].permission, PARTICIPANT_PERMISSION_OBSERVATION);
 
         // Root rotation (serial=2) targeting permanent genesis namespace verifies.
-        let r2_mldsa = sample_ml_dsa_65_key(0x77);
+        let r2_mldsa = sample_ml_dsa_65_key("root2_mldsa65");
         let new_roots = [r1_p384, r2_mldsa];
         let r2_nsd0 = make_composite_nsd(
             &new_roots[0],
@@ -2394,15 +2391,9 @@ mod tests {
 
     #[test]
     fn composite_onboarding_returns_the_local_multihash_and_refuses_any_other() {
-        let roots = [sample_p384_key(), sample_ml_dsa_65_key(0x11)];
-        let op_p384 = {
-            use p384::pkcs8::EncodePublicKey;
-            let sk = p384::SecretKey::from_slice(&[0x33; 48]).unwrap();
-            PartyPublicKey::EcP384(
-                sk.public_key().to_public_key_der().unwrap().as_bytes().try_into().unwrap(),
-            )
-        };
-        let ops = [op_p384, sample_ml_dsa_65_key(0x22)];
+        let roots = [sample_p384_key(), sample_ml_dsa_65_key("root1_mldsa65")];
+        let op_p384 = p384_key("op1_p384");
+        let ops = [op_p384, sample_ml_dsa_65_key("op1_mldsa65")];
         let fp0 = roots[0].canton_fingerprint();
         let fp1 = roots[1].canton_fingerprint();
         let ns = message_signing::compute_decentralized_namespace(&[&fp0, &fp1]).unwrap();

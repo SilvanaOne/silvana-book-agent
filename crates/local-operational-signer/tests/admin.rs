@@ -41,7 +41,7 @@ fn party(tag: char) -> String {
 
 fn server_env(dir: &Path, extra: &str) -> PathBuf {
     let path = dir.join(format!("server-{}.env", extra.len()));
-    let ledger = bs58::encode([5u8; 32]).into_string();
+    let ledger = bs58::encode(test_keys::dummy::<32>("admin.ledger_key")).into_string();
     let text = format!(
         "DSO={}\nPARTY_FEE={}\nPARTY_PREPAID_TRAFFIC={}\nPARTY_TRAFFIC_FEE={}\nPARTY_SETTLEMENT_OPERATOR={}\nLEDGER_SERVICE_PUBLIC_KEY={ledger}\nORDERBOOK_GRPC_URL=https://orderbook-devnet.example:443\n{extra}",
         format!("DSO::1220{}", "c".repeat(64)),

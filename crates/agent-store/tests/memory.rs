@@ -1,7 +1,8 @@
 use agent_store::memory::MemoryStore;
 use agent_store::testing::{Caps, Ground, conformance};
 use agent_store::{
-    AgentConfig, ConfigSource, Level, LogEvent, LogSink, Scope, StoreCode, StoreError, Version, check_batch, check_config,
+    AgentConfig, ConfigSource, Level, LogEvent, LogSink, RESERVED_ENV, Scope, StoreCode, StoreError, Version, check_batch,
+    check_config,
 };
 
 #[tokio::test]
@@ -38,6 +39,18 @@ fn config_checks() {
     }
     let big = "x".repeat(agent_store::MAX_CONFIG);
     assert_eq!(check_config(&config(&[("A", &big)])).unwrap_err().code(), StoreCode::TooLarge);
+}
+
+#[test]
+fn a_config_may_not_set_what_the_host_gives_or_hold_a_key() {
+    for name in ["SIGNER_JWT", "AGENT_STORE", "CLOUD_AGENT_PROMPT_FDS", "PARTY_AGENT_PRIVATE_KEY"] {
+        assert!(RESERVED_ENV.contains(&name), "{name}");
+    }
+    for name in RESERVED_ENV {
+        let refused = check_config(&config(&[("LOG_LEVEL", "info"), (name, "3,4")])).unwrap_err();
+        assert_eq!(refused.code(), StoreCode::Malformed, "{name}");
+        assert!(refused.to_string().contains(name), "{name}: {refused}");
+    }
 }
 
 fn event(ms: i64, line: &str) -> LogEvent {

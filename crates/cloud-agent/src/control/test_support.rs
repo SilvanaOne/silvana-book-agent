@@ -14,7 +14,7 @@ use agent_control::{
 };
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::{ControlEnv, ControlMarker, ControlStore, MARKER_ENV};
-use agent_logic::control_store::testing::{TestChain, party_for};
+use agent_logic::control_store::testing::{TestChain, controller_seed, party_for};
 use orderbook_proto::orderbook::{
     AckPolicyRequest, AckPolicyResponse, AppendControlEntriesRequest, AppendControlEntriesResponse,
     ControlHead, ControlLinkPurpose, ControlLinkStatus, ControlLogEntry, ControlPolicyStatus,
@@ -870,6 +870,11 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 impl TestAgent {
+    /// An agent with this run's key for `tag`: each tag names its own agent and party.
+    pub(crate) fn temp(rpc: &FakeRpc, tag: &str) -> Self {
+        Self::new(test_keys::seed32(format!("cloud_agent.control.test_agent.{tag}")), rpc, tag)
+    }
+
     pub(crate) fn new(seed: [u8; 32], rpc: &FakeRpc, tag: &str) -> Self {
         let party = party_for(seed, "agent-1").unwrap();
         let mut config = BaseConfig::test_minimal().unwrap();
@@ -962,7 +967,7 @@ pub(crate) fn offer(rpc: &FakeRpc, purpose: LinkPurpose, party: Option<&PartyId>
     let controllers = controller_seeds
         .iter()
         .map(|seed| {
-            let key = ed25519_dalek::SigningKey::from_bytes(&[*seed; 32]).verifying_key().to_bytes();
+            let key = ed25519_dalek::SigningKey::from_bytes(&controller_seed(*seed)).verifying_key().to_bytes();
             ControllerDescriptor::new(
                 ControllerKey::Ed25519(key),
                 Label::parse(&format!("Key {seed}")).unwrap(),
@@ -1782,7 +1787,7 @@ mod tests {
     use agent_logic::control_store::PendingStatus;
 
     fn add_ed25519(seed: u8, yes: bool) -> ControlCommands {
-        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes();
+        let key = ed25519_dalek::SigningKey::from_bytes(&controller_seed(seed)).verifying_key().to_bytes();
         ControlCommands::Add {
             code: None,
             ed25519: Some(hex::encode(key)),
@@ -1795,7 +1800,7 @@ mod tests {
     #[tokio::test]
     async fn link_refuses_a_commitment_mismatch_then_signs_and_uploads_seq_1() {
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0xa1; 32], &rpc, "link");
+        let agent = TestAgent::temp(&rpc, "link");
         let (code, bytes) = offer(&rpc, LinkPurpose::Link, Some(&agent.party), &[0x31, 0x32]);
         let (_, other) = offer(&rpc, LinkPurpose::Link, Some(&agent.party), &[0x33]);
         let commitment = agent_control::parse_link_code(&code).unwrap().to_string();
@@ -1834,7 +1839,7 @@ mod tests {
             &[signature.clone(), vec![0]].concat()
         ));
         for seed in [0x31u8, 0x32] {
-            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key().to_bytes();
+            let key = ed25519_dalek::SigningKey::from_bytes(&controller_seed(seed)).verifying_key().to_bytes();
             let id = agent_control::controller_id_for(agent_control::ControllerType::Ed25519, &key);
             assert!(out.contains(&id.fingerprint()), "{out}");
         }
@@ -1864,14 +1869,14 @@ mod tests {
         let served = super::super::pins::fetch(&rpc.url).await.unwrap();
         assert_eq!(served, vec![("PARTY_FEE", other.clone()), ("PARTY_PREPAID_TRAFFIC", traffic.clone())]);
         // Not confirmed: nothing is pinned.
-        let refused = TestAgent::new([0x16; 32], &rpc, "link-pins-no");
+        let refused = TestAgent::temp(&rpc, "link-pins-no");
         let (code, _) = offer(&rpc, LinkPurpose::Link, Some(&refused.party), &[0x3a]);
         let (result, out) = refused.run(link_cmd(&code), &["no"]).await;
         assert!(result.is_err());
         assert!(out.contains(&format!("PARTY_PREPAID_TRAFFIC={traffic}")), "{out}");
         assert_eq!(crate::read_env_value(&refused.env_file, "PARTY_PREPAID_TRAFFIC"), None);
         // PARTY_FEE is pinned locally already: only the traffic party is shown and written.
-        let agent = TestAgent::new([0x17; 32], &rpc, "link-pins");
+        let agent = TestAgent::temp(&rpc, "link-pins");
         crate::upsert_env_value(&agent.env_file, "PARTY_FEE", &fee).unwrap();
         let (code, _) = offer(&rpc, LinkPurpose::Link, Some(&agent.party), &[0x3b]);
         let (result, out) = agent.run(link_cmd(&code), &["link"]).await;
@@ -1891,7 +1896,7 @@ mod tests {
     async fn link_is_refused_while_anything_is_pending() {
         let rpc = FakeRpc::start().await;
         // A refused pending entry blocks every new signature, link included.
-        let mut agent = TestAgent::new([0xa2; 32], &rpc, "pending-link");
+        let mut agent = TestAgent::temp(&rpc, "pending-link");
         let ctx = agent.context().await;
         let pending = agent.chain.link_pending(0x21).unwrap();
         {
@@ -1907,7 +1912,7 @@ mod tests {
 
         // A controller whose add is still pending blocks a link too.
         let rpc = FakeRpc::start().await;
-        let mut linked = TestAgent::new([0xa3; 32], &rpc, "pending-add");
+        let mut linked = TestAgent::temp(&rpc, "pending-add");
         linked.linked(&rpc, 1).await;
         let (code, _) = offer(&rpc, LinkPurpose::Link, Some(&linked.party), &[0x35]);
         let (result, _) = linked.run(link_cmd(&code), &["link"]).await;
@@ -1919,7 +1924,7 @@ mod tests {
     #[tokio::test]
     async fn removing_the_last_holder_needs_force_and_the_typed_freeze() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa4; 32], &rpc, "remove");
+        let mut agent = TestAgent::temp(&rpc, "remove");
         agent.linked(&rpc, 1).await;
         let remove = |force: bool, yes: bool| ControlCommands::Remove { controller: "Test key".into(), force, yes };
         let (result, _) = agent.run(remove(false, false), &["remove"]).await;
@@ -1943,9 +1948,9 @@ mod tests {
     #[tokio::test]
     async fn adding_a_direct_key_no_policy_scopes_warns_before_the_confirmation() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0x18; 32], &rpc, "add-unscoped");
+        let mut agent = TestAgent::temp(&rpc, "add-unscoped");
         agent.linked(&rpc, 1).await;
-        let key = ed25519_dalek::SigningKey::from_bytes(&[0x75; 32]).verifying_key().to_bytes();
+        let key = test_keys::ed25519::signing_key("cloud_agent.control.test_support.bot").verifying_key().to_bytes();
         let add = ControlCommands::Add {
             code: None,
             ed25519: Some(hex::encode(key)),
@@ -1967,7 +1972,7 @@ mod tests {
     #[tokio::test]
     async fn add_by_key_and_capability_changes_follow_the_minimum_rule() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa5; 32], &rpc, "add");
+        let mut agent = TestAgent::temp(&rpc, "add");
         agent.linked(&rpc, 1).await;
         let (result, out) = agent.run(add_ed25519(0x51, false), &["add"]).await;
         result.unwrap();
@@ -1988,7 +1993,7 @@ mod tests {
     #[tokio::test]
     async fn show_offline_reads_only_the_local_copy() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa6; 32], &rpc, "show");
+        let mut agent = TestAgent::temp(&rpc, "show");
         agent.linked(&rpc, 2).await;
         rpc.state().calls.clear();
         let (result, out) = agent.run(ControlCommands::Show { json: false, offline: true }, &[]).await;
@@ -2020,7 +2025,7 @@ mod tests {
     #[tokio::test]
     async fn show_names_the_traffic_fee_pin_in_text_and_json() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa9; 32], &rpc, "show-traffic-fee");
+        let mut agent = TestAgent::temp(&rpc, "show-traffic-fee");
         let traffic_fee = format!("traffic-fee::1220{}", "d".repeat(64));
         agent.config.party_traffic_fee = Some(traffic_fee.clone());
         let (result, out) = agent.run(ControlCommands::Show { json: false, offline: true }, &[]).await;
@@ -2044,7 +2049,7 @@ mod tests {
     #[tokio::test]
     async fn sync_uploads_a_missing_tail_and_a_remote_ahead_refuses() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa7; 32], &rpc, "sync");
+        let mut agent = TestAgent::temp(&rpc, "sync");
         agent.linked(&rpc, 3).await;
         rpc.state().entries.truncate(1);
         let (result, out) = agent.run(ControlCommands::Sync, &[]).await;
@@ -2055,7 +2060,7 @@ mod tests {
 
         // The rpc ahead of the local copy: refused, both heads named, nothing signed.
         let rpc = FakeRpc::start().await;
-        let ahead = TestAgent::new([0xa8; 32], &rpc, "ahead");
+        let ahead = TestAgent::temp(&rpc, "ahead");
         let chain = TestChain::build(ahead.seed, &ahead.party, Network::Devnet, 2).unwrap();
         let store = ahead.store();
         let lock = store.lock().await.unwrap();
@@ -2074,7 +2079,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_entry_is_accepted_refused_and_never_re_signed() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xa9; 32], &rpc, "pending");
+        let mut agent = TestAgent::temp(&rpc, "pending");
         agent.linked(&rpc, 1).await;
         let ctx = agent.context().await;
         // The rpc stored the entry but the reply was lost: sync accepts it.
@@ -2126,7 +2131,7 @@ mod tests {
     #[tokio::test]
     async fn a_clock_off_by_more_than_a_minute_refuses_before_signing() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xaa; 32], &rpc, "skew");
+        let mut agent = TestAgent::temp(&rpc, "skew");
         agent.linked(&rpc, 1).await;
         rpc.state().clock_offset_secs = 300;
         let (result, _) = agent.run(add_ed25519(0x71, true), &[]).await;
@@ -2142,7 +2147,7 @@ mod tests {
     #[tokio::test]
     async fn restore_rebuilds_a_deleted_control_dir_from_the_rpc() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xab; 32], &rpc, "restore");
+        let mut agent = TestAgent::temp(&rpc, "restore");
         agent.linked(&rpc, 2).await;
         let marker = agent.marker().unwrap();
         std::fs::remove_dir_all(agent.store().dir()).unwrap();
@@ -2198,7 +2203,8 @@ mod tests {
         assert!(text.contains(&hex::encode(public)) && text.contains(&fingerprint), "{text}");
         assert!(run_controller_with(ControllerCommands::Keygen { dir: dir.clone() }, &Scripted::none(), &mut Vec::new()).await.is_err());
 
-        let party = party_for([0xac; 32], "agent-1").unwrap();
+        let agent_seed = test_keys::seed32("cloud_agent.control.test_support.keygen_agent");
+        let party = party_for(agent_seed, "agent-1").unwrap();
         let policy = policy_for(&party, Network::Devnet);
         let sign = |network: &str, payload: &[u8]| ControllerCommands::Sign {
             key: dir.join(KEY_FILE),
@@ -2219,7 +2225,7 @@ mod tests {
         // Another network, a foreign scheme or no confirmation: no signature.
         let err = run_controller_with(sign("mainnet", &policy), &Scripted::new(["sign"]), &mut Vec::new()).await.unwrap_err();
         assert!(err.to_string().contains("not mainnet"), "{err}");
-        let chain = TestChain::build([0xac; 32], &party, Network::Devnet, 1).unwrap();
+        let chain = TestChain::build(agent_seed, &party, Network::Devnet, 1).unwrap();
         let err = run_controller_with(sign("devnet", chain.entries[0].bytes()), &Scripted::new(["sign"]), &mut Vec::new()).await.unwrap_err();
         assert!(err.to_string().contains("only policy, command or read-session"), "{err}");
         // A sign-in challenge is refused too, even one that names this key.
@@ -2247,7 +2253,7 @@ mod tests {
     #[tokio::test]
     async fn an_append_token_claims_the_head_after_the_upload_and_others_the_accepted_one() {
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0xad; 32], &rpc, "append-claim");
+        let agent = TestAgent::temp(&rpc, "append-claim");
         let (code, _) = offer(&rpc, LinkPurpose::Link, Some(&agent.party), &[0x36]);
         let (result, _) = agent.run(link_cmd(&code), &["link"]).await;
         result.unwrap();
@@ -2277,7 +2283,7 @@ mod tests {
         use agent_logic::control_store::ControlLock;
         use super::super::rpc::{AppendTokenSource, ControlRpc};
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xae; 32], &rpc, "append-rules");
+        let mut agent = TestAgent::temp(&rpc, "append-rules");
         agent.linked(&rpc, 1).await;
         let ctx = agent.context().await;
         let now = agent_logic::clock::now_secs_i64();
@@ -2319,7 +2325,7 @@ mod tests {
 
         // A backdated entry above the stored tip and the recorded heads: 4090.
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb0; 32], &rpc, "append-skew");
+        let mut agent = TestAgent::temp(&rpc, "append-skew");
         agent.linked(&rpc, 1).await;
         let ctx = agent.context().await;
         let old = agent.chain.add_pending(0x55).unwrap();
@@ -2338,7 +2344,7 @@ mod tests {
     #[tokio::test]
     async fn the_rpc_clock_comes_from_server_time_then_the_date_header() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xaf; 32], &rpc, "server-time");
+        let mut agent = TestAgent::temp(&rpc, "server-time");
         agent.linked(&rpc, 1).await;
         rpc.state().clock_offset_secs = 300;
         // Without the fake's date header the transport still sends one at the real time,
@@ -2367,7 +2373,7 @@ mod tests {
     #[tokio::test]
     async fn an_invite_link_at_onboarding_prints_the_party_fingerprint() {
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0xb1; 32], &rpc, "invite");
+        let agent = TestAgent::temp(&rpc, "invite");
         let (code, _) = offer(&rpc, LinkPurpose::Link, None, &[0x37]);
         let commitment = agent_control::parse_link_code(&code).unwrap();
         let ctx = agent.context().await;
@@ -2389,13 +2395,11 @@ mod tests {
     #[tokio::test]
     async fn an_invite_link_says_what_to_check_on_the_agent_page_before_the_prompt() {
         use agent_control::{BackupPolicy, Origin, RpId, RpPolicy, WebAuthnKey};
+        use p256::pkcs8::EncodePublicKey as _;
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0xf3; 32], &rpc, "invite-check");
-        let spki = hex::decode(
-            "3059301306072a8648ce3d020106082a8648ce3d03010703420004261efbd3550cf068ef013ed7366ba32f\
-             5d6fe557b4b2abce8ade58cba168a55e1788a0b29a56a6abec4084c0c96bd3dcbca6b507f35dbea9e985708479d8bdc9",
-        )
-        .unwrap();
+        let agent = TestAgent::temp(&rpc, "invite-check");
+        let mac_key = test_keys::p256::signing_key("cloud_agent.control.test_support.mac_passkey");
+        let spki = mac_key.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec();
         let rp_id = RpId::parse(RpPolicy::DEVNET_RP_ID).unwrap();
         let origins = vec![Origin::parse("https://book-devnet.silvana.link").unwrap()];
         let key = WebAuthnKey::new(&spki, vec![7u8; 16], rp_id, origins, BackupPolicy::Any).unwrap();
@@ -2434,9 +2438,7 @@ mod tests {
         let rpc = FakeRpc::start().await;
         let invite = "AGT-A4DQOBYHA4DQOBYHA4DQOBYHA4";
         for (idx, answer) in [(0xd1u8, "skip"), (0xd2u8, "")] {
-            let mut agent_seed = [idx; 32];
-            agent_seed[0] = 0x5f;
-            let agent = TestAgent::new(agent_seed, &rpc, &format!("invite-skip-{idx}"));
+            let agent = TestAgent::temp(&rpc, &format!("invite-skip-{idx}"));
             let (code, _) = offer(&rpc, LinkPurpose::Link, None, &[idx.wrapping_add(0x10)]);
             let commitment = agent_control::parse_link_code(&code).unwrap();
             let ctx = agent.context().await;
@@ -2474,7 +2476,7 @@ mod tests {
     #[tokio::test]
     async fn drill_an_edited_row_is_repaired_by_sync() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb2; 32], &rpc, "edited-row");
+        let mut agent = TestAgent::temp(&rpc, "edited-row");
         agent.linked(&rpc, 4).await;
         {
             let mut state = rpc.state();
@@ -2497,7 +2499,7 @@ mod tests {
     #[tokio::test]
     async fn drill_a_deleted_row_is_filled_by_sync() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb3; 32], &rpc, "deleted-row");
+        let mut agent = TestAgent::temp(&rpc, "deleted-row");
         agent.linked(&rpc, 4).await;
         rpc.state().entries.retain(|r| r.seq != 2);
         let (result, out) = agent.run(ControlCommands::Sync, &[]).await;
@@ -2523,7 +2525,7 @@ mod tests {
     #[tokio::test]
     async fn drill_a_validly_signed_different_row_is_refused_as_a_fork() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb4; 32], &rpc, "forked-row");
+        let mut agent = TestAgent::temp(&rpc, "forked-row");
         agent.linked(&rpc, 3).await;
         // Another entry at seq 2, signed by the agent key.
         let mut fork = TestChain::build(agent.seed, &agent.party, Network::Devnet, 1).unwrap();
@@ -2539,7 +2541,7 @@ mod tests {
 
         // Past a broken row: seq 2 edited, seq 3 replaced by another validly signed entry.
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb5; 32], &rpc, "forked-past-broken");
+        let mut agent = TestAgent::temp(&rpc, "forked-past-broken");
         agent.linked(&rpc, 3).await;
         let mut fork = TestChain::build(agent.seed, &agent.party, Network::Devnet, 2).unwrap();
         assert_eq!(fork.entries, agent.chain.entries[..2]);
@@ -2560,7 +2562,7 @@ mod tests {
     #[tokio::test]
     async fn drill_a_span_over_64_entries_is_repaired_in_chunks() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb6; 32], &rpc, "long-repair");
+        let mut agent = TestAgent::temp(&rpc, "long-repair");
         let chain = TestChain::churn(agent.seed, &agent.party, Network::Devnet, 40).unwrap();
         assert_eq!(chain.entries.len(), 81);
         agent.linked_chain(&rpc, chain, &[]).await;
@@ -2604,7 +2606,7 @@ mod tests {
     #[tokio::test]
     async fn drill_one_edited_row_of_200_is_repaired_by_one_upload_claiming_the_tip() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xe8; 32], &rpc, "edited-of-200");
+        let mut agent = TestAgent::temp(&rpc, "edited-of-200");
         let chain = two_hundred(&agent);
         agent.linked_chain(&rpc, chain, &[]).await;
         edit_rows(&rpc, [50]);
@@ -2626,7 +2628,7 @@ mod tests {
     #[tokio::test]
     async fn drill_two_bad_regions_each_claim_the_tip_up_to_the_next_one() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xe9; 32], &rpc, "two-regions");
+        let mut agent = TestAgent::temp(&rpc, "two-regions");
         let chain = two_hundred(&agent);
         agent.linked_chain(&rpc, chain, &[]).await;
         edit_rows(&rpc, 40..=42);
@@ -2646,7 +2648,7 @@ mod tests {
     #[tokio::test]
     async fn drill_a_bad_region_over_64_entries_before_good_rows_claims_each_chunks_tip() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xea; 32], &rpc, "long-region");
+        let mut agent = TestAgent::temp(&rpc, "long-region");
         let chain = two_hundred(&agent);
         agent.linked_chain(&rpc, chain, &[]).await;
         edit_rows(&rpc, 50..=129);
@@ -2665,7 +2667,7 @@ mod tests {
     #[tokio::test]
     async fn an_append_may_claim_a_held_head_above_its_last_entry() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xbf; 32], &rpc, "append-claiming");
+        let mut agent = TestAgent::temp(&rpc, "append-claiming");
         agent.linked(&rpc, 5).await;
         edit_rows(&rpc, [2]);
         let ctx = agent.context().await;
@@ -2694,7 +2696,7 @@ mod tests {
     #[tokio::test]
     async fn a_partial_repair_carries_the_documents_of_the_rows_verified_again() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xc0; 32], &rpc, "reverified-documents");
+        let mut agent = TestAgent::temp(&rpc, "reverified-documents");
         let mut chain = TestChain::churn(agent.seed, &agent.party, Network::Devnet, 40).unwrap();
         let mut documents = Vec::new();
         for _ in 0..3 {
@@ -2723,7 +2725,7 @@ mod tests {
     async fn a_repair_too_large_for_one_request_goes_run_by_run() {
         // Two separate bad rows far apart: past one request, each run is sent alone.
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xbb; 32], &rpc, "runs");
+        let mut agent = TestAgent::temp(&rpc, "runs");
         let chain = TestChain::churn(agent.seed, &agent.party, Network::Devnet, 40).unwrap();
         agent.linked_chain(&rpc, chain, &[]).await;
         {
@@ -2756,7 +2758,7 @@ mod tests {
     #[tokio::test]
     async fn documents_go_in_batches_of_at_most_sixteen_on_every_upload_path() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb7; 32], &rpc, "documents");
+        let mut agent = TestAgent::temp(&rpc, "documents");
         let (chain, documents) = accepting(&agent, 20);
         agent.linked_chain(&rpc, chain, &documents).await;
         // The rows are equal but the rpc lost every document.
@@ -2793,7 +2795,7 @@ mod tests {
     #[tokio::test]
     async fn a_rate_limited_upload_is_retried_and_otherwise_stays_pending() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb8; 32], &rpc, "rate-limited");
+        let mut agent = TestAgent::temp(&rpc, "rate-limited");
         agent.linked(&rpc, 1).await;
         rpc.state().append_failure = Some(refused(4083));
         let (result, _) = agent.run(add_ed25519(0x57, true), &[]).await;
@@ -2818,7 +2820,7 @@ mod tests {
     #[tokio::test]
     async fn drill_a_full_database_restore_needs_the_operator_to_reseed_the_heads_row() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xb9; 32], &rpc, "full-restore");
+        let mut agent = TestAgent::temp(&rpc, "full-restore");
         agent.linked(&rpc, 3).await;
         // A token claim never vouches: with the tail lost and the heads row restored to
         // seq 1, the old entries are refused although every token claims seq 3.
@@ -2856,7 +2858,7 @@ mod tests {
     #[tokio::test]
     async fn the_fake_answers_like_the_rpc() {
         let rpc = FakeRpc::start().await;
-        let mut agent = TestAgent::new([0xba; 32], &rpc, "fake-rules");
+        let mut agent = TestAgent::temp(&rpc, "fake-rules");
         agent.linked(&rpc, 3).await;
         // An unknown descriptor is 4094, refused as permission denied.
         let unknown = agent_control::format_link_code(&agent_control::Commitment([7u8; 16]));
@@ -2930,8 +2932,7 @@ mod tests {
 
     #[test]
     fn caller_of_verifies_p384_es384_control_jwt() {
-        let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::generate();
-        let mut scalar: [u8; 48] = sk.to_bytes().into();
+        let mut scalar = test_keys::p384::scalar("cloud_agent.control.test_support.p384_caller");
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
         agent_logic::signer::SessionManager::mark_test_minimal_key(&agent_control::AgentKey::EcP384(
@@ -2957,8 +2958,7 @@ mod tests {
     #[tokio::test]
     async fn p384_agent_links_and_appends_control_log() {
         let rpc = FakeRpc::start().await;
-        let sk = <p384::SecretKey as p384::elliptic_curve::Generate>::generate();
-        let mut scalar: [u8; 48] = sk.to_bytes().into();
+        let mut scalar = test_keys::p384::scalar("cloud_agent.control.test_support.p384_linking");
         let sealed = agent_logic::secret::SealedPartyKey::seal_p384(&mut scalar).unwrap();
         let pub_key = agent_logic::config::derive_party_public_key(&sealed).unwrap();
         agent_logic::signer::SessionManager::mark_test_minimal_key(&agent_control::AgentKey::EcP384(

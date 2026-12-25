@@ -25,11 +25,23 @@ fn text(line: &serde_json::Value, key: &str) -> String {
     line.get(key).and_then(|v| v.as_str()).unwrap_or_default().to_string()
 }
 
+/// Captures kept out of git, in a `local/` folder beside the others: their tests skip them,
+/// with a note, on a machine that does not have them.
+const LOCAL_CAPTURES: [&str; 1] = ["atomic_dvp_settle"];
+
 fn load(kind: &str) -> Vec<Record> {
-    let path = format!("{FIXTURES}/{kind}.jsonl");
-    let body = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let records: Vec<Record> = body
-        .lines()
+    let mut bodies = Vec::new();
+    for dir in [FIXTURES.to_string(), format!("{FIXTURES}/local")] {
+        let path = format!("{dir}/{kind}.jsonl");
+        match std::fs::read_to_string(&path) {
+            Ok(body) => bodies.push(body),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("{path}: {e}"),
+        }
+    }
+    let records: Vec<Record> = bodies
+        .iter()
+        .flat_map(|body| body.lines())
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let line: serde_json::Value = serde_json::from_str(l).unwrap();
@@ -50,7 +62,11 @@ fn load(kind: &str) -> Vec<Record> {
             }
         })
         .collect();
-    assert!(!records.is_empty(), "{path} has no records");
+    if records.is_empty() && LOCAL_CAPTURES.contains(&kind) {
+        eprintln!("skipped: no local capture of {kind} here; local captures are kept out of git");
+        return records;
+    }
+    assert!(!records.is_empty(), "no records of {kind}");
     records
 }
 

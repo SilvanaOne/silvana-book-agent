@@ -11,6 +11,7 @@ use crate::store::{LeaseBusy, lease};
 struct SlowLogs {
     inner: MemoryStore,
     delay: Duration,
+    released: Arc<Mutex<Option<Instant>>>,
 }
 
 impl StateStore for SlowLogs {
@@ -41,7 +42,9 @@ impl LeaseStore for SlowLogs {
     }
 
     async fn release(&self, scope: &Scope, lease: &Lease) -> agent_store::Result<()> {
-        self.inner.release(scope, lease).await
+        self.inner.release(scope, lease).await?;
+        *self.released.lock().unwrap() = Some(Instant::now());
+        Ok(())
     }
 }
 
@@ -277,19 +280,26 @@ fn a_late_write_of_an_own_key_cannot_replace_a_newer_one() {
 #[test]
 fn ar2_a_slow_log_append_holds_up_no_lease_release() {
     let inner = MemoryStore::new();
-    let slow = SlowLogs { inner: inner.clone(), delay: Duration::from_secs(5) };
+    let released = Arc::new(Mutex::new(None));
+    let slow = SlowLogs { inner: inner.clone(), delay: Duration::from_secs(50), released: released.clone() };
     let handle = StoreHandle::start(scope(), move || Ok(slow)).unwrap();
     std::mem::forget(handle.lease_blocking(lease::AGENT, Duration::ZERO).unwrap());
     let appender = handle.clone();
     let event = LogEvent { unix_ms: 1, level: agent_store::Level::Error, target: "t".into(), line: "{}".into() };
     let in_flight = std::thread::spawn(move || appender.append_logs_blocking(vec![event]));
     std::thread::sleep(Duration::from_millis(200));
+    let limit = Duration::from_secs(3);
     let started = Instant::now();
-    let _ = handle.shutdown_with_logs(Duration::from_secs(2), Duration::from_millis(200));
-    assert!(started.elapsed() < Duration::from_millis(2_500), "{:?}", started.elapsed());
+    let _ = handle.shutdown_with_logs(limit, Duration::from_millis(200));
+    // The caller stops waiting when the append's time is up, a moment before the thread ends.
+    while !handle.is_stopped() {
+        assert!(started.elapsed() < Duration::from_secs(30), "the thread waits for the append");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let released = released.lock().unwrap().expect("the lease was released").duration_since(started);
+    assert!(released < limit, "released only after the append's time was up: {released:?}");
     let next = start(&inner);
-    assert!(next.lease_blocking(lease::AGENT, Duration::ZERO).is_ok(), "released while the append still ran");
-    assert!(handle.is_stopped());
+    assert!(next.lease_blocking(lease::AGENT, Duration::ZERO).is_ok());
     next.shutdown(STOP).unwrap();
     let _ = in_flight.join();
 }

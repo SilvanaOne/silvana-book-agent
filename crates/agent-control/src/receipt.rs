@@ -641,7 +641,7 @@ mod tests {
             assert_eq!(verified, receipt);
             let other = crate::party::PartyId::parse(&format!(
                 "agent-1::{}",
-                crate::party::namespace_for_key(&[9; 32])
+                crate::party::namespace_for_key(&test_keys::dummy::<32>("party.9"))
             ))
             .unwrap();
             let refusal = Receipt::verify(signable.bytes(), &signature, &other).unwrap_err();
@@ -753,7 +753,7 @@ mod tests {
     fn lp() -> PartyId {
         PartyId::parse(&format!(
             "lp-1::{}",
-            crate::party::namespace_for_key(&[7; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.7"))
         ))
         .unwrap()
     }
@@ -1041,19 +1041,25 @@ mod tests {
 
     #[test]
     fn a_burn_receipt_names_the_request_id_its_command_derives() {
-        let text = String::from_utf8(burned().encode().unwrap()).unwrap();
-        let line = format!("result.request_id={}", request_id());
         let ReceiptSubject::Command(id) = executed().subject else {
             unreachable!("a command receipt");
         };
-        let mainnet = burn_request_id(Network::Mainnet, &testkit::agent_party(), &id);
+        // A spelled-out party, whose request id has letters: its upper case is another text.
+        let party = PartyId::parse(&format!("agent-1::1220{}", "11".repeat(32))).unwrap();
+        let request = burn_request_id(Network::Devnet, &party, &id);
+        let mut receipt = burned();
+        receipt.receipt.agent_party = party.clone();
+        receipt.result.request_id = request.clone();
+        let text = String::from_utf8(receipt.encode().unwrap()).unwrap();
+        let line = format!("result.request_id={request}");
+        let mainnet = burn_request_id(Network::Mainnet, &party, &id);
         let other_command = Uuid7::parse("01890a5d-ac96-774b-bcce-b302099a8058").unwrap();
-        let other = burn_request_id(Network::Devnet, &testkit::agent_party(), &other_command);
+        let other = burn_request_id(Network::Devnet, &party, &other_command);
         for wrong in [
             mainnet.clone(),
             other,
-            request_id().to_uppercase(),
-            format!("{} ", request_id()),
+            request.to_uppercase(),
+            format!("{request} "),
             "usdcx-burn-1".to_owned(),
         ] {
             let mutated = text.replacen(&line, &format!("result.request_id={wrong}"), 1);

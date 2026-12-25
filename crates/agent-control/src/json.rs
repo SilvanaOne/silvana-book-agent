@@ -872,23 +872,27 @@ mod tests {
 
     #[test]
     fn the_invite_and_its_link_entry_read_as_expected() {
+        use sha2::{Digest, Sha256};
         let invite = testkit::invite_descriptor();
         let view = value(&LinkDescriptorJson::from(&invite));
         assert_eq!(view["scheme"], "silvana.agent.link.v1");
         assert_eq!(view["ownerAccount"], "42");
         assert_eq!(view["agentParty"], Value::Null);
-        assert_eq!(view["controllers"][0]["type"], "ed25519");
-        assert_eq!(view["controllers"][0]["capabilities"], "read");
+        // Controllers are listed by id, so their order follows this run's keys.
+        let ed = testkit::ed25519_id(0x21);
+        let passkey = testkit::passkey_id();
+        let (e, w) = if ed < passkey { (0, 1) } else { (1, 0) };
+        assert_eq!(view["controllers"][e]["controllerId"], ed.to_string());
+        assert_eq!(view["controllers"][w]["controllerId"], passkey.to_string());
+        assert_eq!(view["controllers"][e]["type"], "ed25519");
+        assert_eq!(view["controllers"][e]["capabilities"], "read");
+        assert_eq!(view["controllers"][e]["fingerprint"], ed.fingerprint());
+        assert!(view["controllers"][e].get("rpId").is_none());
+        assert_eq!(view["controllers"][w]["type"], "webauthn");
+        assert_eq!(view["controllers"][w]["capabilities"], "policy,direct");
+        assert_eq!(view["controllers"][w]["requireUv"], true);
         assert_eq!(
-            view["controllers"][0]["fingerprint"],
-            "CC57 6A6F 27AD 7873 7510"
-        );
-        assert!(view["controllers"][0].get("rpId").is_none());
-        assert_eq!(view["controllers"][1]["type"], "webauthn");
-        assert_eq!(view["controllers"][1]["capabilities"], "policy,direct");
-        assert_eq!(view["controllers"][1]["requireUv"], true);
-        assert_eq!(
-            view["controllers"][1]["origins"][0],
+            view["controllers"][w]["origins"][0],
             "https://app.silvana.link"
         );
         let chain = Chain::linked();
@@ -896,13 +900,14 @@ mod tests {
         assert_eq!(entry["entry"]["kind"], "link");
         assert_eq!(entry["entry"]["seq"], "1");
         assert_eq!(entry["entry"]["body"]["invite"], true);
+        let commitment = Sha256::digest(invite.encode().unwrap());
         assert_eq!(
             entry["entry"]["body"]["commitment"],
-            "fbc6bc1c6bdd1ec04b08d0fe4e163048"
+            hex::encode(&commitment[..16])
         );
         assert_eq!(
             entry["entryHash"],
-            "796dd4e8a44a32f21b395c99212cc5f9a5d2e3d37c1c6ff04ce7403ffa3e25f4"
+            hex::encode(Sha256::digest(chain.entries[0].bytes()))
         );
     }
 

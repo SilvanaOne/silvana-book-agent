@@ -2210,7 +2210,7 @@ fn sync_dir(_dir: &Path) -> std::io::Result<()> {
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub mod testing {
-    //! Deterministic linked logs for tests in this and dependent crates.
+    //! Linked logs for tests in this and dependent crates; their keys, and so their bytes, change in each run.
 
     use agent_control::ControlState;
     use agent_control::{
@@ -2220,6 +2220,11 @@ pub mod testing {
     };
     use anyhow::{Context, Result, anyhow};
     use ed25519_dalek::SigningKey;
+
+    /// The seed of test controller `n`: new in each run, and the same in every crate within it.
+    pub fn controller_seed(n: u8) -> [u8; 32] {
+        test_keys::seed32(format!("agent_logic.control_store.controller.{n}"))
+    }
 
     /// The party `hint::<namespace of seed's key>`.
     pub fn party_for(seed: [u8; 32], hint: &str) -> Result<PartyId> {
@@ -2258,8 +2263,8 @@ pub mod testing {
         }
 
         /// The next entry, built but not signed.
-        pub fn link_pending(&mut self, controller_seed: u8) -> Result<PendingEntry> {
-            let controller_key = SigningKey::from_bytes(&[controller_seed; 32])
+        pub fn link_pending(&mut self, n: u8) -> Result<PendingEntry> {
+            let controller_key = SigningKey::from_bytes(&controller_seed(n))
                 .verifying_key()
                 .to_bytes();
             let controller = ControllerDescriptor::new(
@@ -2274,7 +2279,7 @@ pub mod testing {
                 LinkPurpose::Link,
                 OwnerAccount::new(42).map_err(|_| anyhow!("owner"))?,
                 Some(self.state.agent_party().clone()),
-                Nonce16([controller_seed; 16]),
+                Nonce16([n; 16]),
                 now.checked_add_secs(86_400).context("time")?,
                 vec![controller],
             )
@@ -2297,8 +2302,8 @@ pub mod testing {
         }
 
         /// An add_controller entry for a local Ed25519 key, built but not signed.
-        pub fn add_pending(&mut self, controller_seed: u8) -> Result<PendingEntry> {
-            let key = SigningKey::from_bytes(&[controller_seed; 32])
+        pub fn add_pending(&mut self, n: u8) -> Result<PendingEntry> {
+            let key = SigningKey::from_bytes(&controller_seed(n))
                 .verifying_key()
                 .to_bytes();
             let now = self.tick();
@@ -2312,10 +2317,10 @@ pub mod testing {
                 .map_err(|e| anyhow!("add: {}", e.code_name()))
         }
 
-        /// A remove_controller entry for the Ed25519 controller of `controller_seed`; a
+        /// A remove_controller entry for the Ed25519 controller of `controller_seed(n)`; a
         /// grant still pending is withdrawn at once.
-        pub fn withdraw_pending(&mut self, controller_seed: u8) -> Result<PendingEntry> {
-            let key = SigningKey::from_bytes(&[controller_seed; 32])
+        pub fn withdraw_pending(&mut self, n: u8) -> Result<PendingEntry> {
+            let key = SigningKey::from_bytes(&controller_seed(n))
                 .verifying_key()
                 .to_bytes();
             let id = agent_control::controller_id_for(agent_control::ControllerType::Ed25519, &key);
@@ -2341,8 +2346,8 @@ pub mod testing {
         }
 
         /// An accept_policy entry for the next policy version, signed by the Ed25519
-        /// controller of `controller_seed`; built but not signed by the agent.
-        pub fn accept_pending(&mut self, controller_seed: u8) -> Result<PendingEntry> {
+        /// controller of `controller_seed(n)`; built but not signed by the agent.
+        pub fn accept_pending(&mut self, n: u8) -> Result<PendingEntry> {
             use agent_control::{ControllerProof, ControllerType, Hash32, PolicyDocument, ProofEnvelope};
             use ed25519_dalek::Signer;
             let mut now = self.tick();
@@ -2364,7 +2369,7 @@ pub mod testing {
             }
             .encode()
             .map_err(|e| anyhow!("policy: {}", e.code_name()))?;
-            let key = SigningKey::from_bytes(&[controller_seed; 32]);
+            let key = SigningKey::from_bytes(&controller_seed(n));
             let id = agent_control::controller_id_for(
                 ControllerType::Ed25519,
                 &key.verifying_key().to_bytes(),
@@ -2408,7 +2413,9 @@ mod tests {
     use super::testing::*;
     use super::*;
 
-    const SEED: [u8; 32] = [7u8; 32];
+    fn agent_seed() -> [u8; 32] {
+        test_keys::seed32("agent_logic.control_store.agent")
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let mut bytes = [0u8; 8];
@@ -2419,7 +2426,7 @@ mod tests {
     }
 
     fn store(base: &Path) -> ControlStore {
-        ControlStore::open(base, Network::Devnet, &party_for(SEED, "agent-1").unwrap())
+        ControlStore::open(base, Network::Devnet, &party_for(agent_seed(), "agent-1").unwrap())
     }
 
     #[cfg(unix)]
@@ -2432,7 +2439,7 @@ mod tests {
     #[test]
     fn a_control_store_the_agent_store_cannot_read_is_an_error_not_absent() {
         use crate::store::{MemoryStore, Scope, StoreHandle};
-        let party = party_for(SEED, "agent-1").unwrap();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
         let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &MemoryStore::new()).unwrap();
         let store = ControlStore::in_store(handle.clone(), Network::Devnet, &party);
         assert!(!store.exists().unwrap() && !store.holds(LOG_FILE).unwrap());
@@ -2445,13 +2452,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_store_in_the_agent_store_round_trips_under_its_leases() {
         use crate::store::{MemoryStore, Scope, StoreHandle, lease};
-        let party = party_for(SEED, "agent-1").unwrap();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
         let memory = MemoryStore::new();
         let handle = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
         let other = StoreHandle::in_memory(Scope::new("devnet", party.as_str()).unwrap(), &memory).unwrap();
         let store = ControlStore::in_store(handle.clone(), Network::Devnet, &party);
         assert!(store.is_in_store() && !store.exists().unwrap());
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 3).unwrap();
 
         let lock = store.lock().await.unwrap();
         assert!(other.lease(lease::CONTROL, Duration::from_millis(100)).await.is_err(), "another process waits for it");
@@ -2488,7 +2495,7 @@ mod tests {
         let store = store(&base);
         assert!(!store.exists().unwrap());
         assert!(store.snapshot().unwrap().is_none());
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 3).unwrap();
         let lock = store.lock().await.unwrap();
         let head = store.append(&lock, &chain.entries[..1], &[]).unwrap();
         assert_eq!(head.seq, 1);
@@ -2506,7 +2513,8 @@ mod tests {
             assert_eq!(mode(&store.dir().join(HEAD_FILE)), 0o600);
         }
         // An entry that does not extend the log is refused and nothing changes.
-        let other = TestChain::build([8u8; 32], &party_for([8u8; 32], "agent-1").unwrap(), Network::Devnet, 1).unwrap();
+        let other_seed = test_keys::seed32("agent_logic.control_store.other_agent");
+        let other = TestChain::build(other_seed, &party_for(other_seed, "agent-1").unwrap(), Network::Devnet, 1).unwrap();
         let lock = store.lock().await.unwrap();
         assert!(store.append(&lock, &other.entries, &[]).is_err());
         assert_eq!(store.load(&lock).unwrap().unwrap().log.head(), head);
@@ -2517,7 +2525,7 @@ mod tests {
     async fn log_behind_high_water_mark_refused() {
         let base = temp_dir("behind");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 3).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries[..2], &[]).unwrap();
         let old_log = fs::read(store.dir().join(LOG_FILE)).unwrap();
@@ -2534,7 +2542,7 @@ mod tests {
     async fn log_ahead_of_head_is_repaired() {
         let base = temp_dir("ahead");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 2).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 2).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries[..1], &[]).unwrap();
         let old_head = fs::read(store.dir().join(HEAD_FILE)).unwrap();
@@ -2559,7 +2567,7 @@ mod tests {
     async fn missing_log_with_head_refused_and_tampering_detected() {
         let base = temp_dir("missing");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 2).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 2).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries, &[]).unwrap();
         let log = fs::read(store.dir().join(LOG_FILE)).unwrap();
@@ -2581,7 +2589,7 @@ mod tests {
     async fn concurrent_appenders_never_fork() {
         let base = temp_dir("concurrent");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 3).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 3).unwrap();
         {
             let lock = store.lock().await.unwrap();
             store.append(&lock, &chain.entries[..1], &[]).unwrap();
@@ -2761,7 +2769,7 @@ mod tests {
     async fn pending_entries_are_kept_until_accepted_and_never_resigned_after_refusal() {
         let base = temp_dir("pending");
         let store = store(&base);
-        let mut chain = TestChain::build(SEED, store.party(), Network::Devnet, 1).unwrap();
+        let mut chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 1).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries, &[]).unwrap();
         let pending = chain.add_pending(0x51).unwrap();
@@ -2772,7 +2780,7 @@ mod tests {
         store.record_pending(&lock, &signed, None, 11).unwrap();
         let err = store.check_can_sign(&lock).unwrap_err().to_string();
         assert!(err.contains("awaits the rpc's answer"), "{err}");
-        let mut fork = TestChain::new(SEED, store.party(), Network::Devnet).unwrap();
+        let mut fork = TestChain::new(agent_seed(), store.party(), Network::Devnet).unwrap();
         fork.state = store_state(&store);
         fork.created_at = chain.created_at.checked_add_secs(5).unwrap();
         let other = fork.add_pending(0x52).unwrap();
@@ -2814,7 +2822,7 @@ mod tests {
     async fn a_pending_entry_already_in_the_log_reads_as_none() {
         let base = temp_dir("stale");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 2).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 2).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries[..1], &[]).unwrap();
         store.record_pending(&lock, &chain.entries[1], None, 1).unwrap();
@@ -2830,11 +2838,11 @@ mod tests {
     #[test]
     fn find_locates_the_store_by_key_and_evidence_round_trips() {
         let base = temp_dir("find");
-        let party = party_for(SEED, "agent-1").unwrap();
-        let key = SigningKey::from_bytes(&SEED).verifying_key().to_bytes();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
+        let key = SigningKey::from_bytes(&agent_seed()).verifying_key().to_bytes();
         assert!(ControlStore::find(&base, Network::Devnet, &key).unwrap().is_none());
         let store = ControlStore::open(&base, Network::Devnet, &party);
-        let chain = TestChain::build(SEED, &party, Network::Devnet, 1).unwrap();
+        let chain = TestChain::build(agent_seed(), &party, Network::Devnet, 1).unwrap();
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let lock = store.lock().await.unwrap();
@@ -2845,7 +2853,7 @@ mod tests {
         // One folder holds one agent: its store for another network is refused.
         let err = ControlStore::find(&base, Network::Mainnet, &key).unwrap_err().to_string();
         assert!(err.contains("is for devnet, not mainnet"), "{err}");
-        let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
+        let other = test_keys::ed25519::signing_key("agent_logic.control_store.other_key").verifying_key().to_bytes();
         assert!(ControlStore::find(&base, Network::Devnet, &other).unwrap().is_none());
         let evidence = RegisterEvidence {
             public_key_hex: hex::encode(key),
@@ -2892,9 +2900,9 @@ mod tests {
         let env = ControlEnv { marker: Some("bogus".into()), ..ControlEnv::default() };
         assert!(env.marker().is_err());
         // The marker covers the PARTY_AGENT key, or every key when it is unset.
-        let key = SigningKey::from_bytes(&SEED).verifying_key().to_bytes();
-        let other = SigningKey::from_bytes(&[9u8; 32]).verifying_key().to_bytes();
-        let env = ControlEnv { party: Some(party_for(SEED, "a").unwrap().to_string()), ..ControlEnv::default() };
+        let key = SigningKey::from_bytes(&agent_seed()).verifying_key().to_bytes();
+        let other = test_keys::ed25519::signing_key("agent_logic.control_store.other_key").verifying_key().to_bytes();
+        let env = ControlEnv { party: Some(party_for(agent_seed(), "a").unwrap().to_string()), ..ControlEnv::default() };
         assert!(env.marker_covers(&key) && !env.marker_covers(&other));
         assert!(ControlEnv::default().marker_covers(&other));
         assert!(base_dir(None, None).is_err());
@@ -2990,7 +2998,7 @@ mod tests {
     #[test]
     fn the_store_lives_in_the_agent_folder_unless_overridden() {
         let root = temp_dir("agent-folder");
-        let party = party_for(SEED, "agent-1").unwrap();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
         let env = agent_env(&root.join("agent"), &root.join("home"), &party, None);
         let store = ControlStore::locate(&env, Network::Devnet, &party).unwrap();
         assert_eq!(store.dir(), root.join("agent").join("control"));
@@ -3007,7 +3015,7 @@ mod tests {
     async fn a_legacy_store_moves_once_verified_and_the_old_copy_is_left_untouched() {
         let root = temp_dir("move");
         let (home, folder) = (root.join("home"), root.join("agent"));
-        let (legacy, chain) = legacy_store(&home, SEED, 2).await;
+        let (legacy, chain) = legacy_store(&home, agent_seed(), 2).await;
         let before = tree(legacy.dir());
         // A stale copy of an interrupted move is our own temp: it is replaced.
         fs::create_dir_all(folder.join("control.migrating").join("policies")).unwrap();
@@ -3023,7 +3031,7 @@ mod tests {
         // Later opens use the moved store; the old one beside it is the stale copy.
         let again = ControlStore::locate(&env, Network::Devnet, legacy.party()).unwrap();
         assert_eq!(again, store);
-        let key = SigningKey::from_bytes(&SEED).verifying_key().to_bytes();
+        let key = SigningKey::from_bytes(&agent_seed()).verifying_key().to_bytes();
         assert_eq!(ControlStore::locate_for_key(&env, Network::Devnet, &key).unwrap(), Some(store));
         assert_eq!(tree(legacy.dir()), before);
         let _ = fs::remove_dir_all(&root);
@@ -3033,10 +3041,10 @@ mod tests {
     async fn the_move_finds_the_old_store_by_key_and_refuses_two_stores() {
         let root = temp_dir("both");
         let (home, folder) = (root.join("home"), root.join("agent"));
-        let (legacy, chain) = legacy_store(&home, SEED, 1).await;
+        let (legacy, chain) = legacy_store(&home, agent_seed(), 1).await;
         // Without PARTY_AGENT the old store is found by the key's namespace.
         let env = ControlEnv { party: None, ..agent_env(&folder, &home, legacy.party(), None) };
-        let key = SigningKey::from_bytes(&SEED).verifying_key().to_bytes();
+        let key = SigningKey::from_bytes(&agent_seed()).verifying_key().to_bytes();
         let moved = ControlStore::locate_for_key(&env, Network::Devnet, &key).unwrap().unwrap();
         assert_eq!(moved.dir(), folder.join("control"));
         // A store that was not moved from it, beside the old one: refused, both named.
@@ -3056,8 +3064,8 @@ mod tests {
     async fn a_copy_behind_or_ahead_of_the_marker_is_refused_and_removed() {
         let root = temp_dir("marker");
         let (home, folder) = (root.join("home"), root.join("agent"));
-        let (legacy, _) = legacy_store(&home, SEED, 2).await;
-        let longer = TestChain::build(SEED, legacy.party(), Network::Devnet, 3).unwrap();
+        let (legacy, _) = legacy_store(&home, agent_seed(), 2).await;
+        let longer = TestChain::build(agent_seed(), legacy.party(), Network::Devnet, 3).unwrap();
         let before = tree(legacy.dir());
         for (seq, reason) in [(1, "ahead of the linked marker"), (3, "behind the linked marker")] {
             let env = agent_env(&folder, &home, legacy.party(), Some(marker_at(&longer, seq)));
@@ -3073,16 +3081,16 @@ mod tests {
     async fn a_store_of_another_party_or_network_is_refused() {
         let root = temp_dir("owner");
         let folder = root.join("agent");
-        let party = party_for(SEED, "agent-1").unwrap();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
         let mainnet = ControlStore::open(&folder, Network::Mainnet, &party);
-        let chain = TestChain::build(SEED, &party, Network::Mainnet, 1).unwrap();
+        let chain = TestChain::build(agent_seed(), &party, Network::Mainnet, 1).unwrap();
         let lock = mainnet.lock().await.unwrap();
         mainnet.append(&lock, &chain.entries, &[]).unwrap();
         drop(lock);
         let env = agent_env(&folder, &root.join("home"), &party, None);
         let err = ControlStore::locate(&env, Network::Devnet, &party).unwrap_err().to_string();
         assert!(err.contains("is for mainnet, but this agent runs on devnet"), "{err}");
-        let other = party_for([0x44; 32], "agent-2").unwrap();
+        let other = party_for(test_keys::seed32("agent_logic.control_store.second_agent"), "agent-2").unwrap();
         let env = agent_env(&folder, &root.join("home"), &other, None);
         let err = ControlStore::locate(&env, Network::Mainnet, &other).unwrap_err().to_string();
         assert!(err.contains("another agent's control files"), "{err}");
@@ -3093,10 +3101,10 @@ mod tests {
     async fn a_second_agent_in_a_shared_folder_is_told_it_holds_another_agent() {
         let root = temp_dir("shared");
         let (home, folder) = (root.join("home"), root.join("agents"));
-        let (first, chain) = legacy_store(&home, SEED, 1).await;
+        let (first, chain) = legacy_store(&home, agent_seed(), 1).await;
         let env = agent_env(&folder, &home, first.party(), Some(marker_at(&chain, 1)));
         ControlStore::locate(&env, Network::Devnet, first.party()).unwrap();
-        let (second, chain) = legacy_store(&home, [0x44; 32], 1).await;
+        let (second, chain) = legacy_store(&home, test_keys::seed32("agent_logic.control_store.second_agent"), 1).await;
         let before = tree(second.dir());
         let env = agent_env(&folder, &home, second.party(), Some(marker_at(&chain, 1)));
         let err = format!("{:#}", ControlStore::locate(&env, Network::Devnet, second.party()).unwrap_err());
@@ -3109,7 +3117,7 @@ mod tests {
     async fn a_control_dir_naming_the_old_store_uses_it_in_place() {
         let root = temp_dir("in-place");
         let home = root.join("home");
-        let (legacy, chain) = legacy_store(&home, SEED, 1).await;
+        let (legacy, chain) = legacy_store(&home, agent_seed(), 1).await;
         let before = tree(legacy.dir());
         let env = ControlEnv {
             control_dir: legacy.dir().parent().map(|p| p.as_os_str().to_owned()),
@@ -3123,7 +3131,7 @@ mod tests {
 
     #[tokio::test]
     async fn sign_entry_records_before_upload_and_never_resigns_a_refused_seq() {
-        let seed = [0x31u8; 32];
+        let seed = test_keys::seed32("agent_logic.control_store.signing_agent");
         let party = party_for(seed, "agent-1").unwrap();
         let base = temp_dir("sign-entry");
         let store = ControlStore::open(&base, Network::Devnet, &party);
@@ -3230,7 +3238,7 @@ mod tests {
     async fn control_files_stay_0600_and_leave_no_temp_files() {
         let base = temp_dir("save");
         let store = store(&base);
-        let chain = TestChain::build(SEED, store.party(), Network::Devnet, 2).unwrap();
+        let chain = TestChain::build(agent_seed(), store.party(), Network::Devnet, 2).unwrap();
         let lock = store.lock().await.unwrap();
         store.append(&lock, &chain.entries, &[]).unwrap();
         #[cfg(unix)]
@@ -3247,8 +3255,8 @@ mod tests {
 
     #[test]
     fn accept_pending_builds_policy_acceptances_in_order() {
-        let party = party_for(SEED, "agent-1").unwrap();
-        let mut chain = TestChain::build(SEED, &party, Network::Devnet, 1).unwrap();
+        let party = party_for(agent_seed(), "agent-1").unwrap();
+        let mut chain = TestChain::build(agent_seed(), &party, Network::Devnet, 1).unwrap();
         for version in 1..=3u64 {
             let accept = chain.accept_pending(0x21).unwrap();
             assert!(accept.policy_document().is_some());
@@ -3256,7 +3264,7 @@ mod tests {
             assert_eq!(chain.state.latest_policy().map(|p| p.version()), Some(version));
         }
         assert_eq!(chain.entries.len(), 4);
-        let churn = TestChain::churn(SEED, &party, Network::Devnet, 40).unwrap();
+        let churn = TestChain::churn(agent_seed(), &party, Network::Devnet, 40).unwrap();
         assert_eq!(churn.entries.len(), 81, "past the controller cap: every grant is withdrawn");
         assert!(agent_control::verify_log(Network::Devnet, &party, &churn.entries).is_ok());
     }

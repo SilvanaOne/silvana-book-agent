@@ -12,12 +12,25 @@ use orderbook_proto::orderbook::{ControlCommandStatus, ControlHead};
 use crate::testkit::{ChallengeEdit, FakeRpc, TestAgent, controller_id, controller_key, key_file};
 use crate::{ControllerError, PinCheck, PolicyBase, ReceiptCheck, Standing};
 
-const AGENT: [u8; 32] = [0x51; 32];
 const KEY: u8 = 0x61;
+
+/// This run's seed of the test agent's key.
+fn agent_seed() -> [u8; 32] {
+    test_keys::seed32("agent_controller.tests.agent")
+}
+
+/// The party `hint::<namespace>` of this run's key `name`.
+fn party(name: &str, hint: &str) -> PartyId {
+    crate::testkit::party_for(
+        test_keys::seed32(format!("agent_controller.tests.{name}")),
+        hint,
+    )
+    .unwrap()
+}
 
 async fn linked() -> (FakeRpc, TestAgent) {
     let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
-    let agent = TestAgent::devnet(AGENT, &[KEY]).unwrap();
+    let agent = TestAgent::devnet(agent_seed(), &[KEY]).unwrap();
     rpc.publish(&agent);
     (rpc, agent)
 }
@@ -79,7 +92,7 @@ async fn signs_in_verifies_the_log_and_pins_its_head() {
 #[tokio::test]
 async fn the_log_is_paged_and_every_page_verified() {
     let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
-    let mut agent = TestAgent::devnet(AGENT, &[KEY]).unwrap();
+    let mut agent = TestAgent::devnet(agent_seed(), &[KEY]).unwrap();
     for seed in 0x70..0x75 {
         agent.add_ed25519(seed, "read", 0).unwrap();
     }
@@ -147,7 +160,7 @@ async fn a_command_is_submitted_and_its_receipt_checked() {
     let (rpc, agent) = linked().await;
     let (client, _) = rpc.client(&agent, KEY).unwrap();
     let verified = client.agent().await.unwrap();
-    let receiver = crate::testkit::party_for([0x52; 32], "bob").unwrap();
+    let receiver = party("bob_52", "bob");
     let draft = client
         .draft_command(&verified, transfer(&receiver, "1.50"), None, 600)
         .unwrap();
@@ -239,7 +252,7 @@ async fn an_expiry_by_the_rpcs_clock_alone_leaves_the_wait_open() {
     let (rpc, agent) = linked().await;
     let (client, _) = rpc.client(&agent, KEY).unwrap();
     let verified = client.agent().await.unwrap();
-    let receiver = crate::testkit::party_for([0x54; 32], "bob").unwrap();
+    let receiver = party("bob_54", "bob");
     let draft = client
         .draft_command(&verified, transfer(&receiver, "1"), None, 600)
         .unwrap();
@@ -273,7 +286,7 @@ async fn a_lost_submit_answer_is_unconfirmed_and_a_receipt_counts_only_for_the_s
     let (rpc, agent) = linked().await;
     let (client, _) = rpc.client(&agent, KEY).unwrap();
     let verified = client.agent().await.unwrap();
-    let receiver = crate::testkit::party_for([0x53; 32], "bob").unwrap();
+    let receiver = party("bob_53", "bob");
     rpc.state().lose_submit_answers = true;
     let draft = client
         .draft_command(&verified, transfer(&receiver, "1"), None, 600)
@@ -336,7 +349,7 @@ async fn a_command_outside_the_scope_is_refused_before_it_is_sent() {
     agent.accept(&submitted.view.0.document, &envelope).unwrap();
     rpc.publish(&agent);
     let verified = client.agent().await.unwrap();
-    let receiver = crate::testkit::party_for([0x53; 32], "bob").unwrap();
+    let receiver = party("bob_53", "bob");
     let draft = client
         .draft_command(&verified, transfer(&receiver, "2"), None, 600)
         .unwrap();
@@ -361,8 +374,8 @@ async fn a_pair_scoped_swap_is_checked_locally_against_its_bounds() {
     let (rpc, mut agent) = linked().await;
     let (client, _) = rpc.client(&agent, KEY).unwrap();
     let verified = client.agent().await.unwrap();
-    let admin = crate::testkit::party_for([0x56; 32], "registry").unwrap();
-    let dso = crate::testkit::party_for([0x57; 32], "DSO").unwrap();
+    let admin = party("registry", "registry");
+    let dso = party("dso", "DSO");
     rpc.state().cc = Some(agent_control::canton_coin(&dso).unwrap());
     let token = |id: &str| InstrumentRef {
         admin: admin.clone(),
@@ -476,7 +489,7 @@ async fn a_refused_sign_in_asks_for_one_fresh_challenge() {
 #[tokio::test]
 async fn challenges_failing_the_checks_are_never_signed() {
     let (rpc, agent) = linked().await;
-    let other_party = crate::testkit::party_for([0x54; 32], "agent-2").unwrap();
+    let other_party = party("agent_2", "agent-2");
     let cases = [
         (
             ChallengeEdit::Rpc("orderbook-mainnet.silvana.dev".into()),
@@ -530,7 +543,7 @@ async fn nothing_is_signed_while_the_clocks_differ_by_more_than_a_minute() {
 #[tokio::test]
 async fn a_pending_or_removed_controller_cannot_sign_in() {
     let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
-    let mut agent = TestAgent::devnet(AGENT, &[KEY]).unwrap();
+    let mut agent = TestAgent::devnet(agent_seed(), &[KEY]).unwrap();
     agent.add_ed25519(0x63, "direct", 1800).unwrap();
     rpc.publish(&agent);
     let (pending, _) = rpc.client(&agent, 0x63).unwrap();
@@ -546,7 +559,7 @@ async fn a_pending_or_removed_controller_cannot_sign_in() {
         Standing::Pending { .. }
     ));
     // A withdrawn controller cannot sign in either.
-    let mut removed = TestAgent::devnet(AGENT, &[KEY, 0x64]).unwrap();
+    let mut removed = TestAgent::devnet(agent_seed(), &[KEY, 0x64]).unwrap();
     removed.remove(0x64, 3700).unwrap();
     rpc.publish(&removed);
     let (gone, _) = rpc.client(&removed, 0x64).unwrap();
@@ -556,7 +569,7 @@ async fn a_pending_or_removed_controller_cannot_sign_in() {
 #[tokio::test]
 async fn a_shorter_or_divergent_log_refuses_every_signature() {
     let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
-    let mut agent = TestAgent::devnet(AGENT, &[KEY]).unwrap();
+    let mut agent = TestAgent::devnet(agent_seed(), &[KEY]).unwrap();
     agent.add_ed25519(0x65, "read", 0).unwrap();
     rpc.publish(&agent);
     let key = key_file("pin", KEY).unwrap();
@@ -567,7 +580,7 @@ async fn a_shorter_or_divergent_log_refuses_every_signature() {
     rpc.state().rows.pop();
     let verified = client.agent().await.unwrap();
     assert!(matches!(verified.pin(), PinCheck::Shorter { .. }));
-    let receiver = crate::testkit::party_for([0x55; 32], "bob").unwrap();
+    let receiver = party("bob_55", "bob");
     let draft = client
         .draft_command(&verified, transfer(&receiver, "1"), None, 600)
         .unwrap();
@@ -590,7 +603,7 @@ async fn a_shorter_or_divergent_log_refuses_every_signature() {
     }
 
     // Another chain at the same seq: divergent.
-    let mut fork = TestAgent::devnet(AGENT, &[KEY]).unwrap();
+    let mut fork = TestAgent::devnet(agent_seed(), &[KEY]).unwrap();
     fork.add_ed25519(0x66, "read", 0).unwrap();
     rpc.publish(&fork);
     let verified = client.agent().await.unwrap();
@@ -671,7 +684,7 @@ async fn the_rpcs_disagreement_is_reported() {
 async fn a_key_without_read_is_refused_the_reads_by_the_rpc() {
     let rpc = FakeRpc::start(Network::Devnet).await.unwrap();
     let agent = TestAgent::linked(
-        AGENT,
+        agent_seed(),
         Network::Devnet,
         &[(KEY, "policy,read"), (0x67, "direct")],
     )
@@ -700,7 +713,12 @@ async fn a_key_without_read_is_refused_the_reads_by_the_rpc() {
 #[tokio::test]
 async fn a_mainnet_agent_works_on_mainnet_only() {
     let rpc = FakeRpc::start(Network::Mainnet).await.unwrap();
-    let agent = TestAgent::linked(AGENT, Network::Mainnet, &[(KEY, "policy,direct,read")]).unwrap();
+    let agent = TestAgent::linked(
+        agent_seed(),
+        Network::Mainnet,
+        &[(KEY, "policy,direct,read")],
+    )
+    .unwrap();
     rpc.publish(&agent);
     let (client, _) = rpc.client(&agent, KEY).unwrap();
     let verified = client.agent().await.unwrap();

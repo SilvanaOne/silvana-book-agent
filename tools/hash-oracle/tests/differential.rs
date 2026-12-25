@@ -18,9 +18,17 @@ const FIXTURES: &str = concat!(
     "/../../crates/tx-verifier/tests/fixtures"
 );
 
-/// The captured transactions in tx-verifier's fixtures: 29 DevNet records, 3 LocalNet
+/// The captured transactions in tx-verifier's fixtures: 21 DevNet records, 3 LocalNet
 /// transfer offers and 2 LocalNet subscription requests.
-const FIXTURE_RECORDS: usize = 34;
+const FIXTURE_RECORDS: usize = 26;
+
+/// DevNet captures kept out of git, in a `local/` folder of their own, and their record counts.
+/// Where one is absent its records are skipped, with a note.
+const LOCAL_CAPTURES: [(&str, &str, usize); 3] = [
+    ("devnet-20261124", "atomic_dvp_settle", 5),
+    ("devnet-20261217", "create_atomic_dvp_venue", 1),
+    ("devnet-20261217", "update_venue_key", 2),
+];
 
 // ---------------------------------------------------------------------------------------
 // Canton's vectors (`protocol/hash` `NodeHashTest` and `MetadataHashTest`), built as the
@@ -329,19 +337,44 @@ fn fixture_records() -> Vec<(String, replay::Record)> {
     dirs.sort();
     let mut out = Vec::new();
     for dir in dirs {
-        let folder = dir.file_name().unwrap().to_string_lossy().into_owned();
-        for (at, record) in replay::read(&dir).unwrap() {
-            let record = record.unwrap_or_else(|why| panic!("{folder}/{at}: {why}"));
-            out.push((format!("{folder}/{at}"), record));
+        let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+        let local = dir.join("local");
+        let folders = [(name.clone(), dir)]
+            .into_iter()
+            .chain(local.is_dir().then(|| (format!("{name}/local"), local)));
+        for (folder, dir) in folders {
+            for (at, record) in replay::read(&dir).unwrap() {
+                let record = record.unwrap_or_else(|why| panic!("{folder}/{at}: {why}"));
+                out.push((format!("{folder}/{at}"), record));
+            }
         }
     }
     out
 }
 
+/// The records of the local captures present here; a note names each one that is not.
+fn local_records() -> usize {
+    let mut records = 0;
+    for (dir, file, count) in LOCAL_CAPTURES {
+        let path = Path::new(FIXTURES)
+            .join(dir)
+            .join("local")
+            .join(format!("{file}.jsonl"));
+        if path.is_file() {
+            records += count;
+        } else {
+            eprintln!(
+                "skipped: no local capture of {file} here; local captures are kept out of git"
+            );
+        }
+    }
+    records
+}
+
 #[test]
 fn every_captured_transaction_hashes_the_same_and_as_the_server_did() {
     let records = fixture_records();
-    assert_eq!(records.len(), FIXTURE_RECORDS);
+    assert_eq!(records.len(), FIXTURE_RECORDS + local_records());
     for (at, record) in &records {
         let both = answers(&record.prepared, &record.scheme);
         assert!(both.agree(), "{at}: {both:?}");

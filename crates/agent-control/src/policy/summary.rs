@@ -226,12 +226,12 @@ mod tests {
     fn packages_and_scopes_are_listed_in_full() {
         let bank = PartyId::parse(&format!(
             "Bank::{}",
-            crate::party::namespace_for_key(&[2; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.2"))
         ))
         .unwrap();
         let lp = PartyId::parse(&format!(
             "lp-1::{}",
-            crate::party::namespace_for_key(&[7; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.7"))
         ))
         .unwrap();
         let usdc = PolicyInstrument::Token(InstrumentRef {
@@ -290,7 +290,7 @@ mod tests {
     fn restrictive_rules_name_every_limit() {
         let bank = PartyId::parse(&format!(
             "Bank::{}",
-            crate::party::namespace_for_key(&[2; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.2"))
         ))
         .unwrap();
         let usdc = PolicyInstrument::Token(InstrumentRef {

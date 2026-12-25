@@ -3007,7 +3007,7 @@ mod loop_tests {
     }
 
     fn tracker_with_live_orders(ids: &[u64]) -> Arc<Mutex<OrderTracker>> {
-        let mut tracker = OrderTracker::new(0, crate::secret::Secret::seal(&mut [7u8; 32]).unwrap());
+        let mut tracker = OrderTracker::new(0, crate::secret::Secret::seal(&mut test_keys::fresh::<32>()).unwrap());
         for &id in ids {
             tracker.track_order(id, "AAA-USD", 1, "1", "1", id, "sig", b"data");
         }

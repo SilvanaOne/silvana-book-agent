@@ -524,13 +524,12 @@ mod tests {
         let first_id = first_id_line.split_once('=').unwrap().1;
         let mut tampered_id = first_id.to_owned();
         tampered_id.replace_range(0..1, if first_id.starts_with('0') { "1" } else { "0" });
-        let spki_line = t.lines().find(|l| l.contains(".public_key=3059")).unwrap();
-        let spki_hex = spki_line.split_once('=').unwrap().1;
-        let other_spki = hex::encode(testkit::p256_spki(
-            &::p256::ecdsa::SigningKey::from_slice(&testkit::seed(0x61)).unwrap(),
-        ));
         let rp_line = t.lines().find(|l| l.contains(".rp_id=")).unwrap();
         let prefix = rp_line.split_once(".rp_id=").unwrap().0.to_owned();
+        let spki_key = format!("{prefix}.public_key=");
+        let spki_line = t.lines().find(|l| l.starts_with(&spki_key)).unwrap();
+        let spki_hex = spki_line.split_once('=').unwrap().1;
+        let other_spki = hex::encode(testkit::p256_spki(&testkit::p256_key_from(0x61)));
         let cases: Vec<(&str, String, &str)> = vec![
             ("crlf", t.replace('\n', "\r\n"), "invalid_byte"),
             (
@@ -794,9 +793,7 @@ mod tests {
         let second = ControllerDescriptor::new(
             ControllerKey::WebAuthn(
                 WebAuthnKey::new(
-                    &testkit::p256_spki(
-                        &::p256::ecdsa::SigningKey::from_slice(&testkit::seed(0x61)).unwrap(),
-                    ),
+                    &testkit::p256_spki(&testkit::p256_key_from(0x61)),
                     vec![2; 1023],
                     rp.clone(),
                     vec![Origin::parse(testkit::ORIGIN).unwrap()],
@@ -1016,38 +1013,55 @@ mod tests {
 
     #[test]
     fn golden_examples_are_pinned() {
+        use crate::canon::codes::{base32_encode, parse_link_code};
+        use crate::controller::{ControllerType, controller_id_for};
+        let grouped = |id: &ControllerId| {
+            let head = hex::encode_upper(&id.0[..10]);
+            let groups: Vec<&str> = (0..5).map(|i| &head[4 * i..4 * i + 4]).collect();
+            groups.join(" ")
+        };
+        // Ids, fingerprints and the commitment follow this run's keys: computed again here.
         let d = invite();
-        let ids: Vec<String> = d.controllers().iter().map(|c| c.id().to_string()).collect();
-        assert_eq!(
-            ids,
-            [
-                "cc576a6f27ad78737510a98cbe096db60f3e2e58ae7c6ecc18fae3335b98ce15",
-                "d9e5d4b1f24362d5c8461d7de2a6702b90983add8e13c2a6feb20ada5d7b69bd",
-            ]
-        );
-        let fingerprints: Vec<String> = d
-            .controllers()
-            .iter()
-            .map(|c| c.id().fingerprint())
-            .collect();
-        assert_eq!(
-            fingerprints,
-            ["CC57 6A6F 27AD 7873 7510", "D9E5 D4B1 F243 62D5 C846"]
-        );
+        let ids: Vec<ControllerId> = d.controllers().iter().map(|c| *c.id()).collect();
+        assert!(ids.len() == 2 && ids[0] < ids[1], "ascending by id");
+        for c in d.controllers() {
+            let kind = c.controller_type().as_str();
+            let mut preimage = format!("silvana.agent.controller-id.v1\n{kind}\n").into_bytes();
+            preimage.extend_from_slice(c.key().key_bytes());
+            let id = ControllerId(sha256(&preimage));
+            assert_eq!(*c.id(), id);
+            assert_eq!(c.id().fingerprint(), grouped(&id));
+        }
         let commitment = d.commitment().unwrap();
-        assert_eq!(commitment.to_string(), "fbc6bc1c6bdd1ec04b08d0fe4e163048");
-        assert_eq!(
-            crate::format_link_code(&commitment),
-            "LNK-7PDLYHDL3UPMASYI2D7E4FRQJA"
-        );
-        let invite_code = format!("AGT-{}", crate::canon::codes::base32_encode(&[7u8; 16]));
+        assert_eq!(commitment.0, sha256(&d.encode().unwrap())[..16]);
+        let link_code = crate::format_link_code(&commitment);
+        assert_eq!(link_code, format!("LNK-{}", base32_encode(&commitment.0)));
+        assert_eq!(parse_link_code(&link_code), Ok(commitment));
+        let invite_code = format!("AGT-{}", base32_encode(&[7u8; 16]));
         assert_eq!(
             crate::format_invite_code(&invite_code, &commitment).unwrap(),
-            "AGT-A4DQOBYHA4DQOBYHA4DQOBYHA4-7PDLYHDL3UPMASYI2D7E4FRQJA"
+            format!("{invite_code}-{}", base32_encode(&commitment.0))
+        );
+        // Known answers over dummy bytes, which are not keys.
+        let id = controller_id_for(ControllerType::Ed25519, &test_keys::dummy::<32>("ed25519"));
+        assert_eq!(
+            id.to_string(),
+            "8a5cba08d7961d2c33c0c3aeb0e8bb0b95b4383756161bcc4b98b6159439b6a4"
+        );
+        assert_eq!(id.fingerprint(), "8A5C BA08 D796 1D2C 33C0");
+        let id = controller_id_for(ControllerType::WebAuthn, &test_keys::dummy::<91>("webauthn"));
+        assert_eq!(
+            id.to_string(),
+            "3e300469b15ebf0257bb0bd6e553b16f6e5980549e89143db500cab1d6a8fc84"
+        );
+        let dummy = Commitment(test_keys::dummy("commit"));
+        assert_eq!(
+            crate::format_link_code(&dummy),
+            "LNK-MR2W23LZHJRW63LNNF2C6ZDVNU"
         );
         assert_eq!(
-            testkit::agent_party().to_string(),
-            "agent-1::1220133628fcf469de1c1726313351f2729e6dd6f47b6c1989b76099d363754a39b6"
+            crate::format_invite_code(&invite_code, &dummy).unwrap(),
+            "AGT-A4DQOBYHA4DQOBYHA4DQOBYHA4-MR2W23LZHJRW63LNNF2C6ZDVNU"
         );
     }
 }

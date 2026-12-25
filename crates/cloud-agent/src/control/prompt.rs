@@ -1,4 +1,5 @@
-//! Typed confirmations for control changes, read from the terminal within a bound.
+//! Typed confirmations for control changes, read within a bound from the terminal, or over the
+//! pipes a supervisor gives in its place.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, IsTerminal, Read as _, Write};
@@ -6,12 +7,29 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_logic::secret::Zeroizing;
+use agent_logic::store::PROMPT_FDS_ENV;
 use anyhow::{Result, anyhow, bail, ensure};
+
+#[cfg(unix)]
+mod pipes;
 
 /// Longest wait for a typed answer.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
 /// Longest line that holds a secret, in bytes; its buffer is sized once.
 const SECRET_LINE_BYTES: usize = 256;
+
+/// One typed confirmation, its text printed before it is put.
+#[derive(Clone, Copy, Debug)]
+pub struct Question<'a> {
+    /// The exact text to type.
+    pub phrase: &'a str,
+    /// How long the answer may take.
+    pub limit: Duration,
+    /// Whether 'skip' is accepted too.
+    pub skip: bool,
+    /// Whether its text reached the output.
+    pub printed: bool,
+}
 
 /// Where typed answers come from.
 #[allow(clippy::double_must_use)]
@@ -24,6 +42,45 @@ pub trait Prompter: Send + Sync {
     /// One line that holds a secret, in a buffer wiped once dropped.
     async fn secret_line(&self, timeout: Duration) -> Result<Option<Zeroizing<String>>> {
         Ok(self.line(timeout).await?.map(Zeroizing::new))
+    }
+    /// The line typed for `question`; `None` when nothing arrived within its limit.
+    async fn answer(&self, question: Question<'_>) -> Result<Option<String>> {
+        self.line(question.limit).await
+    }
+}
+
+/// The pipes [`take_pipes`] found.
+#[cfg(unix)]
+static PIPES: std::sync::OnceLock<pipes::Pipes> = std::sync::OnceLock::new();
+
+/// Who answers a control command: the pipes the process was given, else the terminal.
+pub(crate) fn prompter() -> &'static dyn Prompter {
+    #[cfg(unix)]
+    if let Some(pipes) = PIPES.get() {
+        return pipes;
+    }
+    &Terminal
+}
+
+/// # Safety
+/// First in `main`: no other thread runs, and nothing else owns the pipes [`PROMPT_FDS_ENV`] names.
+#[expect(clippy::disallowed_methods, reason = "first in main, before any other thread")]
+pub unsafe fn take_pipes() -> Result<()> {
+    let Some(value) = std::env::var_os(PROMPT_FDS_ENV) else {
+        return Ok(());
+    };
+    // SAFETY: the caller upholds the # Safety contract.
+    unsafe { std::env::remove_var(PROMPT_FDS_ENV) };
+    #[cfg(unix)]
+    {
+        // SAFETY: the caller upholds the # Safety contract.
+        let pipes = unsafe { pipes::Pipes::open(&value) }?;
+        PIPES.set(pipes).map_err(|_| anyhow!("{PROMPT_FDS_ENV}: the pipes are taken already"))
+    }
+    #[cfg(not(unix))]
+    {
+        drop(value);
+        bail!("{PROMPT_FDS_ENV} does not work on this platform")
     }
 }
 
@@ -153,9 +210,8 @@ pub async fn confirm_typed(
             if yes == Yes::NotGiven { " (or --yes)" } else { "" }
         );
     }
-    let _ = write!(out, "Type '{expected}' to continue: ");
-    let _ = out.flush();
-    match prompter.line(PROMPT_TIMEOUT).await? {
+    let printed = write!(out, "Type '{expected}' to continue: ").and(out.flush()).is_ok();
+    match prompter.answer(Question { phrase: expected, limit: PROMPT_TIMEOUT, skip: false, printed }).await? {
         Some(answer) if answer.trim() == expected => Ok(()),
         Some(_) => bail!("not confirmed: the text typed was not '{expected}'; nothing was signed"),
         None => bail!("not confirmed within {PROMPT_TIMEOUT:?}; nothing was signed"),
@@ -171,12 +227,13 @@ pub async fn confirm_typed_or_skip(
     if !prompter.interactive() {
         bail!("no terminal to confirm on: this change needs the typed confirmation '{expected}'");
     }
-    let _ = write!(
+    let printed = write!(
         out,
         "Type '{expected}' to continue, or 'skip' (or press Enter) to skip linking: "
-    );
-    let _ = out.flush();
-    match prompter.line(PROMPT_TIMEOUT).await? {
+    )
+    .and(out.flush())
+    .is_ok();
+    match prompter.answer(Question { phrase: expected, limit: PROMPT_TIMEOUT, skip: true, printed }).await? {
         Some(answer) if answer.trim() == expected => Ok(PromptOutcome::Confirmed),
         Some(answer) if answer.trim().is_empty() || answer.trim().eq_ignore_ascii_case("skip") => {
             Ok(PromptOutcome::Skipped)

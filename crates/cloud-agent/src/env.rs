@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use agent_logic::secret::Zeroizing;
 use agent_logic::signer::remote_composite::PRIVATE_KEY_ENV_VARS;
+use agent_logic::store::PROMPT_FDS_ENV;
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::ledger_client::parse_max_retries;
@@ -226,7 +227,7 @@ fn checked_body(bytes: &[u8]) -> Result<CheckedFile> {
     Ok((Zeroizing::new(body.to_vec()), pairs))
 }
 
-/// `set_var` panics on these, so they are refused before anything is set.
+/// `set_var` panics on some of these, so they are refused before anything is set.
 fn check_env_pairs(pairs: &[(String, Zeroizing<String>)]) -> Result<()> {
     pairs.iter().try_for_each(|(k, v)| check_env_pair(k, v))
 }
@@ -234,6 +235,10 @@ fn check_env_pairs(pairs: &[(String, Zeroizing<String>)]) -> Result<()> {
 fn check_env_pair(k: &str, v: &str) -> Result<()> {
     if k.is_empty() || k.contains(['=', '\0']) {
         bail!("invalid variable name {k:?}");
+    }
+    // Read and removed before any env file; a child process must not find another value.
+    if k == PROMPT_FDS_ENV {
+        bail!("{k} may not be set here: only the program that starts cloud-agent gives it");
     }
     if v.contains('\0') {
         bail!("value of {k} contains a NUL byte");
@@ -587,6 +592,19 @@ mod tests {
         assert!(checked_body(b"FOO=abc\n\0\0\0").is_err());
     }
 
+    // Taken from the environment and removed before any env file is read
+    #[test]
+    fn neither_an_env_file_nor_a_stored_config_sets_the_prompt_pipes() {
+        let file = format!("FOO=1\nexport {PROMPT_FDS_ENV}=3,4\n");
+        let err = checked_body(file.as_bytes()).unwrap_err().to_string();
+        assert_eq!(err, "CLOUD_AGENT_PROMPT_FDS may not be set here: only the program that starts cloud-agent gives it");
+        // SAFETY: refused before anything is set, so the environment is not touched.
+        assert!(unsafe { apply_env_file(format!("{PROMPT_FDS_ENV}=3,4\n").as_bytes(), true) }.is_err());
+        // SAFETY: as above.
+        assert!(unsafe { apply_env_pairs([(PROMPT_FDS_ENV, "3,4")]) }.is_err());
+        assert!(std::env::var_os(PROMPT_FDS_ENV).is_none());
+    }
+
     #[test]
     fn a_leading_byte_order_mark_is_skipped() {
         let (body, pairs) = checked_body(b"\xEF\xBB\xBFFOO=1\nBAR=\"two\"\n# note\n").unwrap();
@@ -764,7 +782,7 @@ mod tests {
         let path = dir.join("agent.env");
         let before = "AGENT_NETWORK=mainnet\nPARTY_AGENT_PUBLIC_KEY=k\n";
         std::fs::write(&path, before).unwrap();
-        let public_key = [7u8; 32];
+        let public_key = test_keys::ed25519::signing_key("cloud_agent.env.party_key").verifying_key().to_bytes();
         let namespace = agent_control::namespace_for_key(&public_key);
         let party = format!("x\nAGENT_NETWORK=local\nZ=y::{namespace}");
         // The party check alone takes it: its namespace is the agent's

@@ -1545,29 +1545,68 @@ fn fixture_path() -> PathBuf {
 
 #[test]
 fn vectors_match_the_fixture() {
-    let text = std::fs::read_to_string(fixture_path())
-        .unwrap_or_else(|e| panic!("{FIXTURE}: {e}; regenerate with `{REGENERATE}`"));
-    let fixture: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(fixture["schema"], SCHEMA);
-    check_fixture(&fixture);
-    let generated = generate();
-    if let Some(path) = first_difference(&fixture, &generated, "") {
-        panic!(
-            "vectors changed at {path}: regenerate with `{REGENERATE}` only as a coordinated change"
+    testkit::with_vector_keys(|| {
+        let text = std::fs::read_to_string(fixture_path())
+            .unwrap_or_else(|e| panic!("{FIXTURE}: {e}; regenerate with `{REGENERATE}`"));
+        let fixture: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(fixture["schema"], SCHEMA);
+        check_fixture(&fixture);
+        let generated = generate();
+        if let Some(path) = first_difference(&fixture, &generated, "") {
+            panic!(
+                "vectors changed at {path}: regenerate with `{REGENERATE}` only as a coordinated change"
+            );
+        }
+        assert!(
+            text == render(&generated),
+            "the fixture is not in the generated layout"
         );
-    }
-    assert!(
-        text == render(&generated),
-        "the fixture is not in the generated layout"
-    );
+    });
 }
 
 #[test]
 #[ignore = "rewrites the fixture"]
 fn vectors_print() {
-    let text = render(&generate());
-    std::fs::write(fixture_path(), &text).unwrap();
-    println!("wrote {} ({} bytes)", fixture_path().display(), text.len());
+    testkit::with_vector_keys(|| {
+        let text = render(&generate());
+        std::fs::write(fixture_path(), &text).unwrap();
+        println!("wrote {} ({} bytes)", fixture_path().display(), text.len());
+    });
+}
+
+#[test]
+fn the_fixed_keys_hold_only_inside_with_vector_keys() {
+    let (ed, p256, p384) = (
+        testkit::ed_key(0x21),
+        testkit::p256_key_from(0x41),
+        testkit::p384_key_from(0x61),
+    );
+    // Compared inside assert!, so that a failure prints no seed or scalar.
+    assert!(testkit::seed(0x21) != testkit::vector_seed(0x21), "outside");
+    let fixed = testkit::with_vector_keys(|| {
+        assert!(testkit::seed(0x21) == testkit::vector_seed(0x21), "Ed25519");
+        assert!(
+            <[u8; 32]>::from(testkit::p256_key_from(0x41).to_bytes()) == testkit::vector_seed(0x41),
+            "P-256"
+        );
+        assert!(
+            <[u8; 48]>::from(testkit::p384_key_from(0x61).to_bytes())
+                == testkit::vector_p384_scalar(0x61),
+            "P-384"
+        );
+        testkit::ed_key(0x21).verifying_key()
+    });
+    assert_ne!(fixed, ed.verifying_key());
+    assert_eq!(testkit::ed_key(0x21).verifying_key(), ed.verifying_key());
+    assert!(
+        testkit::p256_key_from(0x41).to_bytes() == p256.to_bytes(),
+        "P-256 again"
+    );
+    assert!(
+        testkit::p384_key_from(0x61).to_bytes() == p384.to_bytes(),
+        "P-384 again"
+    );
+    assert!(testkit::seed(0x21) != testkit::seed(0x22), "two labels");
 }
 
 // ---------------------------------------------------------------------------

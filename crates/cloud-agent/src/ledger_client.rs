@@ -4383,8 +4383,8 @@ mod auth_tests {
     // A key that cannot be opened keeps the previous token instead of panicking
     #[test]
     fn interceptor_keeps_the_previous_token_when_the_key_cannot_be_opened() {
-        let mut good = AuthInterceptor::for_party("party", "agent", &Secret::seal(&mut [3u8; 32]).unwrap(), 3600, None)
-            .unwrap();
+        let key = Secret::seal(&mut test_keys::seed32("cloud_agent.ledger_client.interceptor_party")).unwrap();
+        let mut good = AuthInterceptor::for_party("party", "agent", &key, 3600, None).unwrap();
         let first = sent_token(&mut good);
         let identity = good.identity.as_mut().unwrap();
         identity.signer = AgentSigner::corrupt_for_tests();
@@ -4422,7 +4422,7 @@ mod bounded_io_tests {
     use tonic::{Response, Status};
 
     fn key() -> Secret<32> {
-        Secret::seal(&mut [7u8; 32]).unwrap()
+        Secret::seal(&mut test_keys::seed32("cloud_agent.ledger_client.bounded_io_party")).unwrap()
     }
 
     fn short_bounds() -> CallBounds {
@@ -4667,7 +4667,10 @@ mod bounded_io_tests {
 
     // ---- a fake ledger that signs a prepare, then fails every execute ----
 
-    const SERVER_KEY: [u8; 32] = [9u8; 32];
+    /// The seed the fake ledger service signs with.
+    fn server_seed() -> [u8; 32] {
+        test_keys::seed32("cloud_agent.ledger_client.fake_ledger_service")
+    }
 
     fn put_varint(mut v: u64, out: &mut Vec<u8>) {
         while v >= 0x80 {
@@ -4684,7 +4687,7 @@ mod bounded_io_tests {
     }
 
     fn signature_field(field: u64, canonical: &[u8], out: &mut Vec<u8>) {
-        let sig = sign_canonical(&SERVER_KEY, canonical);
+        let sig = sign_canonical(&server_seed(), canonical);
         let mut m = Vec::new();
         put_bytes(1, sig.signature_b64.as_bytes(), &mut m);
         put_bytes(2, sig.public_key_b64url.as_bytes(), &mut m);
@@ -4698,7 +4701,7 @@ mod bounded_io_tests {
     static EMPTY_TX: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| crate::test_util::tickets_transaction("lp"));
 
     /// A PrepareTransactionResponse for command "cmd-1" carrying [`EMPTY_TX`] and its own hash,
-    /// signed by `SERVER_KEY`.
+    /// signed by `server_seed`.
     fn signed_prepare(party: &str) -> Vec<u8> {
         signed_prepare_carrying(party, &EMPTY_TX)
     }
@@ -4714,7 +4717,7 @@ mod bounded_io_tests {
         }
     }
 
-    /// An execute response reporting `error` in field `error_field`, signed by `SERVER_KEY`.
+    /// An execute response reporting `error` in field `error_field`, signed by `server_seed`.
     fn signed_failure(error: &str, error_field: u64) -> Vec<u8> {
         let mut m = Vec::new();
         put_bytes(error_field, error.as_bytes(), &mut m);
@@ -4811,7 +4814,7 @@ mod bounded_io_tests {
     }
 
     fn server_key() -> [u8; 32] {
-        SigningKey::from_bytes(&SERVER_KEY).verifying_key().to_bytes()
+        SigningKey::from_bytes(&server_seed()).verifying_key().to_bytes()
     }
 
     fn preapproval_request() -> PrepareTransactionRequest {
@@ -5711,14 +5714,14 @@ mod bounded_io_tests {
         /// The key of `seed`, linked through a one-entry control log, and its party.
         async fn link(seed: [u8; 32]) -> (Secret<32>, String) {
             let party = party_for(seed, "agent-1").unwrap();
-            let base = std::env::temp_dir().join(format!("linked-ledger-{}-{}", hex::encode(&seed[..2]), std::process::id()));
+            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+            let base = std::env::temp_dir().join(format!("linked-ledger-{}-{}", hex::encode(&public[..8]), std::process::id()));
             let store = ControlStore::open(&base, Network::Devnet, &party);
             if store.snapshot().ok().flatten().is_none() {
                 let chain = TestChain::build(seed, &party, Network::Devnet, 1).unwrap();
                 let lock = store.lock().await.unwrap();
                 store.append(&lock, &chain.entries, &[]).unwrap();
             }
-            let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
             if agent_logic::signer::installed(&public).is_none() {
                 let guard = Arc::new(ControlGuard::load(store, public, None).unwrap());
                 let _ = agent_logic::signer::install(guard);
@@ -5808,7 +5811,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn a_dry_run_shows_the_checks_a_linked_signature_would_pass_and_signs_nothing() {
-            let seed = [0x97; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.dry_run");
             let (key, me) = link(seed).await;
             let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
             let guard = agent_logic::signer::installed(&public).expect("linked");
@@ -5852,7 +5855,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn drill_substituted_split_merge_and_traffic_content() {
-            let seed = [0x91; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.substituted_content");
             let (_, me) = link(seed).await;
             let rejected = |reason: String| format!("{VERIFICATION_REJECTED}: {reason}");
             // A split whose content pays another party.
@@ -5950,7 +5953,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn drill_second_root_extra_act_as_and_unmodelled_templates() {
-            let seed = [0x92; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.second_root");
             let (_, me) = link(seed).await;
             let rejected = |reason: &str| format!("{VERIFICATION_REJECTED}: {reason}");
             // A second root on a TransferCc.
@@ -5994,7 +5997,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn force_is_refused_on_both_paths_when_linked() {
-            let seed = [0x93; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.force_refused");
             let (key, me) = link(seed).await;
             let body = |me: &str| transfer_bytes(me, "cmd-1");
             let o = submit_linked(seed, transfer_request(), transfer_expectation(&me), body, false, true).await;
@@ -6069,7 +6072,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn a_link_landing_mid_transaction_is_content_checked_before_the_signature() {
-            let seed = [0x96; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.midway_content");
             let party = party_for(seed, "agent-1").unwrap();
             let base = std::env::temp_dir().join(format!("linked-midway-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -6124,7 +6127,7 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn a_link_landing_mid_transaction_verifies_it_again_as_linked() {
-            let seed = [0x9b; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.midway_reverify");
             let party = party_for(seed, "agent-1").unwrap();
             let base = std::env::temp_dir().join(format!("linked-reverify-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -6173,7 +6176,7 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn a_new_control_head_mints_a_new_token() {
             use tonic::service::Interceptor;
-            let seed = [0x94; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.new_control_head");
             let party = party_for(seed, "agent-1").unwrap();
             let base = std::env::temp_dir().join(format!("linked-token-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&base);
@@ -6302,14 +6305,14 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn a_directed_submission_signs_once_after_its_binding_saw_the_hashed_bytes() {
-            let (result, executes, seen) = submit_directed_once([0xd1; 32], transfer_bytes, false).await;
+            let (result, executes, seen) = submit_directed_once(test_keys::seed32("cloud_agent.ledger_client.linked.directed_signs"), transfer_bytes, false).await;
             let text = format!("{:#}", result.unwrap_err());
             assert!(text.contains("Transaction failed: rejected"), "{text}");
             assert_eq!(executes, 1, "signed and executed once: {text}");
             assert_eq!(seen.len(), 1);
             assert!(seen.first().is_some_and(|id| id.starts_with("ctl-")), "{seen:?}");
             // A refusing binding stops it unsigned.
-            let (result, executes, seen) = submit_directed_once([0xd2; 32], transfer_bytes, true).await;
+            let (result, executes, seen) = submit_directed_once(test_keys::seed32("cloud_agent.ledger_client.linked.directed_refused"), transfer_bytes, true).await;
             let text = format!("{:#}", result.unwrap_err());
             assert!(text.contains("the binding refused"), "{text}");
             assert_eq!((executes, seen.len()), (0, 1), "{text}");
@@ -6318,12 +6321,12 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn drill_a_directed_command_id_is_exact_and_never_on_an_undirected_transaction() {
             // Directed, but the ledger-service chose another command id: refused before the binding.
-            let (result, executes, seen) = submit_directed_once([0xd3; 32], |party, _| transfer_bytes(party, "send-transfer-1"), false).await;
+            let (result, executes, seen) = submit_directed_once(test_keys::seed32("cloud_agent.ledger_client.linked.directed_command_id"), |party, _| transfer_bytes(party, "send-transfer-1"), false).await;
             let text = format!("{:#}", result.unwrap_err());
             assert!(text.contains("command id send-transfer-1 is not the requested ctl-"), "{text}");
             assert_eq!((executes, seen.len()), (0, 0), "{text}");
             // Undirected, with a directed id the request itself names: the content check refuses it.
-            let seed = [0xd4; 32];
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.undirected_command_id");
             let (_, me) = link(seed).await;
             let directed_id = "ctl-01890a5d-ac96-774b-bcce-b302099a8057";
             let (_, mut req, mut expectation) = directed_transfer(&me);
@@ -6459,10 +6462,11 @@ mod bounded_io_tests {
 
         #[tokio::test]
         async fn a_package_outside_vetted_packages_is_refused_on_both_paths_before_signing() {
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.vetted_packages");
             let refused = format!("package_not_allowed: package {} is outside [vetted_packages]", fixture::PKG);
             for o in [
-                transfer_under([0xe1; 32], vetted(&[OFF_LIST])).await,
-                tickets_under([0xe1; 32], vetted(&[OFF_LIST]), None).await,
+                transfer_under(seed, vetted(&[OFF_LIST])).await,
+                tickets_under(seed, vetted(&[OFF_LIST]), None).await,
             ] {
                 refused_before_signing(&o, &refused);
                 // Typed, so a direct command's receipt answers it as its binding would
@@ -6470,15 +6474,15 @@ mod bounded_io_tests {
                 assert!(matches!(typed, Some(crate::control::intent::PackageRefusal::Local(_))), "{:#}", o.err);
             }
             // A selection that lists every package the transaction uses signs as before.
-            reached_the_execute(&transfer_under([0xe1; 32], vetted(&[OFF_LIST, fixture::PKG])).await);
-            reached_the_execute(&tickets_under([0xe1; 32], vetted(&[fixture::PKG]), None).await);
+            reached_the_execute(&transfer_under(seed, vetted(&[OFF_LIST, fixture::PKG])).await);
+            reached_the_execute(&tickets_under(seed, vetted(&[fixture::PKG]), None).await);
             // `all`, the default, checks nothing, not even package ids it could not read.
-            let unreadable = || Some(crate::test_util::tickets_transaction(&party_for([0xe1; 32], "agent-1").unwrap().to_string()));
-            reached_the_execute(&transfer_under([0xe1; 32], crate::test_util::signing_settings()).await);
-            reached_the_execute(&tickets_under([0xe1; 32], crate::test_util::signing_settings(), None).await);
-            reached_the_execute(&tickets_under([0xe1; 32], crate::test_util::signing_settings(), unreadable()).await);
+            let unreadable = || Some(crate::test_util::tickets_transaction(&party_for(seed, "agent-1").unwrap().to_string()));
+            reached_the_execute(&transfer_under(seed, crate::test_util::signing_settings()).await);
+            reached_the_execute(&tickets_under(seed, crate::test_util::signing_settings(), None).await);
+            reached_the_execute(&tickets_under(seed, crate::test_util::signing_settings(), unreadable()).await);
             // A selection refuses a transaction whose package ids cannot be read.
-            let o = tickets_under([0xe1; 32], vetted(&[fixture::PKG]), unreadable()).await;
+            let o = tickets_under(seed, vetted(&[fixture::PKG]), unreadable()).await;
             refused_before_signing(&o, "package_not_allowed: the transaction's packages are unreadable");
         }
 
@@ -6491,15 +6495,16 @@ mod bounded_io_tests {
                 ..DEFAULT_LINKED_RULES
             };
             let cases = [
-                ([0xe6; 32], OFF_LIST, &[][..], Some("outside the packages rule of the policy in force")),
-                ([0xe7; 32], fixture::PKG, &[][..], None),
-                ([0xf1; 32], fixture::PKG, &[fixture::PKG][..], None),
-                ([0xf2; 32], fixture::PKG, &[OFF_LIST][..], Some("outside [vetted_packages]")),
-                ([0xf4; 32], OFF_LIST, &[fixture::PKG][..], Some("outside the packages rule of the policy in force")),
+                (OFF_LIST, &[][..], Some("outside the packages rule of the policy in force")),
+                (fixture::PKG, &[][..], None),
+                (fixture::PKG, &[fixture::PKG][..], None),
+                (fixture::PKG, &[OFF_LIST][..], Some("outside [vetted_packages]")),
+                (OFF_LIST, &[fixture::PKG][..], Some("outside the packages rule of the policy in force")),
             ];
-            for (seed, rule, local, refused) in cases {
+            for (case, (rule, local, refused)) in cases.into_iter().enumerate() {
+                let seed = test_keys::seed32(format!("cloud_agent.ledger_client.linked.package_rule.{case}"));
                 let party = party_for(seed, "agent-1").unwrap();
-                let base = std::env::temp_dir().join(format!("linked-packages-{:02x}-{}", seed[0], std::process::id()));
+                let base = std::env::temp_dir().join(format!("linked-packages-{case}-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&base);
                 let store = ControlStore::open(&base, Network::Devnet, &party);
                 let (chain, document) = crate::control::commands::tests::accepting(seed, &party, selecting(rule));
@@ -6531,6 +6536,7 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn a_hash_the_agent_did_not_compute_and_match_is_refused_before_any_package_check() {
             use crate::control::intent::PackageRefusal;
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.hash_refusal");
             let mismatched = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), true);
             let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&transfer_bytes(party, "cmd-1")), [3u8; 32]);
             let tickets_mismatched = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), true);
@@ -6541,15 +6547,15 @@ mod bounded_io_tests {
             for selected in [true, false] {
                 let settings = || if selected { vetted(&[fixture::PKG]) } else { crate::test_util::signing_settings() };
                 for (o, rejected) in [
-                    (transfer_prepared([0xe2; 32], settings(), mismatched, false).await, VERIFICATION_REJECTED),
-                    (tickets_prepared([0xe2; 32], settings(), tickets_mismatched).await, ATOMIC_VERIFICATION_REJECTED),
+                    (transfer_prepared(seed, settings(), mismatched, false).await, VERIFICATION_REJECTED),
+                    (tickets_prepared(seed, settings(), tickets_mismatched).await, ATOMIC_VERIFICATION_REJECTED),
                 ] {
                     refused_before_signing(&o, &format!("{rejected}: Hash mismatch: server={}", hex::encode([3u8; 32])));
                     assert!(o.err.downcast_ref::<PackageRefusal>().is_none(), "{:#}", o.err);
                 }
                 for (o, rejected) in [
-                    (transfer_prepared([0xe2; 32], settings(), uncomputed, false).await, VERIFICATION_REJECTED),
-                    (tickets_prepared([0xe2; 32], settings(), tickets_uncomputed).await, ATOMIC_VERIFICATION_REJECTED),
+                    (transfer_prepared(seed, settings(), uncomputed, false).await, VERIFICATION_REJECTED),
+                    (tickets_prepared(seed, settings(), tickets_uncomputed).await, ATOMIC_VERIFICATION_REJECTED),
                 ] {
                     refused_before_signing(&o, &format!("{rejected}: The transaction hash could not be computed: "));
                     assert!(o.err.downcast_ref::<PackageRefusal>().is_none(), "{:#}", o.err);
@@ -6560,6 +6566,7 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn force_never_passes_a_hash_refusal() {
             use crate::control::SigningSettings;
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.force_hash_refusal");
             let mismatched = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), true);
             let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&transfer_bytes(party, "cmd-1")), [3u8; 32]);
             let enforce = |vetted_packages| SigningSettings {
@@ -6571,9 +6578,9 @@ mod bounded_io_tests {
             let all = || enforce(agent_logic::config::VettedPackages::All);
             for force in [false, true] {
                 for settings in [listed(), all(), crate::test_util::signing_settings()] {
-                    let o = transfer_prepared([0xe4; 32], settings.clone(), mismatched, force).await;
+                    let o = transfer_prepared(seed, settings.clone(), mismatched, force).await;
                     refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: Hash mismatch"));
-                    let o = transfer_prepared([0xe4; 32], settings, uncomputed, force).await;
+                    let o = transfer_prepared(seed, settings, uncomputed, force).await;
                     refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: The transaction hash could not be computed"));
                 }
             }
@@ -6582,25 +6589,26 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn force_on_the_atomic_path_passes_only_a_field_refusal() {
             use crate::control::SigningSettings;
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.force_atomic_field");
             let enforce = || SigningSettings { verify: tx_verifier::VerifySetting::Enforce, ..crate::test_util::signing_settings() };
             // A batch that issues no ticket: the ticket-count check, a field check, refuses it, enforced here
             let empty = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), false);
-            let o = tickets_forced([0xeb; 32], enforce(), empty, false).await;
+            let o = tickets_forced(seed, enforce(), empty, false).await;
             refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: IssueTickets"));
-            reached_the_execute(&tickets_forced([0xeb; 32], enforce(), empty, true).await);
+            reached_the_execute(&tickets_forced(seed, enforce(), empty, true).await);
             // A CC transfer is no ticket batch: its structure is refused, and never forced
             let transfer = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-1"), false);
             for force in [false, true] {
-                let o = tickets_forced([0xeb; 32], enforce(), transfer, force).await;
+                let o = tickets_forced(seed, enforce(), transfer, force).await;
                 refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: node 1 is a Fetch, which IssueTickets transactions do not contain"));
             }
             // A hash that does not match, or that cannot be computed, is never forced
             let mismatched = |party: &str| signed_prepare_of(party, &tickets_bytes(party, fixture::PKG), true);
             let uncomputed = |party: &str| signed_prepare_hashed(party, &unseeded(&tickets_bytes(party, fixture::PKG)), [3u8; 32]);
             for settings in [enforce(), crate::test_util::signing_settings()] {
-                let o = tickets_forced([0xeb; 32], settings.clone(), mismatched, true).await;
+                let o = tickets_forced(seed, settings.clone(), mismatched, true).await;
                 refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: Hash mismatch"));
-                let o = tickets_forced([0xeb; 32], settings, uncomputed, true).await;
+                let o = tickets_forced(seed, settings, uncomputed, true).await;
                 refused_before_signing(&o, &format!("{ATOMIC_VERIFICATION_REJECTED}: The transaction hash could not be computed"));
             }
         }
@@ -6608,26 +6616,27 @@ mod bounded_io_tests {
         #[tokio::test]
         async fn force_passes_only_a_field_refusal_and_signs_the_matching_hash() {
             use crate::control::SigningSettings;
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.force_field");
             let enforce = || SigningSettings { verify: tx_verifier::VerifySetting::Enforce, ..crate::test_util::signing_settings() };
             // A transaction under another command id than the requested one: a field check, enforced here
             let other_id = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-2"), false);
-            let o = transfer_prepared([0xe5; 32], enforce(), other_id, false).await;
+            let o = transfer_prepared(seed, enforce(), other_id, false).await;
             refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: command id cmd-2 is not the requested cmd-1"));
-            reached_the_execute(&transfer_prepared([0xe5; 32], enforce(), other_id, true).await);
+            reached_the_execute(&transfer_prepared(seed, enforce(), other_id, true).await);
             // Observed by default, the same check refuses nothing, forced or not
-            reached_the_execute(&transfer_prepared([0xe5; 32], crate::test_util::signing_settings(), other_id, false).await);
+            reached_the_execute(&transfer_prepared(seed, crate::test_util::signing_settings(), other_id, false).await);
             // A structural refusal is never forced: the transfer pays another receiver than requested
             let elsewhere =
                 |party: &str| signed_prepare_of(party, &fixture::cc_transfer(&shape(party, EVE, EVE, "10", "100", "cmd-1")), false);
             for force in [false, true] {
                 for settings in [enforce(), crate::test_util::signing_settings()] {
-                    let o = transfer_prepared([0xe5; 32], settings, elsewhere, force).await;
+                    let o = transfer_prepared(seed, settings, elsewhere, force).await;
                     refused_before_signing(&o, VERIFICATION_REJECTED);
                 }
             }
             // Nor is a field refusal whose hash does not match
             let both = |party: &str| signed_prepare_of(party, &transfer_bytes(party, "cmd-2"), true);
-            let o = transfer_prepared([0xe5; 32], enforce(), both, true).await;
+            let o = transfer_prepared(seed, enforce(), both, true).await;
             refused_before_signing(&o, &format!("{VERIFICATION_REJECTED}: Hash mismatch"));
         }
 
@@ -6654,10 +6663,11 @@ mod bounded_io_tests {
             use crate::control::SigningSettings;
             use crate::control_survey::{PackageCatalog, RpcCatalog};
             use orderbook_proto::orderbook::{ListNodePackagesResponse, NodePackage};
+            let seed = test_keys::seed32("cloud_agent.ledger_client.linked.refusal_lookup");
             // Ids no other test names, so nothing is known of them yet
             let (on_v1, on_atomic, unmapped) = ("1b".repeat(32), "2c".repeat(32), "3d".repeat(32));
             let rpc = FakeRpc::start().await;
-            let agent = TestAgent::new([0xe3; 32], &rpc, "refusal-names");
+            let agent = TestAgent::temp(&rpc, "refusal-names");
             let catalog: Arc<dyn PackageCatalog> = Arc::new(RpcCatalog::for_config(&agent.config).unwrap());
             let with = |settings: SigningSettings| SigningSettings { catalog: Some(Arc::clone(&catalog)), ..settings };
             let v1 = |id: &str| {
@@ -6689,31 +6699,31 @@ mod bounded_io_tests {
             let (on_v1, on_atomic, unmapped) = (on_v1.as_str(), on_atomic.as_str(), unmapped.as_str());
 
             // The rpc fails: the refusal stands, logged with the id alone
-            let o = transfer_prepared([0xe2; 32], with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
+            let o = transfer_prepared(seed, with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
             refused_before_signing(&o, &refusal(on_v1));
             assert_eq!((calls(), logs.count(&line(on_v1, ""))), (1, 1));
             // Within the backoff the next refusal asks nothing
-            let o = transfer_prepared([0xe2; 32], with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
+            let o = transfer_prepared(seed, with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
             refused_before_signing(&o, &refusal(on_v1));
             assert_eq!((calls(), logs.count(&line(on_v1, ""))), (1, 2));
             // It answers: one lookup names the package, which is kept for the next refusal
             rpc.state().node_packages = Some(listing(&[(on_v1, "splice-amulet")]));
             crate::control_survey::SURVEY.end_refusal_backoff();
             for seen in 1..=2 {
-                let o = transfer_prepared([0xe2; 32], with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
+                let o = transfer_prepared(seed, with(vetted(&[OFF_LIST])), v1(on_v1), false).await;
                 refused_before_signing(&o, &refusal(on_v1));
                 assert_eq!((calls(), logs.count(&line(on_v1, " (splice-amulet 0.1.17)"))), (2, seen));
             }
             rpc.state().node_packages = Some(listing(&[(on_v1, "splice-amulet"), (on_atomic, "splice-wallet")]));
             crate::control_survey::SURVEY.end_refusal_backoff();
-            let o = tickets_prepared([0xe2; 32], with(vetted(&[OFF_LIST])), atomic(on_atomic)).await;
+            let o = tickets_prepared(seed, with(vetted(&[OFF_LIST])), atomic(on_atomic)).await;
             refused_before_signing(&o, &refusal(on_atomic));
             assert_eq!((calls(), logs.count(&line(on_atomic, " (splice-wallet 0.1.17)"))), (3, 1));
 
             // A signature makes no lookup, with a selection or without
-            reached_the_execute(&transfer_prepared([0xe2; 32], with(vetted(&[unmapped])), v1(unmapped), false).await);
-            reached_the_execute(&tickets_prepared([0xe2; 32], with(vetted(&[unmapped])), atomic(unmapped)).await);
-            reached_the_execute(&transfer_prepared([0xe2; 32], with(crate::test_util::signing_settings()), v1(unmapped), false).await);
+            reached_the_execute(&transfer_prepared(seed, with(vetted(&[unmapped])), v1(unmapped), false).await);
+            reached_the_execute(&tickets_prepared(seed, with(vetted(&[unmapped])), atomic(unmapped)).await);
+            reached_the_execute(&transfer_prepared(seed, with(crate::test_util::signing_settings()), v1(unmapped), false).await);
             assert_eq!(calls(), 3);
 
             // Off a control network there is no catalog, so no lookup
@@ -6728,7 +6738,7 @@ mod bounded_io_tests {
             // On TestNet the agent's synchronizer is TestNet's: the test transaction runs on another
             assert!(matches!(settings.synchronizer, tx_verifier::Synchronizer::NotConfigured(_)), "{:?}", settings.synchronizer);
             let settings = SigningSettings { synchronizer: crate::test_util::signing_settings().synchronizer, ..settings };
-            let o = transfer_prepared([0xe2; 32], settings, v1(unmapped), false).await;
+            let o = transfer_prepared(seed, settings, v1(unmapped), false).await;
             refused_before_signing(&o, &refusal(unmapped));
             assert_eq!((calls(), logs.count(&line(unmapped, ""))), (3, 1));
         }

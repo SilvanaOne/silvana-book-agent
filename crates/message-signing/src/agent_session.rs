@@ -1372,10 +1372,10 @@ mod tests {
     use crate::encode_composite_p384_mldsa65_signature;
     use crate::{sign_canonical, sign_canonical_ml_dsa_65, sign_canonical_p384};
     use fips204::ml_dsa_65;
-    use fips204::traits::{KeyGen as _, SerDes as _, Signer as _};
+    use fips204::traits::{SerDes as _, Signer as _};
 
-    fn make_session_keypair(seed_byte: u8) -> (PartyPublicKey, ml_dsa_65::PrivateKey) {
-        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&[seed_byte; 32]);
+    fn make_session_keypair(label: &str) -> (PartyPublicKey, ml_dsa_65::PrivateKey) {
+        let (pk, sk) = test_keys::mldsa65::keypair(format!("message_signing.agent_session.{label}"));
         let pub_key = PartyPublicKey::from_ml_dsa_65_raw(&pk.into_bytes()).unwrap();
         (pub_key, sk)
     }
@@ -1383,10 +1383,10 @@ mod tests {
     #[test]
     fn session_cert_roundtrip_ed25519_p384_and_mldsa65_party_roots() {
         let now = 1_765_000_000u64;
-        let (session_pk, session_sk) = make_session_keypair(0x21);
+        let (session_pk, session_sk) = make_session_keypair("session");
 
         // 1. Ed25519 party root
-        let ed_seed = [0x11u8; 32];
+        let ed_seed = test_keys::seed32("message_signing.agent_session.ed25519_root");
         let ed_vk = ed25519_dalek::SigningKey::from_bytes(&ed_seed).verifying_key();
         let ed_pk = PartyPublicKey::Ed25519(ed_vk.to_bytes());
         let ed_party = format!("lp-ed::{}", ed_pk.canton_fingerprint());
@@ -1459,11 +1459,7 @@ mod tests {
         );
 
         // 2. P-384 party root
-        let mut scalar = [0u8; 48];
-        for (i, b) in scalar.iter_mut().enumerate() {
-            *b = 0x31u8.wrapping_add(i as u8);
-        }
-        let p384_sk = p384::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+        let p384_sk = test_keys::p384::signing_key("message_signing.agent_session.p384_root");
         let p384_spki = p384::pkcs8::EncodePublicKey::to_public_key_der(p384_sk.verifying_key())
             .unwrap();
         let p384_pk = PartyPublicKey::from_bytes(p384_spki.as_bytes()).unwrap();
@@ -1492,13 +1488,8 @@ mod tests {
         assert_eq!(p384_verified.party_key_spec(), PartyKeySpec::EcP384);
         assert!(!p384_verified.scopes().has_order());
 
-        // 3. ML-DSA-65 party root (using golden seed 8182..9fa0)
-        let golden_seed: [u8; 32] =
-            hex::decode("8182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9fa0")
-                .unwrap()
-                .try_into()
-                .unwrap();
-        let (pq_pk_raw, pq_sk) = ml_dsa_65::KG::keygen_from_seed(&golden_seed);
+        // 3. ML-DSA-65 party root
+        let (pq_pk_raw, pq_sk) = test_keys::mldsa65::keypair("message_signing.agent_session.mldsa65_root");
         let pq_pk = PartyPublicKey::from_ml_dsa_65_raw(&pq_pk_raw.into_bytes()).unwrap();
         let pq_party = format!("lp-pq::{}", pq_pk.canton_fingerprint());
         let pq_cert = SessionCert {
@@ -1553,12 +1544,8 @@ mod tests {
         );
     }
 
-    fn make_p384_pair(tag: u8) -> (PartyPublicKey, p384::ecdsa::SigningKey) {
-        let mut scalar = [0u8; 48];
-        for (i, b) in scalar.iter_mut().enumerate() {
-            *b = tag.wrapping_add(i as u8).max(1);
-        }
-        let sk = p384::ecdsa::SigningKey::from_slice(&scalar).unwrap();
+    fn make_p384_pair(label: &str) -> (PartyPublicKey, p384::ecdsa::SigningKey) {
+        let sk = test_keys::p384::signing_key(format!("message_signing.agent_session.{label}"));
         let spki = p384::pkcs8::EncodePublicKey::to_public_key_der(sk.verifying_key()).unwrap();
         let pk = PartyPublicKey::from_bytes(spki.as_bytes()).unwrap();
         (pk, sk)
@@ -1592,11 +1579,11 @@ mod tests {
         );
 
         let now = 1_765_000_000u64;
-        let (root1_p384_pk, root1_p384_sk) = make_p384_pair(0x11);
-        let (root1_pq_pk, root1_pq_sk) = make_session_keypair(0x12);
-        let (op1_p384_pk, op1_p384_sk) = make_p384_pair(0x21);
-        let (op1_pq_pk, op1_pq_sk) = make_session_keypair(0x22);
-        let (session_pk, _session_sk) = make_session_keypair(0x33);
+        let (root1_p384_pk, root1_p384_sk) = make_p384_pair("root1_p384");
+        let (root1_pq_pk, root1_pq_sk) = make_session_keypair("root1_mldsa65");
+        let (op1_p384_pk, op1_p384_sk) = make_p384_pair("op1_p384");
+        let (op1_pq_pk, op1_pq_sk) = make_session_keypair("op1_mldsa65");
+        let (session_pk, _session_sk) = make_session_keypair("session_v2");
 
         let ns_dnd = compute_decentralized_namespace(&[
             &root1_p384_pk.canton_fingerprint(),
@@ -1701,8 +1688,8 @@ mod tests {
         .unwrap();
 
         // Root key rotation (dnd_serial 1 -> 2) with 4-of-4 RootRotationLink!
-        let (root2_p384_pk, root2_p384_sk) = make_p384_pair(0x41);
-        let (root2_pq_pk, root2_pq_sk) = make_session_keypair(0x42);
+        let (root2_p384_pk, root2_p384_sk) = make_p384_pair("root2_p384");
+        let (root2_pq_pk, root2_pq_sk) = make_session_keypair("root2_mldsa65");
         let link = RootRotationLink {
             network: "devnet".to_string(),
             party_id: party_id.clone(),

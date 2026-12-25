@@ -47,11 +47,16 @@ struct Moved {
     venue: PartyRecord,
     propose: Tx,
     accept: Tx,
-    create: Tx,
     issue: Tx,
     split: Tx,
+    /// None on a machine without the captures kept out of git.
+    upkeep: Option<Upkeep>,
+}
+
+/// The venue's creation and its key's update, and both with the captured key left in place.
+struct Upkeep {
+    create: Tx,
     update: Tx,
-    /// The venue upkeep with the captured key left in place.
     foreign_create: Tx,
     foreign_update: Tx,
 }
@@ -61,23 +66,25 @@ fn moved() -> Moved {
     let dvp_party = format!("{DVP_HINT}::{ns}");
     let venue_party = format!("{VENUE_HINT}::{ns}");
     let quote_key = sample::quote_spki_hex(sample::QUOTE_SEED).unwrap();
-    let captured_create = Tx::captured("create_atomic_dvp_venue", "create_atomic_dvp_venue-1");
-    let captured_update = Tx::captured("update_venue_key", "update_venue_key-1");
+    let captures = Tx::local("create_atomic_dvp_venue", "create_atomic_dvp_venue-1")
+        .zip(Tx::local("update_venue_key", "update_venue_key-1"));
+    let upkeep = captures.map(|(create, update)| Upkeep {
+        foreign_create: create.moved(&venue_party, &[]),
+        foreign_update: update.moved(&venue_party, &[]),
+        create: create.moved(&venue_party, &[(&create.venue_key(), &quote_key)]),
+        update: update.moved(&venue_party, &[(&update.venue_key(), &quote_key)]),
+    });
     let propose = Tx::captured("propose_dvp", "propose_dvp-1").moved(&dvp_party, &[]);
     let accept = Tx::captured("accept_dvp", "accept_dvp-1").moved(&dvp_party, &[]);
-    let create = captured_create.moved(&venue_party, &[(&captured_create.venue_key(), &quote_key)]);
-    let update = captured_update.moved(&venue_party, &[(&captured_update.venue_key(), &quote_key)]);
+    let markets = upkeep.iter().flat_map(|u| [&u.create, &u.update]).collect::<Vec<_>>();
     Moved {
         dvp: trading_party(DVP_HINT, &[&propose, &accept]),
-        venue: with_lp(trading_party(VENUE_HINT, &[&create, &update]), "lp-02"),
+        venue: with_lp(trading_party(VENUE_HINT, &markets), "lp-02"),
         issue: Tx::captured("issue_tickets", "issue_tickets-1").moved(&venue_party, &[]),
         split: Tx::captured("split_holdings", "split_holdings-1").moved(&venue_party, &[]),
-        foreign_create: captured_create.moved(&venue_party, &[]),
-        foreign_update: captured_update.moved(&venue_party, &[]),
         propose,
         accept,
-        create,
-        update,
+        upkeep,
     }
 }
 
@@ -113,9 +120,11 @@ fn every_transaction_kind_signs_with_its_fee_consent() {
     let split = on_dvp_party("split_cc", "split_cc-1");
     let preapproval = on_dvp_party("request_preapproval", "request_preapproval-1");
     let signer = Signer::start("tx", &[&m.dvp, &m.venue], "");
+    let mut venue_txs = vec![&m.issue, &m.split];
+    venue_txs.extend(m.upkeep.iter().flat_map(|u| [&u.create, &u.update]));
     for (record, txs) in [
         (&m.dvp, vec![&m.propose, &m.accept, &split, &preapproval]),
-        (&m.venue, vec![&m.create, &m.issue, &m.split, &m.update]),
+        (&m.venue, venue_txs),
     ] {
         let agent = signer.agent(record);
         let keys = op_keys(record);
@@ -268,8 +277,9 @@ fn retired_lock_and_multicall_kinds_and_foreign_venue_keys_are_refused() {
         "multicall: {response:?}"
     );
 
+    let Some(upkeep) = &m.upkeep else { return };
     let agent = signer.agent(&m.venue);
-    for tx in [&m.foreign_create, &m.foreign_update] {
+    for tx in [&upkeep.foreign_create, &upkeep.foreign_update] {
         let err = sign_tx(&agent, &m.venue, tx, "tx-foreign", own_hash(tx)).err().unwrap();
         assert_eq!(code(&err), Some(CONTENT), "{}: a venue under another key: {err:#}", tx.id);
     }
@@ -382,7 +392,8 @@ fn transfers_sign_only_to_listed_receivers_once_the_rules_take_undirected_ones()
 #[test]
 fn a_settle_is_the_taker_s_and_never_signed_for_a_liquidity_provider() {
     let dvp = moved().dvp;
-    let settle = on_dvp_party("atomic_dvp_settle", "atomic_dvp_settle-4");
+    let Some(settle) = Tx::local("atomic_dvp_settle", "atomic_dvp_settle-4") else { return };
+    let settle = settle.moved(&format!("{DVP_HINT}::{}", sample::namespace().unwrap()), &[]);
     let signer = Signer::start("settle", &[&dvp], "");
     let agent = signer.agent(&dvp);
     let err = sign_tx(&agent, &dvp, &settle, "tx-settle", own_hash(&settle)).err().unwrap();
@@ -603,7 +614,7 @@ fn quoting_party(hint: &str) -> PartyRecord {
 fn quotes_follow_the_key_the_signer_signs_with_and_stop_once_it_changes_under_the_agent() {
     let mut record = quoting_party("rotating-quoter");
     record.quote_limits.max_per_minute = 10;
-    let (current, next) = (sample::quote_spki_hex(sample::QUOTE_SEED).unwrap(), sample::quote_spki_hex(NEXT_QUOTE_SEED).unwrap());
+    let (current, next) = (sample::quote_spki_hex(sample::QUOTE_SEED).unwrap(), next_quote_spki_hex());
     let signer = Signer::start("rotating-quotes", &[&record], "USDCx=50");
     let usdcx = record.markets[0].clone();
     // A rotation that begins under a running agent: it notices and signs no more.
@@ -660,13 +671,15 @@ fn a_paused_party_signs_unwinds_and_upkeep_but_never_trades() {
     venue.paused = true;
     let signer = Signer::start("paused", &[&dvp, &venue], "USDC=1000");
     let agent = signer.agent(&venue);
-    sign_tx(&agent, &venue, &m.update, "tx-update", own_hash(&m.update)).unwrap();
     sign_tx(&agent, &venue, &m.issue, "tx-issue", own_hash(&m.issue)).unwrap();
-    let err = sign_tx(&agent, &venue, &m.create, "tx-create", own_hash(&m.create)).err().unwrap();
-    assert_eq!(code(&err), Some(PAUSED), "a new venue: {err:#}");
-    let quotes = Quotes::new(&agent);
-    let err = quotes.ask(&venue, &venue.markets[0], "q-1", "15.5", "ticket-1", 60).err().unwrap();
-    assert_eq!(code(&err), Some(PAUSED), "a quote: {err:#}");
+    if let Some(upkeep) = &m.upkeep {
+        sign_tx(&agent, &venue, &upkeep.update, "tx-update", own_hash(&upkeep.update)).unwrap();
+        let err = sign_tx(&agent, &venue, &upkeep.create, "tx-create", own_hash(&upkeep.create)).err().unwrap();
+        assert_eq!(code(&err), Some(PAUSED), "a new venue: {err:#}");
+        let quotes = Quotes::new(&agent);
+        let err = quotes.ask(&venue, &venue.markets[0], "q-1", "15.5", "ticket-1", 60).err().unwrap();
+        assert_eq!(code(&err), Some(PAUSED), "a quote: {err:#}");
+    }
     agent.signer.sign_session_cert(&session_cert(&venue, now_secs(), 3600)).unwrap();
 
     let agent = signer.agent(&dvp);
@@ -773,6 +786,17 @@ fn next_op_keys() -> OpKeys {
     op_pair(NEXT_OP_P384_SEED, NEXT_OP_MLDSA65_SEED, "-next")
 }
 
+/// A pair no signer holds, made for this run.
+fn unknown_op_pair() -> OpKeys {
+    let mldsa65_seed = test_keys::mldsa65::seed("local_operational_signer.e2e.unknown_op_mldsa65");
+    OpKeys {
+        p384_ref: "op-p384-unknown".into(),
+        mldsa65_ref: "op-mldsa65-unknown".into(),
+        p384_spki: hex::encode(test_keys::p384::spki_der("local_operational_signer.e2e.unknown_op_p384")),
+        mldsa65_spki: signing_gate::local::LocalKey::mldsa65(&mldsa65_seed).spki_hex().unwrap(),
+    }
+}
+
 #[test]
 fn ceremony_intents_need_their_order_and_the_roots() {
     let mut record = composite("ceremony");
@@ -820,7 +844,7 @@ fn ceremony_intents_need_their_order_and_the_roots() {
     let rotate = |id: u8, bytes: &[u8], roots: Vec<proto::RootSignature>| {
         raw.sign(with_roots(id, sign_request::Intent::RotationEntry(proto::Canonical { bytes: bytes.to_vec() }), roots))
     };
-    let unknown = PartyRecord::agent_key(&record.root_keys.current, &op_pair(41, 42, "-unknown")).unwrap();
+    let unknown = PartyRecord::agent_key(&record.root_keys.current, &unknown_op_pair()).unwrap();
     let elsewhere = rotation_entry(&state, unknown, 2);
     assert_eq!(refused(&rotate(6, &elsewhere, vec![root_signed_entry(&elsewhere)])), Some(CEREMONY), "not the pending pair");
     let skipped = rotation_entry(&state, pending_key.clone(), 3);
@@ -861,7 +885,7 @@ fn recovery_bundle(request: &CeremonyRequest, response: &CeremonyResponse) -> Op
 /// A session certificate of the pending pair under `bundle`, at the next hosting serial.
 fn pending_session_cert(record: &PartyRecord, bundle: &OpCertBundle, scopes: SessionScopes) -> Vec<u8> {
     let [op_p384, op_mldsa65] = next_op_keys().public_keys().unwrap();
-    let session = hex::decode(sample::mldsa65_spki_hex(0x5e).unwrap()).unwrap();
+    let session = session_spki();
     let not_before = now_secs();
     CompositeSessionCert {
         network: record.network.clone(),

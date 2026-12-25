@@ -16,7 +16,7 @@ use agent_control::{
 };
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
-use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, TEST_TOKEN_SEED, test_signer_token};
+use agent_logic::signer::remote_composite::{TEST_HOST_ROLE, TEST_TOKEN_RING, test_signer_token, test_token_seed};
 use agent_logic::signer::{AgentSigner, Authorization, LedgerSignatures, OwnRequestBytes, RemoteComposite, TxContext};
 use agent_store::token::{self, Revocations, Ring};
 use base64::Engine as _;
@@ -43,7 +43,7 @@ pub const CALLER: &str = "lp-01-signer";
 
 /// The rules the test signers hold: the test ring, devnet and the test host role.
 pub fn token_rules() -> TokenRules {
-    let ring = Ring::parse(&token::ring_entry(&TEST_TOKEN_SEED, TEST_TOKEN_RING).unwrap()).unwrap();
+    let ring = Ring::parse(&token::ring_entry(&test_token_seed(), TEST_TOKEN_RING).unwrap()).unwrap();
     TokenRules::new(ring, Revocations::default(), Network::Devnet, TEST_HOST_ROLE).unwrap()
 }
 
@@ -51,12 +51,24 @@ pub fn token_rules() -> TokenRules {
 pub fn agent_token() -> String {
     test_signer_token("lp-01", "devnet").unwrap()
 }
-/// Seeds of the next operational pair and quote key, which the signers also hold.
-pub const NEXT_OP_P384_SEED: u8 = 31;
-pub const NEXT_OP_MLDSA65_SEED: u8 = 32;
-pub const NEXT_QUOTE_SEED: u8 = 33;
-/// The ledger service key that signs prepare responses and fee schedules.
-pub const LEDGER_SEED: [u8; 32] = [4; 32];
+/// Seeds of the next operational pair, the sample's, which the signers also hold.
+pub const NEXT_OP_P384_SEED: u8 = sample::NEXT_OP_P384_SEED;
+pub const NEXT_OP_MLDSA65_SEED: u8 = sample::NEXT_OP_MLDSA65_SEED;
+
+/// The scalar of the next quote key, which the signers also hold.
+pub fn next_quote_scalar() -> [u8; 32] {
+    test_keys::k256::scalar("local_operational_signer.tests.next_quote")
+}
+
+/// The SPKI in hex of the next quote key.
+pub fn next_quote_spki_hex() -> String {
+    signing_gate::local::LocalKey::quote(&next_quote_scalar()).unwrap().spki_hex().unwrap()
+}
+
+/// The seed of the ledger service key that signs prepare responses and fee schedules.
+pub fn ledger_seed() -> [u8; 32] {
+    test_keys::seed32("local_operational_signer.tests.ledger_service")
+}
 /// When the test control logs begin: an hour before the signer's clock, read once.
 pub static LOG_START: std::sync::LazyLock<i64> = std::sync::LazyLock::new(|| {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
@@ -125,7 +137,7 @@ impl Signer {
         write_key(&keys, "quote", "secp256k1", &[sample::QUOTE_SEED; 32]);
         write_key(&keys, "op-p384-next", "p384", &[NEXT_OP_P384_SEED; 48]);
         write_key(&keys, "op-mldsa65-next", "mldsa65", &[NEXT_OP_MLDSA65_SEED; 32]);
-        write_key(&keys, "quote-next", "secp256k1", &[NEXT_QUOTE_SEED; 32]);
+        write_key(&keys, "quote-next", "secp256k1", &next_quote_scalar());
         let mut signer = Self {
             dir,
             stop: None,
@@ -399,7 +411,7 @@ pub fn composite(hint: &str) -> PartyRecord {
 }
 
 pub fn ledger_public_key() -> [u8; 32] {
-    let signed = message_signing::sign_canonical(&LEDGER_SEED, b"");
+    let signed = message_signing::sign_canonical(&ledger_seed(), b"");
     URL_SAFE_NO_PAD
         .decode(signed.public_key_b64url)
         .unwrap()
@@ -410,7 +422,7 @@ pub fn ledger_public_key() -> [u8; 32] {
 /// The ledger service's signature of `canonical`.
 pub fn ledger_signature(canonical: &[u8]) -> Vec<u8> {
     STANDARD
-        .decode(message_signing::sign_canonical(&LEDGER_SEED, canonical).signature_b64)
+        .decode(message_signing::sign_canonical(&ledger_seed(), canonical).signature_b64)
         .unwrap()
 }
 
@@ -509,14 +521,25 @@ fn replace_all(haystack: &[u8], from: &[u8], to: &[u8]) -> (Vec<u8>, usize) {
     (out, count)
 }
 
+/// The files of `kind`'s captures that are here: in each fixture directory, then its `local/` folder.
+fn capture_files(kind: &str) -> Vec<String> {
+    let dirs = FIXTURES.iter().flat_map(|dir| [dir.to_string(), format!("{dir}/local")]);
+    dirs.filter_map(|dir| {
+        let path = format!("{dir}/{kind}.jsonl");
+        match fs::read_to_string(&path) {
+            Ok(body) => Some(body),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("{path}: {e}"),
+        }
+    })
+    .collect()
+}
+
 impl Tx {
     /// The capture `fixture_id` of `kind`, completed as the agent sends it: an Allocate with its
     /// recorded terms and operator, a settle with its request's signed fees and the fee pin.
     pub fn captured(kind: &str, fixture_id: &str) -> Self {
-        for dir in FIXTURES {
-            let Ok(body) = fs::read_to_string(format!("{dir}/{kind}.jsonl")) else {
-                continue;
-            };
+        for body in capture_files(kind) {
             for line in body.lines().filter(|l| !l.trim().is_empty()) {
                 let line: serde_json::Value = serde_json::from_str(line).unwrap();
                 if text(&line, "fixture_id") != fixture_id {
@@ -549,7 +572,16 @@ impl Tx {
                 };
             }
         }
-        panic!("no capture {fixture_id} of {kind}");
+        panic!("no capture {fixture_id} of {kind}")
+    }
+
+    /// [`Tx::captured`] for a capture kept out of git: none, with a note, where its file is absent.
+    pub fn local(kind: &str, fixture_id: &str) -> Option<Self> {
+        if capture_files(kind).is_empty() {
+            eprintln!("skipped: no local capture of {kind} here; local captures are kept out of git");
+            return None;
+        }
+        Some(Self::captured(kind, fixture_id))
     }
 
     /// The same bytes with each pair of `swaps` replaced everywhere, keeping the hash.
@@ -603,8 +635,8 @@ impl Tx {
         let fees = message_signing::canonical_tx_fees_authorization(&self.party, transaction_id, &self.fees_json);
         Attested {
             command_id,
-            prepare: message_signing::sign_canonical(&LEDGER_SEED, &prepare).signature_b64,
-            fees: message_signing::sign_canonical(&LEDGER_SEED, &fees).signature_b64,
+            prepare: message_signing::sign_canonical(&ledger_seed(), &prepare).signature_b64,
+            fees: message_signing::sign_canonical(&ledger_seed(), &fees).signature_b64,
         }
     }
 
@@ -719,7 +751,7 @@ pub fn trading_party(hint: &str, txs: &[&Tx]) -> PartyRecord {
 pub fn session_cert(record: &PartyRecord, not_before: u64, ttl: u64) -> Vec<u8> {
     let (op_cert_canonical, op_cert_root_signature) = record.op_cert_bytes().unwrap();
     let [op_p384, op_mldsa65] = op_keys(record);
-    let session = hex::decode(sample::mldsa65_spki_hex(0x5e).unwrap()).unwrap();
+    let session = session_spki();
     CompositeSessionCert {
         network: record.network.clone(),
         party_id: record.party_id.clone(),
@@ -738,6 +770,12 @@ pub fn session_cert(record: &PartyRecord, not_before: u64, ttl: u64) -> Vec<u8> 
     }
     .canonical_bytes()
     .unwrap()
+}
+
+/// The DER SPKI of the test sessions' ML-DSA-65 key.
+pub fn session_spki() -> Vec<u8> {
+    let seed = test_keys::mldsa65::seed("local_operational_signer.tests.session");
+    hex::decode(signing_gate::local::LocalKey::mldsa65(&seed).spki_hex().unwrap()).unwrap()
 }
 
 /// The sample roots' signature of `message`, for the hash `covered`.
@@ -762,9 +800,10 @@ pub fn at(secs: i64) -> UtcTime {
     UtcTime::from_unix_secs(secs).unwrap()
 }
 
-/// A controller key the test logs link.
-pub fn controller_key(seed: u8) -> [u8; 32] {
-    let signed = message_signing::sign_canonical(&[seed; 32], b"");
+/// The public key of the controller `name` the test logs link.
+pub fn controller_key(name: &str) -> [u8; 32] {
+    let seed = test_keys::seed32(format!("local_operational_signer.tests.controller.{name}"));
+    let signed = message_signing::sign_canonical(&seed, b"");
     URL_SAFE_NO_PAD
         .decode(signed.public_key_b64url)
         .unwrap()
@@ -781,7 +820,7 @@ pub fn genesis(record: &PartyRecord) -> (Vec<u8>, ControlState) {
 pub fn genesis_at(record: &PartyRecord, start: i64) -> (Vec<u8>, ControlState) {
     let party = party(record);
     let controller = ControllerDescriptor::new(
-        ControllerKey::Ed25519(controller_key(0x31)),
+        ControllerKey::Ed25519(controller_key("controller")),
         Label::parse("Controller").unwrap(),
         CapabilitySet::of(&[Capability::Policy, Capability::Direct, Capability::Read]),
     )
@@ -813,7 +852,7 @@ pub fn genesis_at(record: &PartyRecord, start: i64) -> (Vec<u8>, ControlState) {
 pub fn second_entry(state: &ControlState) -> Vec<u8> {
     EntryBuilder::new(state)
         .add_ed25519(
-            controller_key(0x32),
+            controller_key("reader"),
             Label::parse("Reader").unwrap(),
             CapabilitySet::of(&[Capability::Read]),
             at(*LOG_START + 60),

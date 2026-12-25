@@ -575,7 +575,7 @@ mod tests {
         assert_eq!((error.seq, error.code_name()), (1, "wrong_network"));
         let other_party = PartyId::parse(&format!(
             "agent-1::{}",
-            crate::party::namespace_for_key(&[9; 32])
+            crate::party::namespace_for_key(&test_keys::dummy::<32>("party.9"))
         ))
         .unwrap();
         let error = verify_log(Network::Devnet, &other_party, &entries).unwrap_err();

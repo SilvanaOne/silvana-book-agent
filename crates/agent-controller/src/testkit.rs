@@ -65,14 +65,19 @@ fn shifted(at: UtcTime, secs: i64) -> UtcTime {
     at.checked_add_secs(secs).unwrap_or(at)
 }
 
+/// This run's Ed25519 seed of controller `seed`, from test-keys.
+pub fn controller_seed(seed: u8) -> [u8; 32] {
+    test_keys::seed32(format!("agent_controller.testkit.controller.{seed:02x}"))
+}
+
 /// The Ed25519 key of a controller seed byte.
 pub fn controller_key(seed: u8) -> SigningKey {
-    SigningKey::from_bytes(&[seed; 32])
+    SigningKey::from_bytes(&controller_seed(seed))
 }
 
 /// The signer of a controller seed byte.
 pub fn controller_signer(seed: u8) -> ControllerSigner {
-    ControllerSigner::from_seed(&[seed; 32])
+    ControllerSigner::from_seed(&controller_seed(seed))
 }
 
 /// The controller id of a controller seed byte.
@@ -100,10 +105,12 @@ pub fn key_file(tag: &str, seed: u8) -> Result<PathBuf, String> {
 
 /// A read-session request naming `controller`, valid five minutes from now.
 pub fn read_session_for(controller: ControllerId) -> Result<ReadSessionRequest, String> {
-    const GENERATOR_SPKI: &str = "3059301306072a8648ce3d020106082a8648ce3d030107034200046b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c2964fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5";
-    let spki = hex::decode(GENERATOR_SPKI).map_err(|e| e.to_string())?;
+    let spki = test_keys::p256::spki_der("agent_controller.testkit.read_session_key");
     let key = agent_control::parse_p256_spki(&spki).map_err(|e| e.code_name().to_string())?;
-    let party = party_for([5; 32], "agent-1")?;
+    let party = party_for(
+        test_keys::seed32("agent_controller.testkit.read_session_agent"),
+        "agent-1",
+    )?;
     let now = utc_now()?;
     Ok(ReadSessionRequest::new(
         Network::Devnet,

@@ -27,8 +27,13 @@ const DAY: i64 = 86_400;
 const RP_ID: &str = "silvana.link";
 const ORIGIN: &str = "https://app.silvana.link";
 
+fn label(start: u8) -> String {
+    format!("agent_control.scenario.seed.{start:02x}")
+}
+
+/// This run's seed of `start`, from test-keys.
 fn seed(start: u8) -> [u8; 32] {
-    std::array::from_fn(|i| start.wrapping_add(u8::try_from(i).unwrap()))
+    test_keys::seed32(label(start))
 }
 
 fn t(secs: i64) -> UtcTime {
@@ -58,7 +63,7 @@ struct Passkey {
 impl Passkey {
     fn new(start: u8) -> Self {
         Self {
-            key: p256::ecdsa::SigningKey::from_slice(&seed(start)).unwrap(),
+            key: test_keys::p256::signing_key(label(start)),
         }
     }
 
@@ -333,8 +338,8 @@ fn a_control_lifecycle() {
     // 5. A directed transfer_cc: verified, matched against the content, evaluated, receipted.
     let t4 = t3.checked_add_secs(600).unwrap();
     let head = agent.state.head().unwrap();
-    let alice = party("alice", &[3; 32]);
-    let bob = party("bob", &[4; 32]);
+    let alice = party("alice", &test_keys::dummy("alice"));
+    let bob = party("bob", &test_keys::dummy("bob"));
     let command = Command {
         network: Network::Devnet,
         agent_party: agent.party.clone(),
@@ -365,7 +370,7 @@ fn a_control_lifecycle() {
         "ctl-01890a5d-ac96-774b-bcce-b302099a8057"
     );
     let cc = InstrumentRef {
-        admin: party("DSO", &[1; 32]),
+        admin: party("DSO", &test_keys::dummy("dso")),
         id: InstrumentId::parse("Amulet").unwrap(),
     };
     let flow = |to: &PartyId, value: &str| Flow {

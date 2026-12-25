@@ -970,7 +970,7 @@ mod tests {
         use crate::control_survey::{NamedPackage, PackageCatalog, RpcCatalog};
         use orderbook_proto::orderbook::NodePackage;
         let rpc = FakeRpc::start().await;
-        let agent = TestAgent::new([0x71; 32], &rpc, "rpc-node-packages");
+        let agent = TestAgent::temp(&rpc, "rpc-node-packages");
         let catalog = RpcCatalog::for_config(&agent.config).unwrap();
         assert!(catalog.packages().await.unwrap_err().contains("unreachable"), "no list yet: ids only");
         let id = "1a".repeat(32);

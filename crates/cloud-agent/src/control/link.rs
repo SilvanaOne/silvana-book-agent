@@ -554,7 +554,7 @@ mod tests {
         let party = PartyId::parse(&format!("agent-1::{namespace}")).unwrap();
         assert_eq!(party_fingerprint(&party), "ABCD EF01 2345 6789 FEDC");
         // The rule, for a party of a real key.
-        let key = ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]).verifying_key().to_bytes();
+        let key = test_keys::ed25519::signing_key("cloud_agent.control.link.fingerprint_party").verifying_key().to_bytes();
         let namespace = agent_control::namespace_for_key(&key);
         let party = PartyId::parse(&format!("agent-1::{namespace}")).unwrap();
         let expected = namespace[4..24].to_ascii_uppercase();
