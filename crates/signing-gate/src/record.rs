@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use agent_control::{InstrumentId, MarketId, Network, PartyId};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use message_signing::agent_session::{
@@ -12,6 +12,8 @@ use message_signing::agent_session::{
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::owner_keys::OwnerKeys;
 
 /// Schema of a party record.
 pub const PARTY_RECORD_SCHEMA: &str = "silvana.signing-policy.v1";
@@ -81,11 +83,13 @@ pub enum CeremonyKind {
     HostingAdd,
     HostingRemove,
     HostingThreshold,
+    /// The roots confirm the keys that may order payments; made offline.
+    OwnerKeys,
 }
 
 impl CeremonyKind {
     /// Every kind, in the order the record documents them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Onboarding,
         Self::OpRotation,
         Self::OpRecovery,
@@ -94,6 +98,7 @@ impl CeremonyKind {
         Self::HostingAdd,
         Self::HostingRemove,
         Self::HostingThreshold,
+        Self::OwnerKeys,
     ];
 
     /// The kind `text` names, spelled as [`Self::as_str`] spells it.
@@ -111,6 +116,7 @@ impl CeremonyKind {
             Self::HostingAdd => "hosting_add",
             Self::HostingRemove => "hosting_remove",
             Self::HostingThreshold => "hosting_threshold",
+            Self::OwnerKeys => "owner_keys",
         }
     }
 
@@ -120,9 +126,11 @@ impl CeremonyKind {
             Self::Onboarding => PartyState::Provisioning,
             Self::OpRotation | Self::OpRecovery => PartyState::RotatingOp,
             Self::RootRotation => PartyState::RotatingRoot,
-            Self::Genesis | Self::HostingAdd | Self::HostingRemove | Self::HostingThreshold => {
-                PartyState::Active
-            }
+            Self::Genesis
+            | Self::HostingAdd
+            | Self::HostingRemove
+            | Self::HostingThreshold
+            | Self::OwnerKeys => PartyState::Active,
         }
     }
 }
@@ -194,6 +202,14 @@ pub struct KeySlots<T> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpCert {
+    pub canonical_b64: String,
+    pub root_signature_b64: String,
+}
+
+/// The statement of the keys that may order payments, and the root signature over it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignedOwnerKeys {
     pub canonical_b64: String,
     pub root_signature_b64: String,
 }
@@ -419,6 +435,9 @@ pub struct PartyRecord {
     pub pcr_manifests: Vec<PcrManifest>,
     #[serde(default)]
     pub ceremony_response: Option<CeremonyResponse>,
+    /// The keys that may order payments, confirmed by the current roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_keys: Option<SignedOwnerKeys>,
 }
 
 /// A public key from its SPKI in hex; it must be of `spec`.
@@ -643,6 +662,28 @@ impl PartyRecord {
             .collect()
     }
 
+    /// The keys the current roots confirmed for ordering payments, verified; `None` without a
+    /// statement, or with one of another namespace serial.
+    pub fn confirmed_owner_keys(&self) -> Result<Option<OwnerKeys>> {
+        let Some(signed) = &self.owner_keys else {
+            return Ok(None);
+        };
+        let canonical = b64("owner_keys.canonical_b64", &signed.canonical_b64)?;
+        let statement = OwnerKeys::parse(&canonical)?;
+        ensure!(
+            statement.network.as_str() == self.network && statement.party.as_str() == self.party_id,
+            "the statement of the owner's keys names another party or network"
+        );
+        if statement.dnd_serial != self.dnd_serial {
+            return Ok(None);
+        }
+        let [p384, mldsa65] = self.root_keys.current.public_keys()?;
+        let signature = b64("owner_keys.root_signature_b64", &signed.root_signature_b64)?;
+        message_signing::verify_composite_p384_mldsa65_canonical(&p384, &mldsa65, &canonical, &signature)
+            .context("the current roots did not sign the statement of the owner's keys")?;
+        Ok(Some(statement))
+    }
+
     /// The ledger service's pay-fee key.
     pub fn ledger_service_key(&self) -> Result<[u8; 32]> {
         hex::decode(&self.ledger_service_key)
@@ -791,6 +832,7 @@ pub enum CeremonySubject {
     OpCert,
     RootLink,
     ControlEntry,
+    OwnerKeys,
 }
 
 /// The public keys a ceremony involves.
@@ -836,6 +878,9 @@ pub struct CeremonyRequest {
     /// A hosting change's hosts before it, as the record names them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosting_before: Option<Hosting>,
+    /// The statement of the keys that may order payments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_keys_canonical_b64: Option<String>,
     pub created_at_unix: i64,
 }
 
@@ -928,6 +973,51 @@ pub(crate) mod tests {
         let record = sample_record();
         let json = serde_json::to_string(&record).unwrap();
         assert_eq!(PartyRecord::from_json(&json).unwrap(), record);
+    }
+
+    #[test]
+    fn a_record_without_the_owner_s_keys_keeps_its_bytes() {
+        let record = crate::local::sample::composite_record("lp-1").unwrap();
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(!json.contains("owner_keys"), "{json}");
+        assert_eq!(serde_json::to_string(&PartyRecord::from_json(&json).unwrap()).unwrap(), json);
+        assert_eq!(record.confirmed_owner_keys().unwrap(), None);
+        let request = crate::local::sample::ceremony_request(&record, CeremonyKind::OpRotation);
+        assert!(!serde_json::to_string(&request).unwrap().contains("owner_keys"));
+    }
+
+    #[test]
+    fn a_statement_counts_only_for_its_record_and_stops_no_trade() {
+        use crate::local::sample;
+        let lp = sample::composite_record("lp-1").unwrap();
+        let held = sample::with_owner_keys(&lp, &["alice"]).unwrap();
+        let json = serde_json::to_string(&held).unwrap();
+        assert_eq!(PartyRecord::from_json(&json).unwrap(), held);
+        assert!(held.confirmed_owner_keys().unwrap().is_some());
+
+        let mut elsewhere = sample::composite_record("lp-2").unwrap();
+        elsewhere.owner_keys = held.owner_keys.clone();
+        let mut mainnet = held.clone();
+        mainnet.network = "mainnet".into();
+        let mut other_roots = held.clone();
+        other_roots.root_keys.current = sample::root_pair(sample::NEXT_ROOT_P384_SEED, sample::NEXT_ROOT_MLDSA65_SEED).unwrap();
+        let mut unsigned = held.clone();
+        unsigned.owner_keys.as_mut().unwrap().root_signature_b64 = lp.op_cert.unwrap().root_signature_b64;
+        let mut altered = held.clone();
+        altered.owner_keys.as_mut().unwrap().canonical_b64 = STANDARD.encode("scheme=none");
+        for (what, record) in [
+            ("another party's", &elsewhere),
+            ("another network's", &mainnet),
+            ("one by other roots", &other_roots),
+            ("one signed for something else", &unsigned),
+            ("one that does not parse", &altered),
+        ] {
+            assert!(record.confirmed_owner_keys().is_err(), "{what}");
+        }
+        for record in [&elsewhere, &unsigned, &altered] {
+            record.check().unwrap();
+            record.check_chain().unwrap();
+        }
     }
 
     #[test]

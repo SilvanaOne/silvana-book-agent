@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use tokio::io::AsyncWriteExt as _;
-use signing_gate::gate::{Claim, GateStore, Reserved};
+use signing_gate::gate::{Claim, GateStore, OrderClaim, Reserved};
 use signing_gate::local::MemoryStore;
 use signing_gate::policy::{Usage, UsageSnapshot};
 use signing_gate::record::PartyRecord;
@@ -179,6 +179,16 @@ impl GateStore for FileStore {
         reserved_at_micros: i64,
     ) -> impl Future<Output = Result<()>> + Send {
         self.memory.release(party, request_id, usage, reserved_at_micros)
+    }
+
+    fn claim_order(
+        &self,
+        party: &PartyId,
+        order_id: [u8; 16],
+        transaction_hash: &[u8],
+        now_micros: i64,
+    ) -> impl Future<Output = Result<OrderClaim>> + Send {
+        self.memory.claim_order(party, order_id, transaction_hash, now_micros)
     }
 
     fn signed_transaction(

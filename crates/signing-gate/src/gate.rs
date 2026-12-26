@@ -14,10 +14,11 @@ use prost::Message as _;
 
 use crate::bytes;
 use crate::kind::FeeConsentKind;
+use crate::order::PaymentOrder;
 use crate::policy::tickets::TicketThresholds;
 use crate::policy::{self, PolicyInput, Usage, UsageSnapshot, Verdict};
 use crate::recompute::{self, Env, OpSlot, Recomputed, Subject};
-use crate::record::{CeremonyRequest, OpKeys, PartyRecord, PartyState, document_sha256};
+use crate::record::{CeremonyKind, CeremonyRequest, OpKeys, PartyRecord, PartyState, document_sha256};
 use crate::refusal::{Refusal, RefusalCode};
 use crate::request::{self, ParsedRequest};
 
@@ -94,6 +95,16 @@ pub enum Claim {
     Other,
 }
 
+/// Whether an order was used before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderClaim {
+    New,
+    /// By this very transaction.
+    Same,
+    /// By another transaction.
+    Used,
+}
+
 /// Whether a reservation was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reserved {
@@ -150,6 +161,15 @@ pub trait GateStore: Send + Sync {
         usage: &Usage,
         reserved_at_micros: i64,
     ) -> impl Future<Output = Result<()>> + Send;
+    /// Marks the order as used by this transaction; `Used` when another one has it already.
+    /// The mark is never taken back.
+    fn claim_order(
+        &self,
+        party: &PartyId,
+        order_id: [u8; 16],
+        transaction_hash: &[u8],
+        now_micros: i64,
+    ) -> impl Future<Output = Result<OrderClaim>> + Send;
     /// Notes a transaction signed for the party, for its later fee consent.
     fn signed_transaction(
         &self,
@@ -251,6 +271,16 @@ impl<T: GateStore + ?Sized> GateStore for &T {
         reserved_at_micros: i64,
     ) -> impl Future<Output = Result<()>> + Send {
         T::release(self, party, request_id, usage, reserved_at_micros)
+    }
+
+    fn claim_order(
+        &self,
+        party: &PartyId,
+        order_id: [u8; 16],
+        transaction_hash: &[u8],
+        now_micros: i64,
+    ) -> impl Future<Output = Result<OrderClaim>> + Send {
+        T::claim_order(self, party, order_id, transaction_hash, now_micros)
     }
 
     fn signed_transaction(
@@ -373,6 +403,8 @@ pub struct Trace {
     pub request_id: Option<String>,
     pub intent: Option<&'static str>,
     pub ceremony: bool,
+    /// The transaction is the ordered payment.
+    pub ordered: bool,
     pub rules_sha256: Option<String>,
     pub refusal: Option<Refusal>,
     /// A rules refusal observe mode signed past.
@@ -435,6 +467,20 @@ async fn before<T>(
     match deadline.cap(limit) {
         Some(limit) => bounded(limit, what, call).await,
         None => Err(Refusal::new(RefusalCode::Unavailable, format!("{what}: the call's deadline passed"))),
+    }
+}
+
+/// Refuses an order by a key that is not among those the party's roots confirmed.
+fn check_order_key(record: &PartyRecord, order: &PaymentOrder) -> Result<(), Refusal> {
+    let deny = |reason: String| Refusal::new(RefusalCode::Policy, reason);
+    let statement = record
+        .confirmed_owner_keys()
+        .map_err(|e| deny(format!("the owner's keys: {e:#}")))?
+        .ok_or_else(|| deny("the roots confirmed no key that may order payments".into()))?;
+    if statement.keys.contains(&order.signer_sha256) {
+        Ok(())
+    } else {
+        Err(deny("the order's key is not among those the roots confirmed".into()))
     }
 }
 
@@ -503,8 +549,19 @@ where
 
     /// Signs what one encoded `SignRequest` asks for, or refuses it.
     pub async fn sign(&self, caller: &Caller, body: &[u8]) -> (proto::SignResponse, Trace) {
+        self.sign_ordered(caller, body, None).await
+    }
+
+    /// As [`Self::sign`], with the payment its caller verified an order for: a transaction is then
+    /// signed only if it is exactly that payment.
+    pub async fn sign_ordered(
+        &self,
+        caller: &Caller,
+        body: &[u8],
+        order: Option<&PaymentOrder>,
+    ) -> (proto::SignResponse, Trace) {
         let mut trace = Trace::default();
-        let response = match self.sign_checked(caller, body, &mut trace).await {
+        let response = match self.sign_checked(caller, body, order, &mut trace).await {
             Ok(response) => response,
             Err(refusal) => {
                 let response = refused(refusal.code);
@@ -519,6 +576,7 @@ where
         &self,
         caller: &Caller,
         body: &[u8],
+        order: Option<&PaymentOrder>,
         trace: &mut Trace,
     ) -> Result<proto::SignResponse, Refusal> {
         let deadline = Deadline::after(self.timeouts.call);
@@ -530,6 +588,9 @@ where
         trace.ceremony = parsed.intent.kind().is_ceremony();
         let record = self.record(caller, parsed.network, &parsed.party, deadline).await?;
         trace.rules_sha256 = Some(record.rules_sha256.clone());
+        if let Some(order) = order {
+            check_order_key(&record, order)?;
+        }
         let claim = before(
             deadline,
             self.timeouts.store,
@@ -558,7 +619,7 @@ where
                 ));
             }
         }
-        match self.claimed(&parsed, &record, now, deadline, trace).await {
+        match self.claimed(&parsed, &record, order, now, deadline, trace).await {
             Ok(response) => {
                 self.keep(&parsed, &response, trace).await;
                 Ok(response)
@@ -599,6 +660,7 @@ where
         &self,
         parsed: &ParsedRequest,
         record: &PartyRecord,
+        order: Option<&PaymentOrder>,
         now: i64,
         deadline: Deadline,
         trace: &mut Trace,
@@ -624,8 +686,13 @@ where
         let rules = record
             .rules()
             .map_err(|e| internal(format!("rules: {e:#}")))?;
-        let reserved = self.reserve(parsed, record, &rules, &recomputed, now, deadline, trace).await?;
-        match self.signatures(record, &recomputed, deadline).await {
+        let reserved = self.reserve(parsed, record, &rules, &recomputed, order, now, deadline, trace).await?;
+        trace.ordered = order.is_some() && matches!(recomputed.subject, Subject::Transaction(_));
+        let signed = match self.claim_order(parsed, &recomputed, order, now, deadline).await {
+            Ok(()) => self.signatures(record, &recomputed, deadline).await,
+            Err(refusal) => Err(refusal),
+        };
+        match signed {
             Ok(signed) => {
                 if let Subject::Transaction(tx) = &recomputed.subject
                     && let Err(e) = bounded(
@@ -655,6 +722,32 @@ where
                 }
                 Err(refusal)
             }
+        }
+    }
+
+    /// Marks the order as used by the request's transaction; anything else uses no order.
+    async fn claim_order(
+        &self,
+        parsed: &ParsedRequest,
+        recomputed: &Recomputed,
+        order: Option<&PaymentOrder>,
+        now: i64,
+        deadline: Deadline,
+    ) -> Result<(), Refusal> {
+        let (Some(order), Subject::Transaction(tx)) = (order, &recomputed.subject) else {
+            return Ok(());
+        };
+        let hash = &tx.verification.computed_hash;
+        let claim = before(
+            deadline,
+            self.timeouts.store,
+            "order",
+            self.store.claim_order(&parsed.party, order.id, hash, now),
+        )
+        .await?;
+        match claim {
+            OrderClaim::New | OrderClaim::Same => Ok(()),
+            OrderClaim::Used => Err(Refusal::new(RefusalCode::Replay, "the order has signed another transaction")),
         }
     }
 
@@ -695,6 +788,7 @@ where
         record: &PartyRecord,
         rules: &agent_control::Rules,
         recomputed: &Recomputed,
+        order: Option<&PaymentOrder>,
         now: i64,
         deadline: Deadline,
         trace: &mut Trace,
@@ -715,7 +809,7 @@ where
                 usage: &snapshot,
                 thresholds: &self.thresholds,
             };
-            let usage = match policy::decide(&input, recomputed) {
+            let usage = match policy::decide_ordered(&input, recomputed, order) {
                 Verdict::Sign { usage, observed } => {
                     trace.observed = observed;
                     usage
@@ -926,6 +1020,12 @@ where
             return Err(Refusal::new(
                 RefusalCode::Ceremony,
                 "the record orders no such ceremony for this party",
+            ));
+        }
+        if document.kind == CeremonyKind::OwnerKeys {
+            return Err(Refusal::new(
+                RefusalCode::Ceremony,
+                "an owner_keys ceremony is made from the record, not from an agent's request",
             ));
         }
         crate::ceremony::verify_request(&document)

@@ -65,8 +65,8 @@ impl fmt::Display for SettleOutcomeUnknown {
 
 impl std::error::Error for SettleOutcomeUnknown {}
 
-/// Whether a failed multicall execute may still have committed.
-fn outcome_unknown(e: &anyhow::Error) -> bool {
+/// Whether a failed execute may still have committed.
+pub(crate) fn outcome_unknown(e: &anyhow::Error) -> bool {
     is_ambiguous_execute_error(e) || format!("{e:#}").contains("DUPLICATE_COMMAND")
 }
 

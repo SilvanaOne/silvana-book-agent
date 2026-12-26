@@ -8,13 +8,14 @@ pub mod tickets;
 use std::collections::BTreeMap;
 
 use agent_control::{
-    Amount, DEFAULT_LINKED_RULES, EvalContext, InstrumentId, InstrumentRef, Intent, OperationKind,
-    PartyId, ReasonCode, Rules, UsageDelta, UsageTotals, UtcTime, check_packages, evaluate,
+    Amount, DEFAULT_LINKED_RULES, EvalContext, InstrumentId, InstrumentRef, Intent, OperationClass, OperationKind,
+    PartyId, PlatformParties, ReasonCode, Rules, UsageDelta, UsageTotals, UtcTime, check_packages, class_of, evaluate,
 };
 use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::kind::FeeConsentKind;
+use crate::order::PaymentOrder;
 use crate::record::{CeremonyKind, Instrument, PartyRecord, PartyState, PolicyMode};
 use crate::recompute::{OpSlot, Recomputed, Subject, TransactionSubject};
 use crate::refusal::{Refusal, RefusalCode};
@@ -130,7 +131,13 @@ impl Verdict {
 /// Decides `recomputed` for the party: an invariant always refuses, a rule refuses only in
 /// enforce mode.
 pub fn decide(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Verdict {
-    match judge(input, recomputed) {
+    decide_ordered(input, recomputed, None)
+}
+
+/// As [`decide`], for a request that came with an order: a transaction is then exactly the
+/// ordered payment, and the rules refuse it for good in both modes.
+pub fn decide_ordered(input: &PolicyInput<'_>, recomputed: &Recomputed, order: Option<&PaymentOrder>) -> Verdict {
+    match judge(input, recomputed, order) {
         Err(refusal) => Verdict::Refuse(refusal),
         Ok(Judged { usage, rules: None }) => Verdict::Sign {
             usage,
@@ -181,7 +188,7 @@ fn recovering_with_old_keys(record: &PartyRecord, recomputed: &Recomputed) -> bo
             || recomputed.quote.is_some())
 }
 
-fn judge(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Result<Judged, Refusal> {
+fn judge(input: &PolicyInput<'_>, recomputed: &Recomputed, order: Option<&PaymentOrder>) -> Result<Judged, Refusal> {
     if recovering_with_old_keys(input.record, recomputed) {
         return Err(refusal(
             RefusalCode::PartyState,
@@ -191,7 +198,7 @@ fn judge(input: &PolicyInput<'_>, recomputed: &Recomputed) -> Result<Judged, Ref
     let state = input.record.state;
     let live = state.is_operating() || state == PartyState::Retiring;
     match &recomputed.subject {
-        Subject::Transaction(tx) => transaction(input, tx),
+        Subject::Transaction(tx) => transaction(input, tx, order),
         Subject::FeeConsent { kind, fees_json, .. } => {
             if !live {
                 return Err(state_refusal(state, "a fee consent"));
@@ -251,7 +258,9 @@ fn within_count(input: &PolicyInput<'_>, counter: Counter) -> Result<(), Refusal
     Ok(())
 }
 
-fn transaction(input: &PolicyInput<'_>, tx: &TransactionSubject) -> Result<Judged, Refusal> {
+/// A payment needs its order, and an order its payment; the evaluator's rules come after that,
+/// but a pause before it.
+fn transaction(input: &PolicyInput<'_>, tx: &TransactionSubject, order: Option<&PaymentOrder>) -> Result<Judged, Refusal> {
     let record = input.record;
     let mapped = mapper::intent_of(&tx.expectation, &tx.facts, tx.verification.coverage, record)
         .map_err(|e| refusal(RefusalCode::Policy, e.to_string()))?;
@@ -277,7 +286,15 @@ fn transaction(input: &PolicyInput<'_>, tx: &TransactionSubject) -> Result<Judge
     if let Some(fees) = &tx.fees_json {
         intent.fee_total_cc = Some(fee_total_cc(fees)?);
     }
-    let mut judged = rules_verdict(input, &intent)?;
+    let context = Context::of(input)?;
+    let mut judged = verdict_in(&context, input, &intent, order.is_some())?;
+    match order {
+        Some(order) => order.check(tx, record, input.now_micros).map_err(|what| refusal(RefusalCode::Policy, what))?,
+        None if is_payment(&intent, &context.eval(input)) => {
+            return Err(refusal(RefusalCode::Policy, format!("{} pays somebody and came without an order", kind.name())));
+        }
+        None => {}
+    }
     if judged.rules.is_none() && !mapped.unlisted.is_empty() {
         judged.rules = Some(refusal(
             RefusalCode::Policy,
@@ -298,8 +315,22 @@ fn transaction(input: &PolicyInput<'_>, tx: &TransactionSubject) -> Result<Judge
             format!("package {package} is outside the rules"),
         ));
     }
+    if order.is_some()
+        && let Some(refused) = judged.rules
+    {
+        return Err(refused);
+    }
     judged.usage.counts.extend(counter);
     Ok(judged)
+}
+
+/// Whether an intent is a payment to somebody: whatever is none of the known other classes.
+fn is_payment(intent: &Intent, ctx: &EvalContext<'_>) -> bool {
+    use OperationClass as C;
+    !matches!(
+        class_of(intent, ctx),
+        C::Maintenance | C::Trading | C::Locks | C::Usdcx | C::FeeConsents
+    )
 }
 
 fn fee_consent(input: &PolicyInput<'_>, kind: FeeConsentKind, fees_json: &str) -> Result<Judged, Refusal> {
@@ -314,25 +345,45 @@ fn fee_consent(input: &PolicyInput<'_>, kind: FeeConsentKind, fees_json: &str) -
     rules_verdict(input, &intent)
 }
 
-/// The evaluator's verdict under the party's rules, paused also by the record; a pause is
-/// an invariant, every other refusal a rule.
 fn rules_verdict(input: &PolicyInput<'_>, intent: &Intent) -> Result<Judged, Refusal> {
-    let record = input.record;
+    verdict_in(&Context::of(input)?, input, intent, false)
+}
+
+/// What the evaluator reads of the record beside its rules.
+struct Context {
+    cc: InstrumentRef,
+    platform: PlatformParties,
+    now: UtcTime,
+}
+
+impl Context {
+    fn of(input: &PolicyInput<'_>) -> Result<Self, Refusal> {
+        let platform = input.record.platform.parties().pinned();
+        Ok(Self {
+            cc: instrument_ref(&input.record.cc)?,
+            platform: platform.map_err(|e| refusal(RefusalCode::Internal, e))?,
+            now: input.now()?,
+        })
+    }
+
+    fn eval<'a>(&'a self, input: &PolicyInput<'a>) -> EvalContext<'a> {
+        EvalContext {
+            agent_party: input.party,
+            cc: &self.cc,
+            platform: &self.platform,
+            now: self.now,
+            usage: &input.usage.totals,
+        }
+    }
+}
+
+/// The evaluator's verdict under the party's rules, paused also by the record; a pause is an
+/// invariant, every other refusal a rule. An order stands for the direction the rules may ask.
+fn verdict_in(context: &Context, input: &PolicyInput<'_>, intent: &Intent, ordered: bool) -> Result<Judged, Refusal> {
     let mut rules = input.rules.clone();
-    rules.paused = rules.paused || record.paused;
-    let cc = instrument_ref(&record.cc)?;
-    let platform = record
-        .platform
-        .parties()
-        .pinned()
-        .map_err(|e| refusal(RefusalCode::Internal, e))?;
-    let ctx = EvalContext {
-        agent_party: input.party,
-        cc: &cc,
-        platform: &platform,
-        now: input.now()?,
-        usage: &input.usage.totals,
-    };
+    rules.paused = rules.paused || input.record.paused;
+    rules.transfers.directed_only = rules.transfers.directed_only && !ordered;
+    let ctx = context.eval(input);
     let decision = evaluate(&rules, &ctx, intent, None);
     if decision.allowed {
         return Ok(Judged {
@@ -544,29 +595,35 @@ mod tests {
         assert!(matches!(&verdict, Verdict::RulesRefuse { refusal, .. } if refusal.code == RefusalCode::Policy && refusal.reason.contains("package")), "{verdict:?}");
     }
 
-    #[test]
-    fn a_refused_operation_signed_anyway_counts_its_amounts() {
-        let mut record = sample_record();
-        let lp = record.party_id.clone();
-        let receiver = format!("other::1220{}", "a".repeat(64));
-        let transfer = format!(
-            r#"{{"TransferCc":{{"sender_party":"{lp}","receiver_party":"{receiver}","amount":"100","command_id":"c"}}}}"#
-        );
+    /// A CC transfer of `amount` from the record's party to `to`.
+    fn cc_transfer(record: &PartyRecord, to: &str, amount: &str) -> Recomputed {
+        let expectation = serde_json::json!({ "TransferCc": {
+            "sender_party": record.party_id, "receiver_party": to, "amount": amount, "command_id": "c"
+        }});
         let facts = TxFacts {
             outflows: vec![ValueFlow {
-                to: receiver,
+                to: to.to_owned(),
                 instrument_admin: record.cc.admin.clone(),
                 instrument_id: record.cc.id.clone(),
-                amount: rust_decimal::Decimal::from(100),
+                amount: amount.parse().unwrap(),
                 kind: FlowKind::Holding,
             }],
             ..TxFacts::default()
         };
-        let recomputed = transaction(&transfer, facts, tx_verifier::Coverage::Fields, None);
+        transaction(&expectation.to_string(), facts, tx_verifier::Coverage::Fields, None)
+    }
+
+    #[test]
+    fn a_refused_operation_signed_anyway_counts_its_amounts() {
+        let mut record = sample_record();
+        let fee_party = format!("fees::1220{}", "a".repeat(64));
+        record.platform.fee = Some(fee_party.clone());
+        with_rules(&mut record, |rules| rules.fees.cc_per_consent = Some(Amount::parse("99").unwrap()));
+        let recomputed = cc_transfer(&record, &fee_party, "100");
         let counted = |usage: &Usage| usage.amounts.iter().any(|d| d.amount == Amount::parse("100").unwrap());
         match decided(&record, &recomputed) {
             Verdict::RulesRefuse { refusal, usage } => {
-                assert!(refusal.reason.contains("DirectedOnly"), "{refusal:?}");
+                assert!(refusal.reason.contains("FeePerConsentCap"), "{refusal:?}");
                 assert!(counted(&usage), "an approval records the amounts: {usage:?}");
             }
             other => panic!("not a rules refusal: {other:?}"),
@@ -576,6 +633,41 @@ mod tests {
             Verdict::Sign { usage, observed: Some(_) } => assert!(counted(&usage), "{usage:?}"),
             other => panic!("not signed under observation: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_transfer_to_somebody_else_without_an_order_is_refused_for_good() {
+        let mut record = sample_record();
+        let recomputed = cc_transfer(&record, &format!("other::1220{}", "a".repeat(64)), "100");
+        for mode in [PolicyMode::Observe, PolicyMode::Enforce] {
+            record.policy_mode = mode;
+            for directed_only in [true, false] {
+                with_rules(&mut record, |rules| rules.transfers.directed_only = directed_only);
+                let verdict = decided(&record, &recomputed);
+                assert!(
+                    matches!(&verdict, Verdict::Refuse(refusal) if refusal.code == RefusalCode::Policy),
+                    "{mode:?}, directed only {directed_only}: {verdict:?}"
+                );
+            }
+        }
+        record.paused = true;
+        let verdict = decided(&record, &recomputed);
+        assert!(matches!(&verdict, Verdict::Refuse(refusal) if refusal.code == RefusalCode::Paused), "{verdict:?}");
+    }
+
+    #[test]
+    fn an_outflow_that_its_operation_does_not_explain_is_a_payment() {
+        let mut record = sample_record();
+        record.policy_mode = PolicyMode::Observe;
+        let lp = record.party_id.clone();
+        let split = format!(r#"{{"SplitHoldings":{{"lp_party":"{lp}","instrument_id":"Amulet","split_count":2,"input_cids":[]}}}}"#);
+        let Subject::Transaction(paid) = cc_transfer(&record, &format!("other::1220{}", "a".repeat(64)), "1").subject else {
+            unreachable!()
+        };
+        let own = transaction(&split, TxFacts::default(), tx_verifier::Coverage::Fields, None);
+        assert!(matches!(decided(&record, &own), Verdict::Sign { .. }));
+        let verdict = decided(&record, &transaction(&split, paid.facts, tx_verifier::Coverage::Fields, None));
+        assert!(matches!(&verdict, Verdict::Refuse(refusal) if refusal.code == RefusalCode::Policy), "{verdict:?}");
     }
 
     #[test]

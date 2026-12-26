@@ -4,162 +4,162 @@
 [[allow]]
 path = "crates/agent-control/tests/vectors/agent-control-vectors.json"
 file_sha256 = "49298bb7fb43412e48e6d120538aae8ed9b4dfca97538a13dd43bf76abbb6eb2"
-reason = "golden vectors, byte-identical in 0.8.2; their fixed keys go in 0.8.3"
+reason = "golden vectors, byte-identical since 0.8.2; their fixed keys go in a later release"
 
 [[allow]]
 path = "crates/atomic-quote/tests/vectors/quote-vectors.json"
 file_sha256 = "7eaf1fd1f8c92b4f2e11e597be6cd373c60663a3fa39563ef72d0de25482bd22"
-reason = "golden vectors, byte-identical in 0.8.2; their fixed keys go in 0.8.3"
+reason = "golden vectors, byte-identical since 0.8.2; their fixed keys go in a later release"
 
 [[allow]]
 path = "crates/message-signing/tests/vectors/usdcx-vectors.json"
 file_sha256 = "e6927c6795f9503f6b267227b241a6791c18076204a085a29b72c5302a02c255"
-reason = "golden vectors, byte-identical in 0.8.2; their fixed keys go in 0.8.3"
+reason = "golden vectors, byte-identical since 0.8.2; their fixed keys go in a later release"
 
 [[allow]]
 path = "crates/agent-control/src/testkit.rs"
 line_sha256 = "577789b7e598dea4a4bb0386fd04e868a2424daf9a8b78ea7677a9ca077797ff"
-reason = "the vectors-only derivation: testkit::vector_seed and vector_p384_scalar count up from a start; goes in 0.8.3"
+reason = "the vectors-only derivation: testkit::vector_seed and vector_p384_scalar count up from a start; goes in a later release"
 
 [[allow]]
 path = "crates/agent-control/src/vectors.rs"
 line_sha256 = "7130c610dfc95e3a5a3bdde414e6ee167e2495f08d8db1e75fed7259634d8f92"
-reason = "a fixed key whose namespace the golden vectors hold; goes in 0.8.3"
+reason = "a fixed key whose namespace the golden vectors hold; goes in a later release"
 
 [[allow]]
 path = "crates/agent-control/src/vectors.rs"
 line_sha256 = "c7c5a9f9e9c3b5dd495ca48beceabc4f29ceb62029ebf44a118ac9bb7b31df72"
-reason = "a fixed key whose namespace the golden vectors hold; goes in 0.8.3"
+reason = "a fixed key whose namespace the golden vectors hold; goes in a later release"
 
 [[allow]]
 path = "crates/message-signing/src/lib.rs"
 line_sha256 = "b413a81c6b1d34997403bfcc52a5910fe73d2f9570fdd1a8cbc2ad092172fb41"
-reason = "the seed of the usdcx golden vectors; goes in 0.8.3"
+reason = "the seed of the usdcx golden vectors; goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "653cb178728567d0de09c9fbde5f5cdf410c9d63da499990946df8fe246f8ec3"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "e1050dec5b7acdf84942ce738c9904be59e22e606744557ed9e0664c1dd0bfa9"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "7b9ad0ea521ba8134814137e3a3e09533799f27250d3a6cd40858ee8c9f8ecd8"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "8fcf446dc98fae2a95745c9c9de4c968fd82953aa9181687ca5219b72a19844a"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "e26fb3ad2044a16aa79fde340c10b08d1a9fe6e4dbc5e8fd595392308c7e055c"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "d6e59f314f0d4665bb3542c7f5cd53ee4449c56a8d773f4271818fb40401d760"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "9cedcfd1fc945b024e66745022b9b9bc2a12d43674c0a4e223e4471f904e40b6"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "9f1034597cdc5c58519c51744e22ded71c2a083f827ce31f80b5d5be075bcb96"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "82822aba8a4d19481a2bc3c781ba17570ca0ee11e10d8a41d90f4a4573a97f46"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "983d626cb9126d3a1178c6de02edb85071ce27fea2135f59d28e2196dca7dfc6"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "b03767677188450a0e1eb6256efce190cb8556e96552dd194809813538fb32a0"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "30f1a3c525d7a77e5e9bab0899ed80aa2b6ff0525ad66322d3223a1b8ab68833"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "b4b9ed7cd075801f4ebc9f226e85174e07d3687086b1712dd5d8b469a3deac90"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/local/sample.rs"
 line_sha256 = "9b540464e662333467b25c226e489e2ac8ad9eeea0ecc7edc001e79cff791075"
-reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in 0.8.3"
+reason = "signing-gate local::sample's seeds and service key, which feed the golden vectors (testkit feature); goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/gate/tests.rs"
 line_sha256 = "d6b4e414601c16cfc28458b553b9eaaf4dd09af1aa2722a592844e05e9938461"
-reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/gate/tests.rs"
 line_sha256 = "a89ab38caf0c37abaa15c216a085d2a8ff05e8248d12c44c29c8966cace449cc"
-reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/gate/tests.rs"
 line_sha256 = "9eadae47b5e6f3973898409a75413b574f496820c729209de5b7a7f7d121b42b"
-reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/gate/tests.rs"
 line_sha256 = "2e4b09460e8666d0fc19c74249429e1dd6694cd0c861ee97a51b4c6ef332c5be"
-reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/signing-gate/src/gate/tests.rs"
 line_sha256 = "d3e095731a64c0d8185a6eb125438f172d7d53798f31b1d36d7bed4c6a230a1a"
-reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/local-operational-signer/tests/common/mod.rs"
 line_sha256 = "fdc3ce448b25b290d55c82d6458e8318ed4206c007773f67f638f40d3de77cbc"
-reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in a later release"
 
 [[allow]]
 path = "crates/local-operational-signer/tests/common/mod.rs"
 line_sha256 = "4fcfeb926e20aef1b359a5c48ff8859f86b74475150d95954515e5c20d1d0ebe"
-reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in a later release"
 
 [[allow]]
 path = "crates/local-operational-signer/tests/common/mod.rs"
 line_sha256 = "a0d8416de98b69eaffd9095a665564d267be8dcf61b4d74364793b2f2759bf9c"
-reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in a later release"
 
 [[allow]]
 path = "crates/local-operational-signer/tests/common/mod.rs"
 line_sha256 = "1665831c92d64cacb180c418c52dc09b59c68de6d5469e1cbaf5167881786b6a"
-reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in a later release"
 
 [[allow]]
 path = "crates/local-operational-signer/tests/common/mod.rs"
 line_sha256 = "29cb11e29c20ec5a7e938541462d39bbd3203151048f804f636e0897494348eb"
-reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in 0.8.3"
+reason = "the keys of signing-gate local::sample's seeds, which the signers under test hold; goes in a later release"
 
 [[allow]]
 path = "crates/cloud-agent/src/ceremony/airgap/tests.rs"
 line_sha256 = "c7b59d0c87164223ef4d24b565f1c99dfc1523c78e014367ceaac77e33b499f1"
-reason = "the roots of signing-gate local::sample's seeds, which its sample record names; goes in 0.8.3"
+reason = "the roots of signing-gate local::sample's seeds, which its sample record names; goes in a later release"
 
 [[allow]]
 path = "crates/message-signing/src/lib.rs"

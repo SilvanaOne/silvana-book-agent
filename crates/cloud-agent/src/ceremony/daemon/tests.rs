@@ -75,7 +75,9 @@ fn a_second_agent_and_a_key_changing_step_are_refused_while_the_agent_runs_but_a
         let err = step_lock_in(&dir, kind, "run the step again").unwrap_err().to_string();
         assert!(err.contains("stop it first") && err.ends_with("then run the step again"), "{err}");
     }
-    assert!(step_lock_in(&dir, K::Genesis, "unused").unwrap().is_none());
+    for kind in [K::Genesis, K::OwnerKeys] {
+        assert!(step_lock_in(&dir, kind, "unused").unwrap().is_none(), "{kind:?} leaves the agent alone");
+    }
     drop(agent);
     let step = step_lock_in(&dir, K::OpRotation, "unused").unwrap().expect("the step holds the lock");
     assert!(agent_lock_in(&dir).is_err(), "the agent does not start while a step holds the lock");

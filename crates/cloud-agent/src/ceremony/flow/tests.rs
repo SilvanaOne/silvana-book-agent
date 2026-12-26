@@ -470,6 +470,16 @@ fn the_run_flags_fit_the_order() {
 }
 
 #[test]
+fn the_owner_s_keys_are_confirmed_offline_and_nothing_runs_here() {
+    let refused = made_here(Some(CeremonyKind::OwnerKeys)).unwrap_err().to_string();
+    assert!(refused.contains("made offline") && refused.contains("nothing to run here"), "{refused}");
+    for order in CeremonyKind::ALL.into_iter().filter(|kind| *kind != CeremonyKind::OwnerKeys) {
+        made_here(Some(order)).unwrap();
+    }
+    made_here(None).unwrap();
+}
+
+#[test]
 fn a_retired_serial_says_whether_the_kept_request_was_submitted() {
     let dir = std::env::temp_dir().join(format!("flow-moved-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

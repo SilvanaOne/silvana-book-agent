@@ -35,17 +35,76 @@ and its parents.
 
 - Commands that sign, such as `info`, `buy`, `sell`, `transfer` and `atomic`, sign through the
   signer. The signer applies the party's rules and counts its caps across the agent and the CLI
-  together.
+  together. A transfer to somebody else also needs an order ([Payments](#payments)).
 - `key`, `hosting` and `onboard` need the keys in `.env`, so they are refused in remote mode. Use
   `ceremony` instead: a new agent onboards by ceremony, as below.
 - Each command that reaches the rpc opens a session, and the signer limits how many sessions it
   certifies an hour. `ceremony status` opens none.
 
+## Payments
+
+A remote signer signs a transfer to somebody else only with an **order**: a payment that a person
+ordered with a key the party's roots confirmed, and that the service in front of the signer
+checked. This holds under every rule, also for a record that only observes (`--observe`): a
+transfer without an order is refused with code 7.
+
+- **The transaction is exactly the ordered payment:** one transfer, to that receiver, in that
+  instrument and amount, with that text. It was prepared within the last 10 minutes, and the order
+  ends within 15 minutes.
+- **The record's rules apply in both modes:** its receivers, caps, packages and pause. No approval
+  overrides them. The order stands in for `directed_only`.
+- **An order signs one transaction.** A second one is refused with code 3.
+- **No order is needed** to merge the party's own tokens, to buy traffic, for fees to the
+  platform's parties, for preapprovals and for trades.
+- A transfer that a controller directs is refused, with and without an order.
+
+**The reference signer has no way to get an order,** so it refuses every transfer to somebody else.
+A signer built on the `signing-gate` crate passes the order it checked to `Gate::sign_ordered`.
+
+### The keys that may order
+
+The party's roots sign a statement of these keys, and the record keeps it as `owner_keys`:
+
+```
+scheme=silvana.party-owner-keys.v1
+network=<devnet|mainnet>
+party_id=<party id>
+dnd_serial=<the namespace's serial>
+number=<1, 2, 3 …>
+key=<the key's SHA-256, 64 hex digits in lower case>
+```
+
+It has 1 to 16 `key` lines, sorted and without repeats, and no line end after the last one. Both
+halves of the current roots sign it. `number` goes up by one with each statement and starts at 1
+again after a root rotation, which ends the last statement's effect: confirm the keys anew then. A
+new statement takes the place of the last one, so a key it leaves out orders nothing more.
+
+The statement is signed in an `owner_keys` ceremony, on the offline machine: the signer's operator
+makes the request from the record, and `airgap sign` shows the party, the number and each key in
+8 groups of 8 digits, then asks for `sign owner keys <number>`. Compare all 64 digits of every key
+with what its owner's own machine shows. The agent has no part in it and goes on trading:
+`ceremony run` says so and does nothing.
+
+### How a transfer ends
+
+`transfer send-cc` and `transfer send-cip56` end in one of three ways, with a local signer too:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Done: the transfer is on the ledger. An offer is paid once its receiver accepts it |
+| 1 | Nothing was paid; the output says why |
+| 3 | Open: it may be paid. The ledger service did not say how the transfer ended, or the signer refused with code 3 because the order had signed before. Look at `info balance` and ask the receiver before you send it again |
+
+A command line that is not understood ends with 2, and nothing was paid. If the output of a transfer
+that ended with 0 says `Outcome not confirmed`, it may be an offer: look at `info balance`.
+
+With a remote signer both commands try once, whatever `MAX_RETRIES` says.
+
 ## Ceremonies
 
 The signer's record names the ceremony that is due: the onboarding of a new agent, an operational
-key rotation, a recovery of lost operational keys, a root rotation, a hosting change, or the
-genesis of the agent's control log.
+key rotation, a recovery of lost operational keys, a root rotation, a hosting change, the genesis
+of the agent's control log, or the confirmation of the keys that may order payments.
 
 | Command | What it does |
 | --- | --- |
@@ -79,7 +138,8 @@ made in the signer. Its party id is the agent's hint and the namespace of its tw
    - `local-operational-signer record new --records <folder> --root-pub root-pub.json --hint <name>
      --lp lp-NN --network devnet --keys <folder> --server-env <server.env>` writes the record:
      `PROVISIONING`, with the onboarding ordered. It prints the party id. The record enforces its
-     rules; `--observe` makes it only log what they refuse.
+     rules; `--observe` makes it only log what they refuse, except for a transfer without an order,
+     which stays refused.
    - `local-operational-signer config put --record <record> --server-env <server.env>
      --agent-toml <agent.toml>` writes the agent's config into the store (`--store-dir` when the
      signer serves the store from one), and `token mint` makes its `SIGNER_JWT`.
@@ -123,7 +183,7 @@ The `airgap` commands never use the network:
 | Command | What it does |
 | --- | --- |
 | `cloud-agent airgap init-root --dir <folder>` | Makes a root pair in a private folder and shows its paper sheet once. `--next` makes the pair that a root rotation moves to. `--from-sheet` restores a pair from its sheet |
-| `cloud-agent airgap sign --in <request> --root <seed> --out <response>` | Shows what the request changes and signs it once you type `sign serial <N>`, or `sign owner <account>` for a genesis. A root rotation also takes `--next-root <seed>` |
+| `cloud-agent airgap sign --in <request> --root <seed> --out <response>` | Shows what the request changes and signs it once you type `sign serial <N>`, `sign owner <account>` for a genesis, or `sign owner keys <number>` for the keys that may order payments. A root rotation also takes `--next-root <seed>` |
 | `cloud-agent airgap print-sheet --root <seed>` | Shows a seed file's paper sheet again once you type `print sheet` |
 | `cloud-agent airgap verify-bundle --bundle <op-cert.json>` | Checks an op-cert's chain from the party's namespace to its roots; `--root-pub` names the roots it must come from |
 
@@ -133,9 +193,9 @@ Files written there are never replaced.
 
 - **One agent per folder.** While it runs, the agent holds `agent.lock` in its folder, or in
   signer mode the `agent` lease. A second agent started from the same folder refuses to start.
-- **Stop the agent before the finish step.** Every ceremony except a genesis changes the keys, and
-  until the record is closed the signer signs with the old keys and serials. So the finish step
-  refuses while the agent runs. `run` can wait for the roots while the agent trades. If `run`
+- **Stop the agent before the finish step.** Every ceremony except a genesis and `owner_keys`,
+  which is made offline, changes the keys, and until the record is closed the signer signs with
+  the old keys and serials. So the finish step refuses while the agent runs. `run` can wait for the roots while the agent trades. If `run`
   reaches the finish step with the agent still running, it stops there and keeps the request:
   stop the agent, then run `ceremony finish --request <SHA-256>`. An agent that stopped without
   releasing its lease leaves it held for up to 60 seconds.
@@ -259,7 +319,7 @@ not as the agent's user: a caller with the signer's uid could rewrite the record
   `ceremony import` and `ceremony close` take a ceremony's answer into a record and close it;
   `config put` writes an agent's config. They write through a private temporary file beside the
   record, under the folder's `.admin.lock`, and print what changed. `record order` orders an
-  onboarding only on a new record, and another ceremony only on an `ACTIVE` one.
+  onboarding only on a new record, another ceremony only on an `ACTIVE` one, and no `owner_keys`.
 - **One network.** The signer serves the network `--network` names; it does not read records of
   another.
 

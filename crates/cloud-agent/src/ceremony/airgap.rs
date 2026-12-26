@@ -50,7 +50,7 @@ pub enum AirgapCommands {
         from_sheet: bool,
     },
     /// Check a ceremony request, show what it changes, and sign it once `sign serial <N>` is typed
-    /// (for a genesis, `sign owner <account>`)
+    /// (for a genesis `sign owner <account>`, for the owner's keys `sign owner keys <number>`)
     Sign {
         /// The request file
         #[arg(long = "in", value_name = "FILE")]
@@ -349,11 +349,12 @@ fn subject(subject: CeremonySubject) -> &'static str {
         CeremonySubject::OpCert => "op-cert",
         CeremonySubject::RootLink => "root link",
         CeremonySubject::ControlEntry => "control entry",
+        CeremonySubject::OwnerKeys => "owner keys",
     }
 }
 
-/// What is typed to confirm: a genesis names its owner account, any other ceremony the namespace's
-/// or the hosting's next serial.
+/// What is typed to confirm: a genesis names its owner account, an owner_keys ceremony its
+/// statement's number, any other ceremony the namespace's or the hosting's next serial.
 fn confirmation_phrase(request: &CeremonyRequest) -> Result<String> {
     if request.kind == CeremonyKind::Genesis {
         let entry = decoded_entry(request)?.ok_or_else(|| anyhow!("genesis carries its entry"))?;
@@ -361,6 +362,9 @@ fn confirmation_phrase(request: &CeremonyRequest) -> Result<String> {
             bail!("a genesis entry links an owner");
         };
         return Ok(format!("sign owner {}", link.owner_account.get()));
+    }
+    if let Some(statement) = ceremony::owner_keys_of(request)? {
+        return Ok(format!("sign owner keys {}", statement.number));
     }
     Ok(format!("sign serial {}", request.new_dnd_serial.or(request.new_ptp_serial).unwrap_or(1)))
 }
@@ -482,7 +486,7 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
             writeln!(out, "  hosts now:   {}", hosts_text(before))?;
             writeln!(out, "  hosts after: {}", hosts_text(&request.hosting))?;
         }
-        None if matches!(request.kind, CeremonyKind::Genesis | CeremonyKind::RootRotation) => writeln!(
+        None if matches!(request.kind, CeremonyKind::Genesis | CeremonyKind::RootRotation | CeremonyKind::OwnerKeys) => writeln!(
             out,
             "  hosts:       {} (as the request names them; no transaction here lists them)",
             hosts_text(&request.hosting)
@@ -492,7 +496,36 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
     for signable in signables {
         writeln!(out, "  signs:       {} {}", subject(signable.subject), signable.covers)?;
     }
+    describe_owner_keys(request, out)?;
     describe_entry(request, out)
+}
+
+/// The number of a statement of the owner's keys, and each key in 8 groups of 8 digits.
+fn describe_owner_keys(request: &CeremonyRequest, out: &mut dyn Write) -> Result<()> {
+    let Some(statement) = ceremony::owner_keys_of(request)? else {
+        return Ok(());
+    };
+    writeln!(
+        out,
+        "  owner keys:  number {}; from then on only these keys order payments for the party",
+        statement.number
+    )?;
+    for key in &statement.keys {
+        writeln!(out, "    {}", groups_of_8(&hex::encode(key)))?;
+    }
+    writeln!(out, "  Compare every key, all 64 digits, with what its owner's own machine shows.")?;
+    Ok(())
+}
+
+fn groups_of_8(digits: &str) -> String {
+    let mut out = String::with_capacity(digits.len().saturating_add(8));
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && at.checked_rem(8) == Some(0) {
+            out.push(' ');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 /// When the request's control entry must reach the rpc. This machine's clock may be off, so a

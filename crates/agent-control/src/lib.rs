@@ -114,7 +114,7 @@ pub use party::{
 };
 pub use policy::eval::{
     Delivery, DirectedAuthorization, DirectedRefusal, Leg, SettleFee, SettleTerms,
-    TRAFFIC_PURCHASE_MEMO_PREFIX, authorize_directed, is_traffic_purchase_memo,
+    TRAFFIC_PURCHASE_MEMO_PREFIX, authorize_directed, class_of, is_traffic_purchase_memo,
 };
 pub use policy::widening::required_delay_secs;
 pub use policy::{

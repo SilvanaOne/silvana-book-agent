@@ -551,6 +551,10 @@ async fn a_ceremony_is_kept_only_while_the_record_orders_it() {
     let (response, _) = gate(elsewhere, "").submit_ceremony(&caller(), &request).await;
     assert!(refused(response), "a request that could not close");
 
+    let (owners, statement) = crate::local::sample::owner_keys("lp-1", &["alice"]).unwrap();
+    let (response, _) = gate(owners, "").submit_ceremony(&caller(), &submit(&statement)).await;
+    assert!(refused(response), "the owner's keys, which no agent names");
+
     let gate = gate(ordered.clone(), "");
     let (response, _) = gate.submit_ceremony(&caller(), &request).await;
     let Some(submit_ceremony_response::Outcome::RequestSha256(sha)) = response.outcome else {
@@ -866,6 +870,10 @@ impl GateStore for StaleStore {
 
     async fn release(&self, party: &PartyId, request_id: [u8; 16], usage: &Usage, reserved_at_micros: i64) -> Result<()> {
         self.memory.release(party, request_id, usage, reserved_at_micros).await
+    }
+
+    async fn claim_order(&self, party: &PartyId, order_id: [u8; 16], transaction_hash: &[u8], now_micros: i64) -> Result<OrderClaim> {
+        self.memory.claim_order(party, order_id, transaction_hash, now_micros).await
     }
 
     async fn signed_transaction(&self, party: &PartyId, transaction_id: &str, now_micros: i64) -> Result<()> {

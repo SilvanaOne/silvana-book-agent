@@ -10,7 +10,7 @@ use p384::pkcs8::EncodePublicKey as _;
 use sha2::{Digest, Sha256};
 
 use super::{LocalKey, LocalKeys};
-use crate::ceremony::{required_signers, signables};
+use crate::ceremony::{close, owner_keys_request, required_signers, signables};
 use crate::record::{
     CEREMONY_SCHEMA, CeremonyKeys, CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySignature, CountCaps,
     Host, Hosting, Instrument, KeySlots, Market, OpCert, OpKeys, PARTY_RECORD_SCHEMA, PartyRecord, PartyState,
@@ -150,6 +150,7 @@ fn unsigned_record() -> Result<PartyRecord> {
         },
         pcr_manifests: Vec::new(),
         ceremony_response: None,
+        owner_keys: None,
     })
 }
 
@@ -293,6 +294,7 @@ pub fn ceremony_request(record: &PartyRecord, kind: CeremonyKind) -> CeremonyReq
         },
         hosting: record.hosting.clone(),
         hosting_before: None,
+        owner_keys_canonical_b64: None,
         created_at_unix: 1_800_000_100,
     }
 }
@@ -366,6 +368,29 @@ pub fn genesis_by_invite(hint: &str, made: i64) -> Result<(PartyRecord, Ceremony
     request.topology_transactions_b64.clear();
     request.control_entry_b64 = Some(STANDARD.encode(genesis_entry_for(&record, made, true)?));
     Ok((record, request))
+}
+
+/// The SHA-256 that stands for the ordering key of the person `name`.
+pub fn owner_key(name: &str) -> [u8; 32] {
+    Sha256::digest(name.as_bytes()).into()
+}
+
+/// A composite record ordering the confirmation of the keys of `names`, and its request.
+pub fn owner_keys(hint: &str, names: &[&str]) -> Result<(PartyRecord, CeremonyRequest)> {
+    let mut record = composite_record(hint)?;
+    record.ceremony_order = Some(CeremonyKind::OwnerKeys);
+    let keys = names.iter().map(|name| owner_key(name)).collect();
+    let request = owner_keys_request(&record, &keys, 1_800_000_100)?;
+    Ok((record, request))
+}
+
+/// `record` with a statement by the sample roots that the keys of `names` may order payments.
+pub fn with_owner_keys(record: &PartyRecord, names: &[&str]) -> Result<PartyRecord> {
+    let mut ordered = record.clone();
+    ordered.ceremony_order = Some(CeremonyKind::OwnerKeys);
+    let keys = names.iter().map(|name| owner_key(name)).collect();
+    let (json, response) = ceremony_response(&owner_keys_request(&ordered, &keys, 1_800_000_100)?)?;
+    close(&ordered, &json, &response)
 }
 
 /// A composite record rotating to the next operational pair, and the request for that ceremony.

@@ -248,6 +248,7 @@ pub fn new_record(args: &NewRecord<'_>) -> Result<PartyRecord> {
         hosting: Hosting { hosts: Vec::new(), confirmation_threshold: 1 },
         pcr_manifests: Vec::new(),
         ceremony_response: None,
+        owner_keys: None,
     };
     record.check().context("the new record does not check")?;
     Ok(record)
@@ -322,6 +323,7 @@ pub fn set_order(path: &Path, kind: CeremonyKind) -> Result<PartyRecord> {
         CeremonyKind::Onboarding => {
             record.state == PartyState::Provisioning && record.op_cert.is_none() && (record.dnd_serial, record.ptp_serial) == (0, 0)
         }
+        CeremonyKind::OwnerKeys => bail!("this signer takes no payment orders, so it orders no owner_keys ceremony"),
         _ => record.state == PartyState::Active || again,
     };
     ensure!(

@@ -1376,6 +1376,24 @@ impl DAppProviderClient {
             .map_err(|e| mark_uncertain(e, uncertain.as_deref()))
     }
 
+    /// As [`Self::submit_transaction`] for a payment, whose error is [`crate::Pending`] while it may
+    /// be paid. A remote signer is asked for one transaction, since an order signs no second one.
+    pub(crate) async fn submit_payment(
+        &mut self,
+        req: PrepareTransactionRequest,
+        expectation: &OperationExpectation,
+        verbose: bool,
+        dry_run: bool,
+        force: bool,
+    ) -> Result<ExecuteTransactionResponse> {
+        let max_retries = payment_tries(&self.signer, *MAX_RETRIES);
+        let options = SubmitOptions { max_retries, pre_sign: None };
+        let result = self
+            .submit_transaction_guarded(req, expectation, verbose, dry_run, force, options)
+            .await;
+        payment_end(result, dry_run)
+    }
+
     /// One attempt of a transaction `command` directs: the content check takes its
     /// command id, and `bind` runs right before the one signature.
     pub async fn submit_directed(
@@ -3026,6 +3044,32 @@ pub fn is_ambiguous_execute_error(err: &anyhow::Error) -> bool {
     }
     let text = format!("{err:#}");
     text.contains(ATOMIC_EXECUTE_AMBIGUOUS) || text.contains(EXECUTE_OUTCOME_UNKNOWN)
+}
+
+/// Attempts of a payment, of the `configured` ones.
+pub(crate) fn payment_tries(signer: &AgentSigner, configured: u32) -> u32 {
+    if signer.is_remote() { 1 } else { configured }
+}
+
+/// The end of a payment: paid with its update id, [`crate::Pending`] while it may be paid, any
+/// other error when nothing was.
+fn payment_end(result: Result<ExecuteTransactionResponse>, dry_run: bool) -> Result<ExecuteTransactionResponse> {
+    match result {
+        Ok(done) if dry_run || !done.update_id.is_empty() => Ok(done),
+        Ok(_) => {
+            agent_logic::out!("The ledger service reported success and named no update: the transfer may be on the ledger.");
+            Err(crate::pending("the transfer has no update id"))
+        }
+        Err(e) if order_was_used(&e) || crate::accept_settle::outcome_unknown(&e) => Err(crate::pending(format!("{e:#}"))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the signer refused because the order, or the request id, signed before.
+fn order_was_used(err: &anyhow::Error) -> bool {
+    use agent_logic::signer::SignerRefusal;
+    let used = |refusal: &SignerRefusal| refusal.kind() == Some(signing_gate::refusal::RefusalCode::Replay);
+    err.chain().filter_map(|link| link.downcast_ref::<SignerRefusal>()).any(used)
 }
 
 /// Whether the chain of `err` holds a typed refusal made before any signature.
@@ -4861,6 +4905,89 @@ mod bounded_io_tests {
 
         let err = submit_once(SigningLedger::failing("Transaction failed: rejected", 4)).await;
         assert!(!is_ambiguous_execute_error(&err), "a completion rejection is definite: {err:#}");
+    }
+
+    /// An execute response reporting success under `update_id`, signed by `server_seed`.
+    fn signed_success(update_id: &str) -> Vec<u8> {
+        let mut m = vec![0x08, 1];
+        if !update_id.is_empty() {
+            put_bytes(2, update_id.as_bytes(), &mut m);
+        }
+        signature_field(30, &canonical_execute_response(true, update_id, None, None, None, None), &mut m);
+        m
+    }
+
+    /// A payment sent to `ledger`, through the whole client.
+    async fn pay(ledger: SigningLedger) -> Result<ExecuteTransactionResponse> {
+        let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
+        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key())
+            .unwrap()
+            .with_bounds(short_bounds());
+        let expectation = OperationExpectation::IssueTickets { lp_party: "lp".into(), ticket_count: 1 };
+        let submit = c.submit_payment(preapproval_request(), &expectation, false, false, false);
+        let end = tokio::time::timeout(Duration::from_secs(30), submit).await.expect("bounded");
+        server.abort();
+        end
+    }
+
+    #[tokio::test]
+    async fn a_payment_is_done_only_with_its_update_id() {
+        let answering = |update_id: &str| SigningLedger { prepare: signed_prepare("party"), execute: Ok(signed_success(update_id)) };
+        assert_eq!(pay(answering("update-1")).await.unwrap().update_id, "update-1");
+        let open = pay(answering("")).await.unwrap_err();
+        assert!(crate::is_pending(&open), "{open:#}");
+        let dry = ExecuteTransactionResponse::default();
+        assert!(payment_end(Ok(dry), true).is_ok(), "a dry run sends nothing");
+    }
+
+    #[tokio::test]
+    async fn a_payment_that_failed_is_open_only_while_it_may_be_paid() {
+        let duplicate = "Execute submission failed (HTTP 409): DUPLICATE_COMMAND";
+        let end = pay(SigningLedger::failing(duplicate, 4)).await.unwrap_err();
+        let text = format!("{end:#}");
+        assert!(crate::is_pending(&end) && text.contains("Command already submitted (DUPLICATE_COMMAND)"), "{text}");
+        for (open, ledger) in [
+            (true, SigningLedger::timing_out()),
+            (true, SigningLedger::failing(COMPLETIONS_ERROR, 4)),
+            (true, SigningLedger::failing("Execute submission failed (HTTP 409): SUBMISSION_ALREADY_IN_FLIGHT", 4)),
+            (true, SigningLedger::failing("Execute submission failed (HTTP 503): unavailable", 4)),
+            (false, SigningLedger::failing("Execute submission failed (HTTP 409): INACTIVE_CONTRACTS", 4)),
+            (false, SigningLedger::failing("Transaction failed: rejected", 4)),
+            (false, SigningLedger { prepare: Vec::new(), ..SigningLedger::timing_out() }),
+        ] {
+            let made = submit_once(ledger).await;
+            let made_text = format!("{made:#}");
+            let end = payment_end(Err(made), false).unwrap_err();
+            assert_eq!(crate::is_pending(&end), open, "{made_text}");
+            assert!(format!("{end:#}").contains(&made_text), "the reason is kept: {end:#}");
+        }
+    }
+
+    #[test]
+    fn a_payment_the_signer_refused_is_open_only_if_its_order_signed_before() {
+        use signing_gate::refusal::RefusalCode;
+        for code in RefusalCode::ALL {
+            let refused = || anyhow::Error::new(agent_logic::signer::SignerRefusal { code: code.as_u32() });
+            for err in [refused(), refused().context("sign the transaction")] {
+                let end = payment_end(Err(err), false).unwrap_err();
+                assert_eq!(crate::is_pending(&end), code == RefusalCode::Replay, "{end:#}");
+                assert!(format!("{end:#}").contains(&format!("(code {})", code.as_u32())), "{end:#}");
+            }
+        }
+        let presign = anyhow::Error::new(crate::control::intent::ContentRefusal::Unmodelled(vec!["Foo:Bar".into()]));
+        assert!(!crate::is_pending(&payment_end(Err(presign), false).unwrap_err()));
+    }
+
+    #[tokio::test]
+    async fn a_payment_of_a_local_signer_keeps_its_tries() {
+        let signer = agent_logic::signer::resolve(key()).unwrap();
+        for configured in [1, 5] {
+            assert_eq!(payment_tries(&signer, configured), configured);
+        }
+        let gone = "Execute submission failed (HTTP 409): INACTIVE_CONTRACTS";
+        let end = pay(SigningLedger::failing(gone, 4)).await.unwrap_err();
+        assert!(format!("{end:#}").contains(&format!("after {} attempts", *MAX_RETRIES)), "{end:#}");
+        assert!(!crate::is_pending(&end));
     }
 
     /// One atomic submit attempt for `expectation` against `ledger`; returns its error.
