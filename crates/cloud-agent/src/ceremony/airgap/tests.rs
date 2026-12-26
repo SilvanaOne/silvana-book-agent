@@ -182,6 +182,32 @@ async fn an_op_rotation_is_signed_once_its_serial_is_typed() {
 }
 
 #[tokio::test]
+async fn the_owner_s_keys_are_shown_whole_and_signed_once_their_number_is_typed() {
+    let dir = folder("sign-owner-keys");
+    let (record, request) = sample::owner_keys("lp-1", &["alice", "bob"]).unwrap();
+    let (result, response, _, _) = sign_with(&dir.join("serial"), &request, false, "sign serial 1").await;
+    assert!(result.unwrap_err().to_string().contains("not confirmed"));
+    assert!(!response.exists());
+
+    let (result, response_path, json, shown) = sign_with(&dir, &request, false, "sign owner keys 1").await;
+    result.unwrap();
+    assert!(shown.contains("kind:        owner_keys") && shown.contains("Type 'sign owner keys 1'"), "{shown}");
+    assert!(shown.contains(&record.party_id) && shown.contains("owner keys:  number 1;"), "{shown}");
+    let groups: Vec<&str> = shown.lines().filter(|l| l.starts_with("    ")).map(str::trim).collect();
+    assert_eq!(groups.len(), 2, "{shown}");
+    let statement = ceremony::owner_keys_of(&request).unwrap().unwrap();
+    for (line, key) in groups.iter().zip(&statement.keys) {
+        let parts: Vec<&str> = line.split(' ').collect();
+        assert!(parts.len() == 8 && parts.iter().all(|part| part.len() == 8), "{line}");
+        assert_eq!(parts.concat(), hex::encode(key));
+    }
+
+    let closed = ceremony::close(&record, &json, &read_response(&response_path)).unwrap();
+    assert_eq!(closed.confirmed_owner_keys().unwrap(), Some(statement));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
 async fn a_recovery_s_first_stage_is_signed_by_the_roots_alone() {
     let dir = folder("sign-recovery");
     let (record, request) = sample::op_recovery("lp-1").unwrap();

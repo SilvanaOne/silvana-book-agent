@@ -182,6 +182,7 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     let remote = signer.remote(&record);
     let agent = agent_logic::signer::resolve_with(SealedPartyKey::RemoteCompositeP384MlDsa65(Arc::clone(&remote)), &ControlEnv::default())
         .unwrap();
+    assert_eq!(crate::ledger_client::payment_tries(&agent, 5), 1, "a remote signer is asked once for a payment");
     let roots = record.root_keys.current.public_keys().unwrap();
     let ops = record.op_keys.current.public_keys().unwrap();
     let transactions = topology::fixtures::onboarding(&record.party_id, &roots, &ops, &[(PARTICIPANT.into(), 2, 4)], 1);

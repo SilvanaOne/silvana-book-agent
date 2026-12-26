@@ -35,7 +35,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.8.3"
 edition = "2024"
 authors = ["DFST"]
 license = "Apache-2.0"

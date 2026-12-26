@@ -46,6 +46,9 @@ const RESPONSE_POLL: Duration = Duration::from_secs(30);
 pub(crate) const MAX_WAIT_HOURS: u64 = 24 * 7;
 /// Where requests are kept, under the agent folder.
 const CEREMONY_FOLDER: &str = "ceremonies";
+/// What `run` and `finish` answer to an owner_keys order.
+const MADE_OFFLINE: &str = "the signer's record orders an owner_keys ceremony, which is made offline: \
+                            there is nothing to run here, and the agent goes on trading";
 /// How long keeping a ceremony file waits while another command keeps one.
 const KEEP_LEASE_WAIT: Duration = Duration::from_secs(10);
 
@@ -229,6 +232,7 @@ fn base_request(start: &Start<'_>, kind: CeremonyKind) -> CeremonyRequest {
         },
         hosting: start.hosting.clone(),
         hosting_before: None,
+        owner_keys_canonical_b64: None,
         created_at_unix: start.now_unix,
     }
 }
@@ -978,6 +982,7 @@ impl Online {
             ) => {
                 bail!("the signer's record orders a {}, not a hosting change", kind.as_str())
             }
+            (CeremonyKind::OwnerKeys, _) => bail!("{MADE_OFFLINE}"),
             (CeremonyKind::Onboarding | CeremonyKind::HostingAdd, _) => {
                 bail!("{} ceremonies do not run from this command yet", kind.as_str())
             }
@@ -1465,6 +1470,12 @@ pub(crate) fn finish_hint(kept: &Path) -> String {
     }
 }
 
+/// Refuses to run or finish the one ceremony in which the agent has no part.
+fn made_here(order: Option<CeremonyKind>) -> Result<()> {
+    ensure!(order != Some(CeremonyKind::OwnerKeys), "{MADE_OFFLINE}");
+    Ok(())
+}
+
 /// Runs a ceremony command with the configured remote signer; `env_file` is the agent's, where the
 /// control marker is written.
 pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command: CeremonyCommands) -> Result<()> {
@@ -1479,6 +1490,7 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
         return status(&remote, &mut out);
     }
     let keys = remote.refresh()?;
+    made_here(keys.ceremony_order)?;
     if keys.ceremony_order == Some(CeremonyKind::OpRecovery) {
         return super::recovery::run_command(config, env_file, remote, command, &mut out).await;
     }

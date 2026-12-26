@@ -350,7 +350,7 @@ fn prepaid_traffic_pays_only_the_pinned_party() {
 }
 
 #[test]
-fn transfers_sign_only_to_listed_receivers_once_the_rules_take_undirected_ones() {
+fn a_transfer_without_an_order_is_refused_under_every_rule() {
     let m = moved();
     let cc = on_dvp_party("transfer_cc", "transfer_cc-2");
     let cip56 = on_dvp_party("transfer_cip56", "transfer_cip56-2");
@@ -367,7 +367,8 @@ fn transfers_sign_only_to_listed_receivers_once_the_rules_take_undirected_ones()
             })
             .collect()
     };
-    assert_eq!(attempt(&m.dvp, 1), [Some(POLICY), Some(POLICY)], "the sample rules take directed transfers only");
+    let refused = [Some(POLICY), Some(POLICY)];
+    assert_eq!(attempt(&m.dvp, 1), refused, "the sample rules, which take directed transfers only");
 
     let mut listed = m.dvp.clone();
     with_rules(&mut listed, |rules| {
@@ -377,16 +378,13 @@ fn transfers_sign_only_to_listed_receivers_once_the_rules_take_undirected_ones()
             items: vec![PartyId::parse(&receiver).unwrap()],
         };
     });
-    assert_eq!(attempt(&listed, 2), [None, None], "a listed receiver");
-
-    let mut unlisted = listed.clone();
-    let someone = PartyId::parse(&format!("someone::1220{}", "e".repeat(64))).unwrap();
-    with_rules(&mut unlisted, |rules| rules.transfers.recipients.items = vec![someone]);
-    assert_eq!(attempt(&unlisted, 3), [Some(POLICY), Some(POLICY)], "a receiver not listed");
+    assert_eq!(attempt(&listed, 2), refused, "a listed receiver");
+    listed.policy_mode = PolicyMode::Observe;
+    assert_eq!(attempt(&listed, 3), refused, "a listed receiver in observe mode");
 
     let mut observing = m.dvp.clone();
     observing.policy_mode = PolicyMode::Observe;
-    assert_eq!(attempt(&observing, 4), [None, None], "observe mode signs past the rules");
+    assert_eq!(attempt(&observing, 4), refused, "observe mode signs past the rules, not past this");
 }
 
 #[test]

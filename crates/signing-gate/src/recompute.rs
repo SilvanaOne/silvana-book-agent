@@ -1166,4 +1166,21 @@ mod tests {
         let refusal = recompute(&env, &parsed(&ordered, Intent::ControlGenesis(bytes))).unwrap_err();
         assert_eq!(refusal.code, RefusalCode::Ceremony);
     }
+
+    #[test]
+    fn an_owner_keys_ceremony_takes_no_signature_of_the_operational_pair() {
+        let (record, _) = crate::local::sample::owner_keys("lp-1", &["alice"]).unwrap();
+        let party = record.party().unwrap();
+        let env = env_for(&record, &party);
+        let topology = proto::TopologyIntent { transactions: vec![vec![1]], ..Default::default() };
+        for intent in [
+            Intent::ControlGenesis(vec![1]),
+            Intent::RotationEntry(vec![1]),
+            Intent::Topology(topology),
+        ] {
+            let refusal = recompute(&env, &parsed(&record, intent)).unwrap_err();
+            assert_eq!(refusal.code, RefusalCode::Ceremony, "{refusal:?}");
+            assert!(refusal.reason.contains("owner_keys does not take this intent"), "{refusal:?}");
+        }
+    }
 }

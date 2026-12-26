@@ -547,6 +547,11 @@ fn part_class(
     }
 }
 
+/// The class of an intent no command directs, before any rule judges it.
+pub fn class_of(intent: &Intent, ctx: &EvalContext<'_>) -> OperationClass {
+    part_class(intent, intent.coverage, ctx, None)
+}
+
 fn class_enabled(rules: &Rules, class: OperationClass) -> bool {
     match class {
         OperationClass::Maintenance => rules.maintenance.enabled,
@@ -2618,6 +2623,41 @@ mod tests {
         assert_eq!(verdict(&rules, &unpinned, &elsewhere), R::Allowed);
         let hidden = with_flows(K::SplitCc, vec![f.flow(&f.cc, "2", &f.alice)]);
         assert_eq!(verdict(&rules, &unpinned, &hidden), R::DirectedOnly);
+    }
+
+    #[test]
+    fn the_class_of_an_intent_is_told_before_any_rule() {
+        let f = Fixture::new();
+        let ctx = f.ctx();
+        let to = |kind, instrument, party| with_flows(kind, vec![f.flow(instrument, "5", party)]);
+        let unverified = Intent {
+            coverage: Coverage::Unverified,
+            ..to(K::TransferCip56, &f.usdc, &f.agent)
+        };
+        let costly = Intent {
+            fee_total_cc: Some(amount("9")),
+            ..to(K::TransferCc, &f.cc, &f.alice)
+        };
+        for (what, intent, class) in [
+            ("a payment", to(K::TransferCc, &f.cc, &f.alice), OperationClass::Transfers),
+            ("a payment with a fee", costly.clone(), OperationClass::Transfers),
+            ("a merge", to(K::TransferCip56, &f.usdc, &f.agent), OperationClass::Maintenance),
+            ("a merge with unchecked fields", unverified, OperationClass::Transfers),
+            ("a transfer without a flow", with_flows(K::TransferCip56, Vec::new()), OperationClass::Transfers),
+            ("a platform fee", to(K::TransferCc, &f.cc, &f.fee), OperationClass::FeeConsents),
+            ("traffic", to(K::PrepayTraffic, &f.cc, &f.prepaid), OperationClass::Maintenance),
+            ("traffic to somebody else", to(K::PrepayTraffic, &f.cc, &f.alice), OperationClass::Transfers),
+            ("a top-up", purchase(to(K::TransferCip56, &f.usdc, &f.traffic_fee)), OperationClass::Maintenance),
+            ("a trade", Intent::new(K::ProposeDvp), OperationClass::Trading),
+        ] {
+            assert_eq!(class_of(&intent, &ctx), class, "{what}");
+        }
+        // A refusal over a fee cap names the fees' class, and the intent is a transfer all the same.
+        let mut capped = DEFAULT_LINKED_RULES;
+        capped.transfers.directed_only = false;
+        capped.fees.cc_per_consent = Some(amount("1"));
+        let decision = evaluate(&capped, &ctx, &costly, None);
+        assert_eq!((decision.reason, decision.class), (R::FeePerConsentCap, OperationClass::FeeConsents));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Ceremony responses checked against their requests, and the record a closed ceremony leaves.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use agent_control::{AgentKey, EntryBody, LogEntry, Network, PartyId, ROOT_SIGNED_ENTRY_MAX_AGE_SECS, UtcTime};
 use anyhow::{Result, anyhow, bail, ensure};
@@ -12,9 +12,11 @@ use sha2::{Digest, Sha256};
 
 use crate::bytes;
 use crate::control::{self, Scope};
+use crate::owner_keys::OwnerKeys;
 use crate::record::{
-    CEREMONY_SCHEMA, CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject, Hosting,
-    KeySlots, OpCert, PartyRecord, PartyState, RootKeys, RootLink, RootSlot, document_sha256, spki,
+    CEREMONY_SCHEMA, CeremonyKeys, CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject,
+    Hosting, KeySlots, OpCert, PartyRecord, PartyState, RootKeys, RootLink, RootSlot, SignedOwnerKeys, document_sha256,
+    spki,
 };
 use crate::topology;
 
@@ -69,7 +71,87 @@ pub fn signables(request: &CeremonyRequest) -> Result<Vec<Signable>> {
             message: bytes,
         });
     }
+    if let Some(statement) = &request.owner_keys_canonical_b64 {
+        out.push(digest_signable(CeremonySubject::OwnerKeys, "owner_keys_canonical_b64", statement)?);
+    }
     Ok(out)
+}
+
+/// The request with which the roots confirm `keys` for ordering the payments of the record's
+/// party: the statement's number is one more than the record's under this serial, or 1.
+pub fn owner_keys_request(record: &PartyRecord, keys: &BTreeSet<[u8; 32]>, now_unix: i64) -> Result<CeremonyRequest> {
+    let kind = CeremonyKind::OwnerKeys;
+    ensure!(
+        record.state == kind.required_state(),
+        "an {} ceremony is for a party in {}, not {}",
+        kind.as_str(),
+        kind.required_state().as_str(),
+        record.state.as_str()
+    );
+    let statement = OwnerKeys {
+        network: record.network()?,
+        party: record.party()?,
+        dnd_serial: record.dnd_serial,
+        number: next_statement_number(record)?,
+        keys: keys.clone(),
+    };
+    let request = CeremonyRequest {
+        schema: CEREMONY_SCHEMA.into(),
+        network: record.network.clone(),
+        party_id: record.party_id.clone(),
+        kind,
+        dnd_serial: record.dnd_serial,
+        ptp_serial: record.ptp_serial,
+        new_dnd_serial: None,
+        new_ptp_serial: None,
+        topology_transactions_b64: Vec::new(),
+        op_cert_canonical_b64: None,
+        root_link_canonical_b64: None,
+        control_entry_b64: None,
+        keys: CeremonyKeys {
+            root: record.root_keys.current.clone(),
+            new_root: None,
+            op_p384_spki: record.op_keys.current.p384_spki.clone(),
+            op_mldsa65_spki: record.op_keys.current.mldsa65_spki.clone(),
+            new_op_p384_spki: None,
+            new_op_mldsa65_spki: None,
+        },
+        hosting: record.hosting.clone(),
+        hosting_before: None,
+        owner_keys_canonical_b64: Some(STANDARD.encode(statement.encode())),
+        created_at_unix: now_unix,
+    };
+    verify_request(&request)?;
+    Ok(request)
+}
+
+/// One more than the number of the statement the record holds under its serial, or 1.
+fn next_statement_number(record: &PartyRecord) -> Result<u32> {
+    record.confirmed_owner_keys()?.map_or(Ok(1), |held| next_serial(held.number))
+}
+
+/// The statement of the keys that may order payments a request carries, if any.
+pub fn owner_keys_of(request: &CeremonyRequest) -> Result<Option<OwnerKeys>> {
+    request
+        .owner_keys_canonical_b64
+        .as_deref()
+        .map(|statement| OwnerKeys::parse(&decode("owner_keys_canonical_b64", statement)?))
+        .transpose()
+}
+
+fn check_owner_keys(request: &CeremonyRequest) -> Result<()> {
+    let statement = owner_keys_of(request)?.ok_or_else(|| anyhow!("an owner_keys ceremony carries its statement"))?;
+    ensure!(
+        statement.network.as_str() == request.network && statement.party.as_str() == request.party_id,
+        "the statement names another party or network"
+    );
+    ensure!(
+        statement.dnd_serial == request.dnd_serial,
+        "the statement is of namespace serial {}, not {}",
+        statement.dnd_serial,
+        request.dnd_serial
+    );
+    Ok(())
 }
 
 /// The root slots a kind needs over a subject; a root rotation's topology and entry also carry
@@ -294,6 +376,10 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
         request.hosting_before.is_some() == is_hosting(request.kind),
         "only a hosting change names the hosts before it"
     );
+    ensure!(
+        request.owner_keys_canonical_b64.is_some() == (request.kind == K::OwnerKeys),
+        "an owner_keys ceremony alone carries a statement of the owner's keys"
+    );
     match (request.kind, new_ops, new_roots) {
         (K::Onboarding, _, _) => {
             topology::verify_composite_onboarding_txs(&hashed, None, &request.party_id, &roots, &ops, &hosts, threshold)?;
@@ -343,6 +429,14 @@ pub fn verify_request(request: &CeremonyRequest) -> Result<()> {
             let bytes = entry.ok_or_else(|| anyhow!("genesis carries its entry"))?;
             let decoded = control::decode_control_entry(&bytes, &composite_key(&roots, &ops)?, scope)?;
             ensure!(decoded.seq() == 1, "genesis is the first entry");
+        }
+        (K::OwnerKeys, _, _) => {
+            ensure!(
+                hashed.is_empty() && !carries_cert && !carries_link && entry.is_none(),
+                "an owner_keys ceremony carries only its statement"
+            );
+            check_serials(request, None, None)?;
+            check_owner_keys(request)?;
         }
         (K::HostingAdd | K::HostingRemove | K::HostingThreshold, _, _) => {
             let [(tx, hash)] = hashed.as_slice() else {
@@ -497,6 +591,10 @@ pub fn check_against_record(request: &CeremonyRequest, record: &PartyRecord) -> 
     }
     if recovery_stage(request) == Some(RecoveryStage::Change) {
         check_first_stage_answer(request, record)?;
+    }
+    if let Some(statement) = owner_keys_of(request)? {
+        let next = next_statement_number(record)?;
+        ensure!(statement.number == next, "the statement has number {}, not the record's next, {next}", statement.number);
     }
     Ok(())
 }
@@ -690,6 +788,17 @@ pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyRespo
             next.dnd_serial = dnd_serial;
         }
         CeremonyKind::Genesis => {}
+        CeremonyKind::OwnerKeys => {
+            let canonical_b64 = request
+                .owner_keys_canonical_b64
+                .clone()
+                .ok_or_else(|| anyhow!("the request carries no statement of the owner's keys"))?;
+            let signature = framed(signature_by(response, CeremonySubject::OwnerKeys, RootSlot::Current)?)?;
+            next.owner_keys = Some(SignedOwnerKeys {
+                canonical_b64,
+                root_signature_b64: STANDARD.encode(signature),
+            });
+        }
         CeremonyKind::HostingAdd | CeremonyKind::HostingRemove | CeremonyKind::HostingThreshold => {
             let (cert, parsed) = new_op_cert(&request, response, RootSlot::Current)?;
             let ptp_serial = next_serial(record.ptp_serial)?;
@@ -707,6 +816,11 @@ pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyRespo
     next.ceremony_response = None;
     next.check()?;
     next.check_chain()?;
+    let confirmed = next.confirmed_owner_keys()?;
+    ensure!(
+        request.kind != CeremonyKind::OwnerKeys || confirmed.is_some(),
+        "the statement does not count in the record it closes into"
+    );
     Ok(next)
 }
 

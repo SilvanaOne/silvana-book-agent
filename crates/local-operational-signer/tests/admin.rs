@@ -208,6 +208,8 @@ fn orders_come_only_from_the_states_they_follow() {
     active.op_cert = Some(sample::op_cert(&active).unwrap());
     rewrite(&path, &active);
     assert!(admin::set_order(&path, CeremonyKind::Onboarding).is_err(), "an onboarded party");
+    let owners = admin::set_order(&path, CeremonyKind::OwnerKeys).unwrap_err().to_string();
+    assert!(owners.contains("takes no payment orders"), "{owners}");
     assert!(admin::set_order(&path, CeremonyKind::Genesis).is_ok());
     assert!(admin::set_order(&path, CeremonyKind::Genesis).is_ok(), "the same order again");
 

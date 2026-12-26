@@ -8,7 +8,7 @@ use agent_control::{Network, PartyId, UsageTotals};
 use anyhow::{Result, anyhow, bail};
 use message_signing::PartyPublicKey;
 
-use crate::gate::{Claim, GateStore, KeyBackend, Reserved};
+use crate::gate::{Claim, GateStore, KeyBackend, OrderClaim, Reserved};
 use crate::policy::{Usage, UsageSnapshot};
 use crate::record::PartyRecord;
 
@@ -164,6 +164,7 @@ struct Inner {
     claims: BTreeMap<(String, [u8; 16]), Claimed>,
     usage: BTreeMap<String, PartyUsage>,
     transactions: BTreeMap<(String, String), i64>,
+    orders: BTreeMap<(String, [u8; 16]), Vec<u8>>,
     ceremonies: BTreeMap<(String, String), Vec<u8>>,
 }
 
@@ -364,6 +365,27 @@ impl GateStore for MemoryStore {
             Ok(())
         });
         std::future::ready(done)
+    }
+
+    fn claim_order(
+        &self,
+        party: &PartyId,
+        order_id: [u8; 16],
+        transaction_hash: &[u8],
+        _now_micros: i64,
+    ) -> impl Future<Output = Result<OrderClaim>> + Send {
+        let claimed = self.lock().map(|mut inner| {
+            let key = (party.as_str().to_owned(), order_id);
+            match inner.orders.get(&key) {
+                Some(hash) if hash == transaction_hash => OrderClaim::Same,
+                Some(_) => OrderClaim::Used,
+                None => {
+                    inner.orders.insert(key, transaction_hash.to_vec());
+                    OrderClaim::New
+                }
+            }
+        });
+        std::future::ready(claimed)
     }
 
     fn signed_transaction(

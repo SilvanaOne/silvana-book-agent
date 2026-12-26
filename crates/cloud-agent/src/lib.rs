@@ -171,9 +171,16 @@ pub enum PreapprovalCommands {
     Sync,
 }
 
+/// The help of a payment's three exit codes.
+const PAYMENT_ENDS: &str = "Exit codes:
+  0  Done: the transfer is on the ledger. An offer is paid once its receiver accepts it.
+  1  Nothing was paid; the output says why.
+  3  Open: it may be paid. Look at the balance and ask the receiver before you send it again.";
+
 #[derive(Subcommand)]
 pub enum TransferCommands {
     /// Send Canton Coin (CC) to another party
+    #[command(after_help = PAYMENT_ENDS)]
     SendCc {
         /// Receiver party ID
         #[arg(long)]
@@ -190,6 +197,7 @@ pub enum TransferCommands {
     },
     /// Send a CIP-56 instrument token. Completes in one step when the receiver
     /// holds a preapproval for the registry, else creates a TransferOffer.
+    #[command(after_help = PAYMENT_ENDS)]
     SendCip56 {
         /// Receiver party ID
         #[arg(long)]
@@ -2818,7 +2826,7 @@ pub async fn run_transfer(
                 dso_party: named_party(&config.dso_party),
             };
             let result = client
-                .submit_transaction(
+                .submit_payment(
                     PrepareTransactionRequest {
                         operation: TransactionOperation::TransferCc as i32,
                         params: Some(Params::TransferCc(TransferCcParams {
@@ -2840,7 +2848,7 @@ pub async fn run_transfer(
                 .await?;
             if dry_run {
                 println!("{DRY_RUN_NOTHING_SUBMITTED}");
-            } else if !result.update_id.is_empty() {
+            } else {
                 println!("CC transfer sent: {}", result.update_id);
                 report_transfer_outcome(&result.created_contracts);
             }
@@ -2939,7 +2947,7 @@ pub async fn run_transfer(
                 input_holding_cids: input_holding_cids.clone(),
             };
             let result = client
-                .submit_transaction(
+                .submit_payment(
                     PrepareTransactionRequest {
                         operation: TransactionOperation::TransferCip56 as i32,
                         params: Some(Params::TransferCip56(TransferCip56Params {
@@ -2964,7 +2972,7 @@ pub async fn run_transfer(
                 .await?;
             if dry_run {
                 println!("{DRY_RUN_NOTHING_SUBMITTED}");
-            } else if !result.update_id.is_empty() {
+            } else {
                 println!(
                     "CIP-56 transfer sent ({}): {}",
                     instrument_id, result.update_id
@@ -10854,6 +10862,20 @@ mod transfer_tests {
             contract_id: contract_id.to_string(),
             template_id: template_id.to_string(),
             amount: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_help_of_both_payments_names_their_three_ends() {
+        let mut transfer = <TransferCommands as clap::Subcommand>::augment_subcommands(clap::Command::new("transfer"));
+        for name in ["send-cc", "send-cip56"] {
+            let command = transfer.find_subcommand_mut(name).unwrap();
+            for help in [command.render_help(), command.render_long_help()] {
+                let help = help.to_string();
+                for end in ["  0  Done:", "  1  Nothing was paid", "  3  Open: it may be paid."] {
+                    assert!(help.contains(end), "{name}: {help}");
+                }
+            }
         }
     }
 

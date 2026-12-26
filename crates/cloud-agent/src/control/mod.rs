@@ -1289,6 +1289,9 @@ pub async fn run_control_with(
 mod tests;
 
 #[cfg(test)]
+mod gate_tests;
+
+#[cfg(test)]
 mod r4_tests {
     use super::*;
     use agent_logic::secret::{CompositeSealedKey, SealedPartyKey};

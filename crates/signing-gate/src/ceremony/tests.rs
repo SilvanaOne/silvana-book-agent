@@ -228,6 +228,112 @@ fn genesis_closes_its_order_and_keeps_the_op_cert() {
 }
 
 #[test]
+fn the_owner_s_keys_close_into_the_record_and_count_from_one() {
+    let (record, request) = sample::owner_keys("lp-1", &["alice"]).unwrap();
+    verify_request(&request).unwrap();
+    assert_eq!(owner_keys_of(&request).unwrap().unwrap().number, 1);
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    assert_eq!(response.signatures.len(), 1, "the current roots sign the statement alone");
+    let first = close(&record, &json, &response).unwrap();
+    assert_eq!((first.state, first.ceremony_order), (PartyState::Active, None));
+    assert_eq!((first.dnd_serial, first.ptp_serial), (record.dnd_serial, record.ptp_serial));
+    assert_eq!((&first.op_cert, &first.op_keys), (&record.op_cert, &record.op_keys));
+    let held = first.confirmed_owner_keys().unwrap().unwrap();
+    assert_eq!((held.number, held.keys), (1, BTreeSet::from([sample::owner_key("alice")])));
+
+    let second = sample::with_owner_keys(&first, &["bob", "carol"]).unwrap();
+    let held = second.confirmed_owner_keys().unwrap().unwrap();
+    assert_eq!((held.number, held.keys.len()), (2, 2));
+    assert!(!held.keys.contains(&sample::owner_key("alice")), "a new statement takes the place of the old one");
+
+    // The first statement, and another one of the number held, close no more.
+    for mut reopened in [first, second] {
+        reopened.ceremony_order = Some(CeremonyKind::OwnerKeys);
+        let refused = close(&reopened, &json, &response).unwrap_err().to_string();
+        assert!(refused.contains("has number 1, not the record's next"), "{refused}");
+    }
+}
+
+#[test]
+fn an_owner_keys_request_carries_only_its_statement() {
+    let (record, request) = sample::owner_keys("lp-1", &["alice", "bob"]).unwrap();
+    check_against_record(&request, &record).unwrap();
+    let genesis = sample::genesis("lp-1", 1_800_000_000).unwrap().1;
+    let elsewhere = sample::owner_keys("lp-2", &["alice"]).unwrap().1;
+    let statement = |edit: &dyn Fn(&mut OwnerKeys)| {
+        let mut statement = owner_keys_of(&request).unwrap().unwrap();
+        edit(&mut statement);
+        Some(STANDARD.encode(statement.encode()))
+    };
+    type Edit<'a> = Box<dyn Fn(&mut CeremonyRequest) + 'a>;
+    let edits: [(&str, Edit<'_>); 10] = [
+        ("no statement", Box::new(|r| r.owner_keys_canonical_b64 = None)),
+        ("a transaction", Box::new(|r| r.topology_transactions_b64 = vec![STANDARD.encode(b"tx")])),
+        ("an entry", Box::new(|r| r.control_entry_b64 = genesis.control_entry_b64.clone())),
+        ("an op-cert", Box::new(|r| r.op_cert_canonical_b64 = record.op_cert.as_ref().map(|c| c.canonical_b64.clone()))),
+        ("another serial", Box::new(|r| r.new_ptp_serial = Some(2))),
+        ("another party's statement", Box::new(|r| r.owner_keys_canonical_b64 = elsewhere.owner_keys_canonical_b64.clone())),
+        ("another network's statement", Box::new(|r| r.owner_keys_canonical_b64 = statement(&|s| s.network = Network::Mainnet))),
+        ("another namespace serial's statement", Box::new(|r| r.owner_keys_canonical_b64 = statement(&|s| s.dnd_serial = 2))),
+        ("a statement without keys", Box::new(|r| r.owner_keys_canonical_b64 = statement(&|s| s.keys.clear()))),
+        ("another kind", Box::new(|r| r.kind = CeremonyKind::Genesis)),
+    ];
+    for (what, edit) in edits {
+        let mut other = request.clone();
+        edit(&mut other);
+        assert!(verify_request(&other).is_err(), "{what}");
+    }
+    let mut rotation = sample::verified_op_rotation("lp-1").unwrap().1;
+    verify_request(&rotation).unwrap();
+    rotation.owner_keys_canonical_b64 = request.owner_keys_canonical_b64.clone();
+    assert!(verify_request(&rotation).is_err(), "a rotation with a statement");
+
+    let mut unordered = record.clone();
+    unordered.ceremony_order = None;
+    assert!(check_against_record(&request, &unordered).is_err(), "no order");
+    let mut rotating = record;
+    rotating.state = PartyState::RotatingOp;
+    assert!(owner_keys_request(&rotating, &BTreeSet::from([[1; 32]]), 0).is_err(), "while it rotates");
+}
+
+#[test]
+fn a_statement_needs_both_halves_of_the_current_roots() {
+    let (record, request) = sample::owner_keys("lp-1", &["alice"]).unwrap();
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    let message = &signables(&request).unwrap()[0].message;
+    let (p384_der_b64, mldsa65_b64) = other_roots_signature(message);
+    type Edit<'a> = Box<dyn Fn(&mut CeremonySignature) + 'a>;
+    let edits: [(&str, Edit<'_>); 4] = [
+        ("another P-384 root", Box::new(|s| s.p384_der_b64 = p384_der_b64.clone())),
+        ("another ML-DSA-65 root", Box::new(|s| s.mldsa65_b64 = mldsa65_b64.clone())),
+        ("no P-384 half", Box::new(|s| s.p384_der_b64.clear())),
+        ("no ML-DSA-65 half", Box::new(|s| s.mldsa65_b64.clear())),
+    ];
+    for (what, edit) in edits {
+        let mut other = response.clone();
+        edit(&mut other.signatures[0]);
+        assert!(close(&record, &json, &other).is_err(), "{what}");
+    }
+    close(&record, &json, &response).unwrap();
+}
+
+#[test]
+fn a_root_rotation_leaves_the_old_statement_without_effect() {
+    let (record, request) = sample::verified_root_rotation("lp-1").unwrap();
+    let held = sample::with_owner_keys(&sample::composite_record("lp-1").unwrap(), &["alice"]).unwrap();
+    let mut rotating = record;
+    rotating.owner_keys = held.owner_keys.clone();
+    assert_eq!(rotating.confirmed_owner_keys().unwrap().unwrap().number, 1, "until the rotation closes");
+    let (json, response) = sample::ceremony_response(&request).unwrap();
+    let closed = close(&rotating, &json, &response).unwrap();
+    assert_eq!(closed.owner_keys, held.owner_keys);
+    assert_eq!(closed.confirmed_owner_keys().unwrap(), None);
+    let next = owner_keys_request(&closed, &BTreeSet::from([sample::owner_key("alice")]), 0).unwrap();
+    let next = owner_keys_of(&next).unwrap().unwrap();
+    assert_eq!((next.dnd_serial, next.number), (2, 1), "the number starts again under the new serial");
+}
+
+#[test]
 fn a_hosting_change_closes_into_its_hosts_and_the_next_op_cert() {
     for kind in [CeremonyKind::HostingAdd, CeremonyKind::HostingRemove, CeremonyKind::HostingThreshold] {
         let (record, request) = sample::verified_hosting("lp-1", kind).unwrap();

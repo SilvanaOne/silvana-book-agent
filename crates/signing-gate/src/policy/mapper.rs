@@ -7,7 +7,7 @@ use agent_control::{
 };
 use rust_decimal::Decimal;
 use tx_verifier::OperationExpectation;
-use tx_verifier::facts::{FlowKind, ServiceRequestFact, TxFacts, ValueFlow};
+use tx_verifier::facts::{FlowKind, HoldingFact, ServiceRequestFact, TxFacts, ValueFlow};
 
 use crate::record::{Instrument, PartyRecord};
 
@@ -157,6 +157,28 @@ fn flow_of(flow: &ValueFlow) -> Result<Flow, MapError> {
     })
 }
 
+/// What a token transfer that pays nobody else leaves the party: one flow back to itself, summed
+/// from the holdings the transaction creates; none unless they are all of one instrument.
+fn flow_to_self(facts: &TxFacts, record: &PartyRecord) -> Result<Option<Flow>, MapError> {
+    let Some(first) = facts.inflows.first() else {
+        return Ok(None);
+    };
+    let of_first = |h: &HoldingFact| h.instrument_admin == first.instrument_admin && h.instrument_id == first.instrument_id;
+    if !facts.inflows.iter().all(of_first) {
+        return Ok(None);
+    }
+    let total = facts
+        .inflows
+        .iter()
+        .try_fold(Decimal::ZERO, |sum, holding| sum.checked_add(holding.amount))
+        .ok_or(MapError::BadAmount)?;
+    Ok(Some(Flow {
+        instrument: instrument(&first.instrument_admin, &first.instrument_id)?,
+        amount: amount(total)?,
+        to: Some(Recipient::Party(record.party().map_err(|_| MapError::BadParty)?)),
+    }))
+}
+
 fn pair(base: &Instrument, quote: &Instrument) -> String {
     format!("{}/{}", base.id, quote.id)
 }
@@ -270,8 +292,8 @@ fn check_service_requests(kind: OperationKind, requests: &[ServiceRequestFact], 
     Ok(())
 }
 
-/// The intent of an LP transaction: its kind, every outflow, the instruments it moves and
-/// trades, its market, memos and delivery.
+/// The intent of an LP transaction: its kind, every outflow or a merge's flow to the party
+/// itself, the instruments it moves and trades, its market, memos and delivery.
 pub fn intent_of(
     expectation: &OperationExpectation,
     facts: &TxFacts,
@@ -293,11 +315,14 @@ pub fn intent_of(
     if issued > MAX_TICKETS_PER_BATCH {
         return Err(MapError::TooManyTickets(issued));
     }
-    let outgoing = facts
+    let mut outgoing = facts
         .outflows
         .iter()
         .map(flow_of)
         .collect::<Result<Vec<_>, MapError>>()?;
+    if kind == OperationKind::TransferCip56 && coverage == Coverage::Fields && outgoing.is_empty() {
+        outgoing.extend(flow_to_self(facts, record)?);
+    }
     let mut instruments: Vec<InstrumentRef> = Vec::new();
     let mut seen = |i: InstrumentRef| {
         if !instruments.contains(&i) {

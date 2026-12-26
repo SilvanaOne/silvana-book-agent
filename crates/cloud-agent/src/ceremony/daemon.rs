@@ -51,10 +51,15 @@ pub enum StepLock {
     Lease { _guard: agent_logic::store::LeaseGuard },
 }
 
-/// The run lock for the finish step of a `kind` ceremony, which changes the agent's keys or serials
-/// unless it is a genesis; `then` says how to go on once the agent is stopped.
+/// Whether a `kind` ceremony changes neither the agent's keys nor its serials.
+fn leaves_the_agent_alone(kind: CeremonyKind) -> bool {
+    matches!(kind, CeremonyKind::Genesis | CeremonyKind::OwnerKeys)
+}
+
+/// The run lock for the finish step of a `kind` ceremony, if it changes the agent's keys or
+/// serials; `then` says how to go on once the agent is stopped.
 pub(crate) fn step_lock(kind: CeremonyKind, then: &str) -> Result<Option<StepLock>> {
-    if kind == CeremonyKind::Genesis {
+    if leaves_the_agent_alone(kind) {
         return Ok(None);
     }
     if let Some(store) = agent_logic::store::installed() {
@@ -73,7 +78,7 @@ pub(crate) fn step_lock(kind: CeremonyKind, then: &str) -> Result<Option<StepLoc
 }
 
 fn step_lock_in(dir: &Path, kind: CeremonyKind, then: &str) -> Result<Option<File>> {
-    if kind == CeremonyKind::Genesis {
+    if leaves_the_agent_alone(kind) {
         return Ok(None);
     }
     let held = agent_logic::agent_dir::try_agent_lock(dir)?.ok_or_else(|| {
