@@ -1,0 +1,340 @@
+# Managed by the CI kit: the same file in every repository. What runs comes from ci/repo.toml (job plan). Branch rules require one check, `gate`.
+# The kit is private: the jobs that compile, test or run packages have neither the kit nor its key, only the commands that the plan gives them.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, mainnet]
+  workflow_dispatch:
+  workflow_call:
+    secrets:
+      CI_KIT_READ_KEY: { description: 'Read-only SSH deploy key for the CI kit', required: true }
+      SDK_READ_KEY: { description: 'Read-only SSH deploy key for [rust] private_git', required: false }
+      NPM_READ_TOKEN: { description: 'Read-only token for [node] private_registry', required: false }
+
+permissions:
+  contents: read
+
+# In a called run github.workflow_ref names the caller, so a called and a direct run never share a group.
+# Only a newer push to the same pull request cancels a run; every other run has a group of its own.
+concurrency:
+  group: ci-gate-${{ github.workflow_ref }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.plan.outputs.rust }}
+      node: ${{ steps.plan.outputs.node }}
+      python: ${{ steps.plan.outputs.python }}
+      java: ${{ steps.plan.outputs.java }}
+      node_projects: ${{ steps.plan.outputs.node_projects }}
+      node_full: ${{ steps.plan.outputs.node_full }}
+      private_git: ${{ steps.plan.outputs.private_git }}
+      manifests: ${{ steps.plan.outputs.manifests }}
+      private_registry: ${{ steps.plan.outputs.private_registry }}
+      protoc: ${{ steps.plan.outputs.protoc }}
+      rust_toolchain: ${{ steps.plan.outputs.rust_toolchain }}
+      run_rust_lint: ${{ steps.plan.outputs.run_rust_lint }}
+      run_rust_test: ${{ steps.plan.outputs.run_rust_test }}
+      run_node: ${{ steps.plan.outputs.run_node }}
+      run_java: ${{ steps.plan.outputs.run_java }}
+      run_local: ${{ steps.plan.outputs.run_local }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: The kit's files and settings, and the jobs this repository needs
+        id: plan
+        run: sh ci/kit.sh plan >> "$GITHUB_OUTPUT"
+
+  hygiene:
+    name: hygiene
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Keys, secrets, workflows, scripts
+        run: sh ci/kit.sh run hygiene
+
+  # No cache here: a restored crates.io index would hide a version that was withdrawn since.
+  rust-deny:
+    name: rust-deny
+    needs: [plan]
+    if: needs.plan.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./ci/setup-rust
+        with:
+          toolchain: ${{ needs.plan.outputs.rust_toolchain }}
+      - name: Fetch private git dependencies (the key is in the environment of this step only)
+        if: needs.plan.outputs.private_git != ''
+        env:
+          SDK_READ_KEY: ${{ secrets.SDK_READ_KEY }}
+          PRIVATE_GIT: ${{ needs.plan.outputs.private_git }}
+          MANIFESTS: ${{ needs.plan.outputs.manifests }}
+        run: sh ci/fetch-private.sh
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Advisories, licences, sources, age of crates, the lint table
+        run: sh ci/kit.sh run rust-deny
+
+  rust-lint:
+    name: rust-lint
+    needs: [plan, rust-deny]
+    if: needs.plan.outputs.run_rust_lint != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./ci/setup-rust
+        with:
+          toolchain: ${{ needs.plan.outputs.rust_toolchain }}
+          components: clippy
+          protoc: ${{ needs.plan.outputs.protoc }}
+          cache: 'true'
+      - name: Fetch private git dependencies (the key is in the environment of this step only)
+        if: needs.plan.outputs.private_git != ''
+        env:
+          SDK_READ_KEY: ${{ secrets.SDK_READ_KEY }}
+          PRIVATE_GIT: ${{ needs.plan.outputs.private_git }}
+          MANIFESTS: ${{ needs.plan.outputs.manifests }}
+        run: sh ci/fetch-private.sh
+      - name: Clippy
+        env:
+          STEPS: ${{ needs.plan.outputs.run_rust_lint }}
+        run: sh ci/steps.sh
+
+  rust-test:
+    name: rust-test
+    needs: [plan, rust-deny]
+    if: needs.plan.outputs.run_rust_test != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - name: Free disk space (the tests are built twice, and the runner has 14 GB)
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL && df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./ci/setup-rust
+        with:
+          toolchain: ${{ needs.plan.outputs.rust_toolchain }}
+          protoc: ${{ needs.plan.outputs.protoc }}
+          cache: 'true'
+      - name: Fetch private git dependencies (the key is in the environment of this step only)
+        if: needs.plan.outputs.private_git != ''
+        env:
+          SDK_READ_KEY: ${{ secrets.SDK_READ_KEY }}
+          PRIVATE_GIT: ${{ needs.plan.outputs.private_git }}
+          MANIFESTS: ${{ needs.plan.outputs.manifests }}
+        run: sh ci/fetch-private.sh
+      - name: Tests
+        env:
+          STEPS: ${{ needs.plan.outputs.run_rust_test }}
+        run: sh ci/steps.sh
+
+  # No code of a package runs here: `npm ci` leaves their scripts out, and the check of the signatures only reads them.
+  node-check:
+    name: node-check (${{ matrix.project }})
+    needs: [plan]
+    if: needs.plan.outputs.node == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.node_projects) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ matrix.project }}/.nvmrc
+          package-manager-cache: false
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Settings, install without scripts, age, advisories and signatures (the token is in the environment of this step only)
+        env:
+          PROJECT: ${{ matrix.project }}
+          NPM_READ_TOKEN: ${{ needs.plan.outputs.private_registry == 'true' && secrets.NPM_READ_TOKEN || '' }}
+        run: sh ci/kit.sh run node-check --project "$PROJECT"
+
+  node:
+    name: node (${{ matrix.project }})
+    needs: [plan, node-check]
+    if: needs.plan.outputs.run_node != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.plan.outputs.node_full) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ${{ matrix.project }}/.nvmrc
+          package-manager-cache: false
+      - name: Install without scripts (the token is in the environment of this step only)
+        working-directory: ${{ matrix.project }}
+        env:
+          NPM_READ_TOKEN: ${{ needs.plan.outputs.private_registry == 'true' && secrets.NPM_READ_TOKEN || '' }}
+        run: npm ci --ignore-scripts
+      - name: Types, lint, tests, build
+        env:
+          PROJECT: ${{ matrix.project }}
+          STEPS: ${{ needs.plan.outputs.run_node }}
+        run: sh ci/steps.sh
+
+  python:
+    name: python
+    needs: [plan]
+    if: needs.plan.outputs.python == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Lockfiles and advisories
+        run: sh ci/kit.sh run python
+
+  java-check:
+    name: java-check
+    needs: [plan]
+    if: needs.plan.outputs.java == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Wrapper and advisories
+        run: sh ci/kit.sh run java-check
+
+  java:
+    name: java
+    needs: [plan, java-check]
+    if: needs.plan.outputs.run_java != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version-file: .java-version
+      - name: Build and tests
+        env:
+          STEPS: ${{ needs.plan.outputs.run_java }}
+        run: sh ci/steps.sh
+
+  local:
+    name: local
+    needs: [plan, rust-deny, node-check, python, java-check]
+    if: ${{ !failure() && !cancelled() && needs.plan.outputs.run_local != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2      # a check may compare with HEAD^1: in a pull request, the branch that it goes to
+      - uses: ./ci/setup-rust
+        if: needs.plan.outputs.rust == 'true'
+        with:
+          toolchain: ${{ needs.plan.outputs.rust_toolchain }}
+          components: rustfmt,clippy
+          protoc: ${{ needs.plan.outputs.protoc }}
+      - name: Fetch private git dependencies (the key is in the environment of this step only)
+        if: needs.plan.outputs.private_git != ''
+        env:
+          SDK_READ_KEY: ${{ secrets.SDK_READ_KEY }}
+          PRIVATE_GIT: ${{ needs.plan.outputs.private_git }}
+          MANIFESTS: ${{ needs.plan.outputs.manifests }}
+        run: sh ci/fetch-private.sh
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: needs.plan.outputs.node == 'true'
+        with:
+          node-version-file: ${{ fromJSON(needs.plan.outputs.node_projects)[0] }}/.nvmrc
+          package-manager-cache: false
+      - name: This repository's own checks
+        env:
+          STEPS: ${{ needs.plan.outputs.run_local }}
+        run: sh ci/steps.sh
+
+  # GitHub counts a skipped job as passed, so this job compares every result with what ci/repo.toml asks for.
+  gate:
+    name: gate
+    needs: [plan, hygiene, rust-deny, rust-lint, rust-test, node-check, node, python, java-check, java, local]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Load the kit (the read-only key is in the environment of this step only)
+        env:
+          CI_KIT_READ_KEY: ${{ secrets.CI_KIT_READ_KEY }}
+        run: sh ci/kit.sh load
+      - name: Changes to the checks (a list to read, it never fails)
+        env:
+          # HEAD of a pull request is its merge with the base branch, and the first parent is that branch.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || !github.event.created && github.event.before || format('origin/{0}', github.event.repository.default_branch) }}
+        run: |
+          {
+            printf '### Changes to the checks\n~~~~\n'
+            sh ci/kit.sh changes "$BASE" 2>&1 || echo "the list could not be made (exit $?)"
+            printf '~~~~\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Every job that this repository needs has passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: sh ci/kit.sh gate

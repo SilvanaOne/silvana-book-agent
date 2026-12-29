@@ -370,7 +370,7 @@ async fn only_a_confirmation_goes_over_the_pipes() {
     reply.write_all(b"typed\n").unwrap();
     let err = pipes.line(PATIENCE).await.unwrap_err().to_string();
     assert!(err.contains("only the answer to a confirmation"), "{err}");
-    let err = pipes.secret_line(PATIENCE).await.unwrap_err().to_string();
+    let err = pipes.secret_line("Key: ", &mut Vec::new(), PATIENCE).await.unwrap_err().to_string();
     assert!(
         err.contains("a secret cannot be typed over the prompt pipes"),
         "{err}"

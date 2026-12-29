@@ -481,7 +481,7 @@ mod tests {
     fn encoding_refuses_out_of_bounds_assertions() {
         let (controller, envelope) = webauthn_envelope();
         let ControllerProof::WebAuthn(mut assertion) = envelope.proof().clone() else {
-            unreachable!()
+            panic!("a WebAuthn proof")
         };
         assertion.signature = vec![0x30; 73];
         let bad = ProofEnvelope::new(

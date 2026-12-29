@@ -39,15 +39,19 @@ pub struct Control {
     pub config: BaseConfig,
     pub env: ControlEnv,
     pub env_file: Option<PathBuf>,
-    /// The config whose session reaches the rpc instead of the log's key: a recovery's pending pair.
-    pub rpc_config: Option<BaseConfig>,
+    /// In an op recovery, whose config is the pending pair's: the key of the pair it replaces, which
+    /// the log still ends under.
+    pub recovers: Option<AgentKey>,
 }
 
 impl Control {
     async fn open(&self) -> Result<(ControlContext, ControlRpc)> {
-        let ctx = ControlContext::open(self.config.clone(), &self.env, self.env_file.clone()).await?;
-        let rpc_config = self.rpc_config.as_ref().unwrap_or(&ctx.config);
-        let rpc = ControlRpc::connect(rpc_config).await.map_err(|e| anyhow!("{e}"))?;
+        let (config, env_file) = (self.config.clone(), self.env_file.clone());
+        let ctx = match &self.recovers {
+            None => ControlContext::open(config, &self.env, env_file).await?,
+            Some(lost) => ControlContext::open_for_recovery(config, &self.env, env_file, lost)?,
+        };
+        let rpc = ControlRpc::connect(&ctx.config).await.map_err(|e| anyhow!("{e}"))?;
         Ok((ctx, rpc))
     }
 
@@ -67,8 +71,15 @@ impl Control {
         }))
     }
 
-    /// Whether this agent has a local control log.
-    pub fn is_linked(&self, network: Network, party: &PartyId) -> Result<bool> {
+    /// Whether this agent has a local control log; in a recovery, whether the rpc holds one that
+    /// does not end under the pending pair yet.
+    pub async fn is_linked(&self, network: Network, party: &PartyId, out: &mut dyn Write) -> Result<bool> {
+        if self.recovers.is_some() {
+            let (ctx, rpc) = self.open().await?;
+            if !sync::take_log(&ctx, &rpc, out).await? {
+                return Ok(false);
+            }
+        }
         Ok(self.store(network, party)?.snapshot()?.is_some())
     }
 
@@ -81,6 +92,9 @@ impl Control {
         out: &mut dyn Write,
     ) -> Result<Option<Vec<u8>>> {
         let (ctx, rpc) = self.open().await?;
+        if self.recovers.is_some() && !sync::take_log(&ctx, &rpc, out).await? {
+            return Ok(None);
+        }
         let prepared = sync::prepare_change(&ctx, &rpc, out).await?;
         if !prepared.state.is_linked() {
             return match unlinked {
@@ -128,11 +142,20 @@ impl Control {
             seq: entry.seq(),
             hash: Hash32(sha2::Sha256::digest(&bytes).into()),
         };
-        if self.holds(entry.network(), entry.agent_party(), target)? {
+        let held_already = |out: &mut dyn Write| {
             let _ = writeln!(out, "The control log holds the entry at seq {} already.", target.seq);
-            return Ok(());
+            Ok(())
+        };
+        if self.holds(entry.network(), entry.agent_party(), target)? {
+            return held_already(out);
         }
         let (ctx, rpc) = self.open().await?;
+        if self.recovers.is_some() {
+            sync::take_log(&ctx, &rpc, out).await?;
+            if self.holds(entry.network(), entry.agent_party(), target)? {
+                return held_already(out);
+            }
+        }
         let offer = match ctx.env_file.as_deref() {
             Some(env_file) if target.seq == 1 => {
                 let offer = pins::for_link(env_file, &ctx.config.orderbook_grpc_url).await;

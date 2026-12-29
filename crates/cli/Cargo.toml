@@ -3,6 +3,7 @@ name = "cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "cloud-agent"
@@ -30,3 +31,6 @@ agent-logic = { path = "../agent-logic", features = ["testkit"] }
 # A key made at run time, in the text form a key prompt reads.
 bs58.workspace = true
 test-keys = { path = "../test-keys", features = ["ed25519"] }
+
+[lints]
+workspace = true

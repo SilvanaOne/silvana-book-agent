@@ -2473,7 +2473,6 @@ type WireDrill = (
 
 /// Serves a wire ledger-service for `agent` and sets the desk to settle through the agent's
 /// own atomic client on it.
-#[allow(clippy::disallowed_methods)]
 async fn over_the_wire(
     ledger: &mut Ledger,
     agent: &TestAgent,

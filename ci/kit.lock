@@ -1,0 +1,4 @@
+# The release of the private CI kit that this repository uses. make kit-sync writes it.
+version = "1.0.0"
+commit = "73821e0d6cee204352839a6c0b391b99557923eed776af57bfd19073b648ddd5"
+digest = "49d74b3b9158486fb9fb21a2834fe378dc7fd4a45303617c6a79eb154b93256d"

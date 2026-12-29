@@ -2237,7 +2237,7 @@ mod tests {
         std::sync::LazyLock::new(|| test_keys::seed32("agent_logic.signer.tests.seed"));
 
     fn signer_for(seed: [u8; 32]) -> AgentSigner {
-        resolve(&Secret::seal(&mut { seed }).unwrap()).unwrap()
+        resolve(Secret::seal(&mut { seed }).unwrap()).unwrap()
     }
 
     async fn unrestricted(signer: &AgentSigner) -> Authorization {
@@ -2803,7 +2803,7 @@ mod tests {
 
     #[test]
     fn a_key_that_cannot_be_opened_is_an_error() {
-        let err = resolve(&Secret::corrupt_for_tests()).unwrap_err();
+        let err = resolve(Secret::corrupt_for_tests()).unwrap_err();
         assert_eq!(err.to_string(), "sealed secret is corrupt");
         let corrupt = AgentSigner::corrupt_for_tests();
         let err = corrupt.sign_raw_cli(b"x").unwrap_err();
@@ -2845,7 +2845,7 @@ mod tests {
         let kf = atomic_quote::gen_keypair().unwrap();
         let key = AtomicQuoteKey::from_scalar_hex(&kf.priv_scalar_hex).unwrap();
         let agent_seed = test_keys::seed32("agent_logic.signer.tests.quote_agent");
-        let quote = resolve_quote(&key, &Secret::seal(&mut { agent_seed }).unwrap()).unwrap();
+        let quote = resolve_quote(&key, Secret::seal(&mut { agent_seed }).unwrap()).unwrap();
         assert!(Arc::ptr_eq(quote.guard(), signer_for(agent_seed).guard()));
         let fields = |nonce| atomic_quote::CanonicalQuoteFields {
             lp: "lp::1220aa",
@@ -3424,7 +3424,7 @@ mod tests {
         let err = unlinked.sign_raw_cli_with(b"hello", &env).unwrap_err().to_string();
         assert!(err.contains(&*old.dir().to_string_lossy()), "{err}");
         assert!(!root.join("agent/control").exists());
-        assert!(resolve_with(&Secret::seal(&mut { seed }).unwrap(), &env).unwrap().guard().is_linked());
+        assert!(resolve_with(Secret::seal(&mut { seed }).unwrap(), &env).unwrap().guard().is_linked());
         assert!(root.join("agent/control").join(crate::control_store::LOG_FILE).exists());
         assert!(old.dir().join(crate::control_store::LOG_FILE).exists(), "the old store stays");
         let err = unlinked.sign_raw_cli_with(b"hello", &env).unwrap_err().to_string();
@@ -3448,7 +3448,7 @@ mod tests {
         let seed = test_keys::seed32("agent_logic.signer.tests.discovery_at_marker");
         let (base, store, chain) = stored_chain(seed, 2, "at-marker").await;
         let env = env_for(&base, &store, Some(marker_of(&chain)));
-        let signer = resolve_with(&key_of(seed), &env).unwrap();
+        let signer = resolve_with(key_of(seed), &env).unwrap();
         assert!(signer.guard().is_linked());
         assert_eq!(signer.guard().head(), chain.state.head());
 
@@ -3457,12 +3457,12 @@ mod tests {
         let (base, store, chain) = stored_chain(seed, 1, "deleted").await;
         let env = env_for(&base, &store, Some(marker_of(&chain)));
         std::fs::remove_dir_all(store.dir()).unwrap();
-        let err = format!("{:#}", resolve_with(&key_of(seed), &env).unwrap_err());
+        let err = format!("{:#}", resolve_with(key_of(seed), &env).unwrap_err());
         assert!(err.contains("store") && err.contains("missing"), "{err}");
         // Also when PARTY_AGENT is unset and the store is looked up by key.
         let env = ControlEnv { party: None, ..env };
-        assert!(resolve_with(&key_of(seed), &env).is_err());
-        assert!(installed(&public(seed)).is_none(), "a refusal installs nothing");
+        assert!(resolve_with(key_of(seed), &env).is_err());
+        assert!(installed(public(seed)).is_none(), "a refusal installs nothing");
 
         // The store behind the marker, or diverging from it: refused.
         let seed = test_keys::seed32("agent_logic.signer.tests.discovery_behind");
@@ -3470,40 +3470,40 @@ mod tests {
         let add = chain.add_pending(0x72).unwrap();
         chain.push(&add).unwrap();
         let env = env_for(&base, &store, Some(marker_of(&chain)));
-        let err = format!("{:#}", resolve_with(&key_of(seed), &env).unwrap_err());
+        let err = format!("{:#}", resolve_with(key_of(seed), &env).unwrap_err());
         assert!(err.contains("behind the linked marker"), "{err}");
         let forged = format!("devnet:1:{}", agent_control::Hash32([0x11; 32]));
         let env = env_for(&base, &store, Some(forged));
-        let err = format!("{:#}", resolve_with(&key_of(seed), &env).unwrap_err());
+        let err = format!("{:#}", resolve_with(key_of(seed), &env).unwrap_err());
         assert!(err.contains("diverges"), "{err}");
 
         // Unmapped or unset networks: refused while the marker is set.
         let env = env_for(&base, &store, Some(format!("devnet:1:{}", chain.entries[0].hash())));
         for chain_name in [None, Some("testnet".to_string()), Some("mainnet".to_string())] {
             let env = ControlEnv { chain: chain_name.clone(), ..env.clone() };
-            assert!(resolve_with(&key_of(seed), &env).is_err(), "{chain_name:?}");
+            assert!(resolve_with(key_of(seed), &env).is_err(), "{chain_name:?}");
         }
         // A malformed marker is refused too.
         let env = ControlEnv { marker: Some("devnet:x".into()), ..env.clone() };
-        assert!(resolve_with(&key_of(seed), &env).is_err());
+        assert!(resolve_with(key_of(seed), &env).is_err());
 
         // No marker and no store: unlinked, as today.
         let seed = test_keys::seed32("agent_logic.signer.tests.discovery_none");
         let base = temp_base("none");
         let env = ControlEnv { control_dir: Some(base.into_os_string()), chain: Some("devnet".into()), ..ControlEnv::default() };
-        assert!(!resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
+        assert!(!resolve_with(key_of(seed), &env).unwrap().guard().is_linked());
 
         // No marker but a stored log: linked.
         let seed = test_keys::seed32("agent_logic.signer.tests.discovery_no_marker");
         let (base, store, _) = stored_chain(seed, 1, "no-marker").await;
         let env = env_for(&base, &store, None);
-        assert!(resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
+        assert!(resolve_with(key_of(seed), &env).unwrap().guard().is_linked());
 
         // The marker of another PARTY_AGENT key does not cover this one.
         let seed = test_keys::seed32("agent_logic.signer.tests.discovery_other_key");
         let (base, store, _) = stored_chain(test_keys::seed32("agent_logic.signer.tests.discovery_other_store"), 1, "other-key").await;
         let env = ControlEnv { marker: Some(format!("devnet:1:{}", agent_control::Hash32([1; 32]))), ..env_for(&base, &store, None) };
-        assert!(!resolve_with(&key_of(seed), &env).unwrap().guard().is_linked());
+        assert!(!resolve_with(key_of(seed), &env).unwrap().guard().is_linked());
     }
 
     #[tokio::test]

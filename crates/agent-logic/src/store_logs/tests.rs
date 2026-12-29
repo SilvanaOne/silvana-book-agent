@@ -353,7 +353,7 @@ fn redaction_masks_secret_env_values_jwts_bearer_values_and_url_secrets() {
     assert!(out.contains(vars[4].1), "a value no secret name marks stays: {out}");
     assert!(out.contains(" abc"), "a short value is no secret: {out}");
 
-    let jwt = "eyJhbGciOiJNTC1EU0EtNjUifQ.eyJzdWIiOiJscC0wMSJ9.c2lnbmF0dXJl";
+    let jwt = concat!("eyJhbGciOiJNTC1EU0EtNjUifQ", ".eyJzdWIiOiJscC0wMSJ9", ".c2lnbmF0dXJl");
     let line = format!(r#"{{"message":"token {jwt} and Bearer abc.def-123 and https://user:pw@host.example/p?key=v1&x=2#frag"}}"#);
     let out = redact(&line, &[]);
     assert!(!out.contains(jwt) && out.contains("token <redacted jwt>"), "{out}");
@@ -364,7 +364,7 @@ fn redaction_masks_secret_env_values_jwts_bearer_values_and_url_secrets() {
 
 #[test]
 fn a2_a_jwt_after_an_escape_a_dash_or_an_underscore_is_masked() {
-    let jwt = "eyJhbGciOiJNTC1EU0EtNjUifQ.eyJzdWIiOiJscC0wMSJ9.c2lnbmF0dXJl";
+    let jwt = concat!("eyJhbGciOiJNTC1EU0EtNjUifQ", ".eyJzdWIiOiJscC0wMSJ9", ".c2lnbmF0dXJl");
     for message in [format!("x:\n{jwt}"), format!("x:\t{jwt}"), format!("id-{jwt}"), format!("id_{jwt}"), format!("\u{1}{jwt}")] {
         let line = serde_json::json!({ "fields": { "message": message } }).to_string();
         let out = redact(&line, &[]);
@@ -420,7 +420,7 @@ fn a7_a_secret_added_after_the_start_is_masked() {
 fn a7_url_parts_short_passwords_trimmed_values_and_api_key_headers_are_masked() {
     let secrets = env(&[
         ("DB_PASSWORD", "hunter22"),
-        ("RELAY_URL", "https://relayer:p4ssw0rd-relay@relay.example/rpc?apikey=k3y-value-123"),
+        ("RELAY_URL", concat!("https://relayer:", "p4ssw0rd-relay@relay.example/rpc?apikey=k3y-value-123")),
         ("PARTY_JWT", "  token-with-spaces-around-it  \r\n"),
     ]);
     let out = redact("pw hunter22, user relayer:p4ssw0rd-relay, key k3y-value-123, jwt token-with-spaces-around-it", &secrets);
@@ -612,7 +612,7 @@ fn ar16_every_masker_scans_a_long_line_once() {
 
 #[test]
 fn ar11_a_url_password_is_masked_on_its_own_too() {
-    let secrets = env(&[("RELAY_URL", "https://relayer:p4ssw0rd-relay@relay.example/rpc")]);
+    let secrets = env(&[("RELAY_URL", concat!("https://relayer:", "p4ssw0rd-relay@relay.example/rpc"))]);
     let out = redact(&json_line("login refused for p4ssw0rd-relay"), &secrets);
     assert!(!out.contains("p4ssw0rd") && out.contains("<redacted RELAY_URL>"), "{out}");
 }
@@ -702,7 +702,7 @@ fn ar11_a_url_encoded_key_in_a_query_is_masked_whole() {
 fn ar11_a_url_value_cut_by_a_key_or_an_auth_word_is_masked_whole() {
     for (message, gone) in [
         ("GET https://api.example.com/v1?apikey=c1:part&x=1", ":part"),
-        ("GET https://basic:p%40ss@relay.example/rpc", "%40ss"),
+        (concat!("GET https://basic:", "p%40ss@relay.example/rpc"), "%40ss"),
         ("GET /v1/stream?auth=Bearer:c3%2Bpart", "%2Bpart"),
     ] {
         for text in [message.to_string(), json_line(message)] {

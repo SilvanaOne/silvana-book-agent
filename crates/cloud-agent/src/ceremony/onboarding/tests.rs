@@ -258,6 +258,16 @@ async fn a_party_registers_waits_for_its_hosting_then_is_answered_submitted_and_
     assert!(applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "another party's steps ran here");
     flow::keep_replacing(&folder.join(DONE_FILE), done_text(&record.party_id, &record.network).as_bytes()).unwrap();
     assert!(!applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "nothing left once they ran");
+    let told = |keys: &RemoteKeys, network: &str| {
+        let mut out = Vec::new();
+        tell_finished(keys, &folder, &record.party_id, network, &mut out).unwrap();
+        String::from_utf8(out).unwrap()
+    };
+    assert_eq!(told(&keys, &record.network), format!("Onboarded {}.\n", record.party_id), "told again");
+    assert_eq!(told(&keys, "testnet"), "", "the steps ran on another network");
+    let mut ordered = RemoteKeys::clone(&keys);
+    ordered.ceremony_order = Some(CeremonyKind::Genesis);
+    assert_eq!(told(&ordered, &record.network), "", "a ceremony is ordered");
     flow::keep_replacing(&folder.join(DONE_FILE), b"done\n").unwrap();
     assert!(!applies(&keys, &folder, &record.party_id, &record.network).unwrap(), "an older marker of this folder's party");
     // Closed before the submission was marked: the run stops instead of waiting for an activation

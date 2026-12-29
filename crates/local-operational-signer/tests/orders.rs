@@ -1,5 +1,7 @@
 //! Payments out of a party as its owner orders them: captured transfers through the whole gate.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 mod common;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

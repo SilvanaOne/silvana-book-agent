@@ -28,3 +28,6 @@ p384 = { workspace = true, optional = true }
 [dev-dependencies]
 # The unit tests cover every typed helper.
 test-keys = { path = ".", features = ["ed25519", "mldsa65", "p256", "p384", "k256"] }
+
+[lints]
+workspace = true

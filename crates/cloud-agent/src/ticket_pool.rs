@@ -341,7 +341,7 @@ mod tests {
     fn expiry_reassign() {
         let pool = TicketPool::new();
         pool.reconcile_from_acs(vec![on_ledger_entry("t1")]);
-        let past = Instant::now() - Duration::from_secs(1);
+        let past = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
         let (tid, _) = pool.assign("q1", past).unwrap();
         assert_eq!(pool.free_count(), 0);
         pool.expire_assignments(Instant::now());

@@ -205,6 +205,12 @@ impl StopWindow {
     }
 }
 
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,11 +400,5 @@ mod tests {
             .unwrap();
         let took = started.elapsed();
         assert!(took >= ms(95) && took < Duration::from_secs(1), "{took:?}");
-    }
-}
-
-impl Default for Shutdown {
-    fn default() -> Self {
-        Self::new()
     }
 }

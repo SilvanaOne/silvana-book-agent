@@ -1542,7 +1542,7 @@ mod scheduler_tests {
     // An overload forecast does not hold back the fee, which is paid off-chain
     #[tokio::test]
     async fn an_overload_forecast_does_not_hold_back_a_fee() {
-        let _overload = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload = crate::test_util::OVERLOAD_LOCK.lock().await;
         let fake = crate::test_util::FakeLedger::start(crate::test_util::Fake::Answer).await;
         let shutdown = Shutdown::new();
         let queue = queue_on(&fake, shutdown.clone());

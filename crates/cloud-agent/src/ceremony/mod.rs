@@ -4,6 +4,7 @@
 pub mod airgap;
 pub mod daemon;
 pub mod entry;
+pub mod find_party;
 pub mod flow;
 pub mod onboarding;
 pub mod recovery;

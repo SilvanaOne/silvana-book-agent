@@ -3,6 +3,8 @@
 //! checked. Here the captured registry transfer lists a copy of the receiver's preapproval
 //! first, while the copy the hash keeps names another receiver.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use prost::Message;
 use tx_verifier::decode::canton_proto::com::daml::ledger::api::v2;

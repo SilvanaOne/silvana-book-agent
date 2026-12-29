@@ -58,7 +58,7 @@ pub fn client_builder() -> ClientBuilder {
     with_pings(PING_EVERY, PING_ANSWER_WITHIN)
 }
 
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, reason = "the one place that builds this repository's client")]
 fn with_pings(every: Duration, answer_within: Duration) -> ClientBuilder {
     Client::builder()
         .tls_certs_only(ROOTS.iter().cloned())

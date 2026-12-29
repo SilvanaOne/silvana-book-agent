@@ -1073,7 +1073,7 @@ mod tests {
         );
         assert!(v2.get("burn").is_none());
         let ReceiptSubject::Command(id) = &receipt.subject else {
-            unreachable!("a command receipt");
+            panic!("a command receipt");
         };
         let request_id = crate::command::burn_request_id(receipt.network, &agent, id);
         let mut burn = BurnReceipt {

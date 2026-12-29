@@ -91,6 +91,10 @@ fn step_lock_in(dir: &Path, kind: CeremonyKind, then: &str) -> Result<Option<Fil
     Ok(Some(held))
 }
 
+/// What to do on [`Agreement::Ahead`].
+pub(crate) const AHEAD: &str =
+    "the ledger shows the change the signer's record orders: close the ceremony in the signer's record";
+
 /// What the ledger shows against the signer's record.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Agreement {
@@ -183,10 +187,7 @@ pub async fn check_before_start(config: &BaseConfig) -> Result<()> {
     let why = match client {
         Ok(mut client) => match agreement(&client.get_party_topology_state().await?, &seen, &roots) {
             Agreement::Agrees => return Ok(()),
-            Agreement::Ahead => {
-                "the ledger shows the change the signer's record orders: close the ceremony in the signer's record"
-                    .to_owned()
-            }
+            Agreement::Ahead => AHEAD.to_owned(),
             Agreement::Differs(text) => text,
         },
         Err(e) => match topology_refusal(&e) {

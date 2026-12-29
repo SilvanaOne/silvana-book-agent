@@ -9,6 +9,7 @@ use std::time::Duration;
 use agent_control::AgentKey;
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::ControlEnv;
+use agent_logic::secret::SealedPartyKey;
 use agent_logic::signer::{RemoteComposite, RemoteKeys, SignerRefusal};
 use agent_logic::store::{Expect, StateKey, StoreCode, StoreHandle, lease};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -32,6 +33,7 @@ use signing_gate::refusal::RefusalCode;
 use signing_gate::request::MAX_CEREMONY_JSON_BYTES;
 use signing_gate::topology::{self, ExpectedHost};
 
+use super::daemon::{AHEAD, Agreement, agreement};
 use super::entry::{Control, Unlinked};
 use crate::DAppProviderClient;
 use crate::composite_ops::{
@@ -96,6 +98,22 @@ pub enum CeremonyCommands {
         network: String,
         /// The new folder to write into
         #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+    },
+    /// Find the party of a root key on the venue's server, check the answer, and write the file its
+    /// recovery starts from (no agent, keys or login needed); exits with 3 when there is none
+    FindParty {
+        #[arg(long, value_parser = ["devnet", "mainnet"])]
+        network: String,
+        /// The root key's public file, root-pub.json
+        #[arg(long, value_name = "FILE", required_unless_present = "party_start")]
+        root_pub: Option<PathBuf>,
+        /// The start of the party's id: its name, `::` and the 12 characters in the name of its first
+        /// root key's entry, or more
+        #[arg(long, value_name = "NAME::START", conflicts_with = "root_pub")]
+        party_start: Option<String>,
+        /// The file to write; another document there is never replaced
+        #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
     /// Finish a ceremony handed over earlier, from the request `run` kept.
@@ -824,6 +842,11 @@ pub(crate) fn hours_text(secs: u64) -> String {
     format!("{hours} h {minutes:02} min")
 }
 
+/// Whether a ceremony of this kind changes the party's keys, so also its control log if it has one.
+fn rotates_keys(kind: CeremonyKind) -> bool {
+    matches!(kind, CeremonyKind::OpRotation | CeremonyKind::OpRecovery | CeremonyKind::RootRotation)
+}
+
 impl Online {
     /// Prepares the ceremony the signer's record orders, checked as the roots check it.
     pub async fn prepare(&mut self, flags: &RunFlags, out: &mut dyn Write) -> Result<CeremonyRequest> {
@@ -834,10 +857,11 @@ impl Online {
         flags.check(kind)?;
         let change = flags.change.as_ref();
         let state = self.client.get_party_topology_state().await?;
-        ensure_serials(&state, keys.dnd_serial, keys.ptp_serial, "the signer's record is")?;
-        let current = current_ptp(&state)?;
         let (root_p384, root_mldsa65) = self.remote.root_spkis();
         let root_pair: Pair = (*root_p384, *root_mldsa65);
+        ensure!(!rotates_keys(kind) || agreement(&state, &keys, &root_pair) != Agreement::Ahead, "{AHEAD}");
+        ensure_serials(&state, keys.dnd_serial, keys.ptp_serial, "the signer's record is")?;
+        let current = current_ptp(&state)?;
         let roots = RootKeys {
             p384_spki: hex::encode(root_p384),
             mldsa65_spki: hex::encode(root_mldsa65),
@@ -1035,10 +1059,29 @@ impl Online {
         let Some((path, json, response)) = self.answered_kept(&keys, flags)? else {
             return Ok(false);
         };
+        if self.lacks_entry(&CeremonyRequest::from_json(&json)?, out).await? {
+            writeln!(
+                out,
+                "The roots answered the request kept as {}, but it carries no rotation entry and this agent is \
+                 linked in agent control: preparing another.",
+                kept_place(&path)
+            )?;
+            return Ok(false);
+        }
         writeln!(out, "The roots answered the request kept as {}; finishing it.", kept_place(&path))?;
         let finished_request = self.finish(&json, &response, &path, out).await?;
         finished(&finished_request, out)?;
         Ok(true)
+    }
+
+    /// Whether `request` rotates the keys of a linked agent without the entry its control log needs.
+    async fn lacks_entry(&self, request: &CeremonyRequest, out: &mut dyn Write) -> Result<bool> {
+        if request.control_entry_b64.is_some() || !rotates_keys(request.kind) {
+            return Ok(false);
+        }
+        let party = agent_control::PartyId::parse(&request.party_id)
+            .map_err(|_| anyhow!("the request's party is malformed"))?;
+        self.control.is_linked(self.remote.network(), &party, out).await
     }
 
     /// Waits up to `limit` for the roots' response to the request `json`; `late` says what to do then.
@@ -1061,20 +1104,11 @@ impl Online {
             "the request is for another party or network"
         );
         let carries_entry = request.control_entry_b64.is_some();
-        if !carries_entry
-            && matches!(
-                request.kind,
-                CeremonyKind::OpRotation | CeremonyKind::OpRecovery | CeremonyKind::RootRotation
-            )
-        {
-            let party = agent_control::PartyId::parse(&request.party_id)
-                .map_err(|_| anyhow!("the request's party is malformed"))?;
-            ensure!(
-                !self.control.is_linked(self.remote.network(), &party)?,
-                "this agent is linked in agent control and the request carries no rotation entry: run \
-                 `cloud-agent ceremony run` again"
-            );
-        }
+        ensure!(
+            !self.lacks_entry(&request, out).await?,
+            "this agent is linked in agent control and the request carries no rotation entry: run \
+             `cloud-agent ceremony run` again"
+        );
         if request.kind == CeremonyKind::Genesis {
             let shown = shown_pins(kept)?;
             self.control.finish_entry(&self.remote, &request, response, shown.as_ref(), out).await?;
@@ -1404,6 +1438,9 @@ fn status(remote: &RemoteComposite, out: &mut dyn Write) -> Result<()> {
 pub(crate) fn finished(request: &CeremonyRequest, out: &mut dyn Write) -> Result<()> {
     match request.kind {
         CeremonyKind::Genesis => writeln!(out, "The rpc holds the agent's first control entry.")?,
+        kind @ (CeremonyKind::OpRotation | CeremonyKind::OpRecovery) => {
+            writeln!(out, "The ledger shows the {}: the new keys are active.", kind.as_str())?;
+        }
         kind => writeln!(out, "The ledger shows the {}.", kind.as_str())?,
     }
     match request.kind {
@@ -1479,11 +1516,10 @@ fn made_here(order: Option<CeremonyKind>) -> Result<()> {
 /// Runs a ceremony command with the configured remote signer; `env_file` is the agent's, where the
 /// control marker is written.
 pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command: CeremonyCommands) -> Result<()> {
-    let signer = agent_logic::signer::resolve(&config.private_key)?;
-    let remote = signer
-        .remote()
-        .cloned()
-        .ok_or_else(|| anyhow!("ceremony commands need the remote signer (SIGNER_MODE=remote)"))?;
+    let SealedPartyKey::RemoteCompositeP384MlDsa65(remote) = &config.private_key else {
+        bail!("ceremony commands need the remote signer (SIGNER_MODE=remote)");
+    };
+    let remote = Arc::clone(remote);
     ensure!(remote.party_id() == config.party_id, "the signer serves another party");
     let mut out = std::io::stdout();
     if matches!(command, CeremonyCommands::Status) {
@@ -1494,14 +1530,19 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     if keys.ceremony_order == Some(CeremonyKind::OpRecovery) {
         return super::recovery::run_command(config, env_file, remote, command, &mut out).await;
     }
+    // Not before a recovery: the lost pair's log may end under the new pair already.
+    let signer = agent_logic::signer::resolve(&config.private_key)?;
     if super::onboarding::applies(&keys, &ceremony_folder(), &config.party_id, remote.network().as_str())? {
         return super::onboarding::run_command(&config, &signer, &remote, command, &mut out).await;
+    }
+    if matches!(command, CeremonyCommands::Run { .. }) {
+        super::onboarding::tell_finished(&keys, &ceremony_folder(), &config.party_id, remote.network().as_str(), &mut out)?;
     }
     let control = Control {
         config: config.clone(),
         env: ControlEnv::from_process(),
         env_file,
-        rpc_config: None,
+        recovers: None,
     };
     let named = match &command {
         CeremonyCommands::Finish { request, .. } => Some(finish_request(request)?),
@@ -1533,7 +1574,9 @@ pub async fn run_command(config: BaseConfig, env_file: Option<PathBuf>, command:
     };
     match command {
         CeremonyCommands::Status => Ok(()),
-        CeremonyCommands::ServerConfig { .. } => bail!("internal: server-config runs before an agent's config is read"),
+        CeremonyCommands::ServerConfig { .. } | CeremonyCommands::FindParty { .. } => {
+            bail!("internal: this command runs before an agent's config is read")
+        }
         CeremonyCommands::Run {
             remove_host,
             threshold,

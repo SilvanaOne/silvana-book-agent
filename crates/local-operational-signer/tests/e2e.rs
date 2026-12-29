@@ -1,6 +1,8 @@
 //! The agent's remote signer against the reference signer over a real socket: every intent
 //! the agent sends signs, and what a compromised agent could send instead is refused.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use std::sync::Arc;

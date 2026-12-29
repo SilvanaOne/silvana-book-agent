@@ -1,8 +1,10 @@
 //! Typed confirmations over the two pipes a supervisor without a terminal gives the process.
 
+#![allow(unsafe_code, reason = "fcntl, and the two descriptors that the supervisor gives: each block says why it is sound")]
+
 use std::ffi::{OsStr, c_int};
 use std::fs::File;
-use std::io::{ErrorKind, Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write};
 use std::mem::ManuallyDrop;
 use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt as _;
@@ -211,7 +213,7 @@ impl Prompter for Pipes {
         bail!("the prompt pipes take only the answer to a confirmation")
     }
 
-    async fn secret_line(&self, _: Duration) -> Result<Option<Zeroizing<String>>> {
+    async fn secret_line(&self, _: &str, _: &mut (dyn Write + Send), _: Duration) -> Result<Option<Zeroizing<String>>> {
         bail!("a secret cannot be typed over the prompt pipes: run this command on a terminal")
     }
 

@@ -1021,7 +1021,7 @@ mod tests {
     fn test_prune_state() {
         let now_ms = clock::now_millis();
         let old_nonce = now_ms - (48 * 3600 * 1000); // 48h ago
-        let recent_nonce = now_ms - (1 * 3600 * 1000); // 1h ago
+        let recent_nonce = now_ms - (3600 * 1000); // 1h ago
 
         let mut state = SavedState::new("test-party".to_string(), 1000);
 

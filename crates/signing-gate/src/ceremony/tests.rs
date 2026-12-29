@@ -650,6 +650,67 @@ fn a_recovery_holds_its_op_cert_stage_and_closes_on_the_change() {
 }
 
 #[test]
+fn a_recovery_of_a_lost_pair_closes_without_a_previous_pair() {
+    for rotated in [false, true] {
+        let (record, first, second) = sample::lost_pair_recovery("lp-1", rotated).unwrap();
+        record.check().unwrap();
+        record.check_chain().unwrap();
+        verify_request(&first).unwrap();
+        let (json, response) = sample::ceremony_response(&first).unwrap();
+        check_held(&record, &json, &response).unwrap();
+        assert!(close(&record, &json, &response).is_err(), "the first stage is held");
+
+        verify_request(&second).unwrap();
+        let (json, response) = sample::ceremony_response(&second).unwrap();
+        let mut unanswered = record.clone();
+        unanswered.ceremony_response = None;
+        assert!(close(&unanswered, &json, &response).is_err(), "no answer to the first stage");
+        let mut unlinked = record.clone();
+        unlinked.dnd_serial += 1;
+        assert!(close(&unlinked, &json, &response).is_err(), "another namespace serial");
+
+        let closed = close(&record, &json, &response).unwrap();
+        assert_eq!((closed.state, closed.ceremony_order), (PartyState::Active, None));
+        assert_eq!(closed.op_keys, KeySlots { current: next_pair(), pending: None, previous: None });
+        assert_eq!((closed.dnd_serial, closed.ptp_serial), (if rotated { 2 } else { 1 }, 2));
+        assert_eq!(closed.op_cert.as_ref().map(|c| &c.canonical_b64), second.op_cert_canonical_b64.as_ref());
+        assert_eq!(closed.root_links, record.root_links);
+        closed.check().unwrap();
+        closed.check_chain().unwrap();
+    }
+}
+
+#[test]
+fn a_statement_made_for_the_record_after_a_ceremony_is_taken_once_it_is_closed() {
+    let (onboarding, first) = sample::verified_onboarding("lp-1").unwrap();
+    let mut cases = vec![(onboarding, first, (1, 1))];
+    for rotated in [false, true] {
+        let (record, _, second) = sample::lost_pair_recovery("lp-1", rotated).unwrap();
+        let serials = (record.dnd_serial, record.ptp_serial + 1);
+        cases.push((record, second, serials));
+    }
+    for (record, last, serials) in cases {
+        let mut after = record.clone();
+        (after.state, after.ceremony_order, after.ceremony_response) = (PartyState::Active, None, None);
+        (after.dnd_serial, after.ptp_serial) = serials;
+        if let Some(pending) = after.op_keys.pending.take() {
+            after.op_keys.current = pending;
+        }
+        let keys = BTreeSet::from([sample::owner_key("alice")]);
+        let request = owner_keys_request(&after, &keys, 1_800_000_100).unwrap();
+        let (statement, signed) = sample::ceremony_response(&request).unwrap();
+        assert!(close(&record, &statement, &signed).is_err(), "while the other ceremony is open");
+
+        let (json, response) = sample::ceremony_response(&last).unwrap();
+        let mut closed = close(&record, &json, &response).unwrap();
+        assert!(close(&closed, &statement, &signed).is_err(), "without its order");
+        closed.ceremony_order = Some(CeremonyKind::OwnerKeys);
+        let held = close(&closed, &statement, &signed).unwrap().confirmed_owner_keys().unwrap().unwrap();
+        assert_eq!((held.dnd_serial, held.number, held.keys), (serials.0, 1, keys));
+    }
+}
+
+#[test]
 fn a_recovery_s_first_stage_carries_only_the_new_pair_s_op_cert() {
     let (record, request) = sample::op_recovery("lp-1").unwrap();
     verify_request(&request).unwrap();

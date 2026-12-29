@@ -4439,7 +4439,7 @@ mod auth_tests {
 
     #[test]
     fn a_client_identity_needs_a_key_that_opens() {
-        let err = AuthInterceptor::for_party("party", "agent", &Secret::corrupt_for_tests(), 3600, None).err().unwrap();
+        let err = AuthInterceptor::for_party("party", "agent", Secret::corrupt_for_tests(), 3600, None).err().unwrap();
         assert_eq!(err.to_string(), "sealed secret is corrupt");
         let mut anonymous = AuthInterceptor { identity: None };
         assert!(anonymous.call(Request::new(())).unwrap().metadata().get("authorization").is_none());
@@ -4484,13 +4484,13 @@ mod bounded_io_tests {
     }
 
     fn dapp_client(channel: Channel, bounds: CallBounds) -> DAppProviderClient {
-        DAppProviderClient::from_channel(channel, "party", "agent", &key(), 3600, None, &[0u8; 32])
+        DAppProviderClient::from_channel(channel, "party", "agent", key(), 3600, None, &[0u8; 32])
             .unwrap()
             .with_bounds(bounds)
     }
 
     fn atomic_client(channel: Channel, bounds: CallBounds) -> AtomicProviderClient {
-        AtomicProviderClient::with_channel(channel, "party", "agent", &key(), 3600, None, &[0u8; 32], bounds)
+        AtomicProviderClient::with_channel(channel, "party", "agent", key(), 3600, None, &[0u8; 32], bounds)
             .unwrap()
     }
 
@@ -4873,7 +4873,7 @@ mod bounded_io_tests {
     /// One V1 submit attempt against `ledger`; returns its error.
     async fn submit_once(ledger: SigningLedger) -> anyhow::Error {
         let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
-        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key())
+        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", key(), 3600, None, &server_key())
             .unwrap()
             .with_bounds(short_bounds());
         // An expectation the inspector does not check, so the empty fake transaction passes
@@ -4920,7 +4920,7 @@ mod bounded_io_tests {
     /// A payment sent to `ledger`, through the whole client.
     async fn pay(ledger: SigningLedger) -> Result<ExecuteTransactionResponse> {
         let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
-        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key())
+        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", key(), 3600, None, &server_key())
             .unwrap()
             .with_bounds(short_bounds());
         let expectation = OperationExpectation::IssueTickets { lp_party: "lp".into(), ticket_count: 1 };
@@ -4994,7 +4994,7 @@ mod bounded_io_tests {
     async fn submit_atomic_once(ledger: SigningLedger, expectation: OperationExpectation) -> anyhow::Error {
         let (url, server) = serve(tonic::service::Routes::new(AtomicSigningLedger(ledger))).await;
         let mut c = AtomicProviderClient::with_channel(
-            lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key(), short_bounds(),
+            lazy_channel(&url), "party", "agent", key(), 3600, None, &server_key(), short_bounds(),
         )
         .unwrap();
         let req = PrepareAtomicTransactionRequest {
@@ -5098,7 +5098,7 @@ mod bounded_io_tests {
         }
         // A dry run signs nothing and captures nothing
         let (url, server) = serve(tonic::service::Routes::new(ledger(4))).await;
-        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key())
+        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", key(), 3600, None, &server_key())
             .unwrap()
             .with_bounds(short_bounds());
         let dry = c.submit_with_retries(preapproval_request(), &tickets, false, true, false, 1);
@@ -5145,7 +5145,7 @@ mod bounded_io_tests {
         hook: &mut (dyn FnMut(&PreSignContext<'_>) -> Result<()> + Send),
     ) -> anyhow::Error {
         let (url, server) = serve(tonic::service::Routes::new(ledger)).await;
-        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", &key(), 3600, None, &server_key())
+        let mut c = DAppProviderClient::from_channel(lazy_channel(&url), "party", "agent", key(), 3600, None, &server_key())
             .unwrap()
             .with_bounds(short_bounds());
         let opts = SubmitOptions { max_retries: 1, pre_sign: Some(hook) };
@@ -5731,6 +5731,7 @@ mod bounded_io_tests {
             create(("Splice.Amulet", "Amulet"), cid, arg, DSO)
         }
 
+        #[allow(clippy::large_enum_variant, reason = "a few nodes in a test")]
         enum N {
             Ex(Exercise),
             Cr(Create),
@@ -5849,7 +5850,7 @@ mod bounded_io_tests {
                 let lock = store.lock().await.unwrap();
                 store.append(&lock, &chain.entries, &[]).unwrap();
             }
-            if agent_logic::signer::installed(&public).is_none() {
+            if agent_logic::signer::installed(public).is_none() {
                 let guard = Arc::new(ControlGuard::load(store, public, None).unwrap());
                 let _ = agent_logic::signer::install(guard);
             }
@@ -5941,7 +5942,7 @@ mod bounded_io_tests {
             let seed = test_keys::seed32("cloud_agent.ledger_client.linked.dry_run");
             let (key, me) = link(seed).await;
             let public = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
-            let guard = agent_logic::signer::installed(&public).expect("linked");
+            let guard = agent_logic::signer::installed(public).expect("linked");
             assert!(guard.strict());
             let split = OperationExpectation::SplitCc { party: me.clone(), output_amounts: vec!["1".into()], amulet_cids: vec![], dso_party: None };
             // A root outside the model is refused, as its signature would be.
@@ -6331,7 +6332,7 @@ mod bounded_io_tests {
             let signed = chain.push(&add).unwrap();
             {
                 let lock = store.lock().await.unwrap();
-                store.append(&lock, &[signed.clone()], &[]).unwrap();
+                store.append(&lock, std::slice::from_ref(&signed), &[]).unwrap();
             }
             guard.reload().await.unwrap();
             let second = claims(&mut interceptor);

@@ -3,6 +3,8 @@
 //! pay-as-you-go request is one create. The records were prepared on a local test network,
 //! then given synthetic parties; each carries its own recomputed hash.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};

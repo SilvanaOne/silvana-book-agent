@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Reference operational signer: the signing gate with file keys, served on a Unix socket"
 
 [[bin]]
@@ -34,13 +35,21 @@ zeroize.workspace = true
 [dev-dependencies]
 agent-store = { path = "../agent-store", features = ["testing", "grpc"] }
 agent-logic = { path = "../agent-logic", features = ["testkit"] }
+async-trait = "0.1"
 atomic-quote = { path = "../atomic-quote" }
 base64.workspace = true
+# The agent's side of a recovery, run against this signer.
+cloud-agent = { path = "../cloud-agent" }
 hyper-util = { version = "0.1", features = ["tokio"] }
+prost-types.workspace = true
 rust_decimal = "1.36"
 sha2.workspace = true
 # Sample keys and records for the tests; the signer itself builds with "local" only.
 signing-gate = { path = "../signing-gate", features = ["testkit"] }
 test-keys = { path = "../test-keys", features = ["ed25519", "k256", "mldsa65", "p384"] }
+tonic-prost.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tx-verifier = { path = "../tx-verifier" }
+
+[lints]
+workspace = true

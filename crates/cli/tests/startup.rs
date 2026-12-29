@@ -1,5 +1,7 @@
 //! End-to-end checks of the binary's startup path, run in child processes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -669,7 +671,8 @@ fn control_execute_exits_3_only_while_a_signed_command_is_open() {
     std::fs::write(dir.join(".env"), body).unwrap();
     let book = std::fs::read(store.dir().join("commands.json")).unwrap();
     // The marker in the environment stops the start: the local log lacks the entry it names.
-    let (starts, stops): (&[(&str, &str)], &[(&str, &str)]) = (&[], &[("AGENT_CONTROL_HEAD", &ahead)]);
+    let starts: &[(&str, &str)] = &[];
+    let stops: &[(&str, &str)] = &[("AGENT_CONTROL_HEAD", &ahead)];
     let cases = [
         (signed, starts, 3, "is or may be signed, and its outcome is not known yet"),
         (unsigned, starts, 1, "the rpc is unreachable"),

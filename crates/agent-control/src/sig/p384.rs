@@ -90,11 +90,11 @@ mod tests {
         let mut compressed =
             hex::decode("3046301006072a8648ce3d020106052b81040022033200").unwrap();
         compressed.extend_from_slice(compressed_point.as_bytes());
-        let mut off_curve = spki.clone();
+        let mut off_curve = spki;
         off_curve[119] ^= 0x01;
         let mut zero_point = spki[..24].to_vec();
         zero_point.extend_from_slice(&[0u8; 96]);
-        let mut wrong_tag = spki.clone();
+        let mut wrong_tag = spki;
         wrong_tag[23] = 0x05;
         for (name, bytes) in [
             ("empty", Vec::new()),
@@ -178,12 +178,7 @@ mod tests {
 
         // Extra leading 0x00 on r (not minimal DER integer).
         let r_len = usize::from(valid[3]);
-        let mut padded_r = Vec::new();
-        padded_r.push(0x30);
-        padded_r.push(valid[1] + 1);
-        padded_r.push(0x02);
-        padded_r.push(valid[3] + 1);
-        padded_r.push(0x00);
+        let mut padded_r = vec![0x30, valid[1] + 1, 0x02, valid[3] + 1, 0x00];
         padded_r.extend_from_slice(&valid[4..4 + r_len]);
         padded_r.extend_from_slice(&valid[4 + r_len..]);
         assert_eq!(

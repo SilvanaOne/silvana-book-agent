@@ -21,9 +21,12 @@ fn next_ops() -> [PartyPublicKey; 2] {
         .unwrap()
 }
 
-/// The sample record ordered to recover, as the signer serves it.
+/// The sample record ordered to recover from a lost pair, as the signer serves it.
 fn recovering() -> (PartyRecord, RemoteKeys) {
-    let (record, _) = sample::op_recovery("lp-1").unwrap();
+    served(sample::lost_pair_recovery("lp-1", false).unwrap().0)
+}
+
+fn served(record: PartyRecord) -> (PartyRecord, RemoteKeys) {
     let (op_p384, op_mldsa65) = pair(record.op_keys.current.public_keys().unwrap());
     let keys = RemoteKeys {
         op_p384,
@@ -33,6 +36,15 @@ fn recovering() -> (PartyRecord, RemoteKeys) {
         quote_spki_hex: None,
         quote_spki_pending_hex: None,
         op_cert: None,
+        root_links: record
+            .root_links
+            .iter()
+            .map(|link| PersistedRootLink {
+                link_canonical_b64: link.canonical_b64.clone(),
+                old_root_sig_b64: link.old_root_signature_b64.clone(),
+                new_root_sig_b64: link.new_root_signature_b64.clone(),
+            })
+            .collect(),
         dnd_serial: record.dnd_serial,
         ptp_serial: record.ptp_serial,
         party_state: signing_gate::record::PartyState::RotatingOp,
@@ -129,15 +141,14 @@ fn the_pending_pair_opens_sessions_under_the_roots_answer() {
     let (record, keys) = recovering();
     let request = first_stage(&pinned(&record), &keys, NOW).unwrap();
     let (_, response) = sample::ceremony_response(&request).unwrap();
-    let current = record.op_cert.clone().unwrap();
-    let current = OpCertBundle {
-        op_cert_canonical_b64: current.canonical_b64,
-        op_cert_sig_b64: current.root_signature_b64,
-        root_links: Vec::new(),
-    };
-    let bundle = recovery_bundle(&request, &response, Some(&current)).unwrap();
+    let bundle = recovery_bundle(&request, &response, &keys.root_links).unwrap();
     assert_eq!(request.op_cert_canonical_b64.as_ref(), Some(&bundle.op_cert_canonical_b64));
     assert!(chain_verifies(&bundle));
+    let (rotated, links) = served(sample::lost_pair_recovery("lp-1", true).unwrap().0);
+    let after = first_stage(&pinned(&rotated), &links, NOW).unwrap();
+    let (_, answer) = sample::ceremony_response(&after).unwrap();
+    assert!(chain_verifies(&recovery_bundle(&after, &answer, &links.root_links).unwrap()), "after a root rotation");
+    assert!(!chain_verifies(&recovery_bundle(&after, &answer, &[]).unwrap()), "without the way to its roots");
     let (cert, ..) = bundle.to_parsed().unwrap();
     assert_eq!((cert.dnd_serial, cert.ptp_serial), (record.dnd_serial, record.ptp_serial + 1));
     assert_eq!([cert.op_p384_public_key, cert.op_mldsa65_public_key], next_ops());
@@ -146,13 +157,13 @@ fn the_pending_pair_opens_sessions_under_the_roots_answer() {
     for signature in &mut other_cover.signatures {
         signature.covers = "00".repeat(32);
     }
-    assert!(recovery_bundle(&request, &other_cover, None).is_err(), "a signature over another op-cert");
+    assert!(recovery_bundle(&request, &other_cover, &[]).is_err(), "a signature over another op-cert");
     let mut by_pending = response.clone();
     for signature in &mut by_pending.signatures {
         signature.signer = RootSlot::Pending;
     }
-    assert!(recovery_bundle(&request, &by_pending, None).is_err(), "a signature by other roots");
+    assert!(recovery_bundle(&request, &by_pending, &[]).is_err(), "a signature by other roots");
     let mut rotation = request.clone();
     rotation.kind = CeremonyKind::OpRotation;
-    assert!(recovery_bundle(&rotation, &response, None).is_err(), "not a recovery");
+    assert!(recovery_bundle(&rotation, &response, &[]).is_err(), "not a recovery");
 }

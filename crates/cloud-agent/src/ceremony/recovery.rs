@@ -9,6 +9,7 @@ use std::time::Duration;
 use agent_logic::config::BaseConfig;
 use agent_logic::control_store::ControlEnv;
 use agent_logic::secret::SealedPartyKey;
+use agent_logic::signer::session::PersistedRootLink;
 use agent_logic::signer::{AgentSigner, OpCertBundle, RemoteComposite, RemoteKeys, SessionManager};
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
@@ -37,11 +38,11 @@ fn decode(field: &str, value: &str) -> Result<Vec<u8>> {
 }
 
 /// The op-cert bundle the pending pair opens sessions under: the request's op-cert, the current
-/// roots' signature over it from `response`, and the root links of the `current` bundle.
+/// roots' signature over it from `response`, and the record's root links.
 pub fn recovery_bundle(
     request: &CeremonyRequest,
     response: &CeremonyResponse,
-    current: Option<&OpCertBundle>,
+    root_links: &[PersistedRootLink],
 ) -> Result<OpCertBundle> {
     ensure!(request.kind == CeremonyKind::OpRecovery, "the request is not an op recovery");
     let canonical_b64 = request
@@ -61,12 +62,12 @@ pub fn recovery_bundle(
     Ok(OpCertBundle {
         op_cert_canonical_b64: canonical_b64,
         op_cert_sig_b64: STANDARD.encode(framed),
-        root_links: current.map(|bundle| bundle.root_links.clone()).unwrap_or_default(),
+        root_links: root_links.to_vec(),
     })
 }
 
 /// The pending pair's signer and config: sessions under `bundle` without orders, and its own guard,
-/// since the control log stays the current key's until the rotation entry lands.
+/// since the control log stays the lost pair's until the rotation entry lands.
 fn pending_signer(config: &BaseConfig, remote: &RemoteComposite, bundle: OpCertBundle) -> Result<(BaseConfig, AgentSigner)> {
     let (root_p384, root_mldsa65) = remote.root_spkis();
     let view = RemoteComposite::connect_recovery(
@@ -88,7 +89,7 @@ fn pending_signer(config: &BaseConfig, remote: &RemoteComposite, bundle: OpCertB
 }
 
 /// The ceremony's online side with the pending pair's session: its ledger client, and control calls
-/// under its session over the current key's log.
+/// over the log that still ends under the lost pair.
 async fn pending_online(
     config: &BaseConfig,
     env_file: Option<PathBuf>,
@@ -111,10 +112,10 @@ async fn pending_online(
     .await
     .context("the new pair could not open its recovery session")?;
     let control = Control {
-        config: config.clone(),
+        config: pending,
         env: ControlEnv::from_process(),
         env_file,
-        rpc_config: Some(pending),
+        recovers: Some(remote.agent_key()?),
     };
     Ok(Online {
         remote,
@@ -311,7 +312,9 @@ pub async fn run_command(
 ) -> Result<()> {
     match command {
         CeremonyCommands::Status => Ok(()),
-        CeremonyCommands::ServerConfig { .. } => bail!("internal: server-config runs before an agent's config is read"),
+        CeremonyCommands::ServerConfig { .. } | CeremonyCommands::FindParty { .. } => {
+            bail!("internal: this command runs before an agent's config is read")
+        }
         CeremonyCommands::Run {
             remove_host,
             threshold,
@@ -336,7 +339,7 @@ pub async fn run_command(
             ensure!(flags.change.is_none(), "the signer's record orders an op_recovery, not a hosting change");
             let keys = remote.refresh()?;
             let (first, response) = answered_first_stage(&remote, &ceremony_folder(), &keys, wait_hours, out).await?;
-            let bundle = recovery_bundle(&first, &response, keys.op_cert.as_ref())?;
+            let bundle = recovery_bundle(&first, &response, &keys.root_links)?;
             let lock = super::daemon::step_lock(
                 CeremonyKind::OpRecovery,
                 "run `cloud-agent ceremony run` again, which goes on from the answered first stage",
@@ -377,7 +380,7 @@ pub async fn run_command(
                 &format!("run `{}` again", super::flow::finish_hint(&request)),
             )?;
             let keys = remote.refresh()?;
-            let bundle = recovery_bundle(&parsed, &response, keys.op_cert.as_ref())?;
+            let bundle = recovery_bundle(&parsed, &response, &keys.root_links)?;
             let mut online = pending_online(&config, env_file, remote, bundle).await?;
             online.step_lock = lock;
             let finished_request = online.finish(&json, &response, &request, out).await?;

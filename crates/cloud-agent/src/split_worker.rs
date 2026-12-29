@@ -1060,7 +1060,7 @@ mod tests {
         // Base far in the future so subtracting offsets never underflows the
         // platform Instant epoch.
         let now = Instant::now() + Duration::from_secs(7 * 24 * 3600);
-        let ago = |secs: u64| now - Duration::from_secs(secs);
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).unwrap();
         let min_interval = Duration::from_secs(120);
 
         // no history → allowed

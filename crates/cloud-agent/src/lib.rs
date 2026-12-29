@@ -5,6 +5,7 @@
 //! with its Canton party private key (P-384 or Ed25519) — the key never leaves the agent.
 
 // No-panic gate for the whole crate; the CLI prints, so the print lints stay off here.
+#![cfg_attr(test, allow(clippy::string_slice, clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use anyhow::{Context, Result, anyhow};
@@ -9910,7 +9911,7 @@ mod onboard_key_tests {
     fn test_supplied_key_rejects_stale_different_env_key() {
         let (k1, _) = keypair();
         let (k2, _) = keypair();
-        let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", &*k1)));
+        let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", *k1)));
         let err = prepare_onboard_key(&env, None, Some(&k2), "http://rpc", None)
             .err()
             .unwrap();
@@ -9937,7 +9938,7 @@ mod onboard_key_tests {
     #[test]
     fn test_env_key_is_reused() {
         let (k1, pub1) = keypair();
-        let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", &*k1)));
+        let env = scratch_env(Some(&format!("PARTY_AGENT_PRIVATE_KEY={}\n", *k1)));
         let key = prepare_onboard_key(&env, None, None, "http://rpc", None).unwrap();
         assert_eq!(key.public_key_b58, pub1);
         assert_eq!(&*key.private_key, &*k1);

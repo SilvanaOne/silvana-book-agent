@@ -8610,7 +8610,8 @@ mod tests {
         let env = dir.0.join(".env");
         const QUOTED: &str = "its line sits inside a quoted value, or is in a form this command \
                               does not rewrite; fix that line";
-        let refused: [(&str, &[(&str, &str)], &str, &str); 10] = [
+        type Updates<'a> = &'a [(&'a str, &'a str)];
+        let refused: [(&str, Updates<'_>, &str, &str); 10] = [
             (
                 "\u{feff}PARTY_AGENT_OP_P384_PRIVATE_KEY=old\nA=1\n",
                 &OP_UPDATES,
@@ -8837,7 +8838,7 @@ mod tests {
     fn adding_a_host_twice_or_removing_a_stranger_is_refused() {
         let a = host("PAR::a::1220aa", 2, false);
         let b = host("PAR::b::1220bb", 3, true);
-        let both = hosts_after_add(&[a.clone()], b.clone()).unwrap();
+        let both = hosts_after_add(std::slice::from_ref(&a), b.clone()).unwrap();
         assert_eq!(both, vec![a.clone(), b.clone()]);
         let err = hosts_after_add(&both, host("PAR::b::1220bb", 2, false)).unwrap_err();
         assert!(err.to_string().contains("PAR::b::1220bb already hosts this party"), "{err}");

@@ -6,6 +6,24 @@
 # Its lock holds only crate versions the repository's Cargo.lock pins. Build it with --locked.
 [workspace]
 
+# The same table as in the repository's Cargo.toml: each workspace needs its own.
+[workspace.lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+unchecked_time_subtraction = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
+
 [package]
 name = "tx-replay"
 version = "0.0.0"
@@ -13,6 +31,9 @@ edition = "2024"
 publish = false
 license = "Apache-2.0"
 description = "Replays captured prepared transactions through the agent's transaction verifier"
+
+[lints]
+workspace = true
 
 [dependencies]
 tx-verifier = { path = "../../crates/tx-verifier" }

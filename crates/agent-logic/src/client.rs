@@ -1146,7 +1146,7 @@ mod tests {
 
     #[test]
     fn interceptor_refreshes_a_token_near_expiry() {
-        let mut i = interceptor(crate::signer::resolve(&Secret::seal(&mut test_keys::fresh::<32>()).unwrap()).unwrap(), 0);
+        let mut i = interceptor(crate::signer::resolve(Secret::seal(&mut test_keys::fresh::<32>()).unwrap()).unwrap(), 0);
         let token = sent_token(&mut i);
         assert!(token.starts_with("Bearer ") && token != "Bearer previous");
         assert!(*sync::read(&i.expires_at) > 0);
@@ -1170,7 +1170,7 @@ mod tests {
         let public = ed25519_dalek::SigningKey::from_bytes(&seed).verifying_key().to_bytes();
         let guard = std::sync::Arc::new(crate::signer::ControlGuard::load(store.clone(), public, None).unwrap());
         crate::signer::install(guard.clone()).unwrap();
-        let signer = crate::signer::resolve(&Secret::seal(&mut { seed }).unwrap()).unwrap();
+        let signer = crate::signer::resolve(Secret::seal(&mut { seed }).unwrap()).unwrap();
         let mut i = interceptor(signer, u64::MAX);
         i.auth_data.party_id = party.to_string();
         let first = sent_token(&mut i);

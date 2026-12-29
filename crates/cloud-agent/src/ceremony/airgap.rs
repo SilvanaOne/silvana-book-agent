@@ -1,13 +1,16 @@
-//! The offline side of a root ceremony: a root folder, signing a request, checking an op-cert bundle.
+//! The offline side of a root ceremony: making a root key, signing a request, checking an op-cert bundle.
+//! A root key passes through the clipboard to and from a password manager; no file or output holds it.
 
+use std::ffi::c_int;
 use std::fs;
-use std::io::{Read as _, Write};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::io::{ErrorKind, Read as _, Write};
+use std::os::fd::AsRawFd as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use agent_control::{EntryBody, LogEntry, UtcTime};
+use agent_control::{EntryBody, LogEntry, PartyId, UtcTime};
 use agent_logic::secret::Zeroizing;
-use agent_logic::signer::root_seed::{self, RootSeed, SEED_RECORD_LEN, SHEET_LINES};
+use agent_logic::signer::root_seed::{self, RootSeed, SEED_RECORD_LEN};
 use agent_logic::signer::session::OpCertBundle;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
@@ -19,59 +22,86 @@ use signing_gate::ceremony::{self, RecoveryStage, Signable};
 use signing_gate::request::MAX_CEREMONY_JSON_BYTES;
 use signing_gate::record::{
     CEREMONY_SCHEMA, CeremonyKind, CeremonyRequest, CeremonyResponse, CeremonySignature, CeremonySubject, Hosting,
-    PartyRecord, RootKeys, RootSlot, document_sha256, spki,
+    PartyRecord, RootSlot, document_sha256, spki,
 };
 
 use crate::control::prompt::{PROMPT_TIMEOUT, Prompter, Terminal, Yes, confirm_typed};
 
-/// Files of a root folder.
-pub const ROOT_FILE: &str = "root.sr01";
-pub const NEXT_ROOT_FILE: &str = "next-root.sr01";
+mod clipboard;
+mod session;
+
+pub use clipboard::Clipboard;
+use clipboard::{Emptied, SystemClipboard};
+pub use session::{root_pub, session};
+
+/// Public files of a root folder.
 pub const ROOT_PUB_FILE: &str = "root-pub.json";
 pub const NEXT_ROOT_PUB_FILE: &str = "next-root-pub.json";
 
-const MAX_SEED_FILE_BYTES: u64 = 1024;
 const MAX_PUBLIC_FILE_BYTES: u64 = 1 << 20;
-const SHEET_LINE_TRIES: usize = 3;
+const KEY_TRIES: usize = 3;
+const NO_TERMINAL: &str = "no terminal: a root key is pasted on one only, never read from a file or a pipe";
+/// Typed at the hidden prompt to have a new key copied once more.
+const AGAIN: &str = "again";
+const VOID_KEY: &str = "nothing was written and this key is void: delete its entry if you saved it";
+
+/// Ends the help of each airgap command, which lists the options of an agent too.
+const NOT_HERE: &str = "The options of an agent, such as --private-key and --env-file, are refused here.";
 
 /// Subcommands under `cloud-agent airgap`; they never use the network.
 #[derive(Subcommand, Debug, Clone)]
+#[command(after_help = NOT_HERE)]
 pub enum AirgapCommands {
-    /// Make a root pair in a private folder and show its paper sheet once
+    /// Make a root key, have it saved in the password manager through the clipboard, and write its
+    /// public file once the key is pasted back
+    #[command(after_help = NOT_HERE)]
     InitRoot {
-        /// Root folder, made with mode 0700; its files are never replaced
+        /// Folder of the public file; the file is never replaced
         #[arg(long, default_value = "roots")]
         dir: PathBuf,
-        /// Make the pair a root rotation moves to (next-root.sr01) instead of root.sr01
+        /// The party's name, the part of its id before `::`; the key's entry in the password manager
+        /// is named after it
+        #[arg(long)]
+        name: String,
+        /// Make the key a root rotation moves to: its public file is next-root-pub.json
         #[arg(long)]
         next: bool,
-        /// Restore the pair by typing its paper sheet instead of making a new one
-        #[arg(long)]
-        from_sheet: bool,
     },
-    /// Check a ceremony request, show what it changes, and sign it once `sign serial <N>` is typed
-    /// (for a genesis `sign owner <account>`, for the owner's keys `sign owner keys <number>`)
+    /// Show what a ceremony request changes, and sign it once its phrase is typed and the root key is
+    /// pasted, hidden; a root rotation asks for the new root key too
+    #[command(after_help = NOT_HERE)]
     Sign {
         /// The request file
         #[arg(long = "in", value_name = "FILE")]
         input: PathBuf,
-        /// Seed file of the current roots
-        #[arg(long, value_name = "FILE")]
-        root: PathBuf,
-        /// Seed file of the new roots, for a root rotation
-        #[arg(long, value_name = "FILE")]
-        next_root: Option<PathBuf>,
         /// The response file to write; an existing file is never replaced
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
-    /// Show a seed file's paper sheet again once `print sheet` is typed
-    PrintSheet {
-        /// The seed file
-        #[arg(long, value_name = "FILE")]
-        root: PathBuf,
+    /// Sign, with a root key pasted once, each request-*.json that comes to a folder such as a USB
+    /// stick's, once it is shown and its phrase is typed; Enter, Ctrl-C or 4 hours end it
+    #[command(after_help = NOT_HERE)]
+    Session {
+        /// The folder of root-pub.json, the requests and the response-*.json files written for them;
+        /// it may go and come back
+        #[arg(long)]
+        dir: PathBuf,
+        /// First make the root key of a new party of this name, as init-root does
+        #[arg(long, value_name = "NAME")]
+        new: Option<String>,
+    },
+    /// Write the public file of a root key that is pasted, hidden, and show its fingerprints
+    #[command(after_help = NOT_HERE)]
+    RootPub {
+        /// The folder root-pub.json is written to; one of another key is refused
+        #[arg(long)]
+        dir: PathBuf,
+        /// Also say whether the key founded this party
+        #[arg(long, value_name = "PARTY ID")]
+        party: Option<String>,
     },
     /// Check an op-cert bundle's chain from the party's namespace to the roots that signed it
+    #[command(after_help = NOT_HERE)]
     VerifyBundle {
         /// The bundle (op-cert.json)
         #[arg(long, value_name = "FILE")]
@@ -84,22 +114,60 @@ pub enum AirgapCommands {
 
 /// Runs an airgap command on this terminal.
 pub async fn run(command: AirgapCommands) -> Result<()> {
-    let mut out = std::io::stdout();
-    match command {
-        AirgapCommands::InitRoot { dir, next, from_sheet } => {
-            init_root(&dir, next, from_sheet, &Terminal, &mut out).await.map(|_| ())
+    run_with(command, SystemClipboard::find).await
+}
+
+/// A stop ends the command as an error, so the terminal is put back and the clipboard emptied.
+async fn run_with<C: Clipboard>(command: AirgapCommands, clipboard: impl FnOnce() -> Result<C>) -> Result<()> {
+    let left = match &command {
+        AirgapCommands::InitRoot { .. } => VOID_KEY,
+        AirgapCommands::Session { new: Some(_), .. } => {
+            "the key is no longer in memory; if root-pub.json was not written, it is void: delete its entry"
         }
-        AirgapCommands::Sign { input, root, next_root, out: response } => {
-            let files = SignFiles {
-                request: &input,
-                root: &root,
-                next_root: next_root.as_deref(),
-                response: &response,
-            };
-            sign(&files, &Terminal, &mut out).await.map(|_| ())
+        AirgapCommands::Session { new: None, .. } => "the key is no longer in memory; answers written before stay",
+        _ => "nothing was written",
+    };
+    let work = async {
+        let mut out = std::io::stdout();
+        match command {
+            AirgapCommands::InitRoot { dir, name, next } => {
+                init_root(&dir, &name, next, &Terminal, &clipboard()?, &mut out).await.map(|_| ())
+            }
+            AirgapCommands::Sign { input, out: response } => {
+                sign(&input, &response, &Terminal, &clipboard()?, &mut out).await.map(|_| ())
+            }
+            AirgapCommands::Session { dir, new } => {
+                session(&dir, new.as_deref(), &Terminal, &clipboard()?, &mut out).await
+            }
+            AirgapCommands::RootPub { dir, party } => {
+                root_pub(&dir, party.as_deref(), &Terminal, &clipboard()?, &mut out).await.map(|_| ())
+            }
+            AirgapCommands::VerifyBundle { bundle, root_pub } => verify_bundle(&bundle, root_pub.as_deref(), &mut out),
         }
-        AirgapCommands::PrintSheet { root } => print_sheet(&root, &Terminal, &mut out).await,
-        AirgapCommands::VerifyBundle { bundle, root_pub } => verify_bundle(&bundle, root_pub.as_deref(), &mut out),
+    };
+    tokio::select! {
+        biased;
+        stop = stopped() => {
+            stop.context("stop signals cannot be watched")?;
+            bail!("stopped: {left}")
+        }
+        // An error may quote a file that comes from another machine.
+        done = work => done.map_err(|e| anyhow!(shown(&format!("{e:#}")))),
+    }
+}
+
+const SIGTSTP: c_int = if cfg!(target_os = "macos") { 18 } else { 20 };
+
+/// Ctrl-C, SIGTERM, a closed terminal, Ctrl-\ or Ctrl-Z.
+async fn stopped() -> std::io::Result<()> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (mut hangup, mut quit) = (signal(SignalKind::hangup())?, signal(SignalKind::quit())?);
+    let mut suspend = signal(SignalKind::from_raw(SIGTSTP))?;
+    tokio::select! {
+        stop = agent_logic::runner::stop_signal() => stop,
+        _ = hangup.recv() => Ok(()),
+        _ = quit.recv() => Ok(()),
+        _ = suspend.recv() => Ok(()),
     }
 }
 
@@ -135,22 +203,6 @@ impl RootPub {
     }
 }
 
-fn private(mode: u32) -> bool {
-    mode & 0o077 == 0
-}
-
-fn private_folder(dir: &Path) -> Result<()> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .with_context(|| format!("root folder {}", dir.display()))?;
-    let meta = fs::symlink_metadata(dir).with_context(|| format!("root folder {}", dir.display()))?;
-    ensure!(meta.is_dir(), "{} is not a folder", dir.display());
-    ensure!(private(meta.permissions().mode()), "root folder {} is open to group or others", dir.display());
-    Ok(())
-}
-
 fn ensure_absent(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path).is_err(),
@@ -160,44 +212,84 @@ fn ensure_absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `path` whole or not at all: a synced file beside it, linked in place so that an existing
-/// file is never replaced, then the folder synced.
-fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+#[expect(unsafe_code, reason = "one call of the C library, for a descriptor that is open")]
+unsafe extern "C" {
+    fn fsync(fd: c_int) -> c_int;
+}
+
+/// Written to the disk; on macOS with plain `fsync` where a file system lacks the full flush asked for
+/// there. Elsewhere the first answer counts, since a write error is told only once.
+#[expect(unsafe_code, reason = "one call of the C library, for a descriptor that is open")]
+fn synced(file: &fs::File) -> std::io::Result<()> {
+    match file.sync_all() {
+        // SAFETY: the descriptor is open.
+        Err(_) if cfg!(target_os = "macos") => match unsafe { fsync(file.as_raw_fd()) } {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        },
+        done => done,
+    }
+}
+
+/// Writes `path` whole or not at all and never over an existing file: a synced file beside it, under
+/// a name that begins with a dot, gets the name `path`.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_linked_by(|from, to| fs::hard_link(from, to), path, bytes)
+}
+
+/// [`write_new`] with `link` to make the hard link. Where it refuses, as on FAT and ExFAT, the file is
+/// renamed once nothing has its name.
+fn write_new_linked_by(
+    link: impl Fn(&Path, &Path) -> std::io::Result<()>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<()> {
     let name = path.file_name().ok_or_else(|| anyhow!("{} names no file", path.display()))?;
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", std::process::id()));
+    // Its own name each time: a stick pulled out while it is written keeps the file.
+    temp_name.push(format!(".{}-{}.tmp", std::process::id(), agent_logic::clock::now_micros_i64()));
     let temp = dir.join(temp_name);
-    let linked = (|| -> Result<()> {
+    let linked = (|| -> Result<bool> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(mode)
+            .mode(0o644)
             .open(&temp)
-            .with_context(|| format!("{} (an existing file is never replaced)", temp.display()))?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::hard_link(&temp, path).with_context(|| format!("{} (an existing file is never replaced)", path.display()))
+            .with_context(|| temp.display().to_string())?;
+        file.write_all(bytes).and_then(|()| synced(&file)).with_context(|| temp.display().to_string())?;
+        match link(&temp, path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                Err(e).with_context(|| format!("{} (an existing file is never replaced)", path.display()))
+            }
+            Err(_) => {
+                ensure_absent(path)?;
+                fs::rename(&temp, path).with_context(|| path.display().to_string())?;
+                Ok(false)
+            }
+        }
     })();
+    let folder = || fs::File::open(dir).and_then(|folder| synced(&folder));
+    if matches!(linked, Ok(false)) {
+        // Such a file system need not sync a folder; the file is on the stick once it is ejected.
+        let _ = folder();
+        return Ok(());
+    }
     let removed = fs::remove_file(&temp);
     linked?;
     removed.with_context(|| format!("{} was written, but its copy {} is left: delete it", path.display(), temp.display()))?;
-    fs::File::open(dir)
-        .and_then(|folder| folder.sync_all())
-        .with_context(|| format!("folder {}", dir.display()))
+    folder().with_context(|| format!("folder {}", dir.display()))
 }
 
 /// A plain file of at most `max` bytes.
-fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Zeroizing<Vec<u8>>> {
+fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Vec<u8>> {
     let meta = fs::symlink_metadata(path).with_context(|| format!("{what} {}", path.display()))?;
     ensure!(meta.is_file(), "{what} {} is not a plain file", path.display());
     ensure!(meta.len() <= max, "{what} {} is larger than {max} bytes", path.display());
     let file = fs::File::open(path).with_context(|| format!("{what} {}", path.display()))?;
-    // Sized once from the file, so that no copy of a seed is left behind by a growing buffer.
-    let mut bytes = Zeroizing::new(Vec::with_capacity(
-        usize::try_from(meta.len().min(max).saturating_add(1)).unwrap_or_default(),
-    ));
+    let mut bytes = Vec::new();
     file.take(max.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("{what} {}", path.display()))?;
@@ -209,23 +301,16 @@ fn read_bounded(path: &Path, max: u64, what: &str) -> Result<Zeroizing<Vec<u8>>>
     Ok(bytes)
 }
 
-fn read_record(path: &Path) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
-    let bytes = read_bounded(path, MAX_SEED_FILE_BYTES, "seed file")?;
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(private(meta.permissions().mode()), "seed file {} is open to group or others", path.display());
-    let text = std::str::from_utf8(&bytes).map_err(|_| anyhow!("seed file {} is not text", path.display()))?;
-    root_seed::record_from_hex(text).with_context(|| format!("seed file {}", path.display()))
+fn read_public(path: &Path) -> Result<RootPub> {
+    serde_json::from_slice(&read_bounded(path, MAX_PUBLIC_FILE_BYTES, "public root file")?)
+        .map_err(|e| anyhow!("{} is not a public root file: {e}", path.display()))
 }
 
-fn read_root(path: &Path) -> Result<RootSeed> {
-    let record = read_record(path)?;
-    RootSeed::open(&record).with_context(|| format!("seed file {}", path.display()))
-}
-
-fn write_sheet(record: &[u8; SEED_RECORD_LEN], out: &mut dyn Write) -> Result<()> {
-    for line in root_seed::sheet_lines(record) {
-        writeln!(out, "{}", line.as_str())?;
-    }
+fn write_public(path: &Path, public: &RootPub, out: &mut dyn Write) -> Result<()> {
+    let mut json = serde_json::to_vec_pretty(public)?;
+    json.push(b'\n');
+    write_new(path, &json)?;
+    writeln!(out, "Wrote {}", path.display())?;
     Ok(())
 }
 
@@ -236,96 +321,159 @@ fn describe_root(public: &RootPub, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-/// The sheet typed back line by line; a mistyped line is asked for again.
-async fn type_sheet(prompter: &dyn Prompter, out: &mut dyn Write) -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
-    ensure!(prompter.interactive(), "no terminal to type the sheet on");
-    writeln!(out, "Type the {SHEET_LINES} lines of the sheet as written, number and check included.")?;
-    let mut sheet = root_seed::SheetRecord::default();
-    for n in 1..=SHEET_LINES {
-        let mut accepted = false;
-        for _ in 0..SHEET_LINE_TRIES {
-            write!(out, "line {n:02}: ")?;
-            out.flush()?;
-            let line = prompter
-                .secret_line(PROMPT_TIMEOUT)
-                .await?
-                .ok_or_else(|| anyhow!("no line typed within {PROMPT_TIMEOUT:?}"))?;
-            match root_seed::sheet_line(&line) {
-                Ok(Some((typed, bytes))) if usize::from(typed) == n => {
-                    sheet.put(typed, &bytes)?;
-                    accepted = true;
-                    break;
-                }
-                Ok(Some((typed, _))) => writeln!(out, "That is line {typed}; type line {n}.")?,
-                Ok(None) => writeln!(out, "Type line {n}.")?,
-                Err(e) => writeln!(out, "{e}; type it again.")?,
-            }
-        }
-        ensure!(accepted, "line {n} was not typed correctly in {SHEET_LINE_TRIES} tries");
-    }
-    sheet.finish()
+/// The namespace a root pair owns together.
+fn namespace_of(keys: &[PartyPublicKey; 2]) -> Result<String> {
+    let [p384, mldsa65] = keys;
+    message_signing::compute_decentralized_namespace(&[&p384.canton_fingerprint(), &mldsa65.canton_fingerprint()])
 }
 
-/// Makes a root pair in `dir`, or the next pair with `next`; `from_sheet` restores the pair from
-/// its paper sheet. Writes the seed file (0600) and the public file, never replacing either.
+/// The name of a root key's entry in the password manager, from the party's name and the key's public
+/// halves alone.
+fn entry_name(party: &str, keys: &[PartyPublicKey; 2]) -> Result<String> {
+    let namespace = namespace_of(keys)?;
+    let start = namespace.get(..12).ok_or_else(|| anyhow!("a namespace of less than 12 characters"))?;
+    Ok(format!("{party} root key {start}"))
+}
+
+/// Whether the party's id carries the namespace of the root pair `keys`.
+fn founding(party: &PartyId, keys: &[PartyPublicKey; 2]) -> Result<&'static str> {
+    Ok(if namespace_of(keys)? == party.namespace() {
+        "this root key founded the party"
+    } else {
+        "the party's roots were rotated since, or this is another party's key"
+    })
+}
+
+/// One line typed or pasted after `prompt` without being shown.
+async fn hidden(prompt: &str, prompter: &dyn Prompter, out: &mut (dyn Write + Send)) -> Result<Zeroizing<String>> {
+    prompter
+        .secret_line(prompt, out, PROMPT_TIMEOUT)
+        .await?
+        .ok_or_else(|| anyhow!("nothing was entered within {PROMPT_TIMEOUT:?}"))
+}
+
+/// A pasted key, once it is whole and of the public keys `wanted`, if these are known.
+fn pasted_root(line: &str, wanted: Option<&[PartyPublicKey; 2]>) -> Result<RootSeed> {
+    let root = RootSeed::open(&*root_seed::record_from_hex(line)?)?;
+    ensure!(wanted.is_none_or(|wanted| root.public_keys() == *wanted), "this is another root key");
+    Ok(root)
+}
+
+/// The key of `entry`, pasted hidden; only one of the public keys `wanted` is taken, if these are known.
+async fn paste_root(
+    entry: &str,
+    wanted: Option<&[PartyPublicKey; 2]>,
+    prompter: &dyn Prompter,
+    clipboard: &dyn Clipboard,
+    out: &mut (dyn Write + Send),
+) -> Result<RootSeed> {
+    let prompt = format!("Paste {entry} from the password manager (hidden): ");
+    let _emptied = Emptied(clipboard);
+    for _ in 0..KEY_TRIES {
+        match pasted_root(&hidden(&prompt, prompter, out).await?, wanted) {
+            Ok(root) => return Ok(root),
+            Err(e) => writeln!(out, "Not taken: {e}.")?,
+        }
+    }
+    bail!("the root key was not pasted in {KEY_TRIES} tries")
+}
+
+/// Has a new key saved in the password manager: copied, then pasted back from there once the
+/// clipboard is empty again.
+async fn save_root(
+    record: &[u8; SEED_RECORD_LEN],
+    party: &str,
+    wanted: &[PartyPublicKey; 2],
+    prompter: &dyn Prompter,
+    clipboard: &dyn Clipboard,
+    out: &mut (dyn Write + Send),
+) -> Result<()> {
+    let entry = entry_name(party, wanted)?;
+    writeln!(out, "This is a new root key of {party}. Its entry in the password manager is to be named:\n  {entry}")?;
+    let _emptied = Emptied(clipboard);
+    let mut refused = 0usize;
+    loop {
+        writeln!(out, "The key goes to the clipboard next. Are you ready to save it in the password manager?")?;
+        confirm_typed(prompter, out, "yes", Yes::Refused).await?;
+        let shown = copy_root(record, clipboard)?;
+        let saved = format!("Copied: {shown}. Save it as '{entry}', then press Return: ");
+        hidden(&saved, prompter, out).await?;
+        clipboard.put("")?;
+        writeln!(out, "The clipboard is empty again.")?;
+        let prompt = format!("Paste '{entry}' back from the password manager (hidden), or type '{AGAIN}' to copy it once more: ");
+        loop {
+            let line = hidden(&prompt, prompter, out).await?;
+            if line.trim() == AGAIN {
+                break;
+            }
+            match pasted_root(&line, Some(wanted)) {
+                Ok(_) => return Ok(()),
+                Err(e) => writeln!(out, "Not taken: {e}.")?,
+            }
+            refused = refused.saturating_add(1);
+            ensure!(refused < KEY_TRIES, "the root key was not pasted back in {KEY_TRIES} tries");
+        }
+    }
+}
+
+/// Puts a key on the clipboard; returns its first and last 2 characters, all that is shown of it.
+fn copy_root(record: &[u8; SEED_RECORD_LEN], clipboard: &dyn Clipboard) -> Result<String> {
+    let text = root_seed::record_to_hex(record);
+    clipboard.put(&text)?;
+    let last = text.len().saturating_sub(2);
+    Ok(format!("{}...{}", text.get(..2).unwrap_or_default(), text.get(last..).unwrap_or_default()))
+}
+
+/// Refuses before a key is made: without a person at a terminal, or for what cannot name a party.
+fn ensure_can_make_root(party: &str, prompter: &dyn Prompter) -> Result<()> {
+    ensure!(prompter.interactive(), NO_TERMINAL);
+    // A whole id of any namespace, so that the name is checked by the rule for party ids.
+    ensure!(
+        PartyId::parse(&format!("{party}::1220{}", "0".repeat(64))).is_ok(),
+        "a party's name is the part of its id before '::': letters, digits, '-' and '_'"
+    );
+    Ok(())
+}
+
+/// A new root key of the party named `party`; only its public file `path` is written, once the key is
+/// saved in the password manager.
+async fn make_root(
+    path: &Path,
+    party: &str,
+    prompter: &dyn Prompter,
+    clipboard: &dyn Clipboard,
+    out: &mut (dyn Write + Send),
+) -> Result<(RootSeed, RootPub)> {
+    ensure_absent(path)?;
+    let record = root_seed::generate_record()?;
+    let root = RootSeed::open(&record)?;
+    let keys = root.public_keys();
+    save_root(&record, party, &keys, prompter, clipboard, out).await.context(VOID_KEY)?;
+    let (public, entry) = (RootPub::of(&root)?, entry_name(party, &keys)?);
+    write_public(path, &public, out).with_context(|| {
+        format!(
+            "the key is saved as '{entry}' and is good; if its public file is missing, \
+             'cloud-agent airgap root-pub --dir <folder>' writes it as {ROOT_PUB_FILE}"
+        )
+    })?;
+    describe_root(&public, out)?;
+    Ok((root, public))
+}
+
+/// Makes the root key of the party named `party`, or its next one with `next`, and writes only its
+/// public file into `dir`, once the key is saved in the password manager.
 pub async fn init_root(
     dir: &Path,
+    party: &str,
     next: bool,
-    from_sheet: bool,
     prompter: &dyn Prompter,
-    out: &mut dyn Write,
+    clipboard: &dyn Clipboard,
+    out: &mut (dyn Write + Send),
 ) -> Result<RootPub> {
-    let (seed_name, pub_name) = if next {
-        (NEXT_ROOT_FILE, NEXT_ROOT_PUB_FILE)
-    } else {
-        (ROOT_FILE, ROOT_PUB_FILE)
-    };
-    private_folder(dir)?;
-    let seed_path = dir.join(seed_name);
-    let pub_path = dir.join(pub_name);
-    ensure_absent(&seed_path)?;
-    ensure_absent(&pub_path)?;
-    let record = if from_sheet {
-        type_sheet(prompter, out).await?
-    } else {
-        root_seed::generate_record()?
-    };
-    let public = RootPub::of(&RootSeed::open(&record)?)?;
-    let mut seed_text = root_seed::record_to_hex(&record);
-    seed_text.push('\n');
-    write_new(&seed_path, seed_text.as_bytes(), 0o600)?;
-    let mut json = serde_json::to_vec_pretty(&public)?;
-    json.push(b'\n');
-    write_new(&pub_path, &json, 0o644)?;
-    writeln!(out, "Wrote {} and {}", seed_path.display(), pub_path.display())?;
-    if !from_sheet {
-        writeln!(out, "Write these {SHEET_LINES} lines on paper; the sheet restores the pair:")?;
-        write_sheet(&record, out)?;
-    }
-    describe_root(&public, out)?;
-    Ok(public)
-}
-
-/// Shows a seed file's sheet once `print sheet` is typed.
-pub async fn print_sheet(root: &Path, prompter: &dyn Prompter, out: &mut dyn Write) -> Result<()> {
-    let record = read_record(root)?;
-    describe_root(&RootPub::of(&RootSeed::open(&record)?)?, out)?;
-    confirm_typed(prompter, out, "print sheet", Yes::Refused).await?;
-    writeln!(out)?;
-    write_sheet(&record, out)
-}
-
-/// The files of one signing.
-pub struct SignFiles<'a> {
-    pub request: &'a Path,
-    pub root: &'a Path,
-    pub next_root: Option<&'a Path>,
-    pub response: &'a Path,
-}
-
-fn holds(root: &RootSeed, keys: &RootKeys) -> bool {
-    hex::encode(root.p384_spki()).eq_ignore_ascii_case(&keys.p384_spki)
-        && hex::encode(root.mldsa65_spki()).eq_ignore_ascii_case(&keys.mldsa65_spki)
+    ensure_can_make_root(party, prompter)?;
+    fs::create_dir_all(dir).with_context(|| format!("folder {}", dir.display()))?;
+    let path = dir.join(if next { NEXT_ROOT_PUB_FILE } else { ROOT_PUB_FILE });
+    make_root(&path, party, prompter, clipboard, out).await.map(|(_, public)| public)
 }
 
 fn fingerprints(p384_spki: &str, mldsa65_spki: &str) -> Result<String> {
@@ -449,6 +597,7 @@ fn short_hash(bytes: &[u8]) -> String {
 
 fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], out: &mut dyn Write) -> Result<()> {
     let keys = &request.keys;
+    let party = PartyId::parse(&request.party_id).map_err(|_| anyhow!("the request names no party"))?;
     writeln!(out, "Ceremony request {sha256}")?;
     writeln!(out, "  kind:        {}", request.kind.as_str())?;
     match ceremony::recovery_stage(request) {
@@ -464,7 +613,7 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
         None => {}
     }
     writeln!(out, "  network:     {}", request.network)?;
-    writeln!(out, "  party:       {}", request.party_id)?;
+    writeln!(out, "  party:       {party}")?;
     writeln!(
         out,
         "  serials:     namespace {} -> {}, hosting {} -> {}",
@@ -474,6 +623,7 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
         request.new_ptp_serial.unwrap_or(request.ptp_serial)
     )?;
     writeln!(out, "  roots:       {}", fingerprints(&keys.root.p384_spki, &keys.root.mldsa65_spki)?)?;
+    writeln!(out, "  founding:    {}", founding(&party, &keys.root.public_keys()?)?)?;
     if let Some(new_root) = &keys.new_root {
         writeln!(out, "  new roots:   {}", fingerprints(&new_root.p384_spki, &new_root.mldsa65_spki)?)?;
     }
@@ -485,6 +635,9 @@ fn summarize(request: &CeremonyRequest, sha256: &str, signables: &[Signable], ou
         Some(before) => {
             writeln!(out, "  hosts now:   {}", hosts_text(before))?;
             writeln!(out, "  hosts after: {}", hosts_text(&request.hosting))?;
+        }
+        None if ceremony::recovery_stage(request) == Some(RecoveryStage::OpCert) => {
+            writeln!(out, "  hosts:       not in this request; the next one, for the change itself, names them")?
         }
         None if matches!(request.kind, CeremonyKind::Genesis | CeremonyKind::RootRotation | CeremonyKind::OwnerKeys) => writeln!(
             out,
@@ -558,69 +711,110 @@ fn cross_check(root: &RootSeed, message: &[u8], p384_der: &[u8], mldsa65: &[u8])
         .map_err(|_| anyhow!("the second check refused an ML-DSA-65 signature"))
 }
 
-/// Checks a request, shows its summary, and once its phrase is typed signs everything its kind
-/// needs; writes the response and returns its SHA-256.
-pub async fn sign(files: &SignFiles<'_>, prompter: &dyn Prompter, out: &mut dyn Write) -> Result<String> {
-    ensure_absent(files.response)?;
-    let max = u64::try_from(MAX_CEREMONY_JSON_BYTES).unwrap_or(u64::MAX);
-    let request_json = read_bounded(files.request, max, "request")?;
-    let request = CeremonyRequest::from_json(&request_json)?;
-    ceremony::verify_request(&request)?;
-    let root = read_root(files.root)?;
-    ensure!(
-        holds(&root, &request.keys.root),
-        "{} holds other roots than the request's",
-        files.root.display()
-    );
-    let next = match (&request.keys.new_root, files.next_root) {
-        (Some(keys), Some(path)) => {
-            let next = read_root(path)?;
-            ensure!(holds(&next, keys), "{} holds other roots than the request's new roots", path.display());
-            Some(next)
-        }
-        (None, None) => None,
-        (Some(_), None) => bail!("this request moves to new roots: pass --next-root"),
-        (None, Some(_)) => bail!("this request keeps its roots: leave out --next-root"),
-    };
-    let request_sha256 = document_sha256(&request_json);
-    let signables = ceremony::signables(&request)?;
-    summarize(&request, &request_sha256, &signables, out)?;
-    let now = agent_logic::clock::unix_now().map_or(0, |since| since.as_secs());
-    write_entry_due(&request, now, out)?;
-    let phrase = confirmation_phrase(&request)?;
-    confirm_typed(prompter, out, &phrase, Yes::Refused).await?;
+/// A ceremony request whose checks passed.
+struct Checked {
+    json: Vec<u8>,
+    request: CeremonyRequest,
+    party: PartyId,
+    roots: [PartyPublicKey; 2],
+    signables: Vec<Signable>,
+}
 
-    let mut signatures = Vec::new();
-    for signable in &signables {
-        for slot in ceremony::required_signers(request.kind, signable.subject) {
-            let key = match slot {
-                RootSlot::Current => &root,
-                RootSlot::Pending => next.as_ref().ok_or_else(|| anyhow!("no new roots to sign with"))?,
-            };
-            let (p384_der, mldsa65) = key.sign(&signable.message)?;
-            cross_check(key, &signable.message, &p384_der, &mldsa65)?;
-            signatures.push(CeremonySignature {
-                subject: signable.subject,
-                signer: *slot,
-                covers: signable.covers.clone(),
-                p384_der_b64: STANDARD.encode(&p384_der),
-                mldsa65_b64: STANDARD.encode(&mldsa65),
-            });
-        }
+impl Checked {
+    fn read(path: &Path) -> Result<Self> {
+        Self::of(Self::bytes(path)?)
     }
-    let response = CeremonyResponse {
-        schema: CEREMONY_SCHEMA.into(),
-        request_sha256,
-        signatures,
+
+    /// The bytes of a request's file, unless it is too large for one.
+    fn bytes(path: &Path) -> Result<Vec<u8>> {
+        read_bounded(path, u64::try_from(MAX_CEREMONY_JSON_BYTES).unwrap_or(u64::MAX), "request")
+    }
+
+    fn of(json: Vec<u8>) -> Result<Self> {
+        let request = CeremonyRequest::from_json(&json)?;
+        ceremony::verify_request(&request)?;
+        Ok(Self {
+            party: PartyId::parse(&request.party_id).map_err(|_| anyhow!("the request names no party"))?,
+            roots: request.keys.root.public_keys()?,
+            signables: ceremony::signables(&request)?,
+            json,
+            request,
+        })
+    }
+
+    /// Shows what the request changes.
+    fn show(&self, out: &mut dyn Write) -> Result<()> {
+        summarize(&self.request, &document_sha256(&self.json), &self.signables, out)?;
+        let now = agent_logic::clock::unix_now().map_or(0, |since| since.as_secs());
+        write_entry_due(&self.request, now, out)
+    }
+
+    async fn confirm(&self, prompter: &dyn Prompter, out: &mut (dyn Write + Send)) -> Result<()> {
+        confirm_typed(prompter, out, &confirmation_phrase(&self.request)?, Yes::Refused).await
+    }
+
+    /// Signs everything the request's kind needs with its roots, and with its new ones if it names
+    /// any; writes the response and returns its SHA-256.
+    fn sign(&self, root: &RootSeed, next: Option<&RootSeed>, path: &Path, out: &mut dyn Write) -> Result<String> {
+        let mut signatures = Vec::new();
+        for signable in &self.signables {
+            for slot in ceremony::required_signers(self.request.kind, signable.subject) {
+                let key = match slot {
+                    RootSlot::Current => root,
+                    RootSlot::Pending => next.ok_or_else(|| anyhow!("no new roots to sign with"))?,
+                };
+                let (p384_der, mldsa65) = key.sign(&signable.message)?;
+                cross_check(key, &signable.message, &p384_der, &mldsa65)?;
+                signatures.push(CeremonySignature {
+                    subject: signable.subject,
+                    signer: *slot,
+                    covers: signable.covers.clone(),
+                    p384_der_b64: STANDARD.encode(&p384_der),
+                    mldsa65_b64: STANDARD.encode(&mldsa65),
+                });
+            }
+        }
+        let response = CeremonyResponse {
+            schema: CEREMONY_SCHEMA.into(),
+            request_sha256: document_sha256(&self.json),
+            signatures,
+        };
+        ceremony::check_response(&self.json, &response)?;
+        let mut json = serde_json::to_vec_pretty(&response)?;
+        json.push(b'\n');
+        write_new(path, &json)?;
+        let response_sha256 = document_sha256(&json);
+        writeln!(out, "Wrote {} ({} signatures)", path.display(), response.signatures.len())?;
+        writeln!(out, "Response SHA-256: {response_sha256}")?;
+        Ok(response_sha256)
+    }
+}
+
+/// Checks a request, shows its summary, and once its phrase is typed and its root keys are pasted
+/// signs everything its kind needs; writes the response and returns its SHA-256.
+pub async fn sign(
+    request: &Path,
+    response_path: &Path,
+    prompter: &dyn Prompter,
+    clipboard: &dyn Clipboard,
+    out: &mut (dyn Write + Send),
+) -> Result<String> {
+    // Before any check: the key may be on the clipboard already.
+    let _emptied = Emptied(clipboard);
+    ensure_absent(response_path)?;
+    let checked = Checked::read(request)?;
+    checked.show(out)?;
+    checked.confirm(prompter, out).await?;
+    let entry = |keys| anyhow::Ok(format!("'{}'", entry_name(checked.party.hint(), keys)?));
+    let root = paste_root(&entry(&checked.roots)?, Some(&checked.roots), prompter, clipboard, out).await?;
+    let next = match &checked.request.keys.new_root {
+        Some(keys) => {
+            let keys = keys.public_keys()?;
+            Some(paste_root(&entry(&keys)?, Some(&keys), prompter, clipboard, out).await?)
+        }
+        None => None,
     };
-    ceremony::check_response(&request_json, &response)?;
-    let mut json = serde_json::to_vec_pretty(&response)?;
-    json.push(b'\n');
-    write_new(files.response, &json, 0o644)?;
-    let response_sha256 = document_sha256(&json);
-    writeln!(out, "Wrote {} ({} signatures)", files.response.display(), response.signatures.len())?;
-    writeln!(out, "Response SHA-256: {response_sha256}")?;
-    Ok(response_sha256)
+    checked.sign(&root, next.as_ref(), response_path, out)
 }
 
 /// Checks a bundle's chain from the party's namespace to the roots that signed its op-cert; with
@@ -651,10 +845,8 @@ pub fn verify_bundle(bundle: &Path, root_pub: Option<&Path>, out: &mut dyn Write
     writeln!(out, "  issued at:  {}", cert.issued_at)?;
     writeln!(out, "The chain from the party's namespace to these roots verifies.")?;
     if let Some(path) = root_pub {
-        let public: RootPub = serde_json::from_slice(&read_bounded(path, MAX_PUBLIC_FILE_BYTES, "public root file")?)
-            .map_err(|e| anyhow!("{} is not a public root file: {e}", path.display()))?;
         ensure!(
-            public.public_keys()? == roots,
+            read_public(path)?.public_keys()? == roots,
             "the op-cert is signed by other roots than {}",
             path.display()
         );

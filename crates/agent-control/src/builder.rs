@@ -749,8 +749,8 @@ mod tests {
                 + max_party_len
                 <= crate::MAX_ENTRY_BYTES
         );
-        assert!(crate::MAX_LINK_BYTES + 450 <= crate::MAX_ENTRY_BYTES);
-        assert!(crate::MAX_LINK_BYTES + 417 - 3 * 5 <= crate::MAX_ENTRY_BYTES);
+        const { assert!(crate::MAX_LINK_BYTES + 450 <= crate::MAX_ENTRY_BYTES) };
+        const { assert!(crate::MAX_LINK_BYTES + 417 - 3 * 5 <= crate::MAX_ENTRY_BYTES) };
     }
 
     #[test]

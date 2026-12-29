@@ -138,6 +138,15 @@ pub(crate) fn applies(keys: &RemoteKeys, folder: &Path, party_id: &str, network:
     Ok(kept_registration(folder)?.is_some_and(|r| r.party_id == party_id))
 }
 
+/// Says again that the party is onboarded when its ledger steps ran from this folder and the record,
+/// as `keys` show it, orders nothing: whoever runs it may have missed the first time.
+pub(crate) fn tell_finished(keys: &RemoteKeys, folder: &Path, party_id: &str, network: &str, out: &mut dyn Write) -> Result<()> {
+    if keys.party_state == PartyState::Active && keys.ceremony_order.is_none() && ledger_steps_ran(folder, party_id, network)? {
+        writeln!(out, "Onboarded {party_id}.")?;
+    }
+    Ok(())
+}
+
 /// The done marker names the party and network whose ledger steps ran.
 fn done_text(party_id: &str, network: &str) -> String {
     format!("{party_id} {network}\n")
@@ -584,7 +593,9 @@ pub(crate) async fn run_command(
             (OnboardFlags { invite_code, agent_name, email }, wait_hours, None)
         }
         CeremonyCommands::Finish { request, response } => (OnboardFlags::default(), 24, Some((request, response))),
-        CeremonyCommands::Status | CeremonyCommands::ServerConfig { .. } => bail!("not an onboarding step"),
+        CeremonyCommands::Status | CeremonyCommands::ServerConfig { .. } | CeremonyCommands::FindParty { .. } => {
+            bail!("not an onboarding step")
+        }
     };
     ensure!((1..=flow::MAX_WAIT_HOURS).contains(&wait_hours), "--wait-hours is 1 to {}", flow::MAX_WAIT_HOURS);
     let limit = Duration::from_secs(wait_hours.saturating_mul(3_600));

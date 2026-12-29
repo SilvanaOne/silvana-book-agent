@@ -1,6 +1,7 @@
 //! Canonical encoding and verification of agent control documents.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(test, allow(clippy::string_slice, clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(
     not(test),
     allow(renamed_and_removed_lints),

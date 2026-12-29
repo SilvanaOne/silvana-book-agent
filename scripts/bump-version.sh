@@ -1,7 +1,7 @@
 #!/bin/sh
 # make bump [VERSION=X.Y.Z]: sets [workspace.package] version in Cargo.toml, and in Cargo.lock the version of
 # each crate that inherits it. Without VERSION=, proposes the next patch version X.Y.(Z+1) after confirmation.
-# Exit: 0 done, 1 refused, 2 cannot run; unless done, both files stay as they were.
+# The lockfiles below tools/ get it too. Exit: 0 done, 1 refused, 2 cannot run; unless done, all files stay as they were.
 set -u
 
 refuse() {
@@ -77,14 +77,23 @@ fi
 
 work=$(mktemp -d) || cannot "create a temporary directory"
 finished=
+# The tools have a workspace and a lockfile of their own, which also hold the version of our crates.
+tools='tools/hash-oracle tools/hash-oracle/fuzz tools/tx-replay'
+files="Cargo.toml Cargo.lock"
+for tool in $tools; do files="$files $tool/Cargo.lock"; done
+copy() {
+	for file in $files; do
+		mkdir -p "$2/$(dirname "$file")" && cp -p "$1/$file" "$2/$file" || return 1
+	done
+}
 cleanup() {
-	if [ -z "$finished" ] && ! cp -p "$work/Cargo.toml" "$work/Cargo.lock" .; then
-		echo "Cannot put Cargo.toml and Cargo.lock back; the copies are in $work" >&2
+	if [ -z "$finished" ] && ! copy "$work" .; then
+		echo "Cannot put Cargo.toml and the lockfiles back; the copies are in $work" >&2
 		return
 	fi
 	rm -rf "$work"
 }
-cp -p Cargo.toml Cargo.lock "$work/" || cannot "back up Cargo.toml and Cargo.lock"
+copy . "$work" || cannot "back up Cargo.toml and the lockfiles"
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -100,10 +109,19 @@ fi
 cargo metadata --locked --offline --format-version 1 >/dev/null ||
 	cannot "use the new Cargo.lock (see above); Cargo.toml and Cargo.lock are as they were."
 
+for tool in $tools; do
+	cargo update --workspace --offline --quiet --manifest-path "$tool/Cargo.toml" &&
+		cargo metadata --locked --offline --format-version 1 --manifest-path "$tool/Cargo.toml" >/dev/null ||
+		cannot "update $tool/Cargo.lock (see above); Cargo.toml and the lockfiles are as they were."
+	if diff "$work/$tool/Cargo.lock" "$tool/Cargo.lock" | grep '^[<>]' | grep -Evq '^[<>] version = "'; then
+		refuse "$tool/Cargo.lock needs more than the new version. Run cargo update --workspace --manifest-path $tool/Cargo.toml, then make check. Nothing changed."
+	fi
+done
+
 crates=$(diff "$work/Cargo.lock" Cargo.lock | grep -c '^> version = "')
 finished=1
 if [ "$old" = "$new" ] && [ "$crates" = 0 ]; then
 	echo "Cargo.toml and Cargo.lock already say $new."
 else
-	echo "Version $new is set in Cargo.toml and for $crates crates in Cargo.lock. Commit both files."
+	echo "Version $new is set in Cargo.toml and for $crates crates in Cargo.lock. Commit these files and the lockfiles below tools/."
 fi

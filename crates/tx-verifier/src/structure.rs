@@ -927,8 +927,8 @@ mod tests {
             &holding_cids[0],
             &[agent.as_str()],
         );
-        ta.nodes.extend(tb.nodes.drain(..));
-        ta.node_seeds.extend(tb.node_seeds.drain(..));
+        ta.nodes.append(&mut tb.nodes);
+        ta.node_seeds.append(&mut tb.node_seeds);
         ta.nodes.push(exercise_node("1000", root));
         ta.nodes.push(fetch_node("1001", read));
         ta.node_seeds.push(seed(1000, 9));

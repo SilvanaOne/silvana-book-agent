@@ -1,4 +1,5 @@
 //! Cloud Agent CLI — thin wrapper around the `orderbook-cloud-agent` library.
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -236,7 +237,7 @@ enum Commands {
         #[command(subcommand)]
         command: KeyCommands,
     },
-    /// Offline root keys: make a root folder, sign a ceremony request, check an op-cert bundle (no network)
+    /// Offline root keys: make one, sign ceremony requests with it, check an op-cert bundle (no network)
     Airgap {
         #[command(subcommand)]
         command: AirgapCommands,
@@ -444,45 +445,30 @@ fn log_last_error(text: &str) {
     }
 }
 
+#[expect(unsafe_code, reason = "first in main, before any other thread")]
 fn main() -> Result<()> {
     // SAFETY: first in main; no thread has started, and the process was given these pipes to own.
     unsafe { cloud_agent::control::prompt::take_pipes() }?;
     agent_logic::memory::configure_allocator();
     let mut cli = Cli::parse();
-    if let Commands::Airgap { command } = cli.command {
+    if let Commands::Airgap { command } = &cli.command {
         // Offline: no env file, config, logging or network.
-        let given = [
-            ("--party", cli.party.is_some()),
-            ("--private-key", cli.private_key.is_some()),
-            ("--quote-private-key", cli.quote_private_key.is_some()),
-            ("--env-file", cli.env_file.is_some()),
-            ("--config-dir", cli.config_dir.is_some()),
-            ("--dry-run", cli.dry_run),
-            ("--force", cli.force),
-            ("--confirm", cli.confirm),
-        ];
-        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
-            bail!("{flag} does not apply to airgap commands");
-        }
-        return run_on_runtime(cloud_agent::ceremony::airgap::run(command), SHUTDOWN_GRACE);
+        refuse_agent_flags(&cli, "airgap commands")?;
+        return run_on_runtime(cloud_agent::ceremony::airgap::run(command.clone()), SHUTDOWN_GRACE);
     }
-    if let Commands::Ceremony { command: cloud_agent::ceremony::flow::CeremonyCommands::ServerConfig { network, out } } = &cli.command {
+    if let Commands::Ceremony { command: CeremonyCommands::ServerConfig { network, out } } = &cli.command {
         // The rpc's public agent config, for a signer's operator: no env file, config or keys.
-        let given = [
-            ("--party", cli.party.is_some()),
-            ("--private-key", cli.private_key.is_some()),
-            ("--quote-private-key", cli.quote_private_key.is_some()),
-            ("--env-file", cli.env_file.is_some()),
-            ("--config-dir", cli.config_dir.is_some()),
-            ("--dry-run", cli.dry_run),
-            ("--force", cli.force),
-            ("--confirm", cli.confirm),
-        ];
-        if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
-            bail!("{flag} does not apply to ceremony server-config");
+        refuse_agent_flags(&cli, "ceremony server-config")?;
+        return run_on_runtime(cloud_agent::ceremony::server_config::run(network, out), SHUTDOWN_GRACE);
+    }
+    if let Commands::Ceremony { command: CeremonyCommands::FindParty { network, root_pub, party_start, out } } = &cli.command {
+        // Public facts of a party, for its recovery: no env file, config or keys.
+        refuse_agent_flags(&cli, "ceremony find-party")?;
+        let find = cloud_agent::ceremony::find_party::run(network, root_pub.as_deref(), party_start.as_deref(), out);
+        if !run_on_runtime(find, SHUTDOWN_GRACE)? {
+            std::process::exit(3);
         }
-        let (network, out) = (network.clone(), out.clone());
-        return run_on_runtime(async move { cloud_agent::ceremony::server_config::run(&network, &out).await }, SHUTDOWN_GRACE);
+        return Ok(());
     }
     // Env and directory changes happen here, while the process is still single-threaded.
     let config_dir = match cli.config_dir.take() {
@@ -523,6 +509,26 @@ fn main() -> Result<()> {
     }
     stop_store(STORE_STOP_LIMIT);
     ran
+}
+
+/// Refuses the flags of an agent for `command`, which needs no agent; `airgap root-pub` has a --party of
+/// its own, which the global one also shows.
+fn refuse_agent_flags(cli: &Cli, command: &str) -> Result<()> {
+    let own_party = matches!(cli.command, Commands::Airgap { command: AirgapCommands::RootPub { .. } });
+    let given = [
+        ("--party", cli.party.is_some() && !own_party),
+        ("--private-key", cli.private_key.is_some()),
+        ("--quote-private-key", cli.quote_private_key.is_some()),
+        ("--env-file", cli.env_file.is_some()),
+        ("--config-dir", cli.config_dir.is_some()),
+        ("--dry-run", cli.dry_run),
+        ("--force", cli.force),
+        ("--confirm", cli.confirm),
+    ];
+    if let Some((flag, _)) = given.iter().find(|(_, set)| *set) {
+        bail!("{flag} does not apply to {command}");
+    }
+    Ok(())
 }
 
 /// The command, once logging runs and the agent folder is set.
@@ -588,6 +594,7 @@ fn ethereum_rpc_in_file(current: Option<&str>, env_file: Option<&Path>) -> Optio
 
 /// In signer mode: the config from the signer, applied as an explicit env file is, with the
 /// store's control marker; then the store. Disk mode leaves everything as it is.
+#[expect(unsafe_code, reason = "startup only, before any thread starts")]
 fn start_signer_mode(daemon: bool) -> Result<()> {
     use agent_logic::signer::SignerMode;
     use agent_logic::store::StoreMode;
@@ -797,6 +804,7 @@ fn onboard_agent_toml(config: &Path, env_file: &Path, in_config_dir: bool) -> Pa
 
 /// An explicit `--env-file` overrides variables already set in the environment;
 /// the default `.env` search only fills in unset ones. Returns the file loaded and its body.
+#[expect(unsafe_code, reason = "startup only, before any thread starts")]
 fn load_env_file(path: Option<&Path>, onboarding: bool) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>> {
     let (file, overwrite) = match path {
         Some(path) if path.exists() => (path.to_path_buf(), true),
@@ -1331,13 +1339,13 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     }))))
 }
 
-#[expect(clippy::disallowed_methods, reason = "startup only, before any thread starts")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "startup only, before any thread starts")]
 fn use_ethereum_rpc(url: &str) {
     // SAFETY: called before the signer's and the log threads start; no other thread runs yet.
     unsafe { std::env::set_var("ETHEREUM_RPC_URL", url) };
 }
 
-#[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
 fn scrub_private_key_env() {
     // The sealed copy inside the config is the only one needed from here on.
     // SAFETY: no other thread reads the environment at this point.
@@ -2510,6 +2518,43 @@ mod tests {
     #[test]
     fn the_cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn find_party_takes_one_name_of_the_party_and_no_agent_flag() {
+        let by_start =
+            ["ceremony", "find-party", "--network", "devnet", "--party-start", "lp-1::1220abcdef01", "--out", "p.json"];
+        let parsed = parse(&by_start).unwrap();
+        assert!(matches!(parsed.command, Commands::Ceremony { command: CeremonyCommands::FindParty { .. } }));
+        refuse_agent_flags(&parsed, "ceremony find-party").unwrap();
+        assert!(parse(&["ceremony", "find-party", "--network", "devnet", "--out", "p.json"]).is_err());
+        assert!(parse(&[&by_start[..], &["--root-pub", "root-pub.json"]].concat()).is_err());
+        let with_party = parse(&[&by_start[..], &["--party", "lp-1::1220"]].concat()).unwrap();
+        assert!(refuse_agent_flags(&with_party, "ceremony find-party").is_err());
+    }
+
+    #[test]
+    fn airgap_commands_take_no_agent_flag_but_root_pub_its_party() {
+        let party = "lp-1::1220abcdef01";
+        for args in [
+            ["airgap", "root-pub", "--dir", "d", "--party", party],
+            ["--party", party, "airgap", "root-pub", "--dir", "d"],
+        ] {
+            let parsed = parse(&args).unwrap();
+            refuse_agent_flags(&parsed, "airgap commands").unwrap();
+            let Commands::Airgap { command: AirgapCommands::RootPub { party: named, .. } } = parsed.command else {
+                panic!("{args:?}");
+            };
+            assert_eq!(named.as_deref(), Some(party), "{args:?}");
+        }
+        for (args, flag) in [
+            (["airgap", "session", "--dir", "d", "--party", party], "--party"),
+            (["airgap", "root-pub", "--dir", "d", "--private-key", "x"], "--private-key"),
+            (["airgap", "root-pub", "--dir", "d", "--env-file", "x"], "--env-file"),
+        ] {
+            let refused = refuse_agent_flags(&parse(&args).unwrap(), "airgap commands").unwrap_err();
+            assert_eq!(refused.to_string(), format!("{flag} does not apply to airgap commands"), "{args:?}");
+        }
     }
 
     #[test]

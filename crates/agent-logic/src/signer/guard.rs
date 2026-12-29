@@ -604,7 +604,7 @@ mod tests {
             .unwrap();
         let link_signed = old_signer.sign_control_entry(&link_pending).unwrap();
 
-        let log1 = agent_control::verify_log(Network::Devnet, &party, &[link_signed.clone()])
+        let log1 = agent_control::verify_log(Network::Devnet, &party, std::slice::from_ref(&link_signed))
             .unwrap();
         let state1 = replay(&log1, &agent_control::PolicyDocuments::default()).unwrap();
         let rot_pending = EntryBuilder::new(&state1)

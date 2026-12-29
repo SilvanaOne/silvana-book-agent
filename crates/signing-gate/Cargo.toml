@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "The checks run before a party's operational or quote key signs"
 
 [features]
@@ -36,3 +37,6 @@ tx-verifier = { path = "../tx-verifier" }
 ed25519-dalek.workspace = true
 test-keys = { path = "../test-keys", features = ["ed25519", "k256", "mldsa65", "p384"] }
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

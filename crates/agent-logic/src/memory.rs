@@ -7,6 +7,7 @@
 //! pages back to the kernel without external C allocator dependencies.
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code, reason = "two calls of glibc: each block says why it is sound")]
 mod sys {
     use core::ffi::c_int;
 

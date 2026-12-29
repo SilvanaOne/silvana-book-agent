@@ -1,5 +1,7 @@
 //! Captured devnet records: CC transfers, traffic top-ups, splits and batch payments.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use common::Captured;

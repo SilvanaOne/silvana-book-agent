@@ -7,6 +7,8 @@
 //! scheme does not cover, a time or count beyond what the encoding holds) or a scheme name it
 //! does not implement. The same seed gives the same transaction.
 
+#![allow(clippy::indexing_slicing, reason = "a generator for the tests: a wrong index only stops one of them")]
+
 use api::interactive as ipb;
 use api::interactive::transaction::v1 as node;
 use api::value::Sum;

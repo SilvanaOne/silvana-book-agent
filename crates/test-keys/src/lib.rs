@@ -2,6 +2,8 @@
 //! when it is set, else 32 bytes from the OS. A panic prints the seed, so a run can be repeated.
 
 #![forbid(unsafe_code)]
+#![allow(clippy::panic, reason = "only tests use this crate, and a panic stops the test")]
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::string_slice, clippy::arithmetic_side_effects, clippy::dbg_macro, clippy::print_stdout, clippy::disallowed_methods))]
 
 use std::cell::Cell;

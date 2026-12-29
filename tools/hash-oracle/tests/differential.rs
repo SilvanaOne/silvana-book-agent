@@ -2,6 +2,8 @@
 //! vectors, the captured transactions in tx-verifier's fixtures, generated transactions
 //! and mutated bytes. The two must answer alike every time: the same hash, or no hash.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 

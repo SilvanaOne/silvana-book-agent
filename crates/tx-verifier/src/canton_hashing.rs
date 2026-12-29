@@ -897,7 +897,8 @@ pub fn hash_prepared_transaction(
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
-    clippy::arithmetic_side_effects
+    clippy::arithmetic_side_effects,
+    reason = "a test that fails only stops the test"
 )]
 mod tests {
     //! Canton's own vectors (`protocol/hash/v2/` and `v3/`, `NodeHashTest.scala`

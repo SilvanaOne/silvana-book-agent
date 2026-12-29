@@ -4566,10 +4566,14 @@ name = "LP test"
 
     #[test]
     fn test_rfq_v2_assemble_env_overrides_and_validation() {
+        #[expect(unsafe_code, reason = "a test, and only std reads these variables")]
         fn set(k: &str, v: &str) {
+            // SAFETY: std, which the config reads them through, locks the environment.
             unsafe { std::env::set_var(k, v) }
         }
+        #[expect(unsafe_code, reason = "a test, and only std reads these variables")]
         fn unset(k: &str) {
+            // SAFETY: as above.
             unsafe { std::env::remove_var(k) }
         }
 
@@ -4910,7 +4914,8 @@ max_quantity = "0"
         fn v2(c: &mut BaseConfig) -> &mut RfqV2Config {
             c.liquidity_provider.as_mut().unwrap().rfq_v2.as_mut().unwrap()
         }
-        let cases: Vec<(&str, fn(&mut BaseConfig))> = vec![
+        type Change = fn(&mut BaseConfig);
+        let cases: Vec<(&str, Change)> = vec![
             ("SETTLEMENT_THREAD_COUNT", |c| c.settlement_thread_count = 0),
             ("SETTLEMENT_THREAD_COUNT", |c| c.settlement_thread_count = 1025),
             ("MERGE_POLL_INTERVAL_SEC", |c| c.merge_poll_interval_sec = 0),
@@ -5477,7 +5482,6 @@ mod control_section_tests {
     /// strict pass; none is listed by default.
     #[test]
     #[ignore]
-    #[allow(clippy::disallowed_methods)]
     fn listed_agent_toml_files_pass_the_strict_pass() {
         let list = std::env::var("AGENT_TOML_FILES").unwrap_or_default();
         let mut read = 0;
@@ -5735,9 +5739,10 @@ mod control_section_tests {
     }
 
     #[test]
-    #[allow(clippy::disallowed_methods)]
+    #[expect(unsafe_code, reason = "a test, and only std reads this variable")]
     fn an_agent_whose_controller_section_names_its_own_party_is_refused() {
         // The same DSO the other env tests set.
+        // SAFETY: std, which the config reads it through, locks the environment.
         unsafe { std::env::set_var("DSO", "dso::1220aa") };
         let toml = format!("[controller]\nkey_file = \"k\"\nagent_party = \"{PARTY}\"\n");
         let assemble = |party: &str| {

@@ -35,10 +35,34 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.8.3"
+version = "0.8.4"
 edition = "2024"
 authors = ["DFST"]
 license = "Apache-2.0"
+# In each crate: publish.workspace = true, and a table [lints] with workspace = true.
+publish = false
+
+# Files with a group of lints switched off. The kit reads this list.
+[workspace.metadata.ci-kit]
+generated = { "crates/tx-verifier/src/decode.rs" = "its module canton_proto is what prost writes from Canton's proto files" }
+
+[workspace.lints.rust]
+# A file that needs unsafe code starts with #![allow(unsafe_code, reason = "...")]. A crate without any: #![forbid(unsafe_code)].
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+panic = "warn"
+string_slice = "warn"
+todo = "warn"
+unchecked_time_subtraction = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"
 
 [workspace.dependencies]
 # Core dependencies with consistent versions across all crates

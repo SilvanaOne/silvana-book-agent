@@ -3,6 +3,7 @@ name = "cloud-agent"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 # Shared logic
@@ -95,3 +96,6 @@ p384 = { workspace = true }
 # Keys made at run time, a WebAuthn key among them.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384", "k256"] }
+
+[lints]
+workspace = true

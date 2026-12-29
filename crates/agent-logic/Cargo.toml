@@ -3,6 +3,7 @@ name = "agent-logic"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 orderbook-proto = { path = "../orderbook-proto" }
@@ -49,9 +50,13 @@ test-keys = { path = "../test-keys", features = ["ed25519"], optional = true }
 # The testkit items, for the integration tests of this crate.
 agent-logic = { path = ".", features = ["testkit"] }
 agent-store = { path = "../agent-store", features = ["testing", "grpc-server", "dir"] }
+signing-gate = { path = "../signing-gate", features = ["testkit"] }
 test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384"] }
 tokio-stream = { workspace = true, features = ["net"] }
 
 [features]
 # Control logs with keys made at run time, and a store in memory, for tests of dependent crates.
 testkit = ["agent-store/testing", "dep:test-keys"]
+
+[lints]
+workspace = true

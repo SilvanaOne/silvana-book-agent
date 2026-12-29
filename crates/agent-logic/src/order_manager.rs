@@ -3738,7 +3738,7 @@ mod grid_plan_tests {
         // Probe age: never probed, or due again
         assert!(!can_park(&short, 3, 3, empty, None));
         assert!(!can_park(&short, 3, 3, empty, Some(UNFUNDED_PROBE)));
-        assert!(can_park(&short, 3, 3, empty, Some(UNFUNDED_PROBE - Duration::from_millis(1))));
+        assert!(can_park(&short, 3, 3, empty, Some(UNFUNDED_PROBE.saturating_sub(Duration::from_millis(1)))));
         // Unknown never parks
         assert!(!can_park(&funding(Unknown, Short), 3, 3, empty, fresh));
         assert!(!can_park(&funding(Short, Unknown), 0, 3, empty, fresh));
