@@ -899,6 +899,23 @@ impl ControlContext {
         Ok(context)
     }
 
+    /// The context of an op recovery, whose `config` is the pending pair's: the log still ends under
+    /// `lost`, so its state is read under that key, and nothing opens a session of that pair.
+    pub fn open_for_recovery(
+        config: BaseConfig,
+        env: &ControlEnv,
+        env_file: Option<PathBuf>,
+        lost: &AgentKey,
+    ) -> Result<Self> {
+        let env = control_env(&config, env.clone());
+        let (network, party, store) = Self::parts(&config, &env)?;
+        let signer = agent_logic::signer::resolve_with(&config.private_key, &ControlEnv::default())?;
+        let guard = Arc::new(ControlGuard::unlinked(lost.clone()));
+        let marker = env.marker()?;
+        let platform = RwLock::new(PlatformParties::from_config(&config));
+        Ok(Self { config, network, party, store, signer, guard, marker, env_file, platform })
+    }
+
     /// The env file the marker goes to; signing needs it.
     pub fn require_env_file(&self) -> Result<&Path> {
         self.env_file.as_deref().ok_or_else(|| {

@@ -450,7 +450,8 @@ fn log_page(state: &mut FakeState, caller: Caller, request: GetAgentControlLogRe
     let recorded_ok = state.recorded_head.is_none_or(|head| {
         prefix.as_ref().is_some_and(|log| log.entry(head.seq).is_some_and(|e| *e.hash() == head.hash))
     });
-    let (verification, stored, broken_at) = match (&prefix, tip > verified || !recorded_ok) {
+    let vanished = prefix.is_none() && state.accepted_head.is_some();
+    let (verification, stored, broken_at) = match (&prefix, tip > verified || !recorded_ok || vanished) {
         (_, true) => (ControlVerification::Broken, head_proto(state.recorded_head), Some(verified + 1)),
         (Some(log), false) => (ControlVerification::Verified, head_proto(Some(log.head())), None),
         (None, false) => (ControlVerification::Unlinked, head_proto(None), None),
@@ -2511,6 +2512,43 @@ mod tests {
         let (result, _) = agent.run(add_ed25519(0x56, true), &[]).await;
         result.unwrap();
         assert_eq!(rpc.seqs(), vec![1, 2, 3, 4, 5]);
+    }
+
+    #[tokio::test]
+    async fn a_recovery_goes_on_without_a_log_only_if_nothing_says_that_there_is_one() {
+        let rpc = FakeRpc::start().await;
+        let agent = TestAgent::temp(&rpc, "recovery-no-log");
+        let lost = test_keys::ed25519::signing_key("cloud_agent.control.recovery.lost").verifying_key().to_bytes();
+        let taken = async || {
+            let (config, env_file) = (agent.config.clone(), Some(agent.env_file.clone()));
+            let lost = agent_control::AgentKey::Ed25519(lost);
+            let ctx = ControlContext::open_for_recovery(config, &agent.env(), env_file, &lost).unwrap();
+            let client = super::super::ControlRpc::connect(&ctx.config).await.unwrap();
+            let mut out = Vec::new();
+            let taken = super::super::sync::take_log(&ctx, &client, &mut out).await;
+            (taken.map_err(|e| format!("{e:#}")), String::from_utf8(out).unwrap())
+        };
+        let (went_on, said) = taken().await;
+        assert!(went_on.unwrap() && said.contains("as for an agent that is not linked"), "{said}");
+
+        let chain = TestChain::build(agent.seed, &agent.party, Network::Devnet, 1).unwrap();
+        rpc.hold(&chain.entries);
+        rpc.state().entries[0].canonical.push(b'x');
+        let (refused, said) = taken().await;
+        assert!(refused.unwrap_err().contains("does not verify from its first entry") && said.is_empty(), "{said}");
+
+        // The rpc knows the party as linked, and has neither a row nor a head of its log.
+        let head = HeadRef { seq: 1, hash: *chain.entries[0].hash() };
+        *rpc.state() = FakeState { accepted_head: Some(head), ..FakeState::default() };
+        let (refused, said) = taken().await;
+        assert!(refused.unwrap_err().contains("does not verify from its first entry") && said.is_empty(), "{said}");
+
+        *rpc.state() = FakeState::default();
+        let marker = ControlMarker { network: Network::Devnet, head };
+        crate::upsert_env_value(&agent.env_file, MARKER_ENV, &marker.to_string()).unwrap();
+        let (refused, said) = taken().await;
+        assert!(refused.unwrap_err().contains("says that this agent is linked") && said.is_empty(), "{said}");
+        assert!(agent.head().is_none());
     }
 
     fn row_of(entry: &SignedEntry) -> ControlLogEntry {

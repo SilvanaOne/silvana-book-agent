@@ -7,7 +7,8 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use message_signing::agent_session::{
-    CompositeSessionCert, OperationalKeyCert, SessionScopes, SignedRootRotationLink, encode_root_link_signatures,
+    CompositeSessionCert, OperationalKeyCert, RootRotationLink, SessionScopes, SignedRootRotationLink,
+    encode_root_link_signatures,
 };
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use serde::{Deserialize, Serialize};
@@ -143,7 +144,7 @@ pub enum PolicyMode {
     Enforce,
 }
 
-/// An operational pair: the backend's reference to each key and its SPKI in hex.
+/// An operational pair: the backend's reference to each key, empty for a lost pair, and its SPKI in hex.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpKeys {
@@ -408,6 +409,7 @@ pub struct PartyRecord {
     pub op_keys: KeySlots<OpKeys>,
     pub quote_key: KeySlots<QuoteKey>,
     pub root_keys: KeySlots<RootKeys>,
+    /// None before the onboarding, and while the roots recover a party whose current pair is lost.
     #[serde(default)]
     pub op_cert: Option<OpCert>,
     #[serde(default)]
@@ -446,6 +448,60 @@ pub fn spki(hex_spki: &str, spec: PartyKeySpec) -> Result<PartyPublicKey> {
     let key = PartyPublicKey::from_bytes(&raw).map_err(|e| anyhow!("invalid SPKI: {e}"))?;
     ensure!(key.key_spec() == spec, "SPKI of another key type");
     Ok(key)
+}
+
+/// The roots own the party's namespace: at serial 1 they founded it, above it one link per serial,
+/// signed by the roots on both of its sides, leads from the founding roots to them.
+pub fn verify_root_links(
+    network: &str,
+    party_id: &str,
+    dnd_serial: u32,
+    current: &RootKeys,
+    links: &[RootLinkBytes],
+) -> Result<()> {
+    let (_, namespace) = party_id
+        .split_once("::")
+        .ok_or_else(|| anyhow!("the party id names no namespace"))?;
+    let mut roots = current.public_keys().context("the root keys")?;
+    let mut serial = dnd_serial;
+    for link in links.iter().rev() {
+        let parsed = RootRotationLink::parse_canonical(&link.canonical)?;
+        ensure!(
+            parsed.network == network && parsed.party_id == party_id,
+            "a root link names another party or network"
+        );
+        let new = [parsed.new_root_p384_public_key, parsed.new_root_mldsa65_public_key];
+        ensure!(parsed.to_dnd_serial == serial && new == roots, "the root links do not lead to the current roots");
+        let old = [parsed.old_root_p384_public_key, parsed.old_root_mldsa65_public_key];
+        for ([p384, mldsa65], signature) in [(&old, &link.old_root_signature), (&new, &link.new_root_signature)] {
+            message_signing::verify_composite_p384_mldsa65_canonical(p384, mldsa65, &link.canonical, signature)
+                .context("a root link lacks a signature of its roots")?;
+        }
+        roots = old;
+        serial = parsed.from_dnd_serial;
+    }
+    ensure!(serial == 1, "no root link leads to namespace serial {serial}");
+    let [p384, mldsa65] = &roots;
+    let owned = message_signing::compute_decentralized_namespace(&[
+        &p384.canton_fingerprint(),
+        &mldsa65.canton_fingerprint(),
+    ])?;
+    ensure!(owned == namespace, "the roots do not own the party's namespace");
+    Ok(())
+}
+
+/// Each root link's canonical bytes and the old and new roots' signatures.
+pub(crate) fn root_link_bytes(links: &[RootLink]) -> Result<Vec<RootLinkBytes>> {
+    links
+        .iter()
+        .map(|link| {
+            Ok(RootLinkBytes {
+                canonical: b64("canonical_b64", &link.canonical_b64)?,
+                old_root_signature: b64("old_root_signature_b64", &link.old_root_signature_b64)?,
+                new_root_signature: b64("new_root_signature_b64", &link.new_root_signature_b64)?,
+            })
+        })
+        .collect()
 }
 
 fn b64(field: &str, value: &str) -> Result<Vec<u8>> {
@@ -494,6 +550,7 @@ impl PartyRecord {
             atomic_quote::point_from_spki(&slot.spki).map_err(|_| anyhow!("invalid quote SPKI"))?;
         }
         self.check_pending_keys_differ()?;
+        self.check_key_refs()?;
         ensure!(
             self.root_links.len() <= message_signing::agent_session::MAX_ROOT_ROTATION_LINKS,
             "more than {} root links",
@@ -506,7 +563,7 @@ impl PartyRecord {
         );
         self.rules()?;
         if self.state != PartyState::Provisioning {
-            ensure!(self.op_cert.is_some(), "an onboarded party needs its op-cert");
+            ensure!(self.op_cert.is_some() || self.op_pair_lost(), "an onboarded party needs its op-cert");
             ensure!(self.dnd_serial >= 1 && self.ptp_serial >= 1, "serials start at 1");
         }
         if let Some(order) = self.ceremony_order {
@@ -590,6 +647,38 @@ impl PartyRecord {
         Ok(())
     }
 
+    /// Whether the current operational pair is lost: the roots recover the party without its op-cert,
+    /// and the pair stands there by its public keys alone.
+    pub fn op_pair_lost(&self) -> bool {
+        self.op_cert.is_none()
+            && self.state == PartyState::RotatingOp
+            && self.ceremony_order == Some(CeremonyKind::OpRecovery)
+    }
+
+    /// The backend's reference to every key the record holds, current, pending and previous; a lost
+    /// pair has none.
+    pub fn key_refs(&self) -> Vec<&str> {
+        let (op, quote) = (&self.op_keys, &self.quote_key);
+        let current = (!self.op_pair_lost()).then_some(&op.current);
+        let pairs = [current, op.pending.as_ref(), op.previous.as_ref()].into_iter().flatten();
+        let quotes = [Some(&quote.current), quote.pending.as_ref(), quote.previous.as_ref()].into_iter().flatten();
+        pairs
+            .flat_map(|pair| [pair.p384_ref.as_str(), pair.mldsa65_ref.as_str()])
+            .chain(quotes.map(|key| key.key_ref.as_str()))
+            .collect()
+    }
+
+    /// Every key has its reference, but for a lost pair, which has none.
+    fn check_key_refs(&self) -> Result<()> {
+        let current = &self.op_keys.current;
+        ensure!(
+            !self.op_pair_lost() || (current.p384_ref.is_empty() && current.mldsa65_ref.is_empty()),
+            "a lost operational pair has no key references"
+        );
+        ensure!(self.key_refs().iter().all(|key_ref| !key_ref.is_empty()), "a key has no reference");
+        Ok(())
+    }
+
     /// The quote limits and count caps within their bounds.
     fn check_limits(&self) -> Result<()> {
         let quotes = &self.quote_limits;
@@ -648,15 +737,19 @@ impl PartyRecord {
         ))
     }
 
-    /// Each root link's canonical bytes and the old and new roots' signatures.
+    /// [`root_link_bytes`] of the record's links.
     pub fn root_link_bytes(&self) -> Result<Vec<RootLinkBytes>> {
-        self.root_links
-            .iter()
+        root_link_bytes(&self.root_links)
+    }
+
+    /// The root links as a session certificate carries them.
+    pub(crate) fn signed_root_links(&self) -> Result<Vec<SignedRootRotationLink>> {
+        self.root_link_bytes()?
+            .into_iter()
             .map(|link| {
-                Ok(RootLinkBytes {
-                    canonical: b64("canonical_b64", &link.canonical_b64)?,
-                    old_root_signature: b64("old_root_signature_b64", &link.old_root_signature_b64)?,
-                    new_root_signature: b64("new_root_signature_b64", &link.new_root_signature_b64)?,
+                Ok(SignedRootRotationLink {
+                    signatures_4of4: encode_root_link_signatures(&link.old_root_signature, &link.new_root_signature)?,
+                    link_canonical: link.canonical,
                 })
             })
             .collect()
@@ -717,35 +810,18 @@ impl PartyRecord {
     }
 
     /// The roots own the party's namespace through the root links, and the op-cert binds the
-    /// current pair and serials under them; before onboarding, only the namespace is checked.
+    /// current pair and serials under them; without an op-cert, only the roots are checked.
     pub fn check_chain(&self) -> Result<()> {
+        let roots = &self.root_keys.current;
         if self.state == PartyState::Provisioning && self.op_cert.is_none() {
             ensure!(self.root_links.is_empty(), "a party before onboarding has no root links");
-            let namespace = self
-                .party_id
-                .split_once("::")
-                .map(|(_, namespace)| namespace)
-                .ok_or_else(|| anyhow!("record party_id is not a party id"))?;
-            let [p384, mldsa65] = self.root_keys.current.public_keys()?;
-            let owned = message_signing::compute_decentralized_namespace(&[
-                &p384.canton_fingerprint(),
-                &mldsa65.canton_fingerprint(),
-            ])?;
-            ensure!(owned == namespace, "the roots do not own the party's namespace");
-            return Ok(());
+            return verify_root_links(&self.network, &self.party_id, 1, roots, &[]);
+        }
+        if self.op_pair_lost() {
+            return verify_root_links(&self.network, &self.party_id, self.dnd_serial, roots, &self.root_link_bytes()?);
         }
         let (op_cert_canonical, op_cert_root_signature) = self.op_cert_bytes()?;
         let [op_p384, op_mldsa65] = self.op_keys.current.public_keys()?;
-        let root_links = self
-            .root_link_bytes()?
-            .into_iter()
-            .map(|link| {
-                Ok(SignedRootRotationLink {
-                    signatures_4of4: encode_root_link_signatures(&link.old_root_signature, &link.new_root_signature)?,
-                    link_canonical: link.canonical,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         let chain = CompositeSessionCert {
             network: self.network.clone(),
             party_id: self.party_id.clone(),
@@ -755,7 +831,7 @@ impl PartyRecord {
             op_mldsa65_public_key: op_mldsa65.clone(),
             op_cert_canonical,
             op_cert_root_signature,
-            root_links,
+            root_links: self.signed_root_links()?,
             session_public_key: op_mldsa65,
             scopes: SessionScopes::empty(),
             not_before: 0,
@@ -763,7 +839,7 @@ impl PartyRecord {
             nonce: String::new(),
         };
         let cert = chain.verify_delegation_chain()?;
-        let [root_p384, root_mldsa65] = self.root_keys.current.public_keys()?;
+        let [root_p384, root_mldsa65] = roots.public_keys()?;
         ensure!(
             cert.root_p384_public_key == root_p384 && cert.root_mldsa65_public_key == root_mldsa65,
             "the op-cert names other roots than the record's current ones"
@@ -1041,6 +1117,129 @@ pub(crate) mod tests {
         let mut swapped = sample_record();
         swapped.op_keys.current.p384_spki = mldsa65_spki_hex("swapped");
         assert!(swapped.check().is_err());
+    }
+
+    /// The recovery of a lost pair, at namespace serial 1 and, after a root rotation, at 2.
+    fn lost_pairs() -> [PartyRecord; 2] {
+        [false, true].map(|rotated| crate::local::sample::lost_pair_recovery("lp-1", rotated).unwrap().0)
+    }
+
+    #[test]
+    fn only_the_recovery_of_a_lost_pair_goes_without_its_op_cert() {
+        for record in lost_pairs() {
+            assert!(record.op_pair_lost());
+            let json = serde_json::to_string(&record).unwrap();
+            assert_eq!(PartyRecord::from_json(&json).unwrap(), record);
+        }
+        let [lost, _] = lost_pairs();
+        for (state, order) in [
+            (PartyState::RotatingOp, Some(CeremonyKind::OpRotation)),
+            (PartyState::RotatingOp, None),
+            (PartyState::Active, None),
+            (PartyState::Active, Some(CeremonyKind::Genesis)),
+            (PartyState::Retiring, None),
+        ] {
+            let mut other = lost.clone();
+            (other.state, other.ceremony_order) = (state, order);
+            assert!(!other.op_pair_lost());
+            assert!(other.check().is_err(), "{state:?} {order:?}");
+            (other.op_keys.current.p384_ref, other.op_keys.current.mldsa65_ref) = ("op-p384".into(), "op-mldsa65".into());
+            let refused = other.check().unwrap_err().to_string();
+            assert!(refused.contains("needs its op-cert"), "{state:?} {order:?}: {refused}");
+        }
+        let mut onboarding = lost.clone();
+        onboarding.ceremony_order = Some(CeremonyKind::Onboarding);
+        assert!(onboarding.check().is_err(), "an onboarding while it rotates");
+        onboarding.state = PartyState::Provisioning;
+        assert!(onboarding.check().is_err(), "an onboarding of a pair without references");
+        let mut alone = lost;
+        alone.op_keys.pending = None;
+        assert!(alone.check().is_err(), "no pending pair");
+    }
+
+    #[test]
+    fn every_key_but_a_lost_pair_s_has_its_reference() {
+        let [lost, _] = lost_pairs();
+        assert_eq!(lost.key_refs(), ["p384-31", "mldsa65-32", "quote"]);
+        let mut held = crate::local::sample::op_recovery("lp-1").unwrap().0;
+        held.op_keys.previous = Some(crate::local::sample::op_pair(51, 52).unwrap());
+        held.quote_key.previous = Some(held.quote_key.current.clone());
+        held.check().unwrap();
+        assert_eq!(
+            held.key_refs(),
+            ["op-p384", "op-mldsa65", "p384-31", "mldsa65-32", "p384-51", "mldsa65-52", "quote", "quote"]
+        );
+
+        type Edit = fn(&mut PartyRecord);
+        let new_keys: [(&str, Edit); 3] = [
+            ("the pending P-384 key", |r| r.op_keys.pending.as_mut().unwrap().p384_ref.clear()),
+            ("the pending ML-DSA-65 key", |r| r.op_keys.pending.as_mut().unwrap().mldsa65_ref.clear()),
+            ("the quote key", |r| r.quote_key.current.key_ref.clear()),
+        ];
+        let old_keys: [(&str, Edit); 4] = [
+            ("the current P-384 key", |r| r.op_keys.current.p384_ref.clear()),
+            ("the current ML-DSA-65 key", |r| r.op_keys.current.mldsa65_ref.clear()),
+            ("the previous pair", |r| r.op_keys.previous.as_mut().unwrap().p384_ref.clear()),
+            ("the previous quote key", |r| r.quote_key.previous.as_mut().unwrap().key_ref.clear()),
+        ];
+        let refused = |record: &PartyRecord, what: &str, edit: Edit| {
+            let mut other = record.clone();
+            edit(&mut other);
+            let refused = other.check().unwrap_err().to_string();
+            assert!(refused.contains("a key has no reference"), "{what}: {refused}");
+        };
+        for (what, edit) in new_keys {
+            refused(&lost, what, edit);
+            refused(&held, what, edit);
+        }
+        for (what, edit) in old_keys {
+            refused(&held, what, edit);
+        }
+        for half in [|pair: &mut OpKeys| pair.p384_ref = "op".into(), |pair: &mut OpKeys| pair.mldsa65_ref = "op".into()] {
+            let mut named = lost.clone();
+            half(&mut named.op_keys.current);
+            assert!(named.check().is_err(), "a lost pair with a reference");
+        }
+    }
+
+    #[test]
+    fn the_roots_of_a_lost_pair_s_party_own_its_namespace_through_the_links() {
+        let [founded, rotated] = lost_pairs();
+        assert_eq!((founded.dnd_serial, founded.root_links.len()), (1, 0));
+        assert_eq!((rotated.dnd_serial, rotated.root_links.len()), (2, 1));
+        founded.check_chain().unwrap();
+        rotated.check_chain().unwrap();
+
+        let elsewhere = crate::local::sample::lost_pair_recovery("lp-2", true).unwrap().0;
+        type Edit<'a> = Box<dyn Fn(&mut PartyRecord) + 'a>;
+        let edits: [(&str, &PartyRecord, Edit<'_>); 10] = [
+            ("foreign roots", &founded, Box::new(|r| r.root_keys.current = rotated.root_keys.current.clone())),
+            ("serial 2 without a link", &founded, Box::new(|r| r.dnd_serial = 2)),
+            ("a link at serial 1", &founded, Box::new(|r| r.root_links = rotated.root_links.clone())),
+            ("rotated roots without their link", &rotated, Box::new(|r| r.root_links.clear())),
+            ("rotated roots at serial 1", &rotated, Box::new(|r| r.dnd_serial = 1)),
+            ("a link too few", &rotated, Box::new(|r| r.dnd_serial = 3)),
+            ("a link twice", &rotated, Box::new(|r| r.root_links.push(rotated.root_links[0].clone()))),
+            ("the founding roots after the link", &rotated, Box::new(|r| r.root_keys.current = founded.root_keys.current.clone())),
+            ("another party's link", &rotated, Box::new(|r| r.root_links = elsewhere.root_links.clone())),
+            ("another network's link", &rotated, Box::new(|r| r.network = "mainnet".into())),
+        ];
+        for (what, record, edit) in edits {
+            let mut other = record.clone();
+            edit(&mut other);
+            assert!(other.check_chain().is_err(), "{what}");
+        }
+        let link = &rotated.root_links[0];
+        for (old, new) in [
+            (&link.old_root_signature_b64, &link.old_root_signature_b64),
+            (&link.new_root_signature_b64, &link.new_root_signature_b64),
+        ] {
+            let mut other = rotated.clone();
+            other.root_links[0].old_root_signature_b64 = old.clone();
+            other.root_links[0].new_root_signature_b64 = new.clone();
+            let refused = format!("{:#}", other.check_chain().unwrap_err());
+            assert!(refused.contains("lacks a signature of its roots"), "{refused}");
+        }
     }
 
     #[test]

@@ -22,6 +22,10 @@ service AgentSessionService {
 
   // Immediately revoke an active session certificate (signed by the party key).
   rpc RevokeSession(RevokeSessionRequest) returns (RevokeSessionResponse);
+
+  // Find the composite parties that a root pair owns now. No login: the answer holds only topology
+  // facts and public keys. Unknown roots and roots replaced since both give an empty list.
+  rpc GetPartyByRootKeys(GetPartyByRootKeysRequest) returns (GetPartyByRootKeysResponse);
 }
 
 message AgentSessionCredential {
@@ -60,4 +64,62 @@ message RevokeSessionRequest {
 
 message RevokeSessionResponse {
   bool revoked = 1;
+}
+
+// The public keys of a P-384 + ML-DSA-65 pair.
+message CompositePublicKeys {
+  // X.509 SPKI DER, 120 bytes.
+  bytes p384_spki = 1;
+  // X.509 SPKI DER, 1974 bytes.
+  bytes mldsa65_spki = 2;
+}
+
+message GetPartyByRootKeysRequest {
+  oneof by {
+    // Both root public keys.
+    CompositePublicKeys root_keys = 1;
+    // The start of the party id: the whole hint, `::` and at least the first 12 characters of the namespace.
+    string party_id_prefix = 2;
+  }
+}
+
+message GetPartyByRootKeysResponse {
+  // At most 8 parties, each with an active root pair and an active operational pair.
+  repeated PartyByRootKeys parties = 1;
+}
+
+message PartyByRootKeys {
+  string party_id = 1;
+  // Serial of the party's namespace (DecentralizedNamespaceDefinition).
+  uint32 dnd_serial = 2;
+  CompositePublicKeys root_keys = 3;
+  uint32 root_threshold = 4;
+  // Serial of the party's hosting (PartyToParticipant).
+  uint32 ptp_serial = 5;
+  CompositePublicKeys operational_keys = 6;
+  uint32 operational_threshold = 7;
+  repeated PartyHost hosts = 8;
+  uint32 confirmation_threshold = 9;
+  // The root rotations from serial 1 to `dnd_serial`, in order; empty at serial 1.
+  repeated SignedRootLink root_links = 10;
+}
+
+// A participant that hosts the party.
+message PartyHost {
+  // With its `PAR::` prefix.
+  string participant_uid = 1;
+  // Canton's ParticipantPermission: 2 confirms, 3 observes.
+  int32 permission = 2;
+  // The participant is still being added.
+  bool onboarding = 3;
+}
+
+// One root rotation, as a session certificate carries it.
+message SignedRootLink {
+  // Canonical UTF-8 bytes of the `scheme=silvana.party-root-link.v1` document.
+  bytes canonical = 1;
+  // The framed 2-of-2 signature of the roots before the rotation.
+  bytes old_root_signature = 2;
+  // The framed 2-of-2 signature of the roots after it.
+  bytes new_root_signature = 3;
 }

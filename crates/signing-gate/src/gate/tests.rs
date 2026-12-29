@@ -617,7 +617,7 @@ fn recovery_cert(
         op_mldsa65_public_key: op_mldsa65,
         op_cert_canonical,
         op_cert_root_signature,
-        root_links: Vec::new(),
+        root_links: record.signed_root_links().unwrap(),
         session_public_key: message_signing::PartyPublicKey::from_ml_dsa_65_raw(&session.into_bytes()).unwrap(),
         scopes: SessionScopes::from_flags(true, true, false),
         not_before: now,
@@ -744,6 +744,116 @@ async fn a_recovery_signs_nothing_with_the_old_pair() {
         .await;
     assert!(trace.refusal.is_none(), "a plain rotation still signs with the current pair: {:?}", trace.refusal);
     assert_eq!(signed(&answer).ptp_serial, rotating.ptp_serial);
+}
+
+#[tokio::test]
+async fn a_lost_pair_is_served_by_its_public_keys_and_recovered_by_the_pending_pair() {
+    use crate::local::sample;
+    for rotated in [false, true] {
+        let (record, first, second) = sample::lost_pair_recovery("lp-1", rotated).unwrap();
+        let gate = gate_with(record.clone(), "", pending_keys());
+        let request = proto::GetKeysRequest {
+            network: "devnet".into(),
+            party_id: record.party_id.clone(),
+        };
+        let served = gate.get_keys(&caller(), &request).await.unwrap();
+        assert_eq!((served.party_state.as_str(), served.ceremony_order.as_str()), ("ROTATING_OP", "op_recovery"));
+        assert_eq!(hex::encode(&served.op_p384_spki), record.op_keys.current.p384_spki);
+        assert_eq!(hex::encode(&served.op_p384_spki_pending), record.op_keys.pending.as_ref().unwrap().p384_spki);
+        assert!(served.op_cert_canonical.is_empty() && served.op_cert_root_signature.is_empty());
+        assert_eq!(served.root_links.len(), usize::from(rotated), "the links stand without the op-cert");
+
+        let (_, rotation) = sample::verified_op_rotation("lp-1").unwrap();
+        for (document, taken) in [(&first, true), (&second, true), (&rotation, false)] {
+            let request = proto::CeremonyRequest {
+                request_id: vec![9u8; 16],
+                network: "devnet".into(),
+                party_id: record.party_id.clone(),
+                request_json: serde_json::to_vec(document).unwrap(),
+            };
+            let (_, trace) = gate.submit_ceremony(&caller(), &request).await;
+            assert_eq!(trace.refusal.is_none(), taken, "{:?}", trace.refusal);
+        }
+
+        let (_, response) = sample::ceremony_response(&first).unwrap();
+        let session = recovery_session(&record, &first, &response, false);
+        let intent = sign_request::Intent::SessionCert(proto::Canonical { bytes: session.clone() });
+        let (answer, trace) = gate.sign(&caller(), &body(&record, 1, intent)).await;
+        assert!(trace.refusal.is_none(), "{:?}", trace.refusal);
+        let [p384, mldsa65] = record.op_keys.pending.as_ref().unwrap().public_keys().unwrap();
+        let message = bytes::canonical_message(&session);
+        bytes::verify_p384(&p384, &message, &signed(&answer).p384_der).unwrap();
+        bytes::verify_mldsa65(&mldsa65, &message, &signed(&answer).mldsa65).unwrap();
+
+        let transactions = second.topology_transactions().unwrap();
+        let hash = crate::topology::topology_transaction_hash(&transactions[0]);
+        let (_, response) = sample::ceremony_response(&second).unwrap();
+        let by_roots = response.signatures.iter().find(|s| s.covers == hex::encode(hash)).unwrap();
+        let change = |id: u8, root_signatures: Vec<proto::RootSignature>| {
+            proto::SignRequest {
+                request_id: vec![id; 16],
+                network: "devnet".into(),
+                party_id: record.party_id.clone(),
+                intent: Some(sign_request::Intent::Topology(proto::TopologyIntent {
+                    transactions: transactions.clone(),
+                    ..Default::default()
+                })),
+                root_signatures,
+            }
+            .encode_to_vec()
+        };
+        assert_eq!(code(&gate.sign(&caller(), &change(2, Vec::new())).await.0), Some(RefusalCode::Ceremony));
+        let by_roots = proto::RootSignature {
+            hash: hash.to_vec(),
+            p384_der: STANDARD.decode(&by_roots.p384_der_b64).unwrap(),
+            mldsa65: STANDARD.decode(&by_roots.mldsa65_b64).unwrap(),
+        };
+        let (answer, trace) = gate.sign(&caller(), &change(3, vec![by_roots])).await;
+        assert!(trace.refusal.is_none(), "{:?}", trace.refusal);
+        assert_eq!(signed(&answer).ptp_serial, record.ptp_serial + 1);
+        bytes::verify_p384(&p384, &hash, &signed(&answer).p384_der).unwrap();
+        bytes::verify_mldsa65(&mldsa65, &hash, &signed(&answer).mldsa65).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_lost_pair_signs_nothing() {
+    use crate::local::sample;
+    let (mut record, first, second) = sample::lost_pair_recovery("lp-1", false).unwrap();
+    record.markets = record_with_market().markets;
+    let server = test_keys::ed25519::signing_key(SERVICE);
+    record.ledger_service_key = hex::encode(server.verifying_key().to_bytes());
+    let head = agent_control::HeadClaim {
+        network: Network::Devnet,
+        agent_party: record.party().unwrap(),
+        agent_key: record.current_agent_key().unwrap(),
+        head: None,
+        issued_at: agent_control::UtcTime::from_unix_secs(NOW / 1_000_000).unwrap(),
+    };
+    let head = sign_request::Intent::HeadClaim(proto::Canonical { bytes: head.encode().unwrap() });
+    let fee = pay_fee(&record, test_keys::seed32(SERVICE));
+    let intents = [("a fee consent", fee), ("a head claim", head), ("a quote", quote(&record, "n-1", ""))];
+    let gate = gate_with(record.clone(), "USDCx=50", keys(true));
+    for (id, (what, intent)) in (1u8..).zip(intents) {
+        let (answer, trace) = gate.sign(&caller(), &body(&record, id, intent)).await;
+        assert_eq!(code(&answer), Some(RefusalCode::PartyState), "{what}: {:?}", trace.refusal);
+    }
+
+    let (json, response) = sample::ceremony_response(&second).unwrap();
+    let mut swapped = record.clone();
+    swapped.op_keys.pending = Some(record.op_keys.current.clone());
+    let session = recovery_session(&swapped, &first, &sample::ceremony_response(&first).unwrap().1, false);
+    let session = sign_request::Intent::SessionCert(proto::Canonical { bytes: session });
+    let (answer, trace) = gate.sign(&caller(), &body(&record, 9, session)).await;
+    assert_eq!(code(&answer), Some(RefusalCode::Content));
+    let reason = trace.refusal.unwrap().reason;
+    assert!(reason.contains("operational keys do not match"), "a session of the lost pair: {reason}");
+
+    let closed = crate::ceremony::close(&record, &json, &response).unwrap();
+    let request = body(&closed, 1, pay_fee(&closed, test_keys::seed32(SERVICE)));
+    let (answer, trace) = gate_with(closed.clone(), "", pending_keys()).sign(&caller(), &request).await;
+    assert!(trace.refusal.is_none(), "the new pair signs once the recovery is closed: {:?}", trace.refusal);
+    assert_eq!(signed(&answer).ptp_serial, closed.ptp_serial);
 }
 
 /// Keys that fail on `on`, or sign another message in its place; `None` is every message.

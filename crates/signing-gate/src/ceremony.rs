@@ -751,7 +751,7 @@ pub fn close(record: &PartyRecord, request_json: &[u8], response: &CeremonyRespo
             next.op_keys = KeySlots {
                 current: pending,
                 pending: None,
-                previous: Some(record.op_keys.current.clone()),
+                previous: (!record.op_pair_lost()).then(|| record.op_keys.current.clone()),
             };
             next.op_cert = Some(cert);
             next.ptp_serial = ptp_serial;

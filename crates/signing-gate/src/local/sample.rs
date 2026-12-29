@@ -395,7 +395,10 @@ pub fn with_owner_keys(record: &PartyRecord, names: &[&str]) -> Result<PartyReco
 
 /// A composite record rotating to the next operational pair, and the request for that ceremony.
 pub fn op_rotation(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
-    let mut record = composite_record(hint)?;
+    op_rotation_of(composite_record(hint)?)
+}
+
+fn op_rotation_of(mut record: PartyRecord) -> Result<(PartyRecord, CeremonyRequest)> {
     let pending = op_pair(NEXT_OP_P384_SEED, NEXT_OP_MLDSA65_SEED)?;
     record.op_keys.pending = Some(pending.clone());
     record.state = PartyState::RotatingOp;
@@ -438,7 +441,11 @@ fn encoded(transactions: &[Vec<u8>]) -> Vec<String> {
 /// [`op_rotation`] hosted by [`one_host`], with its hosting transaction and no control entry,
 /// so that `verify_request` accepts it.
 pub fn verified_op_rotation(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
-    let (mut record, mut request) = op_rotation(hint)?;
+    verified_op_rotation_of(composite_record(hint)?)
+}
+
+fn verified_op_rotation_of(record: PartyRecord) -> Result<(PartyRecord, CeremonyRequest)> {
+    let (mut record, mut request) = op_rotation_of(record)?;
     record.hosting = one_host();
     request.hosting = one_host();
     request.control_entry_b64 = None;
@@ -451,7 +458,11 @@ pub fn verified_op_rotation(hint: &str) -> Result<(PartyRecord, CeremonyRequest)
 
 /// [`op_rotation`] ordered as a recovery, and its first stage: the op-cert alone, naming no hosts.
 pub fn op_recovery(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
-    let (mut record, mut request) = op_rotation(hint)?;
+    op_recovery_of(composite_record(hint)?)
+}
+
+fn op_recovery_of(record: PartyRecord) -> Result<(PartyRecord, CeremonyRequest)> {
+    let (mut record, mut request) = op_rotation_of(record)?;
     record.ceremony_order = Some(CeremonyKind::OpRecovery);
     request.kind = CeremonyKind::OpRecovery;
     request.topology_transactions_b64.clear();
@@ -466,12 +477,37 @@ pub fn op_recovery(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
 /// [`verified_op_rotation`] ordered as a recovery: its second stage, which `verify_request` accepts,
 /// with the record holding the roots' answer to the first stage.
 pub fn verified_op_recovery_change(hint: &str) -> Result<(PartyRecord, CeremonyRequest)> {
-    let (mut record, mut request) = verified_op_rotation(hint)?;
+    let (record, _, second) = op_recovery_stages(composite_record(hint)?)?;
+    Ok((record, second))
+}
+
+/// A recovery of `record`'s party and the requests of both its stages, with the record holding the
+/// roots' answer to the first.
+fn op_recovery_stages(record: PartyRecord) -> Result<(PartyRecord, CeremonyRequest, CeremonyRequest)> {
+    let (_, first) = op_recovery_of(record.clone())?;
+    let (mut record, mut second) = verified_op_rotation_of(record)?;
     record.ceremony_order = Some(CeremonyKind::OpRecovery);
-    request.kind = CeremonyKind::OpRecovery;
-    let (_, first) = op_recovery(hint)?;
+    second.kind = CeremonyKind::OpRecovery;
     record.ceremony_response = Some(ceremony_response(&first)?.1);
-    Ok((record, request))
+    Ok((record, first, second))
+}
+
+/// The recovery of [`composite_record`], or of [`rotated_record`] when `rotated`, whose current pair is
+/// lost, and the requests of both its stages; the record holds the roots' answer to the first.
+pub fn lost_pair_recovery(hint: &str, rotated: bool) -> Result<(PartyRecord, CeremonyRequest, CeremonyRequest)> {
+    let record = if rotated { rotated_record(hint)? } else { composite_record(hint)? };
+    let (mut record, first, second) = op_recovery_stages(record)?;
+    record.op_cert = None;
+    record.op_keys.current.p384_ref.clear();
+    record.op_keys.current.mldsa65_ref.clear();
+    Ok((record, first, second))
+}
+
+/// [`composite_record`] after its rotation to the next roots: namespace serial 2, with one root link.
+pub fn rotated_record(hint: &str) -> Result<PartyRecord> {
+    let (record, request) = verified_root_rotation(hint)?;
+    let (json, response) = ceremony_response(&request)?;
+    close(&record, &json, &response)
 }
 
 /// A composite record ordering a hosting change of `kind` from [`one_host`], and a request
@@ -610,16 +646,17 @@ pub fn root_signature(p384_seed: u8, mldsa65_seed: u8, message: &[u8]) -> Result
     Ok((STANDARD.encode(der.to_der().as_bytes()), STANDARD.encode(signature)))
 }
 
-/// The request's bytes and every signature its kind needs: the sample roots sign as current,
-/// the next roots as pending.
+/// The request's bytes and every signature its kind needs: the sample roots sign as current, or the
+/// next roots once the request names them so, and the next roots as pending.
 pub fn ceremony_response(request: &CeremonyRequest) -> Result<(Vec<u8>, CeremonyResponse)> {
     let json = serde_json::to_vec(request)?;
+    let rotated = request.keys.root == root_pair(NEXT_ROOT_P384_SEED, NEXT_ROOT_MLDSA65_SEED)?;
     let mut signatures = Vec::new();
     for signable in signables(request)? {
         for slot in required_signers(request.kind, signable.subject) {
             let (p384_seed, mldsa65_seed) = match slot {
-                RootSlot::Current => (ROOT_P384_SEED, ROOT_MLDSA65_SEED),
-                RootSlot::Pending => (NEXT_ROOT_P384_SEED, NEXT_ROOT_MLDSA65_SEED),
+                RootSlot::Current if !rotated => (ROOT_P384_SEED, ROOT_MLDSA65_SEED),
+                RootSlot::Current | RootSlot::Pending => (NEXT_ROOT_P384_SEED, NEXT_ROOT_MLDSA65_SEED),
             };
             let (p384_der_b64, mldsa65_b64) = root_signature(p384_seed, mldsa65_seed, &signable.message)?;
             signatures.push(CeremonySignature {

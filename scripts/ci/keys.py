@@ -45,7 +45,7 @@ MARKS = [
     (re.compile(r"""TEST_KEY_SEED["']?\s*[=:]\s*["']?[0-9A-Fa-f]{64}"""), "a test key seed"),
 ]
 OPENSSH_MAGIC = b"openssh-key-v1\x00"
-# A root seed's paper sheet (agent-logic root_seed.rs): numbered lines of 8 bytes, each with a check byte.
+# A root seed's paper sheet: numbered lines of 8 bytes, each with a check byte.
 SHEET_LINE = re.compile(r"""(?m)^[ \t]*["'`]?([0-9]{2})((?:[ \t]+[0-9A-Fa-f]{4}){4})[ \t]+([0-9A-Fa-f]{2})["'`]?,?[ \t]*\r?$""")
 # A JSON Web Key: a key type, and in the same object a member of key bytes in base64url (16 bytes or more).
 JWK = re.compile(r"""(?<![A-Za-z0-9_])["']?kty["']?\s*:\s*["'](?:EC|RSA|OKP|oct|AKP)["']""")

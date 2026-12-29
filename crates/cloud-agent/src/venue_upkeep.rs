@@ -243,6 +243,7 @@ mod tests {
             quote_spki_hex: Some("30aa".into()),
             quote_spki_pending_hex: None,
             op_cert: None,
+            root_links: Vec::new(),
             dnd_serial: 1,
             ptp_serial: 1,
             party_state: PartyState::Active,

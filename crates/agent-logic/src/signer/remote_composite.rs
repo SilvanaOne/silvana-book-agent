@@ -312,6 +312,8 @@ pub struct RemoteKeys {
     pub quote_spki_pending_hex: Option<String>,
     /// Verified up to the party's namespace, for this party, network, keys and serials.
     pub op_cert: Option<OpCertBundle>,
+    /// The rotations from the founding roots to the pinned ones.
+    pub root_links: Vec<PersistedRootLink>,
     pub dnd_serial: u32,
     pub ptp_serial: u32,
     pub party_state: PartyState,
@@ -758,25 +760,30 @@ impl Scope {
                     .ok_or_else(|| anyhow!("the operational signer serves an unknown ceremony order"))?,
             ),
         };
+        let root_links: Vec<PersistedRootLink> = response
+            .root_links
+            .iter()
+            .map(|link| PersistedRootLink {
+                link_canonical_b64: STANDARD.encode(&link.canonical),
+                old_root_sig_b64: STANDARD.encode(&link.old_root_signature),
+                new_root_sig_b64: STANDARD.encode(&link.new_root_signature),
+            })
+            .collect();
         let op_cert = if response.op_cert_canonical.is_empty() {
+            let recovers = party_state == PartyState::RotatingOp && ceremony_order == Some(CeremonyKind::OpRecovery);
             ensure!(
-                party_state == PartyState::Provisioning,
+                recovers || party_state == PartyState::Provisioning,
                 "the operational signer serves operational keys without the op-cert that ties them to the roots"
             );
+            if recovers {
+                self.check_root_links(&response)?;
+            }
             None
         } else {
             let bundle = OpCertBundle {
                 op_cert_canonical_b64: STANDARD.encode(&response.op_cert_canonical),
                 op_cert_sig_b64: STANDARD.encode(&response.op_cert_root_signature),
-                root_links: response
-                    .root_links
-                    .iter()
-                    .map(|link| PersistedRootLink {
-                        link_canonical_b64: STANDARD.encode(&link.canonical),
-                        old_root_sig_b64: STANDARD.encode(&link.old_root_signature),
-                        new_root_sig_b64: STANDARD.encode(&link.new_root_signature),
-                    })
-                    .collect(),
+                root_links: root_links.clone(),
             };
             self.check_op_cert(&bundle, &op_p384, &op_mldsa65, response.dnd_serial, response.ptp_serial)?;
             Some(bundle)
@@ -789,6 +796,7 @@ impl Scope {
             quote_spki_hex: quote_spki_hex(&response.quote_spki)?,
             quote_spki_pending_hex: quote_spki_hex(&response.quote_spki_pending)?,
             op_cert,
+            root_links,
             dnd_serial: response.dnd_serial,
             ptp_serial: response.ptp_serial,
             party_state,
@@ -808,6 +816,25 @@ impl Scope {
                 confirmation_threshold: response.confirmation_threshold,
             },
         })
+    }
+
+    /// The pinned roots own the party's namespace, through the served root links.
+    fn check_root_links(&self, response: &proto::GetKeysResponse) -> Result<()> {
+        let roots = signing_gate::record::RootKeys {
+            p384_spki: hex::encode(self.root_p384),
+            mldsa65_spki: hex::encode(self.root_mldsa65),
+        };
+        let links: Vec<_> = response
+            .root_links
+            .iter()
+            .map(|link| signing_gate::record::RootLinkBytes {
+                canonical: link.canonical.clone(),
+                old_root_signature: link.old_root_signature.clone(),
+                new_root_signature: link.new_root_signature.clone(),
+            })
+            .collect();
+        signing_gate::record::verify_root_links(self.network.as_str(), &self.party_id, response.dnd_serial, &roots, &links)
+            .map_err(|e| anyhow!("the operational signer serves root links that do not verify: {e:#}"))
     }
 
     /// The op-cert must name these keys and serials and chain up to the party's namespace.
@@ -1620,6 +1647,49 @@ mod tests {
         assert!(link.check_token_for("devnet").is_ok());
         assert!(link.check_token_for("mainnet").is_err());
         assert!(SignerLink { token: None, ..link }.check_token_for("devnet").is_err());
+    }
+
+    #[test]
+    fn keys_without_an_op_cert_are_taken_only_in_an_op_recovery_with_root_links_that_verify() {
+        use signing_gate::local::sample;
+        use signing_gate::record::PartyRecord;
+        let scope = |record: &PartyRecord| {
+            let roots = record.root_keys.current.public_keys().unwrap();
+            let [PartyPublicKey::EcP384(root_p384), PartyPublicKey::MlDsa65(root_mldsa65)] = roots else {
+                panic!("not a composite root pair");
+            };
+            Scope { network: Network::Devnet, party_id: record.party_id.clone(), root_p384, root_mldsa65 }
+        };
+        let served = |record: &PartyRecord| {
+            signing_gate::gate::keys_response(record, &TicketThresholds::default()).map_err(|e| e.to_string()).unwrap()
+        };
+        let refused = |record: &PartyRecord, response, why: &str| {
+            let error = scope(record).check(response).unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        };
+        for rotated in [false, true] {
+            let (record, ..) = sample::lost_pair_recovery("lp-1", rotated).unwrap();
+            let keys = scope(&record).check(served(&record)).unwrap();
+            assert!(keys.op_cert.is_none() && keys.op_pending.is_some());
+            assert_eq!(keys.root_links.len(), usize::from(rotated));
+
+            for order in ["op_rotation", ""] {
+                let mut other = served(&record);
+                other.ceremony_order = order.into();
+                refused(&record, other, "without the op-cert");
+            }
+            let mut active = served(&record);
+            active.party_state = "ACTIVE".into();
+            refused(&record, active, "without the op-cert");
+        }
+
+        let (record, ..) = sample::lost_pair_recovery("lp-1", true).unwrap();
+        let mut unlinked = served(&record);
+        unlinked.root_links.clear();
+        refused(&record, unlinked, "root links that do not verify");
+        let mut unsigned = served(&record);
+        unsigned.root_links[0].new_root_signature = unsigned.root_links[0].old_root_signature.clone();
+        refused(&record, unsigned, "root links that do not verify");
     }
 
     #[test]

@@ -2,21 +2,20 @@
 //! pipes a supervisor gives in its place.
 
 use std::collections::VecDeque;
-use std::io::{BufRead, IsTerminal, Read as _, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use agent_logic::secret::Zeroizing;
 use agent_logic::store::PROMPT_FDS_ENV;
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail};
 
+mod hidden;
 #[cfg(unix)]
 mod pipes;
 
 /// Longest wait for a typed answer.
 pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(900);
-/// Longest line that holds a secret, in bytes; its buffer is sized once.
-const SECRET_LINE_BYTES: usize = 256;
 
 /// One typed confirmation, its text printed before it is put.
 #[derive(Clone, Copy, Debug)]
@@ -39,8 +38,16 @@ pub trait Prompter: Send + Sync {
     fn interactive(&self) -> bool;
     /// One line without its newline; `None` when nothing arrived within `timeout`.
     async fn line(&self, timeout: Duration) -> Result<Option<String>>;
-    /// One line that holds a secret, in a buffer wiped once dropped.
-    async fn secret_line(&self, timeout: Duration) -> Result<Option<Zeroizing<String>>> {
+    /// Forgets what was typed until now, so that it answers nothing that is asked from now on.
+    fn forget_typed(&self) {}
+    /// One line that holds a secret, asked for with `prompt`: never echoed, in a buffer wiped once dropped.
+    async fn secret_line(
+        &self,
+        prompt: &str,
+        out: &mut (dyn Write + Send),
+        timeout: Duration,
+    ) -> Result<Option<Zeroizing<String>>> {
+        write!(out, "{prompt}").and(out.flush())?;
         Ok(self.line(timeout).await?.map(Zeroizing::new))
     }
     /// The line typed for `question`; `None` when nothing arrived within its limit.
@@ -87,6 +94,13 @@ pub unsafe fn take_pipes() -> Result<()> {
 /// The process's stdin.
 pub struct Terminal;
 
+/// What a thread that reads the terminal gets.
+type Read<T> = tokio::sync::oneshot::Receiver<std::io::Result<Option<T>>>;
+
+/// The read of a line for which a wait was too short: the next wait takes it over, so that what is
+/// typed then answers that one.
+static OPEN_READ: Mutex<Option<Read<String>>> = Mutex::new(None);
+
 #[async_trait::async_trait]
 impl Prompter for Terminal {
     fn interactive(&self) -> bool {
@@ -94,55 +108,63 @@ impl Prompter for Terminal {
     }
 
     async fn line(&self, timeout: Duration) -> Result<Option<String>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        // A plain thread: a read left blocked must not hold the runtime's shutdown.
-        std::thread::Builder::new()
-            .name("control-prompt".into())
-            .spawn(move || {
-                let mut line = String::new();
-                let read = std::io::stdin().lock().read_line(&mut line).map(|_| line);
-                let _ = tx.send(read);
-            })
-            .map_err(|e| anyhow!("could not read the terminal: {e}"))?;
-        match tokio::time::timeout(timeout, rx).await {
-            Err(_) => Ok(None),
-            Ok(Err(_)) => bail!("the terminal read stopped"),
-            Ok(Ok(Err(e))) => bail!("could not read the terminal: {e}"),
-            Ok(Ok(Ok(line))) if line.is_empty() => Ok(None),
-            Ok(Ok(Ok(line))) => Ok(Some(line.trim_end_matches(['\r', '\n']).to_string())),
-        }
+        let open = agent_logic::sync::lock(&OPEN_READ).take();
+        let mut read = open.map_or_else(
+            || {
+                start_read(|| {
+                    let mut line = String::new();
+                    std::io::stdin().lock().read_line(&mut line)?;
+                    Ok(Some(line).filter(|line| !line.is_empty()))
+                })
+            },
+            Ok,
+        )?;
+        let Ok(line) = tokio::time::timeout(timeout, &mut read).await else {
+            *agent_logic::sync::lock(&OPEN_READ) = Some(read);
+            return Ok(None);
+        };
+        Ok(what_was_read(line)?.map(|line| line.trim_end_matches(['\r', '\n']).to_string()))
     }
 
-    async fn secret_line(&self, timeout: Duration) -> Result<Option<Zeroizing<String>>> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("control-prompt".into())
-            .spawn(move || {
-                let mut line = Zeroizing::new(String::with_capacity(SECRET_LINE_BYTES));
-                let read = std::io::stdin()
-                    .lock()
-                    .take(SECRET_LINE_BYTES as u64)
-                    .read_line(&mut line)
-                    .map(|_| line);
-                let _ = tx.send(read);
-            })
-            .map_err(|e| anyhow!("could not read the terminal: {e}"))?;
-        match tokio::time::timeout(timeout, rx).await {
-            Err(_) => Ok(None),
-            Ok(Err(_)) => bail!("the terminal read stopped"),
-            Ok(Ok(Err(e))) => bail!("could not read the terminal: {e}"),
-            Ok(Ok(Ok(line))) if line.is_empty() => Ok(None),
-            Ok(Ok(Ok(mut line))) => {
-                ensure!(
-                    line.ends_with('\n') || line.len() < SECRET_LINE_BYTES,
-                    "a line longer than {SECRET_LINE_BYTES} bytes"
-                );
-                let kept = line.trim_end_matches(['\r', '\n']).len();
-                line.truncate(kept);
-                Ok(Some(line))
-            }
-        }
+    fn forget_typed(&self) {
+        hidden::discard_typed();
+        let mut open = agent_logic::sync::lock(&OPEN_READ);
+        *open = open.take().filter(Read::is_empty);
     }
+
+    async fn secret_line(
+        &self,
+        prompt: &str,
+        out: &mut (dyn Write + Send),
+        timeout: Duration,
+    ) -> Result<Option<Zeroizing<String>>> {
+        // Dropped with this call, so a timeout or a stop puts the terminal back too.
+        let hidden = hidden::Hidden::new().context("a secret is typed on a terminal only")?;
+        write!(out, "{prompt}").and(out.flush())?;
+        let terminal = hidden.terminal()?;
+        let read = start_read(|| hidden::read_line(terminal))?;
+        let line = tokio::time::timeout(timeout, read).await.map_or(Ok(None), what_was_read)?;
+        writeln!(out)?;
+        Ok(line)
+    }
+}
+
+/// Runs `read` on a plain thread: one left blocked must not hold the runtime's shutdown.
+fn start_read<T: Send + 'static>(
+    read: impl FnOnce() -> std::io::Result<Option<T>> + Send + 'static,
+) -> Result<Read<T>> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("control-prompt".into())
+        .spawn(move || {
+            let _ = tx.send(read());
+        })
+        .map_err(|e| anyhow!("could not read the terminal: {e}"))?;
+    Ok(rx)
+}
+
+fn what_was_read<T>(read: Result<std::io::Result<Option<T>>, tokio::sync::oneshot::error::RecvError>) -> Result<Option<T>> {
+    read.map_err(|_| anyhow!("the terminal read stopped"))?.map_err(|e| anyhow!("could not read the terminal: {e}"))
 }
 
 /// Answers given in advance, for tests and scripted runs.

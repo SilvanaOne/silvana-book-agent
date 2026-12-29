@@ -10,7 +10,7 @@ use agent_control::{
     is_root_signed, replay,
 };
 use agent_logic::control_store::{
-    ControlLock, ControlMarker, EVIDENCE_DIR, HEAD_FILE, LOG_FILE, PENDING_FILE, PendingRecord,
+    ControlLock, ControlMarker, EVIDENCE_DIR, HEAD_FILE, LOG_FILE, MARKER_ENV, PENDING_FILE, PendingRecord,
     PendingStatus, StoredLog,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -115,7 +115,7 @@ impl Prepared {
 /// The replayed state of `stored`, or the empty state.
 pub(crate) fn state_of(ctx: &ControlContext, stored: Option<&StoredLog>) -> Result<ControlState> {
     match stored {
-        None => Ok(ControlState::empty(ctx.network, ctx.party.clone(), ctx.signer.public_key())),
+        None => Ok(ControlState::empty(ctx.network, ctx.party.clone(), ctx.guard.public_key())),
         Some(stored) => replay(&stored.log, &stored.documents).map_err(|e| {
             anyhow!(
                 "the local control log does not replay at seq {}: {} (run `cloud-agent control restore`)",
@@ -424,7 +424,7 @@ async fn upload_pending<W: Write + ?Sized>(
 /// `row` is this agent key's valid signature over an entry of its network and party.
 fn signed_by_agent(ctx: &ControlContext, row: &SignedEntry) -> bool {
     let entry = row.entry();
-    let key = ctx.signer.public_key();
+    let key = ctx.guard.public_key();
     if entry.network() != ctx.network || entry.agent_party() != &ctx.party {
         return false;
     }
@@ -480,7 +480,7 @@ async fn fetch_verified(ctx: &ControlContext, rpc: &ControlRpc) -> Result<(Remot
         .fetch_log()
         .await
         .map_err(|e| anyhow!("cannot compare with the rpc's control log, so nothing is signed: {e}"))?;
-    let view = verify_remote(ctx.network, &ctx.party, &ctx.signer.public_key(), &remote).map_err(|e| {
+    let view = verify_remote(ctx.network, &ctx.party, &ctx.guard.public_key(), &remote).map_err(|e| {
         let message = format!("the rpc's control log for this agent is invalid: {e:#}");
         report_critical(ctx, "agent_control_remote_invalid", &message);
         anyhow!("refusing to continue: {message}")
@@ -758,6 +758,79 @@ fn ensure_restore_key_matches(
     Ok(())
 }
 
+/// Refuses the rpc's log as a local copy unless it is whole, replays and reaches the marker and
+/// head.json, whose head it returns.
+fn ensure_restorable(
+    ctx: &ControlContext,
+    remote: &RemoteLog,
+    view: &RemoteView,
+    remote_log: &agent_control::VerifiedLog,
+) -> Result<Option<HeadRef>> {
+    replay(remote_log, &remote.policy_documents()).map_err(|e| {
+        anyhow!("the rpc's control log does not replay at seq {} ({}): it cannot be restored", e.seq, e.code_name())
+    })?;
+    if let Some(marker) = &ctx.marker {
+        marker.check(remote_log).context("refusing to restore")?;
+    }
+    let high_water = read_high_water(ctx)?;
+    if let Some(head) = high_water {
+        ControlMarker { network: ctx.network, head }.check(remote_log).context("refusing to restore below head.json")?;
+    }
+    if let Some(at) = view.broken_at {
+        bail!(
+            "refusing to restore: the rpc's control log is broken at seq {at} (it verifies only through seq {}); \
+             a restore needs its whole log. Repair it with `cloud-agent control sync` where the local copy \
+             survives, or ask the rpc operator",
+            remote_log.head().seq
+        );
+    }
+    Ok(high_water)
+}
+
+/// In an op recovery, takes the rpc's log as the local copy where there is none. False once the log
+/// ends under the pending pair, so after this recovery's entry; any key but these two is refused.
+pub async fn take_log(ctx: &ControlContext, rpc: &ControlRpc, out: &mut dyn Write) -> Result<bool> {
+    let lock = ctx.store.lock().await?;
+    let log = match ctx.store.load(&lock)? {
+        Some(stored) => stored.log,
+        None => {
+            let (remote, view) = fetch_verified(ctx, rpc).await?;
+            let Some(log) = view.prefix.clone() else {
+                ensure!(
+                    view.broken_at.is_none() && !remote.broken,
+                    "the rpc's control log for this agent does not verify from its first entry: nothing is signed"
+                );
+                ensure!(
+                    ctx.marker.is_none(),
+                    "{MARKER_ENV} says that this agent is linked, but the rpc holds no control log for it: nothing is signed"
+                );
+                writeln!(out, "The rpc holds no control log for this party: the recovery goes on as for an agent that is not linked.")?;
+                return Ok(true);
+            };
+            ensure_recovered_key(ctx, &log)?;
+            ensure_restorable(ctx, &remote, &view, &log)?;
+            let head = ctx.store.append(&lock, log.entries(), &remote.documents)?;
+            ctx.mark(head, out)?;
+            let _ = writeln!(out, "Took the control log from the rpc: head {}.", head_text(Some(head)));
+            log
+        }
+    };
+    ensure_recovered_key(ctx, &log)?;
+    Ok(*log.agent_key() == ctx.guard.public_key())
+}
+
+/// Refuses a control log that ends neither under the record's current pair nor under its pending one.
+fn ensure_recovered_key(ctx: &ControlContext, log: &agent_control::VerifiedLog) -> Result<()> {
+    let key = log.agent_key();
+    ensure!(
+        *key == ctx.guard.public_key() || *key == ctx.signer.public_key(),
+        "the control log ends at seq {} under another key than the operational pairs of the signer's record: \
+         nothing is signed. If an earlier recovery got this far, the record must name its new pair as the pending one",
+        log.head().seq
+    );
+    Ok(())
+}
+
 /// `control restore`: rebuilds the local copy from the rpc's verified log. A remote
 /// log behind the marker, diverging from it or from the local copy is refused.
 pub async fn run_restore(
@@ -773,25 +846,7 @@ pub async fn run_restore(
         .clone()
         .ok_or_else(|| anyhow!("the rpc holds no valid control log for this agent: nothing to restore"))?;
     ensure_restore_key_matches(&remote_log, &ctx.signer.public_key())?;
-    let docs = remote.policy_documents();
-    replay(&remote_log, &docs).map_err(|e| {
-        anyhow!("the rpc's control log does not replay at seq {} ({}): it cannot be restored", e.seq, e.code_name())
-    })?;
-    if let Some(marker) = &ctx.marker {
-        marker.check(&remote_log).context("refusing to restore")?;
-    }
-    let high_water = read_high_water(ctx)?;
-    if let Some(head) = high_water {
-        ControlMarker { network: ctx.network, head }.check(&remote_log).context("refusing to restore below head.json")?;
-    }
-    if let Some(at) = view.broken_at {
-        bail!(
-            "refusing to restore: the rpc's control log is broken at seq {at} (it verifies only through seq {}); \
-             a restore needs its whole log. Repair it with `cloud-agent control sync` where the local copy \
-             survives, or ask the rpc operator",
-            remote_log.head().seq
-        );
-    }
+    let high_water = ensure_restorable(ctx, &remote, &view, &remote_log)?;
     let local = match ctx.store.load(&lock) {
         Ok(local) => local,
         Err(e) if high_water.is_some() && matches!(ctx.store.holds(LOG_FILE), Ok(false)) => {

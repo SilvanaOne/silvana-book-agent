@@ -1173,7 +1173,10 @@ impl SessionManager {
         );
         let bundle =
             remote.keys().op_cert.clone().ok_or_else(|| {
-                anyhow!("the operational signer serves no op-cert for this party")
+                anyhow!(
+                    "the operational signer serves no op-cert for this party. If its record orders an onboarding or \
+                     an op_recovery, run `cloud-agent ceremony run`; the agent starts once that is closed"
+                )
             })?;
         if crate::store::installed().is_none()
             && let Ok(op_cert_file) = env.op_cert_file()

@@ -570,6 +570,7 @@ fn a_kept_request_is_finished_again_only_for_the_order_keys_and_change_of_now() 
         quote_spki_hex: None,
         quote_spki_pending_hex: None,
         op_cert: None,
+        root_links: Vec::new(),
         dnd_serial: record.dnd_serial,
         ptp_serial: record.ptp_serial,
         party_state: signing_gate::record::PartyState::Active,

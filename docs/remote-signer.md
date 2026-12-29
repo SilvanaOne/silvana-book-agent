@@ -81,9 +81,9 @@ new statement takes the place of the last one, so a key it leaves out orders not
 
 The statement is signed in an `owner_keys` ceremony, on the offline machine: the signer's operator
 makes the request from the record, and `airgap sign` shows the party, the number and each key in
-8 groups of 8 digits, then asks for `sign owner keys <number>`. Compare all 64 digits of every key
-with what its owner's own machine shows. The agent has no part in it and goes on trading:
-`ceremony run` says so and does nothing.
+8 groups of 8 digits, then asks for `sign owner keys <number>` and the root key. Compare all 64
+digits of every key with what its owner's own machine shows. The agent has no part in it and goes on
+trading: `ceremony run` says so and does nothing.
 
 ### How a transfer ends
 
@@ -112,24 +112,73 @@ of the agent's control log, or the confirmation of the keys that may order payme
 | `cloud-agent ceremony run` | Prepares the ordered ceremony and keeps the request under `ceremonies/` in the agent folder (in signer mode, in its store). It then hands the request to the signer, waits for the roots (`--wait-hours`, 24 by default, at most 168) and finishes it |
 | `cloud-agent ceremony finish --request <SHA-256>` | Finishes a kept request once the roots have answered: give the SHA-256 that `run` printed, which is read where `run` kept the request (in signer mode, the store), or a file. Without `--response`, the answer is taken from the signer |
 | `cloud-agent ceremony server-config --network <net> --out <new folder>` | Writes the rpc's agent config into a new folder: `server.env` and `agent.toml`, for the signer's operator. It needs no agent, key or login |
+| `cloud-agent ceremony find-party --network <net> (--root-pub <file> \| --party-start <start>) --out <file>` | Finds the party of a root key, for a recovery (see [below](#finding-the-party-of-a-root-key)). It needs no agent, key or login |
 
 `run` takes `--invite-code <AGT-…>`, `--agent-name <name>` and `--email` for an onboarding,
 `--remove-host <UID>` and `--threshold <N>` for hosting changes, and `--code` for a genesis: a link
 code (`LNK-…`), or the invite code the agent registered with, whose link part names its owner. If the roots have already answered a kept request for the ceremony that is due,
-`run` finishes that request instead of preparing a new one. A dropped terminal session loses
+`run` finishes that request instead of preparing a new one, unless it changes the keys of an agent
+that is linked by now and lacks the entry for its control log. A dropped terminal session loses
 nothing: the request is kept before the wait, and `ceremony finish --request <SHA-256>` finishes it
 later. A `run` waiting for the roots stops once the record no longer orders its ceremony.
 
 After the finish step, close the ceremony in the signer's record. Then start the agent, which
 signs with the new keys and serials.
 
+### Finding the party of a root key
+
+When the operational keys and the signer's record are lost, `ceremony find-party` asks the venue's
+server which party the root key belongs to. Name the party in one of two ways:
+- `--root-pub root-pub.json`: the root key's public file.
+- `--party-start '<name>::<12 characters>'`: the start of the party id. Both parts are in the name of
+  the root key's entry in the password manager, `<name> root key <12 characters>`. A key that a root
+  rotation brought in has other characters there: use its public file.
+
+The command checks that the server runs on the network's synchronizer, and that the returned root
+keys own the party's namespace. If the roots were rotated, the signed root links must lead from the
+namespace to them. The serials, the operational keys and the hosts are as the server gives them.
+All of it goes to the `--out` file, from which the signer's recovery record is made.
+
+It exits with 0 when the party is found and with 3 when there is none. Roots that a rotation replaced
+find none. If several parties fit, it lists them and exits with 1: name one with `--party-start`.
+
+### All keys but the root key are lost
+
+The root key alone brings the party back, with a new operational pair:
+1. Find the party (above) and make the signer's record from the `--out` file: state `ROTATING_OP`,
+   order `op_recovery`, no op-cert, and the file's serials, hosts and root links. Its current
+   operational keys are the lost pair, with public keys and empty key references: they sign nothing.
+   The new pair is the pending one. `local-operational-signer` has no command for this record: the
+   operator of another signer makes it with that signer's own tool.
+2. Run `ceremony run` with the agent stopped. It asks the roots twice: for the op-cert of the new
+   pair, then for the change itself. One `airgap session` can answer both.
+3. For a linked agent, the run first takes the control log from the venue's server over the new pair's
+   session and checks that it ends under the lost pair. The second request then holds the log's
+   rotation to the new pair. An agent that is not linked has no log: the run says that the server holds
+   none and goes on. It stops when `AGENT_CONTROL_HEAD` says that the agent is linked, or when the
+   server's log does not verify, or is gone although the server knows the agent as linked.
+4. The run says that the new keys are active only when the ledger shows them. Then close the record
+   and start the agent.
+
+Keep this deployment and its new pair from the first answer of the roots until the ledger shows the
+change. The control log may already end under the new pair by then, and only a record that names that
+pair as the pending one can finish.
+
+Only the party, its keys and its control log come back. The rest of the record, such as the limits and
+the keys that may order, and the agent's config are made anew.
+
 ## Onboarding a new agent
 
-A new agent's roots are made on the offline machine and never leave it; its operational keys are
-made in the signer. Its party id is the agent's hint and the namespace of its two roots.
+A new agent's root key is made on the offline machine and kept in a password manager there, never in
+a file; its operational keys are made in the signer. Its party id is the agent's hint and the
+namespace of its two roots.
 
-1. **Offline:** `cloud-agent airgap init-root --dir <folder>` writes the root seed and
-   `root-pub.json`, its public half.
+1. **Offline:** `cloud-agent airgap init-root --dir <folder> --name <name>` makes the root key and has
+   you save it in the password manager ([The offline machine](#the-offline-machine)). `<name>` is the
+   agent's hint, the same as in `record new` below. Once you have pasted the key back, the command
+   writes `root-pub.json`, its public half. `cloud-agent airgap session --dir <folder> --new <name>`
+   does the same and then also signs the request of step 4 ([One session for several
+   requests](#one-session-for-several-requests)).
 2. **The signer's operator:**
    - `local-operational-signer keygen` makes the operational pair (`op-p384`, `op-mldsa65`) and
      the quote key (`quote`).
@@ -152,7 +201,7 @@ made in the signer. Its party id is the agent's hint and the namespace of its tw
      request to the signer again if the signer does not hold it, and registers again once the
      request is 23 hours old.
 4. **Offline:** `cloud-agent airgap sign` signs the four topology transactions and the op-cert, once
-   `sign serial 1` is typed.
+   `sign serial 1` is typed and the root key is pasted.
 5. **The signer's operator:** `local-operational-signer ceremony import --record <record>
    --response <file>` checks the answer against the request the signer kept.
 6. **The host:** the waiting `run` adds the operational signatures, submits the topology, prints
@@ -171,23 +220,82 @@ made in the signer. Its party id is the agent's hint and the namespace of its tw
 **Linking the agent to its owner.**
 1. The operator orders a genesis: `local-operational-signer record order --record <record> --order genesis`.
 2. The host runs `cloud-agent ceremony run --code <the same AGT-… invite>`.
-3. On the offline machine, `airgap sign` asks for `sign owner <account>`.
+3. On the offline machine, `airgap sign` asks for `sign owner <account>` and the root key.
 4. The operator imports the answer, `run` uploads the first control entry, and the operator closes the ceremony.
 
 Then start the agent.
 
 ## The offline machine
 
-The `airgap` commands never use the network:
+The `airgap` commands never use the network. A root key passes between them and a password manager on
+the same machine through the clipboard only: none takes it from a file, a pipe, an argument or a
+variable, and none writes it anywhere.
 
 | Command | What it does |
 | --- | --- |
-| `cloud-agent airgap init-root --dir <folder>` | Makes a root pair in a private folder and shows its paper sheet once. `--next` makes the pair that a root rotation moves to. `--from-sheet` restores a pair from its sheet |
-| `cloud-agent airgap sign --in <request> --root <seed> --out <response>` | Shows what the request changes and signs it once you type `sign serial <N>`, `sign owner <account>` for a genesis, or `sign owner keys <number>` for the keys that may order payments. A root rotation also takes `--next-root <seed>` |
-| `cloud-agent airgap print-sheet --root <seed>` | Shows a seed file's paper sheet again once you type `print sheet` |
+| `cloud-agent airgap init-root --dir <folder> --name <name>` | Makes a root key, has you save it in the password manager, and writes `root-pub.json` into the folder. `<name>` is the part of the party id before `::`. `--next` makes the key that a root rotation moves to and writes `next-root-pub.json` |
+| `cloud-agent airgap sign --in <request> --out <response>` | Shows what the request changes, asks you to type `sign serial <N>`, `sign owner <account>` for a genesis, or `sign owner keys <number>` for the keys that may order payments, and then asks for the root key. A root rotation asks for the new root key after it |
+| `cloud-agent airgap session --dir <folder>` | Asks for the root key once and signs, as `sign` does, each request that comes to the folder. `--new <name>` first makes the key, as `init-root` does ([below](#one-session-for-several-requests)) |
+| `cloud-agent airgap root-pub --dir <folder>` | Asks for a root key, writes its `root-pub.json` into the folder, and shows its fingerprints. `--party <id>` also says whether this key founded that party |
 | `cloud-agent airgap verify-bundle --bundle <op-cert.json>` | Checks an op-cert's chain from the party's namespace to its roots; `--root-pub` names the roots it must come from |
 
-Files written there are never replaced.
+Files written there are never replaced. They can be written straight to a USB stick, also one with FAT
+or ExFAT; eject it before you pull it out.
+
+**The key's entry** in the password manager is named `<name> root key <first 12 characters of the
+key's namespace>`. `init-root` says the name, and `sign` works it out from the request and asks for the
+key by it.
+
+A seed file (`root.sr01`) or a paper sheet that version 0.8.3 or older made holds the same key. Save
+it in one line in an entry of that name: the file's 88 bytes as 176 hex digits, or the sheet's digits
+without its line numbers and check bytes. `airgap root-pub` checks the key and shows the 12 characters.
+
+**Every request's summary says** whether its root key founded the party, that is, whether the party's
+id carries this key's namespace. If not, the party's roots were rotated since, or it is another
+party's key.
+
+**Making a key** takes these steps:
+1. `init-root` names the entry and asks whether you are ready to save the key; type `yes`.
+2. It copies the key to the clipboard and shows its first and last 2 characters.
+3. Save the key under that name and press Return. The clipboard is emptied.
+4. Copy the key from its entry and paste it at the prompt. `again` in its place starts over from the
+   question, with the same key. After 3 wrong pastes the key is void.
+5. The clipboard is emptied again, and the public file is written. A key that was not pasted back is
+   void: delete its entry if you saved it, and start again. A key that was pasted back stays good when
+   its public file cannot be written: `airgap root-pub` writes it later.
+
+**Signing with a key:** copy it from the entry that `sign` names and paste it. It must be the key of
+the request's public keys, or nothing is signed. After 3 wrong pastes the command stops.
+
+- **A terminal is required,** and what you paste is not shown. Each prompt waits at most 15 minutes.
+- **A clipboard is required:** the one of macOS, or `xclip` on a Linux desktop with `DISPLAY` set.
+  Without one, no key is made and none is asked for.
+- **The clipboard is emptied on every way out,** also after a refusal, a timeout or Ctrl-C. Ctrl-Z
+  ends the command as Ctrl-C does. On macOS the copied key stays on that Mac and is marked for
+  clipboard managers to leave out.
+
+### One session for several requests
+
+`cloud-agent airgap session --dir <folder>` asks for the root key once and keeps it, encrypted in
+memory, while a USB stick carries the requests and the answers.
+
+- **The files.** The folder holds `root-pub.json`, requests named `request-<anything>.json`, and the
+  answer to each under the same name with `response-` in place of `request-`. Files over 1 MiB and
+  names that begin with a dot are ignored.
+- **The start.** The prompt names the key's entry as far as `root-pub.json` or a request in the folder
+  tells it, and then only that key is taken. `root-pub.json` is written if it is missing; one of
+  another key ends the command. With `--new <name>`, there may be none yet.
+- **While it waits,** the command looks at the folder every second; the stick may be out meanwhile.
+  Requests without an answer are shown in the order of their names, each asks for its phrase, and the
+  answer is written beside it. The command then says that the stick may be carried back.
+- **An answer is not made** for a request of another party, network or root key than the first one
+  confirmed (with `--new`, than the new key and its party), nor for a root rotation, which needs a
+  second key: use `sign`. The command says why and goes on.
+- **A wrong phrase** is asked for again, 3 times in all. The request is then left without an answer
+  until the stick has been out and is back.
+- **The end.** Enter ends the session while it waits; at a phrase, Enter is a wrong answer. Ctrl-C ends
+  it at any time. By itself it ends 4 hours after the paste, also if the machine slept meanwhile. The
+  key is then gone from memory, and the answers written before stay.
 
 ## The agent beside a ceremony
 
