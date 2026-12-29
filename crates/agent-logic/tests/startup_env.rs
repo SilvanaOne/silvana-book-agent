@@ -1,13 +1,17 @@
 //! Config loading rejects bad timer settings at startup.
 //! Its own test binary: it sets process environment variables.
 
+#![allow(unsafe_code, clippy::disallowed_methods, reason = "the only test of its process, so no other thread uses the environment")]
+
 use agent_logic::config::{BaseConfig, ConfigOverrides};
 
 fn set(k: &str, v: &str) {
+    // SAFETY: the only test of this process.
     unsafe { std::env::set_var(k, v) }
 }
 
 fn unset(k: &str) {
+    // SAFETY: the only test of this process.
     unsafe { std::env::remove_var(k) }
 }
 

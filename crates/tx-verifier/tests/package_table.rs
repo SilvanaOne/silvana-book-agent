@@ -4,6 +4,8 @@
 //! After a change to `packages.toml`, regenerate the Rust table and review its diff:
 //! `UPDATE_PACKAGE_TABLE=1 cargo test -p tx-verifier --test package_table`.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 

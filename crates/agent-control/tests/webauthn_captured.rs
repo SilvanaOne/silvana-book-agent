@@ -1,6 +1,8 @@
 //! Real browser assertions from tests/vectors/local/webauthn-captured.json, when the file exists.
 //! Each one must verify exactly as the synthetic vectors do.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::path::PathBuf;
 
 use agent_control::canon::values::decode_b64url;

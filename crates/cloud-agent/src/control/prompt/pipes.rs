@@ -1,5 +1,7 @@
 //! Typed confirmations over the two pipes a supervisor without a terminal gives the process.
 
+#![allow(unsafe_code, reason = "fcntl, and the two descriptors that the supervisor gives: each block says why it is sound")]
+
 use std::ffi::{OsStr, c_int};
 use std::fs::File;
 use std::io::{ErrorKind, Read as _, Write};

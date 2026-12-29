@@ -1,6 +1,8 @@
 //! The operator's commands on the reference signer's files: a new record for an onboarding, its
 //! hosting and order, a ceremony's answer and close, and an agent's config in the store.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -42,9 +44,10 @@ fn party(tag: char) -> String {
 fn server_env(dir: &Path, extra: &str) -> PathBuf {
     let path = dir.join(format!("server-{}.env", extra.len()));
     let ledger = bs58::encode(test_keys::dummy::<32>("admin.ledger_key")).into_string();
+    let dso = format!("DSO::1220{}", "c".repeat(64));
     let text = format!(
         "DSO={}\nPARTY_FEE={}\nPARTY_PREPAID_TRAFFIC={}\nPARTY_TRAFFIC_FEE={}\nPARTY_SETTLEMENT_OPERATOR={}\nLEDGER_SERVICE_PUBLIC_KEY={ledger}\nORDERBOOK_GRPC_URL=https://orderbook-devnet.example:443\n{extra}",
-        format!("DSO::1220{}", "c".repeat(64)),
+        dso,
         party('f'),
         party('b'),
         party('e'),

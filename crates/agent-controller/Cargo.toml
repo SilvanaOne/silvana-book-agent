@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "An Ed25519 controller of linked agents: sign-in, a locally verified log and signed submissions"
 
 [dependencies]
@@ -36,3 +37,6 @@ base64.workspace = true
 prost.workspace = true
 test-keys = { path = "../test-keys", features = ["ed25519", "p256"] }
 tokio-stream = { workspace = true, features = ["net"] }
+
+[lints]
+workspace = true

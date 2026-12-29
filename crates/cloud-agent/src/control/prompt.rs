@@ -71,7 +71,7 @@ pub(crate) fn prompter() -> &'static dyn Prompter {
 
 /// # Safety
 /// First in `main`: no other thread runs, and nothing else owns the pipes [`PROMPT_FDS_ENV`] names.
-#[expect(clippy::disallowed_methods, reason = "first in main, before any other thread")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "first in main, before any other thread")]
 pub unsafe fn take_pipes() -> Result<()> {
     let Some(value) = std::env::var_os(PROMPT_FDS_ENV) else {
         return Ok(());

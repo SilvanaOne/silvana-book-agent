@@ -1,4 +1,4 @@
-FROM --platform=$BUILDPLATFORM ubuntu:24.04 AS builder
+FROM --platform=$BUILDPLATFORM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18 AS builder
 
 # Build arguments for cross-compilation
 ARG BUILDPLATFORM
@@ -17,6 +17,7 @@ RUN apt-get update && \
     perl \
     make \
     cmake \
+    rustup \
     && rm -rf /var/lib/apt/lists/*
 
 # Install additional tools for cross-compilation if needed
@@ -34,9 +35,11 @@ RUN if [ "$TARGETARCH" = "arm64" ] && [ "$BUILDPLATFORM" != "linux/arm64" ]; the
         rm -rf /var/lib/apt/lists/*; \
     fi
 
-# Install Rust and Cargo
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
-ENV PATH="/root/.cargo/bin:$PATH"
+# Set working directory
+WORKDIR /app
+
+# Ubuntu's rustup installs the Rust version that this file names
+COPY rust-toolchain.toml ./
 
 # Add the appropriate Rust target based on TARGETARCH
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
@@ -44,9 +47,6 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     elif [ "$TARGETARCH" = "amd64" ]; then \
         rustup target add x86_64-unknown-linux-gnu; \
     fi
-
-# Set working directory
-WORKDIR /app
 
 # Copy workspace root files
 COPY Cargo.toml ./
@@ -71,17 +71,17 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
         export CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ && \
         export AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar && \
         export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc && \
-        cargo build --release --target aarch64-unknown-linux-gnu -p cli && \
+        cargo build --locked --release --target aarch64-unknown-linux-gnu -p cli && \
         cp target/aarch64-unknown-linux-gnu/release/cloud-agent /tmp/cloud-agent; \
     elif [ "$TARGETARCH" = "amd64" ]; then \
         export CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc && \
         export CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ && \
         export AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar && \
         export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc && \
-        cargo build --release --target x86_64-unknown-linux-gnu -p cli && \
+        cargo build --locked --release --target x86_64-unknown-linux-gnu -p cli && \
         cp target/x86_64-unknown-linux-gnu/release/cloud-agent /tmp/cloud-agent; \
     else \
-        cargo build --release -p cli && \
+        cargo build --locked --release -p cli && \
         cp target/release/cloud-agent /tmp/cloud-agent; \
     fi
 

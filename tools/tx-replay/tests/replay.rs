@@ -284,7 +284,7 @@ fn every_fixture_replays_with_its_hash_and_no_default_refusal() {
         );
         assert_eq!(clean, (row.records, 0, 0, 0, 0), "{op}");
     }
-    let total = 26 + local.iter().map(|(_, records)| records).sum::<usize>();
+    let total = local.iter().fold(26, |all, (_, records)| all + records);
     assert_eq!(summary.records(), total);
     assert!(summary.bad.is_empty());
 

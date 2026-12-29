@@ -4367,27 +4367,23 @@ mod tests {
         // My allocation Submitted/Completed/Confirmed → leave alone; the same
         // step on the COUNTERPARTY's side must not protect.
         for s in [2, 3, 4] {
-            let mut st = GetSettlementStatusResponse::default();
-            st.allocation_buyer = step(s);
+            let st = GetSettlementStatusResponse { allocation_buyer: step(s), ..Default::default() };
             assert!(v1_settlement_leave_alone(&st, true), "buyer alloc status {s}");
             assert!(!v1_settlement_leave_alone(&st, false), "counterparty alloc status {s}");
-            let mut st = GetSettlementStatusResponse::default();
-            st.allocation_seller = step(s);
+            let st = GetSettlementStatusResponse { allocation_seller: step(s), ..Default::default() };
             assert!(v1_settlement_leave_alone(&st, false), "seller alloc status {s}");
             assert!(!v1_settlement_leave_alone(&st, true), "counterparty alloc status {s}");
         }
 
         // Pending or failed-flavour allocation attempts left nothing standing.
         for s in [0, 1, 5, 6, 7, 8, 9] {
-            let mut st = GetSettlementStatusResponse::default();
-            st.allocation_buyer = step(s);
+            let st = GetSettlementStatusResponse { allocation_buyer: step(s), ..Default::default() };
             assert!(!v1_settlement_leave_alone(&st, true), "alloc status {s}");
         }
 
         // Settlement tx in flight/done → leave alone regardless of role.
         for s in [2, 3, 4] {
-            let mut st = GetSettlementStatusResponse::default();
-            st.settlement = step(s);
+            let st = GetSettlementStatusResponse { settlement: step(s), ..Default::default() };
             assert!(v1_settlement_leave_alone(&st, true), "settlement status {s}");
             assert!(v1_settlement_leave_alone(&st, false), "settlement status {s}");
         }
@@ -4395,13 +4391,11 @@ mod tests {
         // Terminal-ish stages (Settling=10..Cancelled=13) → leave alone;
         // Allocating/Allocated (8/9) alone do not (party-agnostic).
         for stage in [10, 11, 12, 13] {
-            let mut st = GetSettlementStatusResponse::default();
-            st.stage = stage;
+            let st = GetSettlementStatusResponse { stage, ..Default::default() };
             assert!(v1_settlement_leave_alone(&st, true), "stage {stage}");
         }
         for stage in [8, 9] {
-            let mut st = GetSettlementStatusResponse::default();
-            st.stage = stage;
+            let st = GetSettlementStatusResponse { stage, ..Default::default() };
             assert!(!v1_settlement_leave_alone(&st, true), "stage {stage}");
         }
     }

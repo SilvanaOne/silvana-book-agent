@@ -775,7 +775,6 @@ mod tests {
                 entry(DepositStatus::Failed, 8, None, "0xaa", false),
                 entry(DepositStatus::Sent, 9, None, "0xaa", true),
             ],
-            ..Default::default()
         };
         assert_eq!(log.failed_nonces("0xaa"), vec![5]);
     }

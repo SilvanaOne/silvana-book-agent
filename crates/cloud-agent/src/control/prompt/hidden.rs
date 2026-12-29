@@ -1,5 +1,7 @@
 //! A terminal that does not show what is typed, and one that forgets what was typed.
 
+#![allow(unsafe_code, reason = "the C library's calls for a terminal: each block says why it is sound")]
+
 use std::fs::File;
 use std::io::{Error, Read as _, Result};
 use std::os::fd::{AsFd as _, AsRawFd as _};

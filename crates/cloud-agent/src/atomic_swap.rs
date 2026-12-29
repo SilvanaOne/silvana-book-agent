@@ -2089,7 +2089,7 @@ mod settle_tests {
     #[test]
     fn only_a_full_preapproval_for_the_admin_counts() {
         let full = PreapprovalInfo { instrument_admin: "a".to_string(), ..Default::default() };
-        assert!(preapproval_present(&[full.clone()], "a"));
+        assert!(preapproval_present(std::slice::from_ref(&full), "a"));
         assert!(!preapproval_present(&[full], "b"));
         let partial = PreapprovalInfo {
             instrument_admin: "a".to_string(),

@@ -1547,7 +1547,8 @@ mod tests {
                 node_error: Some(EthNodeError { code: 3, message: "execution reverted".into() }),
             })
         };
-        let cases: Vec<(Vec<Result<EstimateEthGasResponse, Status>>, u32, bool)> = vec![
+        type Answers = Vec<Result<EstimateEthGasResponse, Status>>;
+        let cases: Vec<(Answers, u32, bool)> = vec![
             (vec![revert(), revert(), revert(), gas(50_000)], 3, false),
             (vec![Err(Status::unavailable("busy")), Err(Status::deadline_exceeded("slow")), gas(50_000)], 3, true),
             (vec![Err(Status::unavailable("busy")), Err(Status::invalid_argument("request refused (code 4201)"))], 2, false),

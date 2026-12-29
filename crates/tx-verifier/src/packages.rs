@@ -738,7 +738,7 @@ impl Table<'_> {
             });
         #[cfg(test)]
         let known = known.map(|k| Known {
-            revoked: k.revoked || self.revoked.iter().any(|r| *r == id),
+            revoked: k.revoked || self.revoked.contains(&id),
             ..k
         });
         known

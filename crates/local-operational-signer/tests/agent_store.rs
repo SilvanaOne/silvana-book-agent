@@ -1,6 +1,8 @@
 //! The agents' store on the reference signer's socket: the conformance suite for a party with a
 //! record, refusals for the rest, and what lands in the records folder.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};

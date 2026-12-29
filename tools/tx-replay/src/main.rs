@@ -97,7 +97,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, ArgsError>
 }
 
 fn main() -> ExitCode {
-    let args = match parse_args(std::env::args().skip(1)) {
+    let args = match parse_args(std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned())) {
         Ok(args) => args,
         Err(ArgsError::Help) => {
             println!("{USAGE}");

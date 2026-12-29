@@ -63,7 +63,7 @@ pub fn find_dotenv() -> Result<Option<PathBuf>> {
 
 /// # Safety
 /// Only while no other thread uses the environment.
-#[expect(clippy::disallowed_methods, reason = "env file load while no other thread uses the environment")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "env file load while no other thread uses the environment")]
 pub unsafe fn apply_env_file(body: &[u8], overwrite: bool) -> Result<()> {
     let mut parsed = 0usize;
     let mut last: Option<String> = None;
@@ -82,7 +82,7 @@ pub unsafe fn apply_env_file(body: &[u8], overwrite: bool) -> Result<()> {
 
 /// # Safety
 /// Only while no other thread uses the environment; each pair replaces a set variable.
-#[expect(clippy::disallowed_methods, reason = "a config applied while no other thread uses the environment")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "a config applied while no other thread uses the environment")]
 pub unsafe fn apply_env_pairs<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> Result<()> {
     for (k, v) in pairs {
         check_env_pair(k, v)?;
@@ -594,6 +594,7 @@ mod tests {
 
     // Taken from the environment and removed before any env file is read
     #[test]
+    #[expect(unsafe_code, reason = "each call is refused before anything is set")]
     fn neither_an_env_file_nor_a_stored_config_sets_the_prompt_pipes() {
         let file = format!("FOO=1\nexport {PROMPT_FDS_ENV}=3,4\n");
         let err = checked_body(file.as_bytes()).unwrap_err().to_string();
@@ -663,6 +664,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(unsafe_code, reason = "the call fails before anything is set")]
     fn applying_an_unparsable_body_shows_no_file_text() {
         // SAFETY: the body fails on its first line, before anything is set
         let err = unsafe { apply_env_file(b"FOO=\"x\nKEY=probe-value\n", false) }.unwrap_err();

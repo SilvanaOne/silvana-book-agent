@@ -1,5 +1,7 @@
 //! Captured devnet records of every kind: each is signed only with its own matching hash.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use std::collections::BTreeSet;

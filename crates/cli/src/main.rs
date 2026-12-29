@@ -1,4 +1,5 @@
 //! Cloud Agent CLI — thin wrapper around the `orderbook-cloud-agent` library.
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -444,6 +445,7 @@ fn log_last_error(text: &str) {
     }
 }
 
+#[expect(unsafe_code, reason = "first in main, before any other thread")]
 fn main() -> Result<()> {
     // SAFETY: first in main; no thread has started, and the process was given these pipes to own.
     unsafe { cloud_agent::control::prompt::take_pipes() }?;
@@ -592,6 +594,7 @@ fn ethereum_rpc_in_file(current: Option<&str>, env_file: Option<&Path>) -> Optio
 
 /// In signer mode: the config from the signer, applied as an explicit env file is, with the
 /// store's control marker; then the store. Disk mode leaves everything as it is.
+#[expect(unsafe_code, reason = "startup only, before any thread starts")]
 fn start_signer_mode(daemon: bool) -> Result<()> {
     use agent_logic::signer::SignerMode;
     use agent_logic::store::StoreMode;
@@ -801,6 +804,7 @@ fn onboard_agent_toml(config: &Path, env_file: &Path, in_config_dir: bool) -> Pa
 
 /// An explicit `--env-file` overrides variables already set in the environment;
 /// the default `.env` search only fills in unset ones. Returns the file loaded and its body.
+#[expect(unsafe_code, reason = "startup only, before any thread starts")]
 fn load_env_file(path: Option<&Path>, onboarding: bool) -> Result<Option<(PathBuf, Zeroizing<Vec<u8>>)>> {
     let (file, overwrite) = match path {
         Some(path) if path.exists() => (path.to_path_buf(), true),
@@ -1335,13 +1339,13 @@ fn prepare(mut cli: Cli) -> Result<Option<Job>> {
     }))))
 }
 
-#[expect(clippy::disallowed_methods, reason = "startup only, before any thread starts")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "startup only, before any thread starts")]
 fn use_ethereum_rpc(url: &str) {
     // SAFETY: called before the signer's and the log threads start; no other thread runs yet.
     unsafe { std::env::set_var("ETHEREUM_RPC_URL", url) };
 }
 
-#[expect(clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
+#[expect(unsafe_code, clippy::disallowed_methods, reason = "startup only, before the runtime starts")]
 fn scrub_private_key_env() {
     // The sealed copy inside the config is the only one needed from here on.
     // SAFETY: no other thread reads the environment at this point.

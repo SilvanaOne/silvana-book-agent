@@ -9,6 +9,7 @@
 //! - JWT authentication
 //! - gRPC clients for orderbook and settlement services
 
+#![cfg_attr(test, allow(clippy::string_slice, clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 pub mod agent_dir;

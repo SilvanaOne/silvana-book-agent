@@ -1,6 +1,8 @@
 //! A proposal reject cut off mid-flight must leave nothing that a later advance could accept.
 //! Its own test binary: the settlement RPC channel is cached process-wide.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;

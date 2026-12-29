@@ -3,6 +3,7 @@ name = "agent-logic"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 orderbook-proto = { path = "../orderbook-proto" }
@@ -56,3 +57,6 @@ tokio-stream = { workspace = true, features = ["net"] }
 [features]
 # Control logs with keys made at run time, and a store in memory, for tests of dependent crates.
 testkit = ["agent-store/testing", "dep:test-keys"]
+
+[lints]
+workspace = true

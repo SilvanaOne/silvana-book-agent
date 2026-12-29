@@ -662,7 +662,7 @@ mod tests {
         let lp = record.party_id.clone();
         let split = format!(r#"{{"SplitHoldings":{{"lp_party":"{lp}","instrument_id":"Amulet","split_count":2,"input_cids":[]}}}}"#);
         let Subject::Transaction(paid) = cc_transfer(&record, &format!("other::1220{}", "a".repeat(64)), "1").subject else {
-            unreachable!()
+            panic!("not a transaction")
         };
         let own = transaction(&split, TxFacts::default(), tx_verifier::Coverage::Fields, None);
         assert!(matches!(decided(&record, &own), Verdict::Sign { .. }));

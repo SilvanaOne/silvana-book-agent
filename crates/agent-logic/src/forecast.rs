@@ -357,6 +357,23 @@ async fn poll_loop(config: BaseConfig, shutdown: Shutdown, period: Duration) {
     }
 }
 
+/// Log a poll failure, warning only on the first crossing of the threshold so a
+/// sustained outage does not spam one line per poll.
+fn note_poll_failure(failures: u32, warned: &mut bool, msg: &str) {
+    if failures >= POLL_FAILURES_BEFORE_WARN && !*warned {
+        let age = forecast_age_secs()
+            .map(|a| format!("{}s old", a))
+            .unwrap_or_else(|| "never received".to_string());
+        warn!(
+            "Issuance forecast poll failing ({} consecutive) — coefficient is {}: {}",
+            failures, age, msg
+        );
+        *warned = true;
+    } else {
+        debug!("Issuance forecast poll failed ({} consecutive): {}", failures, msg);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,22 +457,5 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    }
-}
-
-/// Log a poll failure, warning only on the first crossing of the threshold so a
-/// sustained outage does not spam one line per poll.
-fn note_poll_failure(failures: u32, warned: &mut bool, msg: &str) {
-    if failures >= POLL_FAILURES_BEFORE_WARN && !*warned {
-        let age = forecast_age_secs()
-            .map(|a| format!("{}s old", a))
-            .unwrap_or_else(|| "never received".to_string());
-        warn!(
-            "Issuance forecast poll failing ({} consecutive) — coefficient is {}: {}",
-            failures, age, msg
-        );
-        *warned = true;
-    } else {
-        debug!("Issuance forecast poll failed ({} consecutive): {}", failures, msg);
     }
 }

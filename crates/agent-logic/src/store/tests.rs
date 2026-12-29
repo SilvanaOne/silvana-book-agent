@@ -158,7 +158,6 @@ async fn signer_with(env: &[(&str, &str)]) -> (PathBuf, SignerLink) {
     let socket = dir.join("s.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     let service = AgentStoreServer::new(StoreService::new(backend, OneToken));
-    #[allow(clippy::disallowed_methods)]
     tokio::spawn(tonic::transport::Server::builder().add_service(service).serve_with_incoming(UnixListenerStream::new(listener)));
     let link = SignerLink { endpoint: SignerEndpoint::Unix(socket), token: Some(SignerToken::new(&TOKEN).unwrap()) };
     (dir, link)

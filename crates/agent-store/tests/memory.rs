@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use agent_store::memory::MemoryStore;
 use agent_store::testing::{Caps, Ground, conformance};
 use agent_store::{

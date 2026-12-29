@@ -1,6 +1,8 @@
 //! The commands on a pseudo-terminal: this test program runs itself there, with a clipboard of its
 //! own that says on stderr what is put on it.
 
+#![allow(unsafe_code, reason = "the C library's calls for a pseudo-terminal: each block says why it is sound")]
+
 use std::ffi::{CStr, c_char, c_int, c_ulong};
 use std::io::BufRead as _;
 use std::os::fd::FromRawFd as _;
@@ -111,7 +113,7 @@ impl Session {
         let (printed, puts) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let (screen, all) = (keyboard.try_clone().unwrap(), printed.clone());
         std::thread::spawn(move || {
-            for byte in screen.take(MAX_OUTPUT).bytes() {
+            for byte in std::io::BufReader::new(screen.take(MAX_OUTPUT)).bytes() {
                 let Ok(byte) = byte else { return };
                 all.lock().unwrap().push(byte);
             }

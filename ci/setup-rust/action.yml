@@ -1,0 +1,29 @@
+name: setup-rust
+description: One exact Rust version from the runner's rustup, optional protoc, optional build cache (written on the default branch only).
+inputs:
+  toolchain: { description: Exact Rust version, required: true }
+  components: { description: 'rustup components, separated by commas', default: '' }
+  protoc: { description: Install protoc and cmake, default: 'false' }
+  cache: { description: Use the build cache, default: 'false' }
+runs:
+  using: composite
+  steps:
+    - name: Install Rust
+      shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        [[ "$TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "setup-rust: '$TOOLCHAIN' is not an exact version"; exit 2; }
+        rustup toolchain install "$TOOLCHAIN" --profile minimal --no-self-update ${COMPONENTS:+--component "$COMPONENTS"}
+        rustup default "$TOOLCHAIN"
+    - name: Install protoc
+      if: inputs.protoc == 'true'
+      shell: bash
+      run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends protobuf-compiler libprotobuf-dev cmake
+    - name: Build cache
+      if: inputs.cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        cache-bin: 'false'
+        save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}

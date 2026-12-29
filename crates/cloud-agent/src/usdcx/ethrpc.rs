@@ -442,7 +442,6 @@ mod tests {
     }
 
     /// For the loopback node: no proxy of the machine's, and no certificates.
-    #[allow(clippy::disallowed_methods)]
     fn plain_client() -> reqwest::Client {
         let client = reqwest::Client::builder().no_proxy();
         client.tls_certs_only([]).build().unwrap()

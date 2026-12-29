@@ -120,7 +120,7 @@ pub(crate) fn settle_transaction(user: &str, venue_cid: &str) -> Vec<u8> {
 }
 
 /// Held by tests that set the process-wide forecast in `agent_logic::forecast` or whose result it changes.
-pub(crate) static OVERLOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+pub(crate) static OVERLOAD_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A second live dispatcher keeps callsite interest from being cached as "never".
 fn keep_callsite_interest() {

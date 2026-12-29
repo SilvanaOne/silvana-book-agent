@@ -263,7 +263,7 @@ async fn four_hours_after_the_paste_a_session_ends_also_at_a_phrase() {
     assert_eq!(SESSION_LIMIT, Duration::from_secs(14_400));
     let late = |answer: Does| {
         let comes = stick.does(|stick| stick.put("request-1.json", &first_stage()));
-        vec![pastes(), Does::Idles(SESSION_LIMIT - Duration::from_secs(10)), comes, answer]
+        vec![pastes(), Does::Idles(SESSION_LIMIT.saturating_sub(Duration::from_secs(10))), comes, answer]
     };
     for (answer, signed) in [(Does::NeverAnswers, false), (Does::Types("sign serial 2"), true)] {
         let _ = fs::remove_file(stick.dir.join("request-1.json"));

@@ -632,8 +632,7 @@ mod tests {
         .expect("the watcher gets there");
         shutdown.signal();
         tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
-        let cursor = sync::lock(&resume).cursor;
-        cursor
+        sync::lock(&resume).cursor
     }
 
     /// The fake's GetUpdates answer: a checkpoint at this offset.

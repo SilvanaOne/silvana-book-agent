@@ -3,6 +3,7 @@ name = "tx-verifier"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -24,3 +25,6 @@ prost-build.workspace = true
 [dev-dependencies]
 # tests/package_table.rs reads packages.toml
 toml = "1"
+
+[lints]
+workspace = true

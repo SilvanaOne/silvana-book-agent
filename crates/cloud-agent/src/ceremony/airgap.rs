@@ -212,12 +212,14 @@ fn ensure_absent(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[expect(unsafe_code, reason = "one call of the C library, for a descriptor that is open")]
 unsafe extern "C" {
     fn fsync(fd: c_int) -> c_int;
 }
 
 /// Written to the disk; on macOS with plain `fsync` where a file system lacks the full flush asked for
 /// there. Elsewhere the first answer counts, since a write error is told only once.
+#[expect(unsafe_code, reason = "one call of the C library, for a descriptor that is open")]
 fn synced(file: &fs::File) -> std::io::Result<()> {
     match file.sync_all() {
         // SAFETY: the descriptor is open.

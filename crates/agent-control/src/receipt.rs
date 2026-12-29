@@ -938,7 +938,7 @@ mod tests {
     /// The request id of `executed()`'s command.
     fn request_id() -> String {
         let ReceiptSubject::Command(id) = executed().subject else {
-            unreachable!("a command receipt");
+            panic!("a command receipt");
         };
         burn_request_id(Network::Devnet, &testkit::agent_party(), &id)
     }
@@ -1042,7 +1042,7 @@ mod tests {
     #[test]
     fn a_burn_receipt_names_the_request_id_its_command_derives() {
         let ReceiptSubject::Command(id) = executed().subject else {
-            unreachable!("a command receipt");
+            panic!("a command receipt");
         };
         // A spelled-out party, whose request id has letters: its upper case is another text.
         let party = PartyId::parse(&format!("agent-1::1220{}", "11".repeat(32))).unwrap();

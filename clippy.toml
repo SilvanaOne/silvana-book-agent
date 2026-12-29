@@ -1,9 +1,36 @@
+# The kit's lowest list and this repository's own entries.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+await-holding-invalid-types = [
+  { path = "tracing::span::Entered", reason = "use Instrument::instrument, or Span::in_scope for code without .await" },
+  { path = "tracing::span::EnteredSpan", reason = "use Instrument::instrument" },
+  { path = "std::io::StdoutLock", reason = "drop the lock before .await" },
+  { path = "std::io::StdinLock", reason = "use tokio::io::stdin in async code" },
+  { path = "dashmap::mapref::one::Ref", reason = "clone the value and drop the guard before .await" },
+  { path = "dashmap::mapref::one::RefMut", reason = "drop the guard before .await" },
+  { path = "dashmap::mapref::one::MappedRef", reason = "drop the guard before .await" },
+  { path = "dashmap::mapref::one::MappedRefMut", reason = "drop the guard before .await" },
+  { path = "dashmap::mapref::multiple::RefMulti", reason = "drop the guard before .await" },
+  { path = "dashmap::mapref::multiple::RefMutMulti", reason = "drop the guard before .await" },
+  { path = "dashmap::mapref::entry::Entry", reason = "drop the entry before .await" },
+  { path = "dashmap::mapref::entry::OccupiedEntry", reason = "drop the entry before .await" },
+  { path = "dashmap::mapref::entry::VacantEntry", reason = "drop the entry before .await" },
+  { path = "dashmap::iter::Iter", reason = "collect the keys and drop the iterator before .await" },
+  { path = "dashmap::iter::IterMut", reason = "collect the keys and drop the iterator before .await" },
+  { path = "dashmap::setref::one::Ref", reason = "drop the guard before .await" },
+  { path = "dashmap::setref::multiple::RefMulti", reason = "drop the guard before .await" },
+  { path = "dashmap::iter_set::Iter", reason = "collect the keys and drop the iterator before .await" },
+]
+
 # Calls that can panic, abort or race in ways the deny gates cannot see.
 # Use the agent_logic clock, sync and num helpers instead.
 disallowed-methods = [
   { path = "time::OffsetDateTime::now_utc", reason = "reads negative timestamps if the clock is before 1970; use agent_logic::clock::now_utc", allow-invalid = true },
   { path = "uuid::Uuid::now_v7", reason = "panics if the random source fails; use agent_logic::clock::uuid_v7" },
-  { path = "uuid::Uuid::new_v4", reason = "panics if the random source fails; use agent_logic::clock::uuid_v7", allow-invalid = true },
+  { path = "uuid::Uuid::new_v4", reason = "panics if the random source fails; use agent_logic::clock::uuid_v7 (only with uuid's feature v4)", allow-invalid = true },
   { path = "tokio::task::block_in_place", reason = "panics on a current-thread runtime; await instead", allow-invalid = true },
   { path = "tokio::runtime::Handle::current", reason = "panics outside a runtime; use Handle::try_current" },
   { path = "tokio::task::spawn", reason = "panics outside a runtime; use Handle::try_current or agent_logic::supervise::try_spawn", allow-invalid = true },
@@ -37,16 +64,34 @@ disallowed-methods = [
   { path = "reqwest::ClientBuilder::new", reason = "use usdcx::http::client_builder" },
   { path = "reqwest::get", reason = "use usdcx::http::client_builder" },
   # Deprecated in newer Rust and its replacement is unstable on 1.88: write the compare_exchange_weak loop.
-  { path = "std::sync::atomic::AtomicBool::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicU8::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicU16::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicU32::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicU64::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicUsize::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicI8::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicI16::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicI32::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicI64::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicIsize::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
-  { path = "std::sync::atomic::AtomicPtr::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop", allow-invalid = true },
+  { path = "std::sync::atomic::Atomic::fetch_update", reason = "deprecated (renamed try_update); use a compare_exchange_weak loop" },
+  # The rest of the kit's list.
+  { path = "str::split_at", reason = "panics out of bounds and inside a letter: use split_at_checked" },
+  { path = "std::env::args", reason = "panics on a value that is not UTF-8: use std::env::args_os" },
+  { path = "rand::random", reason = "use the system's generator, such as aws_lc_rs::rand::SystemRandom", allow-invalid = true },
+  { path = "rand::random_range", reason = "use the system's generator, such as aws_lc_rs::rand::SystemRandom", allow-invalid = true },
+  { path = "rand::fill", reason = "use the system's generator, such as aws_lc_rs::rand::SystemRandom", allow-invalid = true },
+  { path = "reqwest::blocking::Client::new", reason = "use this repository's client", allow-invalid = true },
+  { path = "reqwest::blocking::Client::builder", reason = "use this repository's client", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::new", reason = "use this repository's client", allow-invalid = true },
+  { path = "reqwest::blocking::get", reason = "use this repository's client", allow-invalid = true },
+  { path = "tokio_tungstenite::connect_async", reason = "use this repository's WebSocket client", allow-invalid = true },
+  { path = "tokio_tungstenite::connect_async_with_config", reason = "use this repository's WebSocket client", allow-invalid = true },
+  { path = "tokio_tungstenite::connect_async_tls_with_config", reason = "use this repository's WebSocket client", allow-invalid = true },
+  { path = "tokio_tungstenite::client_async_tls", reason = "use this repository's WebSocket client", allow-invalid = true },
+  { path = "tokio_tungstenite::client_async_tls_with_config", reason = "use this repository's WebSocket client", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::tls_backend_preconfigured", reason = "use this repository's client and its TLS settings", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::use_preconfigured_tls", reason = "use this repository's client and its TLS settings", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::tls_backend_preconfigured", reason = "use this repository's client", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::use_preconfigured_tls", reason = "use this repository's client", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::danger_accept_invalid_certs", reason = "certificates are always checked", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::danger_accept_invalid_hostnames", reason = "host names are always checked", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_certs", reason = "certificates are always checked", allow-invalid = true },
+  { path = "reqwest::ClientBuilder::tls_danger_accept_invalid_hostnames", reason = "host names are always checked", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::danger_accept_invalid_certs", reason = "certificates are always checked", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::danger_accept_invalid_hostnames", reason = "host names are always checked", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::tls_danger_accept_invalid_certs", reason = "certificates are always checked", allow-invalid = true },
+  { path = "reqwest::blocking::ClientBuilder::tls_danger_accept_invalid_hostnames", reason = "host names are always checked", allow-invalid = true },
+  { path = "rustls::ClientConfig::dangerous", reason = "no verifier of our own: use the platform's or webpki's", allow-invalid = true },
+  { path = "rustls::ConfigBuilder::dangerous", reason = "no verifier of our own: use the platform's or webpki's", allow-invalid = true },
 ]

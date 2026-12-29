@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Canonical encoding and verification of agent control documents"
 
 [dependencies]
@@ -29,3 +30,6 @@ prost.workspace = true
 test-keys = { path = "../test-keys", features = ["ed25519", "mldsa65", "p256", "p384"] }
 # The facts binding's unit tests also run without the feature.
 tx-verifier = { path = "../tx-verifier" }
+
+[lints]
+workspace = true

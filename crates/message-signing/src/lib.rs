@@ -14,6 +14,7 @@
 //! - `ecdsa-p384-sha256-v1`: Sign(ECDSA-P384/SHA-384, ASN.1 DER, SHA-256(canonical_payload))
 //! - `ml-dsa-65-sha256-v1`: Sign(Pure FIPS 204 ML-DSA-65, ctx = "", SHA-256(canonical_payload))
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "a test that fails only stops the test"))]
 #![cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 
 pub mod agent_session;
@@ -3261,7 +3262,7 @@ mod tests {
         // RFC 9881 PKCS#8 seed DER round-trip (54 bytes -> 72 Base64 chars)
         let seed_der = encode_ml_dsa_65_pkcs8_seed(&seed);
         assert_eq!(seed_der.len(), ML_DSA_65_PKCS8_SEED_DER_LEN);
-        assert_eq!(BASE64.encode(&*seed_der).len(), 72);
+        assert_eq!(BASE64.encode(seed_der.as_slice()).len(), 72);
         let parsed_seed = parse_ml_dsa_65_pkcs8_der(&*seed_der).unwrap();
         let (derived_pk, _) = parsed_seed.expand().unwrap();
         assert_eq!(derived_pk, pub_key);
@@ -3269,7 +3270,7 @@ mod tests {
         // RFC 9881 PEM round-trip
         let pem = format!(
             "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n",
-            BASE64.encode(&*seed_der)
+            BASE64.encode(seed_der.as_slice())
         );
         let (pem_pk, _) = parse_ml_dsa_65_pkcs8_pem(&pem).unwrap().expand().unwrap();
         assert_eq!(pem_pk, pub_key);

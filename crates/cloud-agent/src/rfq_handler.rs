@@ -1459,7 +1459,7 @@ mod price_rfq_tests {
     /// (stress-gated to raw), so a transient global overload cannot move them.
     #[tokio::test]
     async fn disable_overload_widening_pins_raw_spread() {
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         let lp_config: LiquidityProviderConfig =
             serde_json::from_str(r#"{"name":"LP test","min_notional_usd":10.0}"#).unwrap();
         // Same bid spread on both markets; only the flag differs. The absent
@@ -1528,7 +1528,7 @@ mod price_rfq_tests {
     #[tokio::test]
     async fn venue_override_changes_spread_for_matching_venue_only() {
         // Positive spread ⇒ overload-sensitive ⇒ hold the global-state lock.
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         let h = handler_with_overrides(
             r#"[{"venue":"walley","rfq":{"offer_spread_percent":2.0}}]"#,
         );
@@ -1556,7 +1556,7 @@ mod price_rfq_tests {
     /// `disable_overload_widening_pins_raw_spread`.
     #[tokio::test]
     async fn venue_override_pins_widening_for_matching_venue() {
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         let lp_config: LiquidityProviderConfig =
             serde_json::from_str(r#"{"name":"LP test","min_notional_usd":10.0}"#).unwrap();
         // Pair has NO disable flags — widens 3x under overload by default.
@@ -1666,7 +1666,7 @@ mod price_rfq_tests {
             "TKN-USDCx".to_string(),
             MarketMid {
                 mid: MID,
-                pool_depth: with_depth.then(|| PoolDepth {
+                pool_depth: with_depth.then_some(PoolDepth {
                     base_reserve: R,
                 }),
             },
@@ -1726,7 +1726,7 @@ mod price_rfq_tests {
     #[tokio::test]
     async fn no_depth_and_shadow_are_byte_identical_to_legacy() {
         // dir=2 prices the POSITIVE 2.55 bid spread ⇒ overload-sensitive.
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         // Legacy = section enabled but no depth arriving (the pre-A3 server).
         let legacy = impact_handler(true, false);
         let shadow = impact_handler(false, true);
@@ -1755,7 +1755,7 @@ mod price_rfq_tests {
     #[tokio::test]
     async fn round_trip_ends_with_fresh_counterparty_pricing() {
         // dir=2 legs price the POSITIVE bid spread ⇒ overload-sensitive.
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         let mut h = impact_handler(true, true);
         let t = tracker();
         h.net_positions = Some(t.clone());
@@ -1846,7 +1846,7 @@ mod price_rfq_tests {
     #[tokio::test]
     async fn sell_side_sign_conventions() {
         // dir=2 prices the POSITIVE bid spread ⇒ overload-sensitive.
-        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _overload_guard = crate::test_util::OVERLOAD_LOCK.lock().await;
         let mut h = impact_handler(true, true);
         let t = tracker();
         h.net_positions = Some(t.clone());

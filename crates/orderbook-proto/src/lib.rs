@@ -86,27 +86,27 @@ pub mod signer {
 }
 
 /// Descriptor pool for orderbook service reflection
-#[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
+#[expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers")]
 pub static ORDERBOOK_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
     Lazy::new(|| DescriptorPool::decode(orderbook::FILE_DESCRIPTOR_SET).unwrap());
 
 /// Descriptor pool for settlement service reflection
-#[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
+#[expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers")]
 pub static SETTLEMENT_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
     Lazy::new(|| DescriptorPool::decode(settlement::FILE_DESCRIPTOR_SET).unwrap());
 
 /// Descriptor pool for pricing service reflection
-#[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
+#[expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers")]
 pub static PRICING_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
     Lazy::new(|| DescriptorPool::decode(pricing::FILE_DESCRIPTOR_SET).unwrap());
 
 /// Descriptor pool for ledger gateway service reflection
-#[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
+#[expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers")]
 pub static LEDGER_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
     Lazy::new(|| DescriptorPool::decode(ledger::FILE_DESCRIPTOR_SET).unwrap());
 
 /// Descriptor pool for RFQ V2 service reflection
-#[cfg_attr(not(test), expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers"))]
+#[expect(clippy::unwrap_used, reason = "compile-time embedded descriptor; no runtime callers")]
 pub static RFQV2_DESCRIPTOR_POOL: Lazy<DescriptorPool> =
     Lazy::new(|| DescriptorPool::decode(rfqv2::FILE_DESCRIPTOR_SET).unwrap());
 

@@ -1,6 +1,8 @@
 //! A party that has only its root key left: found by it, recovered through both stages of an op
 //! recovery, closed, and signing with the new pair. Its venue's server is a stand-in.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 mod common;
 
 use std::collections::BTreeSet;
@@ -553,6 +555,7 @@ where
 }
 
 /// Serves the venue on this host until the runtime ends; its URL.
+#[expect(clippy::disallowed_methods, reason = "a test that runs inside its runtime")]
 async fn serve(venue: &Arc<Venue>) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());

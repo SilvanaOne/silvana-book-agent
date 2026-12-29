@@ -2207,7 +2207,7 @@ pub(crate) mod tests {
         assert_eq!(state.quote_for_cid("cid-q-max").as_deref(), Some("q-max"));
 
         let cap = RfqV2State::restore_ttl_cap();
-        state.sweep(Instant::now() + cap - Duration::from_secs(5)).await;
+        state.sweep(Instant::now() + cap.saturating_sub(Duration::from_secs(5))).await;
         assert_eq!(state.pending_kind("q-max"), Some("Confirmed"), "still live inside the cap");
         state.sweep(Instant::now() + cap + Duration::from_secs(1)).await;
         assert_eq!(state.pending_kind("q-max"), Some("Expired"));
@@ -2391,7 +2391,7 @@ pub(crate) mod tests {
         assert_eq!(lm.available("USDCx").await, Decimal::from(500));
 
         let ttl = Duration::from_secs(v2.atomic_quote_valid_secs + v2.settle_grace_secs);
-        state.sweep(Instant::now() + ttl - Duration::from_secs(5)).await;
+        state.sweep(Instant::now() + ttl.saturating_sub(Duration::from_secs(5))).await;
         assert_eq!(state.pending_kind("q1"), Some("Confirmed"));
         state.sweep(Instant::now() + ttl + Duration::from_secs(1)).await;
         assert_eq!(state.pending_kind("q1"), Some("Expired"));
@@ -2418,7 +2418,7 @@ pub(crate) mod tests {
         assert!(signed <= full && signed > full - 1_000_000, "{signed} vs {full}");
 
         let ttl = Duration::from_secs(60 + RfqV2Config::default().settle_grace_secs);
-        state.sweep(Instant::now() + ttl - Duration::from_secs(5)).await;
+        state.sweep(Instant::now() + ttl.saturating_sub(Duration::from_secs(5))).await;
         assert_eq!(state.pending_kind("q1"), Some("Confirmed"));
         state.sweep(Instant::now() + ttl + Duration::from_secs(1)).await;
         assert_eq!(state.pending_kind("q1"), Some("Expired"));

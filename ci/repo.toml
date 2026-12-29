@@ -1,0 +1,12 @@
+# This repository's own settings of the kit. docs/adopt.md in the kit's repository explains each key.
+public = true
+branch = "main"
+
+[rust]
+policies = ["deny.toml:Cargo.toml", "tools/hash-oracle/deny.toml:tools/hash-oracle/Cargo.toml", "tools/tx-replay/deny.toml:tools/tx-replay/Cargo.toml"]
+audit_only = ["tools/hash-oracle/fuzz/deny.toml:tools/hash-oracle/fuzz/Cargo.toml"]
+protoc = true
+
+[local]
+check = ["check-precision", "check-proto"]
+covers = ["protobuf"]

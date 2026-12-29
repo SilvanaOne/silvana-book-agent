@@ -1,5 +1,7 @@
 //! Captured devnet records: CIP-56 transfers and preapproval requests.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use base64::Engine;

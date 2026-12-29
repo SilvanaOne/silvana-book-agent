@@ -1,6 +1,8 @@
 //! The reference signer over a real Unix socket: keys, quotes, ceremonies, the peer check and
 //! the modes of what it reads and writes.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use std::fs;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};

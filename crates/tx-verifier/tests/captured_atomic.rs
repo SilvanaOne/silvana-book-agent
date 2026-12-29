@@ -1,5 +1,7 @@
 //! Captured devnet records: atomic DvP settlements and their venue, ticket and split upkeep.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing, clippy::string_slice)]
+
 mod common;
 
 use common::Captured;

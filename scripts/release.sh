@@ -3,18 +3,16 @@
 # (.github/workflows/release.yml) then builds the three platform archives and
 # publishes the GitHub release.
 #
-#   sh scripts/release.sh check   <commit> <origin of VERSION> [SIGN]
-#   sh scripts/release.sh publish <commit> <origin of VERSION> [SIGN]
+#   sh scripts/release.sh check   <commit> <origin of VERSION>
+#   sh scripts/release.sh publish <commit> <origin of VERSION>
 #   sh scripts/release.sh delete  <commit> <origin of VERSION>
 #
 # The Makefile runs it: make release-check runs check; make release runs publish; make delete
 # runs delete.
-# <commit> is HEAD when make started (full id), <origin of VERSION> is make's
-# $(origin VERSION), SIGN is make's $(SIGN): empty or 0 makes the tag with
-# git tag -a, 1 with git tag -s (signed); anything else is refused.
+# <commit> is HEAD when make started (full id), <origin of VERSION> is make's $(origin VERSION).
 #
-# check and publish need git, cargo, awk and sed; delete needs git, awk, sed and curl (no gh,
-# no local GitHub token). All SSH git calls in one run multiplex over a single temporary
+# check and publish need git, awk, sed and what make check needs (cargo, protoc, python3 3.11);
+# delete needs git, awk, sed and curl (no gh, no local GitHub token). All SSH git calls in one run multiplex over a single temporary
 # OpenSSH ControlMaster socket (closed on exit) so Touch ID / hardware SSH keys prompt only
 # once; an idle master stays open 300 s, so answer the make delete prompt within that.
 #
@@ -22,43 +20,33 @@
 #
 # check    Runs every check and leaves only build output in target/ behind (it only refreshes
 #          origin/main):
-#          - VERSION= was not given on the make command line; SIGN is empty, 0 or 1;
+#          - VERSION= was not given on the make command line;
 #          - origin (and remote.origin.pushurl, when set) is github.com/SilvanaOne/silvana-book-agent;
 #          - the version can be read and is X.Y.Z;
 #          - the working tree has no uncommitted or untracked files, no files marked
 #            assume-unchanged or skip-worktree, no ignored files in crates/, proto/,
 #            examples/buy_cc/ or .cargo/, and no ignored *.rs, *.proto or *.toml files
-#            outside target/ (the gates would read them, but CI's checkout lacks them); the
+#            outside target/ and tools/*/target/ (the gates would read them, but CI's checkout lacks them); the
 #            local captures may stay, since their tests skip without them;
 #          - no .cargo folder or file (in any letter case), no submodule and no .gitmodules file
 #            is tracked (CI would read that cargo config; its checkout fetches no submodules);
 #          - cargo metadata --locked --offline passes;
-#          - .github/workflows/release.yml at <commit> is the reviewed file (RELEASE_YML_BLOB):
-#            its CI test job sets only CARGO_INCREMENTAL=0 and AWS_LC_SYS_USE_SYSTEM=0, and runs
-#            only cargo metadata, its clippy lines and cargo test --workspace --locked (deny job: below).
-#            The pin cannot see CI's floating stable toolchain, the runner image, apt's protoc or later jobs;
-#          - protoc runs (the proto build scripts need it); PROTOC, when set, is a full path or a
-#            bare name, and PROTOC_INCLUDE, when set, is the full path of a folder;
-#          - the CI test job's gates pass on this machine's toolchain, with that env and no
-#            local Rust flags: each clippy line read from the workflow, in its order, then
-#            cargo test --workspace --locked;
-#          - the CI deny job passes: cargo-deny 0.22.3 (advisories, sources), then crates.py check, which refuses
-#            any crate version that is under 7 days old or vulnerable and missing from allowed-crates.toml;
-#          - scripts/ci/keys.py lists fixed keys that scripts/ci/keys-allowed.toml does not allow; it only
-#            reports, and never stops the release;
+#          - .github/workflows/release.yml at <commit> is the reviewed file (RELEASE_YML_BLOB);
+#          - make check passes: every step of ci.yml, which release.yml calls before it builds and
+#            publishes (ci/repo.toml says which), with the Rust version of rust-toolchain.toml;
 #          - after git fetch origin main, HEAD is on origin/main with the same files;
 #          - v<version> is not on origin (git ls-remote), is not a local tag, and
 #            is above the newest vX.Y.Z tag on origin;
 #          - the candidate annotated tag passes scripts/ci/release-tag.sh;
 #          - git push --dry-run verifies SSH push access to origin, then deletes
 #            the temporary local tag.
-# publish  Runs the same checks, tags <commit> with git tag -a v<version>
-#          (git tag -s with SIGN=1), pushes refs/tags/v<version> to origin, and
+# publish  Runs the same checks, tags <commit> with git tag -s v<version> (signed: release.yml
+#          stops at another tag), pushes refs/tags/v<version> to origin, and
 #          confirms with git ls-remote that origin has the tag. A tag that this
 #          run created and did not push is deleted again when it exits.
 # delete   Once you type the tag, deletes v<version> on origin and locally unless GitHub has
-#          published its release or a release run has not finished, so that a fixed commit can
-#          be released as the same version.
+#          published its release or a release run has not finished. Where a rule on GitHub keeps
+#          release tags, it fails: then release the next version (make bump).
 #
 # Exit: 0 ok, 1 refused or failed, 2 cannot run or cannot check.
 
@@ -71,7 +59,7 @@ REPO_RE="(^|[/@])github\.com[:/]$REPO(\.git)?/?\$"
 ACTIONS_URL="https://github.com/$REPO/actions/workflows/release.yml"
 # The Git (SHA-1) blob id of the reviewed .github/workflows/release.yml; check stops with exit 2
 # when <commit> has another file there, and lists what to review before changing this id.
-RELEASE_YML_BLOB=4fd08cd6473a44f903bf7ac6b2975eeac7037558
+RELEASE_YML_BLOB=924cc0155391dbf491e0e9fc0703843222f62fba
 
 say() { printf '%s\n' "$@"; }
 # Both end make delete's "nothing deleted yet" stage, which is reported only on an interrupt.
@@ -91,11 +79,10 @@ short() { printf '%s\n' "$1" | cut -c1-7; }
 mode=${1:-}
 commit=${2:-}
 version_origin=${3:-undefined}
-sign=${4:-}
 case $mode in
 check | publish) rerun="make release-check, then make release" ;;
 delete) rerun="make delete" ;;
-*) cannot "Usage: sh scripts/release.sh check|publish|delete <commit> <origin of VERSION> [SIGN] (run make release-check, make release or make delete)" ;;
+*) cannot "Usage: sh scripts/release.sh check|publish|delete <commit> <origin of VERSION> (run make release-check, make release or make delete)" ;;
 esac
 
 FETCH_IS_HTTPS=0
@@ -151,7 +138,7 @@ cleanup_tag() {
 			"then run make delete again if the tag is still there." ${unsure_hint:+"$unsure_hint"} >&2
 		;;
 	esac
-	stage=done
+	stage="done"
 }
 cleanup_ssh() {
 	if [ -n "$SSH_DIR" ] && [ -d "$SSH_DIR" ]; then
@@ -176,11 +163,6 @@ if [ "$version_origin" = "command line" ]; then
 	refuse "Refused: VERSION= was given on the make command line, but the version comes only from Cargo.toml ([workspace.package] version)." \
 		"Run it again without VERSION=: $rerun."
 fi
-case $sign in
-'' | 0) sign=0 signed= ;;
-1) signed=", signed (git tag -s)" ;;
-*) refuse "Refused: SIGN must be 0 or 1, or not given; got '$sign'. SIGN=1 signs the tag (git tag -s)." ;;
-esac
 tools="git cargo awk sed"
 [ "$mode" != delete ] || tools="git awk sed curl"
 for tool in $tools; do
@@ -509,7 +491,9 @@ if [ "$mode" = delete ]; then
 			say "Deleted $tag on origin." "$origin_hint"
 		else
 			if [ "$rt_obj" = "$gone_obj" ]; then
-				refuse "Failed: origin still has $tag (see the error above); run make delete again." ${kept_note:+"$kept_note"} ${PUSH_HINT:+"$PUSH_HINT"}
+				refuse "Failed: origin still has $tag (see the error above)." \
+					"If a rule on GitHub keeps release tags, release the next version instead: make bump VERSION=X.Y.Z, commit and merge to main. Else run make delete again." \
+					${kept_note:+"$kept_note"} ${PUSH_HINT:+"$PUSH_HINT"}
 			fi
 			if [ -n "$rt_obj" ]; then
 				refuse "Refused: origin's $tag changed while git push ran: it is now tag object $rt_obj, not $gone_obj." \
@@ -585,7 +569,7 @@ pathspec_git() {
 }
 # Ignored files are not in git status either, and CI's checkout lacks them, but cargo, include_str! and the tests can read them.
 # The local captures are the exception: their tests read them when present and skip without them.
-if ! ignored=$(pathspec_git ls-files -o -i --exclude-standard -- crates proto examples/buy_cc ':(icase).cargo' '*.rs' '*.proto' '*.toml' ':(exclude)target' ':(exclude,glob)**/.DS_Store' \
+if ! ignored=$(pathspec_git ls-files -o -i --exclude-standard -- crates proto examples/buy_cc ':(icase).cargo' '*.rs' '*.proto' '*.toml' ':(exclude)target' ':(exclude,glob)tools/**/target/**' ':(exclude,glob)**/.DS_Store' \
 	':(exclude,glob)crates/agent-control/tests/vectors/local/*.json' ':(exclude,glob)crates/tx-verifier/tests/fixtures/devnet-*/local/*.jsonl'); then
 	cannot "Cannot check: git ls-files -o -i --exclude-standard failed."
 fi
@@ -627,198 +611,29 @@ if ! lock_err=$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/
 	esac
 fi
 
-# ---------------------------------------------------------------- CI test and deny jobs: clippy gate, workspace tests, advisories
-lint_packages_ok() {
-	case $1 in
-	'' | *[!A-Za-z0-9_\ -]*) return 1 ;;
-	esac
-	lp_want=flag
-	lp_pairs=0
-	for lp_word in $1; do
-		case $lp_want:$lp_word in
-		flag:-p) lp_want=name ;;
-		name:-*) return 1 ;;
-		name:*)
-			lp_want=flag
-			lp_pairs=$((lp_pairs + 1))
-			;;
-		*) return 1 ;;
-		esac
-	done
-	[ "$lp_want" = flag ] && [ "$lp_pairs" -gt 0 ]
-}
-# The gates copy the CI test job, so release.yml at <commit> must be the reviewed file, byte for byte.
+# ---------------------------------------------------------------- release.yml and the checks of CI
 workflow=.github/workflows/release.yml
 if ! yml_blob=$(git rev-parse --verify -q "$commit:$workflow"); then
-	cannot "Cannot check: $workflow is missing at $sc, so the gates cannot copy the CI test job." \
-		"Restore $workflow (the release run needs it too), commit, merge to main, then run make release-check again."
+	cannot "Cannot check: $workflow is missing at $sc, and the release run needs it." \
+		"Restore $workflow, commit, merge to main, then run make release-check again."
 fi
 if [ "$yml_blob" != "$RELEASE_YML_BLOB" ]; then
-	cannot "Cannot check: $workflow at $sc is Git blob $yml_blob, not the reviewed file $RELEASE_YML_BLOB that the gates copy." \
+	cannot "Cannot check: $workflow at $sc is Git blob $yml_blob, not the reviewed file $RELEASE_YML_BLOB." \
 		"Review the change: git diff $RELEASE_YML_BLOB $yml_blob" \
-		"The gates still copy the CI test job if all of this still holds:" \
-		"    - at workflow level there is no env:, and defaults: is only run: shell: bash;" \
-		"    - the test job runs on ubuntu-24.04, with no container, services, defaults, strategy or matrix," \
-		"      and its env is exactly AWS_LC_SYS_USE_SYSTEM: '0' and CARGO_INCREMENTAL: '0';" \
-		"    - its only action is actions/checkout at a full commit SHA, with the same inputs;" \
-		"    - no step writes to \$GITHUB_ENV, and \$GITHUB_PATH gets only \$HOME/.cargo/bin;" \
-		"    - no step sets env:, shell: or working-directory:;" \
-		"    - it installs stable Rust with clippy through rustup;" \
-		"    - the test job keeps its if:, needs: and timeout-minutes:, has no continue-on-error:," \
-		"      and its 'Install build dependencies' step installs the same packages;" \
-		"    - its only cargo commands are cargo -vV, cargo metadata, the clippy lines and 'run: cargo test --workspace --locked';" \
-		"      each clippy line is 'cargo clippy --locked <-p crate pairs> --lib --bins' or" \
-		"      'cargo clippy --locked <-p crate pairs> --all-features --lib', as a one-line run: or as a line" \
-		"      of a literal run: | block whose other lines are clippy lines too;" \
-		"    - it runs no script from the repository;" \
-		"    - the deny job installs cargo-deny 0.22.3 from its sha256-checked archive and runs only the" \
-		"      cargo-deny line (deny.toml: advisories, sources) and python3 -I scripts/ci/crates.py check;" \
-		"    - the release-tag job and the needs: of the publish job (release-tag, test, deny, build) are unchanged." \
-		"If anything else changed, update scripts/release.sh to match first." \
+		"It is good if all of this still holds:" \
+		"    - release-tag stops at a tag whose signature GitHub does not show as verified;" \
+		"    - the job ci calls ./.github/workflows/ci.yml, and build and publish wait for release-tag and ci;" \
+		"    - publish waits for build too, is the only job with a write permission, and builds nothing;" \
+		"    - the three native builds use --locked and the Rust version of rust-toolchain.toml;" \
+		"    - publish runs scripts/ci/release-publish.sh with checksums.txt for the four files." \
 		"Then set RELEASE_YML_BLOB=$yml_blob in scripts/release.sh, commit, merge to main and run make release-check again."
 fi
-if ! workflow_text=$(git cat-file blob "$yml_blob" 2>/dev/null); then
-	cannot "Cannot check: git cannot read $workflow at $sc."
-fi
-# The clippy gate copies the test job's clippy lines, in their order. Each is
-# 'cargo clippy --locked <-p crate pairs> --lib --bins' or 'cargo clippy --locked <-p crate pairs> --all-features --lib',
-# as a one-line run: or a line of a run: | block; any other line that names cargo clippy stops the check.
-clippy_lines=$(printf '%s\n' "$workflow_text" | tr -d '\r' | grep -E 'cargo[[:space:]]+clippy') || clippy_lines=
-clippy_count=0
-[ -z "$clippy_lines" ] || clippy_count=$(printf '%s\n' "$clippy_lines" | wc -l | tr -d ' ')
-clippy_args=
-clippy_bad=
-cl_i=0
-while [ "$cl_i" -lt "$clippy_count" ]; do
-	cl_i=$((cl_i + 1))
-	cl_line=$(printf '%s\n' "$clippy_lines" | sed -n "${cl_i}p" | sed -e 's/^[[:space:]]*//' -e 's/^-[[:space:]]*//' -e 's/^run:[[:space:]]*//' -e 's/[[:space:]]*$//')
-	case $cl_line in
-	'cargo clippy --locked '*' --lib --bins') cl_flags='--lib --bins' ;;
-	'cargo clippy --locked '*' --all-features --lib') cl_flags='--all-features --lib' ;;
-	*) cl_flags= ;;
-	esac
-	cl_pairs=${cl_line#"cargo clippy --locked "}
-	cl_pairs=${cl_pairs%" $cl_flags"}
-	if [ -z "$cl_flags" ] || ! lint_packages_ok "$cl_pairs"; then
-		clippy_bad=$cl_line
-		break
-	fi
-	clippy_args="$clippy_args$cl_pairs $cl_flags
-"
-done
-if [ -n "$clippy_bad" ]; then
-	cannot "Cannot check: $workflow at $sc has a clippy line that the gate cannot copy: $clippy_bad" \
-		"Each clippy line must be 'cargo clippy --locked <-p crate pairs> --lib --bins' or 'cargo clippy --locked <-p crate pairs> --all-features --lib'." \
-		"Update scripts/release.sh to match, then run make release-check again."
-fi
-if [ "$clippy_count" = 0 ]; then
-	cannot "Cannot check: $workflow at $sc has no clippy line, so the clippy gate has nothing to copy." \
-		"Update scripts/release.sh to match, then run make release-check again."
-fi
-cargo clippy --version >/dev/null 2>&1 ||
-	cannot "Cannot run: cargo clippy is not installed for this toolchain; install it with: rustup component add clippy"
-if ! rustc_version=$(rustc -V 2>&1); then
-	cannot "Cannot run: rustc -V failed:" "$(indent "$rustc_version")"
-fi
-# The build scripts run PROTOC and check PROTOC_INCLUDE from their crate folder.
-if [ "${PROTOC+set}" = set ]; then
-	case $PROTOC in
-	'') cannot "Cannot run: PROTOC is set but empty; unset PROTOC or set it to protoc's full path." ;;
-	/*) ;;
-	*/*) cannot "Cannot run: PROTOC=$PROTOC is a relative path, but the build scripts run it from their crate folder; give the full path or unset PROTOC." ;;
-	esac
-fi
-if [ "${PROTOC_INCLUDE+set}" = set ]; then
-	case $PROTOC_INCLUDE in
-	/*)
-		[ -d "$PROTOC_INCLUDE" ] ||
-			cannot "Cannot run: PROTOC_INCLUDE=$PROTOC_INCLUDE is not a folder, and the build scripts stop on it; unset PROTOC_INCLUDE or set it to protoc's include folder."
-		;;
-	*) cannot "Cannot run: PROTOC_INCLUDE='$PROTOC_INCLUDE' is not a full path, but the build scripts check it from their crate folder; give the full path of protoc's include folder or unset PROTOC_INCLUDE." ;;
-	esac
-fi
-protoc_cmd=${PROTOC:-protoc}
-if ! protoc_out=$("$protoc_cmd" --version 2>&1); then
-	cannot "Cannot run: $protoc_cmd --version failed; the orderbook-proto and tx-verifier build scripts need protoc, and CI installs protobuf-compiler:" \
-		"$(indent "$protoc_out")" "Install it with: brew install protobuf${PROTOC:+ (or unset PROTOC)}, then run make release-check again."
-fi
-DENY_VERSION=0.22.3
-deny_cmd=${CARGO_DENY:-cargo-deny}
-if ! deny_out=$("$deny_cmd" --version 2>&1) || [ "$deny_out" != "cargo-deny $DENY_VERSION" ]; then
-	cannot "Cannot run: $deny_cmd --version gave '$deny_out', not cargo-deny $DENY_VERSION, which the CI deny job runs." \
-		"Install it with: cargo install cargo-deny --version $DENY_VERSION --locked (or set CARGO_DENY to it), then run make release-check again."
-fi
-if ! py_out=$(python3 -I -c 'import tomllib' 2>&1); then
-	cannot "Cannot run: scripts/ci/crates.py needs python3 3.11 or newer (tomllib):" "$(indent "$py_out")"
-fi
-say "Toolchain: $rustc_version. CI installs the latest stable Rust; if this one is older, run rustup update stable."
-say "Running the CI test job at $sc: the clippy gate, then cargo test --workspace --locked (this takes a few minutes)."
-# Empty encoded flags override every rustc and rustdoc flag source (env and cargo config); other
-# local cargo config and wrapper variables still apply. The two variables are the CI test job's env.
-ci_cargo() {
-	env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS -u RUSTDOCFLAGS -u CARGO_BUILD_RUSTDOCFLAGS -u CLIPPY_CONF_DIR -u CARGO_BUILD_TARGET -u RUST_TEST_THREADS \
-		CARGO_ENCODED_RUSTFLAGS= CARGO_ENCODED_RUSTDOCFLAGS= CARGO_INCREMENTAL=0 AWS_LC_SYS_USE_SYSTEM=0 cargo "$@"
-}
-# cargo exits 101 for build, lint and test failures and some machine problems; cargo test also
-# passes on a test binary's own exit code, so other codes are reported as cannot check.
-machine_hint="If the output above shows a problem on this machine instead (disk full, out of memory, a missing tool), fix that and run make release-check again."
-cl_i=0
-while [ "$cl_i" -lt "$clippy_count" ]; do
-	cl_i=$((cl_i + 1))
-	cl_args=$(printf '%s' "$clippy_args" | sed -n "${cl_i}p")
-	ci_cargo clippy --locked $cl_args
-	gate_rc=$?
-	case $gate_rc in
-	0) ;;
-	101)
-		refuse "Refused: the clippy gate (cargo clippy --locked $cl_args) fails at $sc (see above), so the CI test job would fail and nothing would be published." \
-			"Fix it, commit, merge to main, then run make release-check again." "$machine_hint"
-		;;
-	*)
-		cannot "Cannot check: the clippy gate (cargo clippy --locked $cl_args) stopped with exit code $gate_rc on this machine (see above), which points to a problem here rather than in the code; nothing was published." \
-			"Fix that, then run make release-check again."
-		;;
-	esac
-done
-ci_cargo test --workspace --locked
-gate_rc=$?
-case $gate_rc in
-0) ;;
-101)
-	refuse "Refused: cargo test --workspace --locked fails at $sc (see above), so the CI test job would fail and nothing would be published." \
-		"Fix it, commit, merge to main, then run make release-check again." "$machine_hint"
-	;;
-*)
-	cannot "Cannot check: cargo test --workspace --locked stopped with exit code $gate_rc (see above), not 101: a test binary that exits with its own code, or a problem on this machine; nothing was published." \
-		"Fix that, then run make release-check again."
-	;;
-esac
-say "Running the CI deny job at $sc: cargo-deny $DENY_VERSION on advisories and sources, then scripts/ci/crates.py check."
-"$deny_cmd" --log-level info --color never --config deny.toml --manifest-path Cargo.toml --all-features --locked check advisories sources
-gate_rc=$?
-if [ "$gate_rc" != 0 ]; then
-	refuse "Refused: cargo-deny fails at $sc (see above), so the CI deny job would fail and nothing would be published." \
+say "Running make check at $sc: every step of ci.yml (this takes some minutes)."
+if ! make --no-print-directory check; then
+	refuse "Refused: make check fails at $sc (see above), so the release run would stop before it builds; nothing was published." \
 		"Fix it, commit, merge to main, then run make release-check again." \
-		"If the output above shows a problem on this machine instead (no network for the advisory database), fix that and run make release-check again."
+		"If the output above shows a problem on this machine instead (disk full, no network, a missing tool), fix that and run make release-check again."
 fi
-python3 -I scripts/ci/crates.py check scripts/ci/allowed-crates.toml deny.toml:Cargo.toml
-gate_rc=$?
-case $gate_rc in
-0) ;;
-1)
-	refuse "Refused: the dependency graph at $sc has a crate version that is under 7 days old or vulnerable and not allowed (see above), so the CI deny job would fail and nothing would be published." \
-		"Run make update, or make allow for that version, then commit, merge to main and run make release-check again."
-	;;
-*)
-	cannot "Cannot check: scripts/ci/crates.py stopped with exit code $gate_rc (see above); nothing was published." \
-		"Fix that, then run make release-check again."
-	;;
-esac
-# The key scan only reports: its findings and exit code never stop the release.
-say "Scanning $sc for keys (scripts/ci/keys.py, report only)."
-python3 -I scripts/ci/keys.py
-keys_rc=$?
-[ "$keys_rc" = 0 ] || say "The key scan stopped with exit code $keys_rc (see above); it only reports, so the checks go on."
 after=$(git status --porcelain --untracked-files=all) || cannot "Cannot check: git status failed."
 head_after=$(git rev-parse --verify -q HEAD) || head_after=
 if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then
@@ -854,7 +669,9 @@ case $? in
 	;;
 *) cannot "Cannot check: git merge-base --is-ancestor $sc origin/main failed." ;;
 esac
-if [ "$(git rev-parse "$commit^{tree}")" != "$(git rev-parse "$main^{tree}")" ]; then
+commit_tree=$(git rev-parse --verify -q "$commit^{tree}") && main_tree=$(git rev-parse --verify -q "$main^{tree}") ||
+	cannot "Cannot check: git cannot read the files of HEAD $sc or origin/main $sm."
+if [ "$commit_tree" != "$main_tree" ]; then
 	refuse "Refused: HEAD $sc is on origin/main, but its files differ from origin/main $sm (main has newer changes)." \
 		"Release what main has: git merge --ff-only origin/main (or git checkout main), then run make release-check again."
 fi
@@ -884,8 +701,7 @@ if [ -n "$rt_obj" ]; then
 	fi
 	refuse "Refused: $tag is already tagged on origin (on $(short "$rt_commit"))." \
 		"Its GitHub Actions release run builds the archives and publishes $release_url (see $ACTIONS_URL to inspect or re-run failed jobs)." \
-		"If that run failed before publishing and $tag should name a fixed commit, make delete removes the tag first." \
-		"For a new release, run make bump VERSION=X.Y.Z, commit and merge to main."
+		"If that run failed and the code needs a change, or for a new release, run make bump VERSION=X.Y.Z, commit and merge to main."
 fi
 if git rev-parse --verify -q "refs/tags/$tag" >/dev/null; then
 	refuse "Refused: a local tag $tag exists but origin does not have it (left over from an earlier run)." \
@@ -914,16 +730,13 @@ fi
 
 # ---------------------------------------------------------------- tag and release-tag.sh
 if [ "$mode" = publish ]; then
-	say "Tagging $sc as $tag$signed."
+	say "Tagging $sc as $tag, signed (git tag -s)."
 fi
-if [ "$sign" = 1 ]; then
-	git tag -s "$tag" -m "Release $tag" "$commit"
-	tag_rc=$?
-elif [ "$mode" = check ]; then
+if [ "$mode" = check ]; then
 	git -c tag.gpgSign=false tag -a "$tag" -m "Release $tag" "$commit"
 	tag_rc=$?
 else
-	git tag -a "$tag" -m "Release $tag" "$commit"
+	git tag -s "$tag" -m "Release $tag" "$commit"
 	tag_rc=$?
 fi
 if [ "$tag_rc" -ne 0 ]; then
@@ -944,8 +757,8 @@ if [ "$mode" = check ]; then
 		cannot "Cannot check: git push --dry-run origin refs/tags/$tag failed:" "$(indent "$dry_err")" ${PUSH_HINT:+"$PUSH_HINT"}
 	fi
 	git tag -d "$tag" >/dev/null 2>&1 || cannot "Cannot run: could not delete temporary local tag $tag; delete it with: git tag -d $tag"
-	stage=done
-	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, clippy gate, workspace tests and the deny job (no fresh or vulnerable crate beyond the allowed ones) pass, SSH push access verified." \
+	stage="done"
+	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, make check passes, SSH push access verified." \
 		"Ready to push $tag from $sc (on main, same files as origin/main $sm); make release tags and pushes it, and CI builds and publishes Cloud Agent $tag."
 	exit 0
 fi

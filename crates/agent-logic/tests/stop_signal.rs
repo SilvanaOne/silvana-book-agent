@@ -1,14 +1,14 @@
 //! SIGTERM sent to this test process, which every listener in it receives.
 //! Its own test binary: no other test can be stopped by it, and one test sends at a time.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+#![allow(clippy::disallowed_methods, reason = "a test that fails only stops the test")]
+
 use std::time::Duration;
 
-static TURN: Mutex<()> = Mutex::new(());
+use tokio::sync::Mutex;
 
-fn turn() -> MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(PoisonError::into_inner)
-}
+static TURN: Mutex<()> = Mutex::const_new(());
 
 fn send_sigterm() {
     let pid = std::process::id().to_string();
@@ -19,7 +19,7 @@ fn send_sigterm() {
 
 #[tokio::test]
 async fn ar7_a_sigterm_is_a_stop_signal_as_ctrl_c_is() {
-    let _turn = turn();
+    let _turn = TURN.lock().await;
     // A listener in place before the signal is sent, so the signal cannot end the test run.
     let _listener = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
     let waiting = tokio::spawn(agent_logic::runner::stop_signal());
@@ -31,7 +31,7 @@ async fn ar7_a_sigterm_is_a_stop_signal_as_ctrl_c_is() {
 
 #[test]
 fn ar17_a_sigterm_before_the_agents_watcher_is_counted_not_fatal() {
-    let _turn = turn();
+    let _turn = TURN.blocking_lock();
     // As signer mode's start: a first runtime makes the listeners, then ends.
     let first = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let mut passed_on = first.block_on(async {

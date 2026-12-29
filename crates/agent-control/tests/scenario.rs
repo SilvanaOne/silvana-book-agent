@@ -1,6 +1,8 @@
 //! One control lifecycle through the public API: link, policies, a directed command,
 //! a forced removal and a re-link, then a hidden tail and a fork.
 
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
 use agent_control::canon::values::encode_b64url;
 use agent_control::policy::{LimitItem, Limits, PolicyInstrument};
 use agent_control::sig::p256::P256_SPKI_PREFIX;

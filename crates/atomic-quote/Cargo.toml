@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "AtomicDVP canonical quote message + secp256k1 quote-key signing (silvana.atomic-dvp.quote.v1)"
 
 [dependencies]
@@ -19,3 +20,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 test-keys = { path = "../test-keys", features = ["k256"] }
+
+[lints]
+workspace = true
