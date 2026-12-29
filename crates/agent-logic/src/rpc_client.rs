@@ -5,15 +5,16 @@
 //!
 //! Authentication uses gRPC metadata headers with self-describing JWTs (RFC 8037).
 //!
-//! The underlying gRPC channel is cached globally for connection reuse across
-//! multiple workers and operations.
+//! The underlying gRPC channel is cached per runtime and URL for connection reuse
+//! across multiple workers and operations.
 
 use anyhow::{anyhow, Result};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::Duration;
+use tokio::runtime;
 use tokio::sync::OnceCell;
 use tonic::transport::Channel;
 use tonic::Request;
@@ -36,11 +37,15 @@ const CHANNEL_OPTS: ChannelOpts = ChannelOpts {
     keepalive: true,
 };
 
-/// Cached channels, one per URL; a failed connect leaves its cell empty for the next caller.
-static CHANNELS: Mutex<BTreeMap<String, Arc<OnceCell<Channel>>>> = Mutex::new(BTreeMap::new());
+type ChannelCells = HashMap<(Option<runtime::Id>, String), Arc<OnceCell<Channel>>>;
+
+/// Cached channels, one per runtime and URL, as a channel ends with the runtime that made it;
+/// a failed connect leaves its cell empty for the next caller.
+static CHANNELS: LazyLock<Mutex<ChannelCells>> = LazyLock::new(Mutex::default);
 
 fn channel_cell(url: &str) -> Arc<OnceCell<Channel>> {
-    Arc::clone(sync::lock(&CHANNELS).entry(url.to_string()).or_default())
+    let runtime = runtime::Handle::try_current().ok().map(|handle| handle.id());
+    Arc::clone(sync::lock(&CHANNELS).entry((runtime, url.to_string())).or_default())
 }
 
 /// The cell's channel, connecting if it is empty; a caller queued behind
@@ -668,6 +673,25 @@ mod tests {
         let mut c = test_client(&url).await;
         bounded(c.report_errors(Vec::new())).await;
         wait_for("the call to reach the new server", || calls.load(Ordering::SeqCst) == 1).await;
+    }
+
+    // A port can be given out again, and the first runtime's channel to it is dead by then
+    #[test]
+    fn a_later_runtime_makes_its_own_channel_to_the_same_url() {
+        let call_once = |addr: std::net::SocketAddr| {
+            let runtime = runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let calls = serve(listener);
+                let mut c = test_client(&format!("http://{addr}")).await;
+                bounded(c.report_errors(Vec::new())).await;
+                wait_for("the call to reach this runtime's server", || calls.load(Ordering::SeqCst) == 1).await;
+                addr
+            })
+        };
+        let addr = call_once("127.0.0.1:0".parse().unwrap());
+        assert_eq!(call_once(addr), addr);
     }
 
     // Without its own bound a caller would wait for every queued connect in turn

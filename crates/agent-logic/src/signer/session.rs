@@ -2082,9 +2082,9 @@ mod tests {
         SessionManager::clear_for_tests(&key);
 
         let slot = slot_for(&key);
-        *crate::sync::lock(&slot.fallback_until) = Some(Instant::now() + Duration::from_secs(60));
-        // Even with an unreachable URL, cooldown returns Ok(()) immediately with 0 party-key sigs.
-        let before = super::super::signing_audit_snapshot().party.session_cert;
+        let until = Some(Instant::now() + Duration::from_secs(60));
+        *crate::sync::lock(&slot.fallback_until) = until;
+        // An attempt at the unreachable URL would fail and set a new cooldown.
         SessionManager::ensure_for_signer_with_mode(
             &signer,
             "http://127.0.0.1:1",
@@ -2096,8 +2096,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let after = super::super::signing_audit_snapshot().party.session_cert;
-        assert_eq!(before, after, "cooldown must not burn party-key signatures");
+        assert_eq!(*crate::sync::lock(&slot.fallback_until), until, "cooldown must suppress the attempt");
         SessionManager::clear_for_tests(&key);
     }
 

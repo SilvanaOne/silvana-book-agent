@@ -6549,6 +6549,14 @@ mod tests {
         }
     }
 
+    /// A listener whose port stays taken, as the test's runtime keeps the channel to it.
+    fn own_port() -> tokio::net::TcpListener {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        std::mem::forget(listener.try_clone().unwrap());
+        tokio::net::TcpListener::from_std(listener).unwrap()
+    }
+
     /// Answers GetSettlementStatus with the next scripted status (the last one
     /// repeats) and other calls with an empty message; records each request path.
     #[derive(Clone)]
@@ -6707,7 +6715,7 @@ mod tests {
         until_done: bool,
         tracker: Arc<Mutex<OrderTracker>>,
     ) -> Advanced {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = own_port();
         config.orderbook_grpc_url = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let multicall = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -7199,7 +7207,7 @@ mod tests {
         Arc<std::sync::Mutex<Vec<String>>>,
         tokio::task::JoinHandle<Result<(), tonic::transport::Error>>,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = own_port();
         config.orderbook_grpc_url = format!("http://{}", listener.local_addr().unwrap());
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         let server = StatusServer {
