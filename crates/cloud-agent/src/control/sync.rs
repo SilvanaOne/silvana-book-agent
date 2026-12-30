@@ -809,6 +809,8 @@ pub async fn take_log(ctx: &ControlContext, rpc: &ControlRpc, out: &mut dyn Writ
             };
             ensure_recovered_key(ctx, &log)?;
             ensure_restorable(ctx, &remote, &view, &log)?;
+            // Nothing here remembers the log's head, so the rpc's word that entries are gone counts.
+            ensure!(!remote.broken, "the rpc says that the control log it holds for this agent is not whole: nothing is signed");
             let head = ctx.store.append(&lock, log.entries(), &remote.documents)?;
             ctx.mark(head, out)?;
             let _ = writeln!(out, "Took the control log from the rpc: head {}.", head_text(Some(head)));
