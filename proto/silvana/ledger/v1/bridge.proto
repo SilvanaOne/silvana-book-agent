@@ -28,6 +28,31 @@ service DAppBridgeService {
   // Bidirectional stream: ledger-service connects, authenticates, then
   // receives requests and sends responses.
   rpc OpenBridge(stream BridgeUpstream) returns (stream BridgeDownstream);
+
+  // Proof of the image that orderbook-rpc runs. A ledger-service that accepts
+  // only listed images calls this first, on the connection it then uses for
+  // OpenBridge, and sends its token only after the proof has passed.
+  // UNIMPLEMENTED from a server that runs in no sealed image.
+  // The request is a stream of one message, so that the server can turn a
+  // stranger away before it reads anything from them.
+  rpc AttestBridge(stream AttestBridgeRequest) returns (AttestBridgeResponse);
+}
+
+// --- Proof of the server's image ---
+
+message AttestBridgeRequest {
+  bytes nonce = 1;  // 32 random bytes, new for each request
+}
+
+message AttestBridgeResponse {
+  // An AWS NitroTPM attestation document (COSE_Sign1). Its nonce is the
+  // request's, and its user_data is the SHA-384 of the bytes
+  //   "\0silvana.orderbook-rpc.bridge.v1\0" || channel
+  // where channel is this TLS connection's 32-byte exporter (RFC 9266,
+  // label "EXPORTER-Channel-Binding", empty context).
+  bytes document = 1;
+  // The server's own name for its image. For logs only: nothing vouches for it.
+  string image_id = 2;
 }
 
 // --- Messages FROM ledger-service TO orderbook-rpc (upstream) ---
