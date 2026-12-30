@@ -2543,6 +2543,12 @@ mod tests {
         let (refused, said) = taken().await;
         assert!(refused.unwrap_err().contains("does not verify from its first entry") && said.is_empty(), "{said}");
 
+        // Its rows verify, and it recorded another head for them.
+        *rpc.state() = FakeState { recorded_head: Some(HeadRef { seq: 1, hash: Hash32([7; 32]) }), ..FakeState::default() };
+        rpc.hold(&chain.entries);
+        let (refused, said) = taken().await;
+        assert!(refused.unwrap_err().contains("is not whole: nothing is signed") && said.is_empty(), "{said}");
+
         *rpc.state() = FakeState::default();
         let marker = ControlMarker { network: Network::Devnet, head };
         crate::upsert_env_value(&agent.env_file, MARKER_ENV, &marker.to_string()).unwrap();
