@@ -6,7 +6,6 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use orderbook_proto::ledger::d_app_provider_service_client::DAppProviderServiceClient;
 
 fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
@@ -49,10 +48,11 @@ pub(crate) fn server_env(env: &str, rpc: &str) -> Result<(String, Vec<&'static s
 /// Fetches the agent config of `network`'s rpc and writes `server.env` and `agent.toml` into the
 /// new folder `out`.
 pub async fn run(network: &str, out: &Path) -> Result<()> {
-    let target = crate::OnboardTarget::resolve(Some(network), None)?;
-    let channel = crate::create_onboarding_channel(&target.rpc).await?;
-    let mut client = DAppProviderServiceClient::new(channel);
-    let config = crate::fetch_agent_config(&mut client, &target).await?;
+    write_config(&crate::OnboardTarget::resolve(Some(network), None)?, out).await
+}
+
+pub(crate) async fn write_config(target: &crate::OnboardTarget, out: &Path) -> Result<()> {
+    let config = crate::OnboardServer::open(target).await?.config;
     let (text, names) = server_env(&config.env, &target.rpc)?;
     std::fs::DirBuilder::new()
         .mode(0o700)

@@ -34,6 +34,9 @@ const MAX_RULES_FILE_BYTES: u64 = 70_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Target {
     pub network: Network,
+    /// Whether the user named it. `CANTON_CHAIN`, which an rpc may have written, does not count
+    /// for the check of the rpc.
+    pub network_named: bool,
     pub agent: PartyId,
     pub key_file: PathBuf,
     pub rpc_url: String,
@@ -129,6 +132,7 @@ pub fn resolve(options: &ControllerOptions, online: &OnlineArgs) -> Result<Targe
     };
     Ok(Target {
         network,
+        network_named: online.network.is_some() || section.as_ref().is_some_and(|s| s.network.is_some()),
         agent,
         key_file,
         rpc_url,
@@ -140,13 +144,15 @@ pub fn resolve(options: &ControllerOptions, online: &OnlineArgs) -> Result<Targe
 pub async fn connect(target: &Target) -> Result<ControllerClient> {
     let signer = ControllerSigner::load(&target.key_file).map_err(|e| anyhow!("{e}"))?;
     let opts = agent_logic::transport::ChannelOpts::default();
+    let named = target.network_named.then(|| target.network.as_str());
+    let settings = agent_logic::rpc_check::CheckSettings::for_any_ledger(named)?;
     let channel = match tokio::time::timeout(
         CALL_TIMEOUT,
-        agent_logic::transport::connect_channel(&target.rpc_url, opts),
+        agent_logic::transport::connect_checked(&target.rpc_url, opts, &settings),
     )
     .await
     {
-        Ok(Ok(channel)) => channel,
+        Ok(Ok((channel, _))) => channel,
         Ok(Err(e)) => return Err(ControllerError::Unreachable(format!("{e:#}")).into()),
         Err(_) => {
             return Err(ControllerError::Unreachable(format!(
@@ -1841,6 +1847,7 @@ mod tests {
         assert_eq!(target.key_file, env.key);
         assert_eq!(target.agent, env.agent.party);
         assert_eq!(target.rpc_host.as_str(), "localhost");
+        assert!(target.network_named);
         let local = ControllerOptions {
             local_party: Some(env.agent.party.to_string()),
             ..options.clone()
@@ -1879,7 +1886,42 @@ mod tests {
             chain: Some("mainnet".into()),
             ..none
         };
-        assert_eq!(resolve(&mainnet, &flags).unwrap().network, Network::Mainnet);
+        let target = resolve(&mainnet, &flags).unwrap();
+        assert_eq!((target.network, target.network_named), (Network::Mainnet, false));
+        let named = OnlineArgs {
+            network: Some("mainnet".into()),
+            ..flags
+        };
+        assert!(resolve(&mainnet, &named).unwrap().network_named);
+    }
+
+    #[tokio::test]
+    async fn the_rpc_proves_itself_for_the_network_that_the_user_named() {
+        use agent_logic::rpc_check::testkit::{NETWORK, TestRpc, ledger_key, with_settings};
+        use agent_logic::rpc_check::{LEDGER_KEY_ENV, PROOF_ENV};
+
+        let env = env(&[(KEY, "policy,direct,read")]).await;
+        let services = crate::test_util::fake_services(crate::test_util::Fake::Answer);
+        let rpc = TestRpc::start("127.0.0.1:0", services).await.unwrap();
+        let (url, rpc_host) = rpc_of(&rpc.url()).unwrap();
+        let target = |network_named| Target {
+            network: Network::Devnet,
+            network_named,
+            agent: env.agent.party.clone(),
+            key_file: env.key.clone(),
+            rpc_url: url.clone(),
+            rpc_host: rpc_host.clone(),
+        };
+        // The key of this folder's own agent, which may use another ledger service
+        let own = ledger_key("another");
+        let mut required = vec![(PROOF_ENV, "required"), (LEDGER_KEY_ENV, own.as_str())];
+        let settings = rpc.settings(&required).unwrap();
+        with_settings(settings.clone(), connect(&target(true))).await.unwrap();
+        // CANTON_CHAIN alone says nothing about which root key to check against
+        let error = with_settings(settings, connect(&target(false))).await.err().unwrap();
+        assert!(format!("{error:#}").contains("RPC_PROOF=required, but"), "{error:#}");
+        required.push((agent_logic::control_store::NETWORK_ENV, NETWORK));
+        with_settings(rpc.settings(&required).unwrap(), connect(&target(false))).await.unwrap();
     }
 
     #[test]

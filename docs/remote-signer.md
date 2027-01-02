@@ -238,6 +238,7 @@ variable, and none writes it anywhere.
 | `cloud-agent airgap session --dir <folder>` | Asks for the root key once and signs, as `sign` does, each request that comes to the folder. `--new <name>` first makes the key, as `init-root` does ([below](#one-session-for-several-requests)) |
 | `cloud-agent airgap root-pub --dir <folder>` | Asks for a root key, writes its `root-pub.json` into the folder, and shows its fingerprints. `--party <id>` also says whether this key founded that party |
 | `cloud-agent airgap verify-bundle --bundle <op-cert.json>` | Checks an op-cert's chain from the party's namespace to its roots; `--root-pub` names the roots it must come from |
+| `cloud-agent airgap ledger-key --network <network>` | For whoever runs a ledger service: makes its proof key and the certificate for it ([below](#the-proof-key-of-a-ledger-service)) |
 
 Files written there are never replaced. They can be written straight to a USB stick, also one with FAT
 or ExFAT; eject it before you pull it out.
@@ -296,6 +297,29 @@ memory, while a USB stick carries the requests and the answers.
 - **The end.** Enter ends the session while it waits; at a phrase, Enter is a wrong answer. Ctrl-C ends
   it at any time. By itself it ends 4 hours after the paste, also if the machine slept meanwhile. The
   key is then gone from memory, and the answers written before stay.
+
+### The proof key of a ledger service
+
+A ledger service vouches for its rpc with a proof key, and agents check this before they send anything
+to the rpc. A root key certifies the proof key for 365 days. Agents have the fingerprints of these root
+keys built in, per network; they are not the root keys of a party.
+
+Run `cloud-agent airgap ledger-key --network <network>` once a year, before the certificate ends, and
+at once when a proof key may have leaked:
+1. The command shows what it will sign and asks you to type `sign ledger key <network>`. The times come
+   from this machine's clock, so it must be right.
+2. Copy the root key from its entry and paste it. Only a root key that this release knows for the
+   network is taken. The clipboard is emptied.
+3. The new proof key and its certificate are now on the clipboard as one line, `LEDGER_PROOF=...`. In the
+   ledger service's env file, put it in place of the old `LEDGER_PROOF` line, save the file, and press
+   Return. The line is then taken from the clipboard, unless you have copied something else since.
+4. Start the ledger service again with this env file.
+
+The line holds a private key: keep it in the env file only. A line that did not get into the file is
+void; run the command again.
+
+**Never put an older env file back.** Of two certificates the later one counts: an agent that has seen
+it refuses the older one until the agent is restarted.
 
 ## The agent beside a ceremony
 

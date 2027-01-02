@@ -1,4 +1,5 @@
 //! The offline side of a root ceremony: making a root key, signing a request, checking an op-cert bundle.
+//! Also the yearly certificate of a ledger service's proof key.
 //! A root key passes through the clipboard to and from a password manager; no file or output holds it.
 
 use std::ffi::c_int;
@@ -16,6 +17,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clap::Subcommand;
+use message_signing::ledger_roots::{LEDGER_ROOTS, LedgerRoot};
 use message_signing::{PartyKeySpec, PartyPublicKey};
 use serde::{Deserialize, Serialize};
 use signing_gate::ceremony::{self, RecoveryStage, Signable};
@@ -28,10 +30,12 @@ use signing_gate::record::{
 use crate::control::prompt::{PROMPT_TIMEOUT, Prompter, Terminal, Yes, confirm_typed};
 
 mod clipboard;
+mod ledger_key;
 mod session;
 
 pub use clipboard::Clipboard;
 use clipboard::{Emptied, SystemClipboard};
+pub use ledger_key::ledger_key;
 pub use session::{root_pub, session};
 
 /// Public files of a root folder.
@@ -110,21 +114,34 @@ pub enum AirgapCommands {
         #[arg(long, value_name = "FILE")]
         root_pub: Option<PathBuf>,
     },
+    /// Make a new proof key for a ledger service, certify it for a year with a root key that is pasted,
+    /// hidden, and put both on the clipboard as the LEDGER_PROOF line of its env file
+    #[command(after_help = NOT_HERE)]
+    LedgerKey {
+        /// The ledger service's network; only a root key that this release knows for it is taken
+        #[arg(long, value_parser = ["mainnet", "testnet", "devnet"])]
+        network: String,
+    },
 }
 
 /// Runs an airgap command on this terminal.
 pub async fn run(command: AirgapCommands) -> Result<()> {
-    run_with(command, SystemClipboard::find).await
+    run_with(command, SystemClipboard::find, LEDGER_ROOTS).await
 }
 
 /// A stop ends the command as an error, so the terminal is put back and the clipboard emptied.
-async fn run_with<C: Clipboard>(command: AirgapCommands, clipboard: impl FnOnce() -> Result<C>) -> Result<()> {
+async fn run_with<C: Clipboard>(
+    command: AirgapCommands,
+    clipboard: impl FnOnce() -> Result<C>,
+    ledger_roots: &[LedgerRoot],
+) -> Result<()> {
     let left = match &command {
         AirgapCommands::InitRoot { .. } => VOID_KEY,
         AirgapCommands::Session { new: Some(_), .. } => {
             "the key is no longer in memory; if root-pub.json was not written, it is void: delete its entry"
         }
         AirgapCommands::Session { new: None, .. } => "the key is no longer in memory; answers written before stay",
+        AirgapCommands::LedgerKey { .. } => ledger_key::VOID_LINE,
         _ => "nothing was written",
     };
     let work = async {
@@ -143,6 +160,9 @@ async fn run_with<C: Clipboard>(command: AirgapCommands, clipboard: impl FnOnce(
                 root_pub(&dir, party.as_deref(), &Terminal, &clipboard()?, &mut out).await.map(|_| ())
             }
             AirgapCommands::VerifyBundle { bundle, root_pub } => verify_bundle(&bundle, root_pub.as_deref(), &mut out),
+            AirgapCommands::LedgerKey { network } => {
+                ledger_key(&network, ledger_roots, &Terminal, &clipboard()?, &mut out).await
+            }
         }
     };
     tokio::select! {

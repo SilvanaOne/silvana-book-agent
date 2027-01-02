@@ -29,10 +29,10 @@ order‑book orders, and it does **not** use the older RFQ V1 flow.
 
 An Atomic DVP LP uses **two different keys**. Keep both secret; neither ever leaves your machine.
 
-| Key | Env var | What it is | How you get it |
-| --- | --- | --- | --- |
-| **Party key** | `PARTY_AGENT_PRIVATE_KEY` | Ed25519 or NIST P-384 (server-advertised default, or `--key-spec ed25519` / `--key-spec p384`) — your Canton party identity | **Created automatically** by `cloud-agent onboard` |
-| **Quote key** | `ATOMIC_QUOTE_PRIVATE_KEY` | secp256k1 — signs every Atomic DVP quote | **You generate it** with `cloud-agent atomic keygen` and paste it into `.env` |
+| Key           | Env var                    | What it is                                                                                                                  | How you get it                                                                |
+| ------------- | -------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Party key** | `PARTY_AGENT_PRIVATE_KEY`  | Ed25519 or NIST P-384 (server-advertised default, or `--key-spec ed25519` / `--key-spec p384`) — your Canton party identity | **Created automatically** by `cloud-agent onboard`                            |
+| **Quote key** | `ATOMIC_QUOTE_PRIVATE_KEY` | secp256k1 — signs every Atomic DVP quote                                                                                    | **You generate it** with `cloud-agent atomic keygen` and paste it into `.env` |
 
 The quote key is **only** needed for Atomic DVP. If `[liquidity_provider.rfq_v2].enabled = true` but
 `ATOMIC_QUOTE_PRIVATE_KEY` is missing from `.env`, the agent refuses to start. The key can also be
@@ -114,8 +114,8 @@ supplies the key from the command line instead; keygen then validates that value
 
 ## A4. Check your balance (devnet)
 
-On devnet, onboarding already gave you a small amount of each test token (CC, USDC, EDELx, cETH,
-CBTC). Just check:
+On devnet, onboarding already gave you a small amount of each test token (CC, USDC, cETH, CBTC,
+HTEST). Just check:
 
 ```bash
 cloud-agent info balance
@@ -349,7 +349,7 @@ You don't need to understand each step. A few things worth knowing:
 - It's safe to **run this again any time** — for example after you fund a new token or add a
   market.
 - For tokens you're light on, you'll see yellow `WARN` lines like `Split for cETH failed:
-  insufficient holdings` or `partial split — balance … covers … of … ladder total`. **These are
+insufficient holdings` or `partial split — balance … covers … of … ladder total`. **These are
   expected and safe** — setup still finishes with `Setup complete.` Those markets just start with
   fewer (or no) ready quotes until you fund those tokens and re‑run.
 
@@ -433,12 +433,12 @@ There is **no free faucet on mainnet**. Before you can quote, send real tokens t
 markets. As a rough guide for a full‑size setup:
 
 | Token | Suggested amount to hold |
-| --- | --- |
-| CC | ~18,000 |
-| USDCx | ~2,400 |
-| cETH | ~1.44 |
-| CBTC | ~0.03 |
-| EDELx | ~180,000 |
+| ----- | ------------------------ |
+| CC    | ~18,000                  |
+| USDCx | ~2,400                   |
+| cETH  | ~1.44                    |
+| CBTC  | ~0.03                    |
+| EDELx | ~180,000                 |
 
 You don't need all of it — with less, you simply quote fewer swaps at once. Check what you hold:
 
@@ -654,34 +654,34 @@ else falls back to the defaults shown. A value outside its stated range stops st
 
 ### Top level
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `auto_settle` | `true` | Settle accepted trades automatically |
-| `poll_interval_secs` | `5` | Main loop poll interval |
-| `role` | `"trader"` | Agent role |
-| `token_ttl_secs` | `3600` | Auth token lifetime, 60–86400 |
-| `connection_timeout_secs` | `30` | gRPC connect timeout, 1–300 |
-| `rfq_v2_only` | `false` | **Atomic DVP only, enforced**: never open the V1 LP settlement stream (no V1 registration/quotes) and never place grid orders (bid/offer levels ignored). In‑flight V1 settlements still needing this agent's steps are actively cancelled on encounter (already‑allocated ones are left to settle). Requires `[liquidity_provider.rfq_v2].enabled = true` and ≥ 1 enabled market with `[markets.rfq.v2].enabled = true`; conflicts with `--orders-only`. Env override: `RFQ_V2_ONLY` |
+| Key                       | Default    | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| ------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `auto_settle`             | `true`     | Settle accepted trades automatically                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `poll_interval_secs`      | `5`        | Main loop poll interval                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `role`                    | `"trader"` | Agent role                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `token_ttl_secs`          | `3600`     | Auth token lifetime, 60–86400                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `connection_timeout_secs` | `30`       | gRPC connect timeout, 1–300                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `rfq_v2_only`             | `false`    | **Atomic DVP only, enforced**: never open the V1 LP settlement stream (no V1 registration/quotes) and never place grid orders (bid/offer levels ignored). In‑flight V1 settlements still needing this agent's steps are actively cancelled on encounter (already‑allocated ones are left to settle). Requires `[liquidity_provider.rfq_v2].enabled = true` and ≥ 1 enabled market with `[markets.rfq.v2].enabled = true`; conflicts with `--orders-only`. Env override: `RFQ_V2_ONLY` |
 
 ### `[liquidity_provider]`
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `name` | — (**required**) | Display name used in the RFQ stream handshake |
-| `max_concurrent_rfqs` | `10` | For Atomic DVP, aligns the status display; **not** a hard cap (inventory bounds concurrency) |
-| `default_quote_valid_secs` | `30` | Fallback quote validity |
-| `min_notional_usd` | `0` (off) | Reject **RFQ V1** requests below this USD value. V1-only since 2026-08-05: Atomic DVP (V2) quotes any size — the user pays all V2 fees (3x below the server's dust threshold), the LP pays none |
+| Key                        | Default          | Meaning                                                                                                                                                                                         |
+| -------------------------- | ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `name`                     | — (**required**) | Display name used in the RFQ stream handshake                                                                                                                                                   |
+| `max_concurrent_rfqs`      | `10`             | For Atomic DVP, aligns the status display; **not** a hard cap (inventory bounds concurrency)                                                                                                    |
+| `default_quote_valid_secs` | `30`             | Fallback quote validity                                                                                                                                                                         |
+| `min_notional_usd`         | `0` (off)        | Reject **RFQ V1** requests below this USD value. V1-only since 2026-08-05: Atomic DVP (V2) quotes any size — the user pays all V2 fees (3x below the server's dust threshold), the LP pays none |
 
 ### `[liquidity_provider.rfq_v2]` (the Atomic DVP master switch)
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `enabled` | `false` | **Set `true` to turn on Atomic DVP** (requires `ATOMIC_QUOTE_PRIVATE_KEY`) |
-| `ticket_threshold_usd` | none | At/above this USD notional a quote consumes a single‑use ticket; unset = always ticketless |
-| `atomic_quote_valid_secs` | `120` | Signed‑quote validity window, 1–3600 |
-| `settle_grace_secs` | `30` | Reservation TTL beyond the signed validity, 0–3600 |
-| `ticket_batch_size` | `50` | Tickets issued per batch, 1–1000 |
-| `ticket_low_water` | `50` | Re‑issue tickets when live count drops below this |
+| Key                       | Default | Meaning                                                                                    |
+| ------------------------- | ------- | ------------------------------------------------------------------------------------------ |
+| `enabled`                 | `false` | **Set `true` to turn on Atomic DVP** (requires `ATOMIC_QUOTE_PRIVATE_KEY`)                 |
+| `ticket_threshold_usd`    | none    | At/above this USD notional a quote consumes a single‑use ticket; unset = always ticketless |
+| `atomic_quote_valid_secs` | `120`   | Signed‑quote validity window, 1–3600                                                       |
+| `settle_grace_secs`       | `30`    | Reservation TTL beyond the signed validity, 0–3600                                         |
+| `ticket_batch_size`       | `50`    | Tickets issued per batch, 1–1000                                                           |
+| `ticket_low_water`        | `50`    | Re‑issue tickets when live count drops below this                                          |
 
 ### `[liquidity_provider.rfq_v2.denominations]`
 
@@ -695,22 +695,32 @@ Canton caps a split at ~100 outputs per transaction (Canton Coin rejects more wi
 `maximum-outputs-exceeded`). Ladders that need more — e.g. `150x120` — are filled across multiple
 transactions automatically, both by `atomic setup` and by the runtime split worker.
 
+With `MERGE_THRESHOLD` set in `.env`, the agent also merges holdings that no rung needs. It merges
+at most one batch per token and poll (`MERGE_POLL_INTERVAL_SEC`), the smallest holdings first:
+
+- holdings below the smallest rung, when there are more than `MERGE_THRESHOLD`;
+- a rung with more than twice its `COUNT`, down to 1.5 × `COUNT`, if at least 10 holdings can go;
+- holdings too large for every rung, when there are more than `MERGE_THRESHOLD`.
+
+Holdings that are reserved for quotes, fit two rungs or lie between two rungs are neither counted
+nor merged, so a merge never brings a rung below its `COUNT`.
+
 ### `[[markets]]` and `[markets.rfq]` / `[markets.rfq.v2]`
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `markets.market_id` | — (**required**) | e.g. `CC-USDC` (devnet) / `CC-USDCx` (mainnet) |
-| `markets.enabled` | `true` | Enable this market |
-| `markets.rfq.enabled` | `true` | Enable RFQ on this market (**required for Atomic DVP**) |
-| `markets.rfq.min_quantity` | — (**required**) | Smallest base quantity you'll quote |
-| `markets.rfq.max_quantity` | — (**required**) | Largest base quantity you'll quote; a positive number |
-| `markets.rfq.bid_spread_percent` | `0.5` | Spread when the user sells / LP buys |
-| `markets.rfq.offer_spread_percent` | `0.5` | Spread when the user buys / LP sells |
-| `markets.rfq.disable_overload_spread_widening` | `false` | Pin spread — ignore sequencer‑load widening |
-| `markets.rfq.disable_depletion_spread_widening` | `false` | Pin spread — ignore one‑sided depletion widening |
-| `markets.rfq.allocate_before_secs` | `900` | Allocation deadline; must be `> 0` and `<` settle |
-| `markets.rfq.settle_before_secs` | `1800` | Settlement deadline; must be `>` allocate |
-| `markets.rfq.v2.enabled` | `false` | **Set `true` to serve Atomic DVP on this market** |
+| Key                                             | Default          | Meaning                                                 |
+| ----------------------------------------------- | ---------------- | ------------------------------------------------------- |
+| `markets.market_id`                             | — (**required**) | e.g. `CC-USDC` (devnet) / `CC-USDCx` (mainnet)          |
+| `markets.enabled`                               | `true`           | Enable this market                                      |
+| `markets.rfq.enabled`                           | `true`           | Enable RFQ on this market (**required for Atomic DVP**) |
+| `markets.rfq.min_quantity`                      | — (**required**) | Smallest base quantity you'll quote                     |
+| `markets.rfq.max_quantity`                      | — (**required**) | Largest base quantity you'll quote; a positive number   |
+| `markets.rfq.bid_spread_percent`                | `0.5`            | Spread when the user sells / LP buys                    |
+| `markets.rfq.offer_spread_percent`              | `0.5`            | Spread when the user buys / LP sells                    |
+| `markets.rfq.disable_overload_spread_widening`  | `false`          | Pin spread — ignore sequencer‑load widening             |
+| `markets.rfq.disable_depletion_spread_widening` | `false`          | Pin spread — ignore one‑sided depletion widening        |
+| `markets.rfq.allocate_before_secs`              | `900`            | Allocation deadline; must be `> 0` and `<` settle       |
+| `markets.rfq.settle_before_secs`                | `1800`           | Settlement deadline; must be `>` allocate               |
+| `markets.rfq.v2.enabled`                        | `false`          | **Set `true` to serve Atomic DVP on this market**       |
 
 > **`rfq_v2_only = true` is what enforces "Atomic DVP only".** It disables both grid orders
 > (bid/offer levels are ignored even if present) and RFQ V1 (the V1 stream is never opened).
@@ -724,13 +734,13 @@ Both sections are optional and only matter once the agent is linked to its owner
 stops startup with a message naming the section and the key. Both are logged at startup and read
 only then: restart a running agent after a change.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `control.auto_execute_commands` | `false` | Run pending direct commands without a prompt; otherwise they wait for `cloud-agent control execute` |
-| `control.auto_accept_policies` | `true` | Accept valid pending policies while the agent runs; otherwise they wait for `cloud-agent control policy accept` |
-| `control.swap_max_deviation_bps` | `100` | Largest gap between a swap command's price and the agent's reference mid, 0–10000; `0` turns the guard off |
-| `vetted_packages.mode` | `"all"` | `"all"` (no `packages` key), or `"selected"` |
-| `vetted_packages.packages` | — | With `"selected"`: 1 to 256 different package ids, 64 lowercase hex characters each |
+| Key                              | Default | Meaning                                                                                                         |
+| -------------------------------- | ------- | --------------------------------------------------------------------------------------------------------------- |
+| `control.auto_execute_commands`  | `false` | Run pending direct commands without a prompt; otherwise they wait for `cloud-agent control execute`             |
+| `control.auto_accept_policies`   | `true`  | Accept valid pending policies while the agent runs; otherwise they wait for `cloud-agent control policy accept` |
+| `control.swap_max_deviation_bps` | `100`   | Largest gap between a swap command's price and the agent's reference mid, 0–10000; `0` turns the guard off      |
+| `vetted_packages.mode`           | `"all"` | `"all"` (no `packages` key), or `"selected"`                                                                    |
+| `vetted_packages.packages`       | —       | With `"selected"`: 1 to 256 different package ids, 64 lowercase hex characters each                             |
 
 A controller change, and a policy that widens packages or command scopes, takes effect 1 hour after
 the agent signs it on devnet and 24 hours after on mainnet; a narrower policy applies at once. The
@@ -762,9 +772,11 @@ agent does not enforce `[vetted_packages]` yet: the packages rule of its signed 
 
 - **`atomic status` says a venue's key DOES NOT MATCH.** Your local quote key differs from the one
   the venue was created with. Point the venue at your current key:
+
   ```bash
   cloud-agent atomic venue rotate-key --market CC-USDC
   ```
+
   ⚠ This invalidates all live signed envelopes for that market. Then re‑run `atomic status`.
 
 - **A token shows no ladder rungs / low concurrency.** That token is underfunded. Fund the party

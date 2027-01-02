@@ -1567,6 +1567,7 @@ impl AtomicSwapper {
                     amount,
                     created_event_blob: blob,
                     synchronizer_id,
+                    created_at_micros: None,
                     discovered_at: now,
                 });
             } else if c
@@ -1594,6 +1595,7 @@ impl AtomicSwapper {
                     amount,
                     created_event_blob: blob,
                     synchronizer_id,
+                    created_at_micros: None,
                     discovered_at: now,
                 });
             }
@@ -1818,6 +1820,7 @@ mod settle_tests {
                 amount: Decimal::from(1000),
                 created_event_blob: Some(Arc::<str>::from("blob")),
                 synchronizer_id: SYNC.to_string(),
+                created_at_micros: None,
                 discovered_at: Instant::now(),
             }])
             .await;

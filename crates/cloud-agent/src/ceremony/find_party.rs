@@ -101,7 +101,7 @@ fn describe(found: &FoundParty, synchronizer: &str, out: &mut dyn Write) -> Resu
 
 /// Asks the server at `rpc`; `false` when it knows no such party.
 pub async fn find(rpc: &str, network: &str, by: &By, file: &Path, out: &mut (dyn Write + Send)) -> Result<bool> {
-    let channel = crate::create_onboarding_channel(rpc).await?;
+    let (channel, _) = crate::connect_for_onboarding(rpc, Some(network)).await?;
     let info = DAppProviderServiceClient::new(channel.clone())
         .get_service_info(GetServiceInfoRequest {})
         .await

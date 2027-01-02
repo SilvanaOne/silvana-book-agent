@@ -238,6 +238,13 @@ impl OrderTracker {
             .retain(|(at, _)| now.saturating_duration_since(*at) < FAILED_SUBMIT_ADOPT);
     }
 
+    /// True while a failed submit for `market_id`, or for any market with `None`, may still turn up in a
+    /// list of live orders. It is known by its signature, so such a list must have them.
+    pub fn awaits_booked(&mut self, market_id: Option<&str>, now: Instant) -> bool {
+        self.prune_failed_submits(now);
+        self.failed_submits.iter().any(|(_, s)| market_id.is_none_or(|id| s.market_id == id))
+    }
+
     /// Track a server order booked by one of our failed submits, like any agent order.
     /// True if `order` matched a kept submit by nonce, signature and signed data.
     pub fn adopt_failed_submit(&mut self, order: &Order, now: Instant) -> bool {
@@ -267,7 +274,8 @@ impl OrderTracker {
         true
     }
 
-    /// [`Self::adopt_failed_submit`] over listed orders; returns how many were adopted.
+    /// [`Self::adopt_failed_submit`] over listed orders; returns how many were adopted. An order
+    /// without its signature says nothing about a failed submit, which stays kept.
     pub fn adopt_listed(&mut self, orders: &[Order], now: Instant) -> usize {
         if self.failed_submits.is_empty() {
             return 0;
@@ -1394,6 +1402,36 @@ mod tests {
             VerifyResult::Accepted { order_id: 42 }
         ));
         assert!(!tracker.adopt_failed_submit(&booked(42, &submit), now));
+    }
+
+    #[test]
+    fn a_failed_submit_is_waited_for_in_its_market_until_a_list_with_signatures_shows_it() {
+        let key = test_private_key();
+        let mut tracker = OrderTracker::new(1000, crate::secret::Secret::seal(&mut { key }).unwrap());
+        let now = Instant::now();
+        assert!(!tracker.awaits_booked(None, now));
+        let submit = failed_offer(&tracker, "BTC-USD", "1.0");
+        tracker.note_submit_failed(submit.clone(), now);
+        let waits = |tracker: &mut OrderTracker, at| {
+            [None, Some("BTC-USD"), Some("ETH-USD")].map(|market_id| tracker.awaits_booked(market_id, at))
+        };
+        assert_eq!(waits(&mut tracker, now), [true, true, false]);
+
+        // Listed without its signature it is neither ours nor missing, and so is an empty list
+        let unsigned = Order { signature: None, ..booked(42, &submit) };
+        assert_eq!(tracker.adopt_listed(&[unsigned], now), 0);
+        assert_eq!(tracker.adopt_listed(&[], now), 0);
+        assert_eq!(waits(&mut tracker, now), [true, true, false]);
+
+        assert_eq!(tracker.adopt_listed(&[booked(42, &submit)], now), 1);
+        assert_eq!(waits(&mut tracker, now), [false; 3]);
+
+        // One that was never booked is waited for only as long as it may be adopted
+        tracker.note_submit_failed(failed_offer(&tracker, "BTC-USD", "2.0"), now);
+        let ends = now.checked_add(FAILED_SUBMIT_ADOPT).unwrap();
+        let before = ends.checked_sub(Duration::from_secs(1)).unwrap();
+        assert_eq!(waits(&mut tracker, before), [true, true, false]);
+        assert_eq!(waits(&mut tracker, ends), [false; 3]);
     }
 
     #[test]

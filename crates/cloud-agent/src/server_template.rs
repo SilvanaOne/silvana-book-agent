@@ -244,8 +244,9 @@ mod tests {
 
     /// What the operator alone sets: the agent's identity and keys, the network it signs on,
     /// its endpoints, signer, folders, files and logging, and anything else the agent reads.
-    const OPERATORS: [&str; 31] = [
+    const OPERATORS: [&str; 32] = [
         NETWORK_ENV,
+        agent_logic::rpc_check::PROOF_ENV,
         "ETHEREUM_RPC_URL",
         CONTROL_DIR_ENV,
         MARKER_ENV,

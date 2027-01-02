@@ -1118,6 +1118,7 @@ impl BaseConfig {
         // value stops startup instead of falling back.
         crate::forecast::poll_secs_from_env()?;
         crate::ledger_health::cooldown_secs_from_env()?;
+        crate::rpc_check::check_env()?;
 
         let max_active_settlements = std::env::var("AGENT_MAX_SETTLEMENTS")
             .ok()

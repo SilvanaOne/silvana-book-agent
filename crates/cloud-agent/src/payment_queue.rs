@@ -770,6 +770,7 @@ pub(crate) async fn process_tx_result(
         );
         cache.add_created_amulets(new_amulets).await;
     }
+    cache.inner().request_refresh();
 }
 
 /// Handle INACTIVE_CONTRACTS error — mark amulets as consumed and release

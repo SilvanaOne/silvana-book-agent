@@ -75,22 +75,28 @@ pub fn assemble(scalar: &[u8; 48], seed: &[u8; 32]) -> Result<Zeroizing<[u8; SEE
     Ok(record)
 }
 
+/// Fills in the two secrets of a new pair of keys, a P-384 scalar and an ML-DSA-65 seed, from the OS
+/// random source.
+pub fn draw_secrets(scalar: &mut [u8; 48], seed: &mut [u8; 32]) -> Result<()> {
+    for _ in 0..8 {
+        rand::rngs::SysRng
+            .try_fill_bytes(scalar.as_mut_slice())
+            .map_err(|e| anyhow!("OS RNG failed generating a key: {e}"))?;
+        if p384::SecretKey::from_slice(scalar.as_slice()).is_ok() {
+            return rand::rngs::SysRng
+                .try_fill_bytes(seed.as_mut_slice())
+                .map_err(|e| anyhow!("OS RNG failed generating a key: {e}"));
+        }
+    }
+    bail!("no valid P-384 scalar drawn")
+}
+
 /// A fresh record from the OS random source.
 pub fn generate_record() -> Result<Zeroizing<[u8; SEED_RECORD_LEN]>> {
     let mut seed = Zeroizing::new([0u8; 32]);
     let mut scalar = Zeroizing::new([0u8; 48]);
-    for _ in 0..8 {
-        rand::rngs::SysRng
-            .try_fill_bytes(scalar.as_mut_slice())
-            .map_err(|e| anyhow!("OS RNG failed generating a root key: {e}"))?;
-        if p384::SecretKey::from_slice(scalar.as_slice()).is_ok() {
-            rand::rngs::SysRng
-                .try_fill_bytes(seed.as_mut_slice())
-                .map_err(|e| anyhow!("OS RNG failed generating a root key: {e}"))?;
-            return assemble(&scalar, &seed);
-        }
-    }
-    bail!("no valid P-384 scalar drawn")
+    draw_secrets(&mut scalar, &mut seed)?;
+    assemble(&scalar, &seed)
 }
 
 /// A record written as hex; whitespace is ignored.

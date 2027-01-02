@@ -1711,6 +1711,7 @@ pub(crate) mod tests {
             amount: Decimal::from(1000),
             created_event_blob: Some(Arc::<str>::from("holding-blob")),
             synchronizer_id: "sync::test".to_string(),
+            created_at_micros: None,
             discovered_at: Instant::now(),
         }
     }

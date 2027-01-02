@@ -36,7 +36,6 @@ use orderbook_proto::ledger::{
     OnboardingStatus as ProtoOnboardingStatus, PartyKeySpec as ProtoPartyKeySpec,
     PublicKeyDescriptor, RegisterCompositeAgentRequest, RotationTarget, SignedTopologyTx,
     SubmitCompositeOnboardingSignaturesRequest, SubmitHostingProposalResponse,
-    d_app_provider_service_client::DAppProviderServiceClient,
 };
 
 use crate::control::prompt::{Prompter, Terminal, Yes, confirm_typed};
@@ -44,9 +43,9 @@ use crate::hosting_script::{
     HostingBundleParams, PinnedHost, update_acs_snapshot_sha256, write_hosting_bundle,
 };
 use crate::{
-    DAppProviderClient, OnboardPolling, OnboardTarget, UsdcxOnboarding, complete_ledger_onboarding,
-    complete_pending_after_registration, create_onboarding_channel, fetch_agent_config,
-    maybe_write_agent_toml, persist_registration_artifacts, print_onboarding_complete, print_pins,
+    DAppProviderClient, OnboardPolling, OnboardServer, OnboardTarget, UsdcxOnboarding,
+    complete_ledger_onboarding, complete_pending_after_registration, maybe_write_agent_toml,
+    persist_registration_artifacts, print_onboarding_complete, print_pins,
     skip_onboarding_invite_link, split_onboarding_invite, start_usdcx_onboarding,
     wait_usdcx_onboarding_confirmation, write_party_agent, write_server_config_to_env,
 };
@@ -4296,9 +4295,7 @@ pub async fn run_onboard_composite(
             || lookup_from_file_vars(&existing_vars, "ORDERBOOK_GRPC_URL").is_none()
         {
             println!("Server config incomplete in {} — fetching from {}...", env_file.display(), target.rpc);
-            let channel = create_onboarding_channel(&target.rpc).await?;
-            let mut cfg_client = DAppProviderServiceClient::new(channel);
-            let cfg = fetch_agent_config(&mut cfg_client, target).await?;
+            let cfg = OnboardServer::open(target).await?.config;
             let pins = write_server_config_to_env(env_file, &target.rpc, &cfg)?;
             println!("Server config written to {}", env_file.display());
             print_pins(&pins);
@@ -4359,6 +4356,11 @@ pub async fn run_onboard_composite(
         env_file.display()
     );
     let op_cert_file = onboarding_op_cert_path(env_file)?;
+    if !has_existing_composite {
+        ensure_no_op_cert(&op_cert_file)?;
+    }
+    // The rpc and its config are checked before anything is written.
+    let OnboardServer { mut client, config: cfg } = OnboardServer::open(target).await?;
 
     // 1. Reuse existing unallocated composite keys in .env (for crash-resumable retry after
     //    RegisterCompositeAgent or transient network failure), or generate 2 root + 2 operational keys.
@@ -4395,7 +4397,6 @@ pub async fn run_onboard_composite(
             .ok_or_else(|| anyhow!("existing composite keys missing operational public keys"))?;
         (signer, r_p384_pk, r_mldsa_pk, o_p384_pk, o_mldsa_pk)
     } else {
-        ensure_no_op_cert(&op_cert_file)?;
         let (root_p384_priv, root_p384_pub) =
             agent_logic::sign::generate_keypair_for_spec(PartyKeySpec::EcP384)?;
         let (root_mldsa_priv, root_mldsa_pub) =
@@ -4551,11 +4552,7 @@ pub async fn run_onboard_composite(
         recorded_at: agent_logic::clock::now_secs_i64(),
     };
 
-    let channel = create_onboarding_channel(&target.rpc).await?;
-    let mut client = DAppProviderServiceClient::new(channel);
-
-    // Fetch and persist server config (.env + agent.toml) without swallowing errors
-    let cfg = fetch_agent_config(&mut client, target).await?;
+    // Persist server config (.env + agent.toml) without swallowing errors
     let pins = write_server_config_to_env(env_file, &target.rpc, &cfg)?;
     println!("Server config written to {}", env_file.display());
     print_pins(&pins);

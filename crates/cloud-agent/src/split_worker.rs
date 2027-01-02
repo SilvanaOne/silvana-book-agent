@@ -75,9 +75,18 @@ pub struct SplitInstrument {
 }
 
 impl SplitInstrument {
-    /// The Canton Coin instrument descriptor. Used to run a CC-only merge worker
-    /// on paths that have no ladder config (fill loop, non-RFQ-v2 LP), where the
-    /// merge falls back to legacy total-count consolidation.
+    /// The instrument with this resolved on-chain id and admin.
+    pub(crate) fn new(on_chain_id: String, admin: String) -> Self {
+        let is_cc = on_chain_id == "Amulet";
+        let key = if is_cc {
+            crate::holdings_cache::CC_INSTRUMENT.to_string()
+        } else {
+            crate::holdings_cache::instrument_key(&admin, &on_chain_id)
+        };
+        Self { key, is_cc, on_chain_id, admin }
+    }
+
+    /// The Canton Coin instrument descriptor, for a merge without a CC ladder.
     pub fn cc() -> Self {
         Self {
             key: crate::holdings_cache::CC_INSTRUMENT.to_string(),
@@ -96,6 +105,13 @@ pub struct SplitTarget {
     pub instrument: SplitInstrument,
     /// "AMOUNTxCOUNT" specs
     pub denominations: Vec<String>,
+}
+
+impl SplitTarget {
+    /// An instrument without a ladder: it is merged by its number of holdings, and never split.
+    pub(crate) fn without_ladder(instrument: SplitInstrument) -> Self {
+        Self { instrument, denominations: Vec::new() }
+    }
 }
 
 /// Parse "AMOUNTxCOUNT" split specs (port of the dvp `parse_splits`).
@@ -201,7 +217,7 @@ pub(crate) fn rung_deficits(
 }
 
 /// Upper end of a rung's coverage band `[denom, 2*denom)`.
-fn band_top(denom: Decimal) -> Decimal {
+pub(crate) fn band_top(denom: Decimal) -> Decimal {
     denom.saturating_mul(Decimal::TWO)
 }
 
@@ -216,7 +232,7 @@ fn count_sum<'a>(counts: impl IntoIterator<Item = &'a u32>) -> u32 {
 /// rare and big instead of frequent per-settle top-ups. Returns the
 /// per-rung deficits to split, or empty when no rung breached its
 /// low-water mark. Pure so it can be unit-tested.
-fn plan_ladder_refill(
+pub(crate) fn plan_ladder_refill(
     rungs: &[(Decimal, u32)],
     haves: &[u32],
     low_water_divisor: u32,
@@ -239,7 +255,7 @@ fn plan_ladder_refill(
 /// Fail-stop sanity check: the ladder already holds >= 2x its target count —
 /// the coverage counter and the ledger disagree, so adding MORE rungs can
 /// only feed a runaway. Pure so it can be unit-tested.
-fn ladder_overfull(rungs: &[(Decimal, u32)], haves: &[u32]) -> bool {
+pub(crate) fn ladder_overfull(rungs: &[(Decimal, u32)], haves: &[u32]) -> bool {
     let target = count_sum(rungs.iter().map(|(_, c)| c));
     let have = count_sum(haves);
     target > 0 && have >= target.saturating_mul(2)
@@ -640,7 +656,7 @@ async fn ensure_denominations_with_channel(
 
 /// Cap rung counts to what `reserve_amount` can fund, keeping ~5% as change so
 /// the reserve keeps existing.
-fn fund_splits(reserve_amount: Decimal, deficits: Vec<(Decimal, u32)>) -> Vec<(Decimal, u32)> {
+pub(crate) fn fund_splits(reserve_amount: Decimal, deficits: Vec<(Decimal, u32)>) -> Vec<(Decimal, u32)> {
     let mut budget = reserve_amount
         .checked_mul(Decimal::new(95, 2))
         .unwrap_or(reserve_amount);

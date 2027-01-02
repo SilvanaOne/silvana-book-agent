@@ -87,6 +87,23 @@ fn generate_private_key_needs_no_config() {
     }
 }
 
+// RPC_PROOF from the environment or the env file is read before the command runs
+#[test]
+fn a_mistyped_rpc_proof_stops_the_program() {
+    let file = env_file("rpc-proof", "RPC_PROOF=requierd\n");
+    let from_file = ["--env-file", file.to_str().unwrap(), "generate-private-key"];
+    let dir = std::env::temp_dir();
+    let (empty, _) = run_in(&dir, &[("RPC_PROOF", "")], &["generate-private-key"]);
+    let (typo, _) = run_in(&dir, &[], &from_file);
+    std::fs::write(&file, "RPC_PROOF=required\n").unwrap();
+    let (valid, _) = run_in(&dir, &[], &from_file);
+    let _ = std::fs::remove_file(&file);
+    assert_clean_failure(&empty, "RPC_PROOF is neither");
+    assert_clean_failure(&typo, "RPC_PROOF is neither");
+    assert!(empty.stdout.is_empty() && typo.stdout.is_empty(), "no key is printed");
+    assert!(valid.status.success(), "{}", stderr(&valid));
+}
+
 // Non-65 ML-DSA variants are usage errors before any key or env file work;
 // ML-DSA-65 itself succeeds for key generation (both ML-DSA-65 and ml-dsa-65).
 #[test]

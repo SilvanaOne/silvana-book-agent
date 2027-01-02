@@ -259,6 +259,8 @@ message GetOrdersRequest {
   // Liquidity provider filtering (returns orders from LP parties)
   optional uint32 liquidity_provider_active_seconds = 11;  // Only LPs active within N seconds (default 60)
   repeated string liquidity_provider_names = 12;           // Filter by specific LP names
+  // Leave out the signatures of the orders, about 4 kB each with a composite key
+  optional bool without_signatures = 13;
 }
 
 message GetOrdersResponse {

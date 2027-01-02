@@ -37,12 +37,64 @@ message GetActiveContractsResponse {
   ActiveContractInfo contract = 1;  // One contract per streamed message
 }
 
+// --- SyncHoldings ---
+//
+// The caller's own unlocked holdings, as the changes to a list that the ledger
+// service keeps. The whole list is its changes since position 0, so the first
+// copy, a later difference and the next page are asked for in the same way:
+//
+// - Ask with the epoch and position of the last answer; with 0 and 0, or with
+//   other instruments or with_blobs than before, for the whole list.
+// - On `reset`, start a new, empty copy. Apply `removed`, then `created`. Ask
+//   again while `has_more`; a new copy replaces the old one after the last page.
+// - After the last page the copy has `holding_count` contracts. With another
+//   number, start again at 0 and 0.
+
+message SyncHoldingsRequest {
+  // party_id from JWT
+  uint64 epoch = 1;
+  uint64 position = 2;
+  repeated string instruments = 3;  // "CC" for Canton Coin, else "<admin>::<id>"; empty = all
+  bool with_blobs = 4;
+}
+
+message SyncHoldingsResponse {
+  uint64 epoch = 1;     // names the service's list; a new list has a new one
+  uint64 position = 2;  // where the next question goes on
+  bool reset = 3;
+  repeated string removed = 4;  // contract ids; some may be unknown to the caller
+  repeated SyncedHoldingGroup created = 5;
+  bool has_more = 6;
+  // On the last page only
+  int64 ledger_offset = 7;   // the copy is the ledger's state at this offset
+  uint32 holding_count = 8;  // contracts of the asked instruments in it
+}
+
+message SyncedHoldingGroup {
+  string instrument = 1;  // as in the request
+  string template_id = 2;
+  string synchronizer_id = 3;
+  repeated SyncedHolding holdings = 4;
+}
+
+message SyncedHolding {
+  string contract_id = 1;
+  string amount = 2;              // Canton Coin: the initial amount
+  int64 created_at_micros = 3;    // when the ledger created it
+  bytes created_event_blob = 4;   // raw, only with with_blobs
+}
+
 // --- GetUpdates (server-streaming) ---
 
 message GetUpdatesRequest {
   int64 begin_exclusive = 1;            // Start offset (exclusive)
   optional int64 end_inclusive = 2;     // End offset (inclusive); if unset, streams to current ledger end
   repeated string template_filters = 3; // Optional template ID filters
+  // When nothing has happened since begin_exclusive, wait up to this long for
+  // something to happen, 25 seconds at most. The answer then ends with an
+  // offset_checkpoint, sent only when everything up to it was read. A service
+  // that does not know the field answers at once. Not with end_inclusive.
+  optional uint32 wait_secs = 4;
 }
 
 message GetUpdatesResponse {

@@ -49,6 +49,7 @@ pub mod dvp_gc_worker;
 pub mod env;
 pub mod fill_loop;
 pub mod holdings_cache;
+mod holdings_sync;
 pub mod hosting_script;
 pub mod ledger_client;
 mod log_text;
@@ -61,6 +62,8 @@ pub mod rfq_v2;
 mod server_template;
 pub mod split_worker;
 pub mod store_cmd;
+#[cfg(test)]
+mod onboard_proof_tests;
 #[cfg(test)]
 mod test_util;
 pub mod ticket_pool;
@@ -755,6 +758,7 @@ pub async fn run_cloud_agent(
     // reserve (largest holding per instrument) only exists in V2 mode so plain
     // v1 deployments keep their exact selection behavior.
     let holdings_cache = holdings_cache::HoldingsCache::new(rfq_v2_active);
+    holdings_cache.set_need(agent_holdings_need(&config, rfq_v2_active, &market_instrument_ids));
 
     // Load and prune agent-state.json ONCE at startup so RFQ V2 restore and
     // run_agent share the parsed snapshot instead of decoding it twice.
@@ -938,16 +942,15 @@ pub async fn run_cloud_agent(
         backend = backend.with_mid_prices(mp);
     }
 
-    // When RFQ v2 is active, setup_rfq_v2 (above) already spawned an
-    // all-instrument merge worker. Otherwise (plain v1 LP or non-LP settlement
-    // agent) spawn the CC-only merge here — this restores the merge that used to
-    // run unconditionally from CloudSettlementBackend::new. Mutually exclusive
-    // with the RFQ-v2 spawn, so CC is never merged by two workers at once.
-    if config.merge_threshold.is_some() && !rfq_v2_active {
+    // When RFQ v2 is active, setup_rfq_v2 (above) already spawned the merge
+    // worker, with the ladders. Otherwise (plain v1 LP or non-LP settlement
+    // agent) spawn it here. Mutually exclusive, so nothing is merged by two
+    // workers at once.
+    if !rfq_v2_active {
         crate::merge_worker::spawn_merge_worker(
             config.clone(),
             backend.holdings_cache().clone(),
-            vec![split_worker::SplitInstrument::cc()],
+            merge_targets_without_ladders(&config, &market_instrument_ids),
             lp_shutdown.clone(),
         )?;
     }
@@ -1364,25 +1367,20 @@ async fn setup_rfq_v2_inner(
     }
     holdings_cache.set_dust_thresholds(dust_thresholds).await;
 
-    // Dust-merge worker across all ladder instruments (CC + utility). Shares the
-    // cache + dust thresholds set above; per instrument it consolidates only
-    // sub-rung dust (CC via SplitCc, utility via a CIP-56 self-transfer) and
-    // never the rungs the split worker maintains.
-    if config.merge_threshold.is_some() {
-        let mut merge_instruments: Vec<split_worker::SplitInstrument> =
-            split_targets.iter().map(|t| t.instrument.clone()).collect();
-        // CC accumulates dust from fee payments even without a CC ladder, so
-        // always merge it (legacy total-count fallback when no CC dust threshold).
-        if !merge_instruments.iter().any(|i| i.is_cc) {
-            merge_instruments.push(split_worker::SplitInstrument::cc());
-        }
-        crate::merge_worker::spawn_merge_worker(
-            config.clone(),
-            holdings_cache.clone(),
-            merge_instruments,
-            lp_shutdown.clone(),
-        )?;
+    // Merge worker across all ladder instruments (CC + utility). It gets the same
+    // ladders as the split worker and leaves every size above its count.
+    let mut merge_targets = split_targets.clone();
+    // CC accumulates dust from fee payments even without a CC ladder, so
+    // always merge it (by its number of holdings without a ladder).
+    if !merge_targets.iter().any(|t| t.instrument.is_cc) {
+        merge_targets.push(split_worker::SplitTarget::without_ladder(split_worker::SplitInstrument::cc()));
     }
+    crate::merge_worker::spawn_merge_worker(
+        config.clone(),
+        holdings_cache.clone(),
+        merge_targets,
+        lp_shutdown.clone(),
+    )?;
 
     if market_v2.is_empty() {
         return Err(anyhow!(
@@ -1591,6 +1589,52 @@ fn market_legs(
     ))
 }
 
+/// Both legs of every enabled market, as on-chain id and admin; one traded twice comes twice. A
+/// market with a leg that the registry cannot resolve was disabled at startup.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn enabled_market_instruments(
+    config: &BaseConfig,
+    market_instrument_ids: &std::collections::HashMap<String, (String, String)>,
+) -> Vec<(String, String)> {
+    config
+        .enabled_markets()
+        .into_iter()
+        .filter_map(|market| market_legs(config, &market.market_id, market_instrument_ids).ok())
+        .flat_map(|(base, quote)| [base, quote])
+        .collect()
+}
+
+/// What an agent needs to know of its holdings: everything with blobs for RFQ V2, which
+/// discloses them. Otherwise CC to pay with, and the tokens of its markets when it merges.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn agent_holdings_need(
+    config: &BaseConfig,
+    rfq_v2_active: bool,
+    market_instrument_ids: &std::collections::HashMap<String, (String, String)>,
+) -> holdings_cache::HoldingsNeed {
+    if rfq_v2_active {
+        return holdings_cache::HoldingsNeed::default();
+    }
+    let mut need = holdings_cache::HoldingsNeed::cc();
+    if config.merge_threshold.is_some() {
+        let instruments = need.instruments.get_or_insert_default();
+        for (id, admin) in enabled_market_instruments(config, market_instrument_ids) {
+            let key = holdings_cache::instrument_key(&admin, &id);
+            if id != "Amulet" && !instruments.contains(&key) {
+                instruments.push(key);
+            }
+        }
+    }
+    need
+}
+
+/// What a fill loop needs to know of its holdings: everything with blobs for atomic swaps.
+/// A multicall settlement reads its own legs, and only its fees are paid from the cache.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn fill_holdings_need(atomic: bool) -> holdings_cache::HoldingsNeed {
+    if atomic { holdings_cache::HoldingsNeed::default() } else { holdings_cache::HoldingsNeed::cc() }
+}
+
 /// Disable every enabled market with a leg the registry cannot resolve, with one
 /// ERROR each; returns how many. Entries already disabled are not checked.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
@@ -1638,23 +1682,29 @@ fn split_targets_from_denominations(
                 continue;
             }
         };
-        let is_cc = on_chain_id == "Amulet";
-        let key = if is_cc {
-            holdings_cache::CC_INSTRUMENT.to_string()
-        } else {
-            holdings_cache::instrument_key(&admin, &on_chain_id)
-        };
         out.push(split_worker::SplitTarget {
-            instrument: split_worker::SplitInstrument {
-                key,
-                is_cc,
-                on_chain_id,
-                admin,
-            },
+            instrument: split_worker::SplitInstrument::new(on_chain_id, admin),
             denominations: ladder.clone(),
         });
     }
     out
+}
+
+/// What an agent without RFQ V2 merges: Canton Coin and the tokens of its enabled markets.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+fn merge_targets_without_ladders(
+    config: &BaseConfig,
+    market_instrument_ids: &std::collections::HashMap<String, (String, String)>,
+) -> Vec<split_worker::SplitTarget> {
+    let mut seen = std::collections::HashSet::new();
+    let tokens = enabled_market_instruments(config, market_instrument_ids)
+        .into_iter()
+        .map(|(on_chain_id, admin)| split_worker::SplitInstrument::new(on_chain_id, admin));
+    std::iter::once(split_worker::SplitInstrument::cc())
+        .chain(tokens)
+        .filter(|instrument| seen.insert(instrument.key.clone()))
+        .map(split_worker::SplitTarget::without_ladder)
+        .collect()
 }
 
 /// How long a fill waits for another fill's lease in signer mode.
@@ -1748,6 +1798,8 @@ pub async fn run_fill(
             Err(e) => warn!("Ctrl-C listener unavailable ({e}); the fill backend stops with the fill loop"),
         }
     });
+    let holdings_cache = holdings_cache::HoldingsCache::new(false);
+    holdings_cache.set_need(fill_holdings_need(atomic));
     let backend = CloudSettlementBackend::new(
         config.clone(),
         verbose,
@@ -1757,18 +1809,16 @@ pub async fn run_fill(
         confirm_lock.clone(),
         fill_lm,
         fill_backend_shutdown.clone(),
-        holdings_cache::HoldingsCache::new(false),
+        holdings_cache,
     )?;
 
-    // CC-only dust merge for the fill path (no ladders here → this cache has no
-    // dust thresholds, so the merge worker falls back to legacy total-count
-    // consolidation on CC). Preserves the merge that previously ran via the
-    // backend constructor. Its merges are real transactions, so a dry run has none.
-    if config.merge_threshold.is_some() && !dry_run {
+    // CC-only merge for the fill path, which has no ladders. Its merges are real
+    // transactions, so a dry run has none.
+    if !dry_run {
         crate::merge_worker::spawn_merge_worker(
             config.clone(),
             backend.holdings_cache().clone(),
-            vec![split_worker::SplitInstrument::cc()],
+            vec![split_worker::SplitTarget::without_ladder(split_worker::SplitInstrument::cc())],
             fill_backend_shutdown.clone(),
         )?;
     }
@@ -1788,7 +1838,7 @@ pub async fn run_fill(
     });
 
     // RFQ V2 taker driver — shares the backend's holdings cache (its ACS
-    // worker populates every instrument, blobs included).
+    // worker populates every instrument, blobs included, when `atomic`).
     let atomic_swapper = atomic.then(|| {
         Arc::new(atomic_swap::AtomicSwapper {
             config: config.clone(),
@@ -4042,14 +4092,25 @@ pub async fn create_raw_channel(grpc_url: &str) -> Result<tonic::transport::Chan
 /// Create a raw (unauthenticated) gRPC channel with the 120s onboarding request timeout.
 #[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
 pub async fn create_onboarding_channel(grpc_url: &str) -> Result<tonic::transport::Channel> {
-    agent_logic::transport::connect_channel(
-        grpc_url,
-        agent_logic::transport::ChannelOpts {
-            request: Some(ONBOARDING_RPC_TIMEOUT),
-            ..agent_logic::transport::ChannelOpts::default()
-        },
-    )
-    .await
+    agent_logic::transport::connect_channel(grpc_url, onboarding_channel_opts()).await
+}
+
+fn onboarding_channel_opts() -> agent_logic::transport::ChannelOpts {
+    agent_logic::transport::ChannelOpts {
+        request: Some(ONBOARDING_RPC_TIMEOUT),
+        ..agent_logic::transport::ChannelOpts::default()
+    }
+}
+
+/// As [`create_onboarding_channel`], for a command whose rpc need not be that of the agent in this
+/// folder. Checked for the network that the user named; also returns what the rpc proved.
+#[cfg_attr(not(test), allow(renamed_and_removed_lints), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unreachable, clippy::todo, clippy::unimplemented, clippy::indexing_slicing, clippy::string_slice, clippy::unchecked_duration_subtraction, clippy::arithmetic_side_effects, clippy::print_stdout, clippy::print_stderr, clippy::dbg_macro, clippy::disallowed_methods), warn(renamed_and_removed_lints))]
+pub(crate) async fn connect_for_onboarding(
+    grpc_url: &str,
+    network: Option<&str>,
+) -> Result<(tonic::transport::Channel, Option<agent_logic::rpc_check::Proven>)> {
+    let settings = agent_logic::rpc_check::CheckSettings::for_any_ledger(network)?;
+    agent_logic::transport::connect_checked(grpc_url, onboarding_channel_opts(), &settings).await
 }
 
 /// Sign an onboarding RPC request with the agent's key
@@ -4090,10 +4151,7 @@ fn record_server_party(
     Ok(party_id)
 }
 
-/// The rpc of mainnet.
-pub const MAINNET_RPC_URL: &str = "https://orderbook-mainnet.silvana.dev:443";
-/// The rpc of devnet.
-pub const DEVNET_RPC_URL: &str = "https://orderbook-devnet.silvana.dev:443";
+pub use agent_logic::network::{DEVNET_RPC_URL, MAINNET_RPC_URL};
 /// The notice for `onboard --email`, which is kept for older commands.
 pub const EMAIL_IGNORED: &str =
     "Note: --email is kept only for an invite code no account owns; otherwise the email comes from the account that owns the invite code.";
@@ -4158,25 +4216,72 @@ fn check_template_network(target: &OnboardTarget, config_resp: &GetAgentConfigRe
     Ok(chain)
 }
 
-/// Fetches the agent config template and checks its network before anything of it is written.
-pub(crate) async fn fetch_agent_config(
-    client: &mut DAppProviderServiceClient<tonic::transport::Channel>,
+/// Refuses an agent config template with another ledger service key than the ledger service itself
+/// states, before any of it is written. An rpc that proved nothing is only warned about.
+fn check_template_ledger_key(
     target: &OnboardTarget,
-) -> Result<GetAgentConfigResponse> {
-    let config_resp = client
-        .get_agent_config(GetAgentConfigRequest {})
-        .await
-        .context("GetAgentConfig RPC failed")?
-        .into_inner();
-    match (check_template_network(target, &config_resp)?, &target.network) {
-        (Some(chain), _) => println!("Network: {chain}"),
-        (None, Some(network)) => println!(
-            "Warning: the agent config from {} names no CANTON_CHAIN, so it cannot be checked against {network}",
+    config_resp: &GetAgentConfigResponse,
+    proven: Option<&message_signing::rpc_proof::VerifiedStatement>,
+) -> Result<()> {
+    let key = agent_logic::rpc_check::LEDGER_KEY_ENV;
+    let Some(proven) = proven else {
+        println!(
+            "Warning: the rpc at {} did not prove that its ledger service vouches for it; its {key} is not checked",
             target.rpc
-        ),
-        (None, None) => println!("Warning: the agent config from {} names no CANTON_CHAIN", target.rpc),
+        );
+        return Ok(());
+    };
+    // As it would be written.
+    let (writes, _) = server_template::plan(&config_resp.env);
+    for (_, offered) in writes.iter().filter(|(name, value)| *name == key && !value.trim().is_empty()) {
+        let stated = message_signing::PartyPublicKey::from_base58(offered.trim())
+            .is_ok_and(|offered| proven.statement.ledger_public_keys.contains(&offered));
+        anyhow::ensure!(
+            stated,
+            "refusing the agent config: the {key} that the rpc at {} offers is not the key of the ledger service that \
+             vouches for it; nothing from it was written",
+            target.rpc
+        );
     }
-    Ok(config_resp)
+    Ok(())
+}
+
+/// The rpc that an onboarding asks.
+pub(crate) struct OnboardServer {
+    pub(crate) client: DAppProviderServiceClient<tonic::transport::Channel>,
+    /// Its agent config template, checked, and nothing of it written yet.
+    pub(crate) config: GetAgentConfigResponse,
+}
+
+impl OnboardServer {
+    /// Connects, with the 120s onboarding request timeout, and fetches the agent config template.
+    /// The rpc is checked for the network that the user chose, and the template against it.
+    pub(crate) async fn open(target: &OnboardTarget) -> Result<Self> {
+        let (channel, proven) = connect_for_onboarding(&target.rpc, target.network.as_deref()).await?;
+        let mut client =
+            DAppProviderServiceClient::new(channel).max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
+        let config = client
+            .get_agent_config(GetAgentConfigRequest {})
+            .await
+            .context("GetAgentConfig RPC failed")?
+            .into_inner();
+        match (check_template_network(target, &config)?, &target.network) {
+            (Some(chain), _) => println!("Network: {chain}"),
+            (None, Some(network)) => println!(
+                "Warning: the agent config from {} names no CANTON_CHAIN, so it cannot be checked against {network}",
+                target.rpc
+            ),
+            (None, None) => println!("Warning: the agent config from {} names no CANTON_CHAIN", target.rpc),
+        }
+        check_template_ledger_key(target, &config, proven.as_deref())?;
+        Ok(Self { client, config })
+    }
+
+    /// As [`open`](Self::open), and tells the user of it.
+    async fn open_shown(target: &OnboardTarget) -> Result<Self> {
+        println!("\nConnecting to {} for the server configuration...", target.rpc);
+        Self::open(target).await
+    }
 }
 
 /// The USDCx bridge step of `onboard`.
@@ -4967,9 +5072,8 @@ pub async fn run_onboard_with_link(
     let env_has_public = read_env_value(&env_file, "PARTY_AGENT_PUBLIC_KEY")
         .is_some_and(|v| !v.is_empty());
 
-    // Reusable connection and config fetched early for --replace-refused-key or server config lookup.
-    let mut early_client: Option<DAppProviderServiceClient<tonic::transport::Channel>> = None;
-    let mut early_config: Option<GetAgentConfigResponse> = None;
+    // Opened once, and before the env file changes: its config is checked first.
+    let mut server: Option<OnboardServer> = None;
 
     // --replace-refused-key rotates an existing key only when the server confirms status REFUSED.
     if replace_refused_key {
@@ -4988,11 +5092,9 @@ pub async fn run_onboard_with_link(
             let existing_pub_b58 =
                 bs58::encode(existing_signer.public_key().as_bytes()).into_string();
             println!("\nChecking server status before replacing key...");
-            let channel = create_onboarding_channel(&rpc).await?;
-            let mut client = DAppProviderServiceClient::new(channel)
-                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
+            let opened = server.insert(OnboardServer::open(&target).await?);
             let mut source = RpcStatus {
-                client: &mut client,
+                client: &mut opened.client,
                 signer: &existing_signer,
                 public_key_b58: &existing_pub_b58,
             };
@@ -5012,7 +5114,6 @@ pub async fn run_onboard_with_link(
                 env_file.display(),
                 ts
             );
-            early_client = Some(client);
         }
     }
 
@@ -5024,37 +5125,26 @@ pub async fn run_onboard_with_link(
         && !env_has_party
         && (replace_refused_key || (!env_has_key && !env_has_public));
     let effective_key_spec = if needs_fresh_key && key_spec.is_none() {
-        println!("\nConnecting to {}...", rpc);
-        let mut client = match early_client.take() {
-            Some(c) => c,
-            None => {
-                let channel = create_onboarding_channel(&rpc).await?;
-                DAppProviderServiceClient::new(channel)
-                    .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)
-            }
+        let opened = match server.take() {
+            Some(opened) => opened,
+            None => OnboardServer::open_shown(&target).await?,
         };
-        println!("Connected.\n\nFetching server configuration...");
-        let config_resp = fetch_agent_config(&mut client, &target).await?;
-        let chosen = preferred_key_spec_from_config(&config_resp);
-        early_client = Some(client);
-        early_config = Some(config_resp);
-        Some(chosen)
+        Some(preferred_key_spec_from_config(&server.insert(opened).config))
     } else {
         key_spec
     };
 
-    // Step 1: Handle keys; every identity check runs before anything is written
-    let OnboardKey {
-        private_key: effective_key,
-        public_key_b58,
-        generated: generated_key,
-    } = prepare_onboard_key(
-        &env_file,
-        party.as_deref(),
-        private_key.as_ref(),
-        &rpc,
-        effective_key_spec,
-    )?;
+    // Step 1: Handle keys; every identity check runs before the rpc is asked, and the checks of
+    // its config before anything is written
+    let key = choose_onboard_key(&env_file, party.as_deref(), private_key.as_ref(), effective_key_spec)?;
+    let needs_config =
+        !(party.is_some() || env_has_party) || read_env_value(&env_file, "SYNCHRONIZER_ID").is_none();
+    if needs_config && server.is_none() {
+        server = Some(OnboardServer::open_shown(&target).await?);
+    }
+    key.record(&env_file, &rpc)?;
+    let OnboardKey { private_key: effective_key, public_key_b58, source, .. } = key;
+    let generated_key = source == KeySource::Generated;
     let signer = agent_logic::signer::AgentSigner::from_private_key(&effective_key)?;
     let agent_public_key = signer.public_key();
 
@@ -5070,17 +5160,12 @@ pub async fn run_onboard_with_link(
     {
         agent_logic::config::require_party_matches_key(&party_id, agent_public_key.as_bytes())
             .with_context(|| format!("PARTY_AGENT in {}", env_file.display()))?;
-        // Still need server config — fetch it if not already in .env
-        if read_env_value(&env_file, "SYNCHRONIZER_ID").is_none() {
-            println!("\nFetching server configuration...");
-            let channel = create_raw_channel(&rpc).await?;
-            let mut client = DAppProviderServiceClient::new(channel)
-                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES);
-            let config_resp = fetch_agent_config(&mut client, &target).await?;
-            let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
+        // Still need server config if it is not already in .env
+        if let Some(OnboardServer { config, .. }) = server.filter(|_| needs_config) {
+            let pins = write_server_config_to_env(&env_file, &rpc, &config)?;
             println!("Server config written to {}", env_file.display());
             print_pins(&pins);
-            maybe_write_agent_toml(&agent_toml, &config_resp, Some(&agent_name));
+            maybe_write_agent_toml(&agent_toml, &config, Some(&agent_name));
         }
         println!("\nPARTY_AGENT={} — checking ledger onboarding...", party_id);
         complete_ledger_onboarding(&env_file, &rpc, Some(&party_id), Some(&effective_key)).await?;
@@ -5119,27 +5204,11 @@ pub async fn run_onboard_with_link(
         return Ok(());
     }
 
-    // Step 2: Connect to RPC (raw channel, no JWT auth needed), reusing early connection if any
-    let mut client = match early_client.take() {
-        Some(c) => c,
-        None => {
-            println!("\nConnecting to {}...", rpc);
-            let channel = create_onboarding_channel(&rpc).await?;
-            println!("Connected.");
-            DAppProviderServiceClient::new(channel)
-                .max_decoding_message_size(ONBOARDING_MAX_DECODING_BYTES)
-        }
+    // Step 2: The server config, over a raw channel: no JWT auth needed
+    let OnboardServer { mut client, config: config_resp } = match server {
+        Some(opened) => opened,
+        None => OnboardServer::open_shown(&target).await?,
     };
-
-    // Step 3: Fetch server config (reusing early fetch if already fetched)
-    let config_resp = match early_config.take() {
-        Some(cfg) => cfg,
-        None => {
-            println!("\nFetching server configuration...");
-            fetch_agent_config(&mut client, &target).await?
-        }
-    };
-
     let pins = write_server_config_to_env(&env_file, &rpc, &config_resp)?;
     println!("Server config written to {}", env_file.display());
     print_pins(&pins);
@@ -5721,23 +5790,54 @@ mod onboarding_invite_tests {
     }
 }
 
+/// Where the agent key of `onboard` comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeySource {
+    /// A flag, the environment or the prompt.
+    Supplied,
+    EnvFile,
+    /// This run generated it.
+    Generated,
+}
+
 /// The agent key `onboard` signs with.
 struct OnboardKey {
     /// The encoded private key.
     private_key: agent_logic::secret::Zeroizing<String>,
     /// The Base58 public key.
     public_key_b58: String,
-    /// This run generated the key and wrote it to the env file.
-    generated: bool,
+    spec: PartyKeySpec,
+    source: KeySource,
+}
+
+impl OnboardKey {
+    /// Writes to the env file what it does not hold of the key yet; a supplied private key stays out.
+    fn record(&self, env_file: &std::path::Path, rpc: &str) -> Result<()> {
+        if self.source == KeySource::Generated {
+            upsert_env_secret(env_file, "PARTY_AGENT_PRIVATE_KEY", &self.private_key)?;
+        }
+        upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &self.public_key_b58)?;
+        if self.source != KeySource::EnvFile {
+            upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
+        }
+        if self.source == KeySource::Generated {
+            println!(
+                "Private key written to {} (mode 0600); keep a backup copy of it.",
+                env_file.display()
+            );
+        }
+        println!("Public key ({}): {}", self.spec.as_str(), self.public_key_b58);
+        Ok(())
+    }
 }
 
 /// Onboarding Step 1: the agent key from the supplied value, the env file, or a new keypair
-/// (Ed25519 unless `key_spec` says otherwise). Every identity check runs before any write.
-fn prepare_onboard_key(
+/// (Ed25519 unless `key_spec` says otherwise). Every identity check runs here, and nothing is
+/// written: see [`OnboardKey::record`].
+fn choose_onboard_key(
     env_file: &std::path::Path,
     party: Option<&str>,
     supplied: Option<&agent_logic::secret::Zeroizing<String>>,
-    rpc: &str,
     key_spec: Option<PartyKeySpec>,
 ) -> Result<OnboardKey> {
     use agent_logic::secret::Zeroizing;
@@ -5804,13 +5904,11 @@ fn prepare_onboard_key(
                 env_file.display()
             ),
         }
-        upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
-        upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
-        println!("Public key ({}): {}", detected_spec.as_str(), pub_b58);
         Ok(OnboardKey {
             private_key: pk_encoded.clone(),
             public_key_b58: pub_b58,
-            generated: false,
+            spec: detected_spec,
+            source: KeySource::Supplied,
         })
     } else if let Some(pk) = env_value("PARTY_AGENT_PRIVATE_KEY") {
         // Existing private key in .env
@@ -5835,12 +5933,11 @@ fn prepare_onboard_key(
             );
         }
         check_identity(signer.public_key().as_bytes(), "PARTY_AGENT_PRIVATE_KEY")?;
-        upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
-        println!("Public key ({}): {}", detected_spec.as_str(), pub_b58);
         Ok(OnboardKey {
             private_key: pk,
             public_key_b58: pub_b58,
-            generated: false,
+            spec: detected_spec,
+            source: KeySource::EnvFile,
         })
     } else if let Some(party) = party {
         anyhow::bail!(
@@ -5857,18 +5954,11 @@ fn prepare_onboard_key(
         let spec = key_spec.unwrap_or(PartyKeySpec::Ed25519);
         println!("Generating new {} keypair...", spec.as_str());
         let (priv_str, pub_b58) = agent_logic::sign::generate_keypair_for_spec(spec)?;
-        upsert_env_secret(env_file, "PARTY_AGENT_PRIVATE_KEY", &priv_str)?;
-        upsert_env_value(env_file, "PARTY_AGENT_PUBLIC_KEY", &pub_b58)?;
-        upsert_env_value(env_file, "ORDERBOOK_GRPC_URL", rpc)?;
-        println!(
-            "Private key written to {} (mode 0600); keep a backup copy of it.",
-            env_file.display()
-        );
-        println!("Public key ({}): {}", spec.as_str(), pub_b58);
         Ok(OnboardKey {
             private_key: priv_str,
             public_key_b58: pub_b58,
-            generated: true,
+            spec,
+            source: KeySource::Generated,
         })
     }
 }
@@ -9240,6 +9330,36 @@ mod daemon_tests {
         );
     }
 
+    #[test]
+    fn an_agent_fetches_only_the_holdings_it_uses() {
+        use holdings_cache::HoldingsNeed;
+        let mut config = registry_config();
+        config.populate_instruments_from_rpc(vec![
+            listed("CC", "token", Some("dso::1220aa")),
+            listed("TKN", "fiat", Some("tkn-reg::1220bb")),
+            listed("GOLD", "fiat", Some("gold-reg::1220cc")),
+            listed("OLD", "fiat", Some("old-reg::1220dd")),
+        ]);
+        config.markets =
+            vec![market("CC-TKN", true), market("SHINE", true), market("OLD-CC", false), market("UNLISTED-CC", true)];
+        let served = HashMap::from([("SHINE".to_string(), ("GOLD".to_string(), "TKN".to_string()))]);
+
+        config.merge_threshold = None;
+        assert_eq!(agent_holdings_need(&config, false, &served), HoldingsNeed::cc(), "only to pay with");
+        assert_eq!(agent_holdings_need(&config, true, &served), HoldingsNeed::default(), "to disclose any");
+
+        config.merge_threshold = Some(5);
+        let merged = ["CC", "tkn-reg::1220bb::TKN", "gold-reg::1220cc::GOLD"].map(String::from).to_vec();
+        assert_eq!(
+            agent_holdings_need(&config, false, &served),
+            HoldingsNeed { instruments: Some(merged), blobs: false }
+        );
+        assert_eq!(agent_holdings_need(&config, true, &served), HoldingsNeed::default());
+
+        assert_eq!(fill_holdings_need(true), HoldingsNeed::default(), "atomic swaps disclose their inputs");
+        assert_eq!(fill_holdings_need(false), HoldingsNeed::cc());
+    }
+
     // A ladder with no registry admin used to be keyed '::<id>'; CC takes the DSO party
     #[test]
     fn denomination_ladders_need_a_registry_admin() {
@@ -9292,6 +9412,24 @@ mod daemon_tests {
             1
         );
         assert_eq!(logs.count("ladder ignored"), 1);
+    }
+
+    // Without RFQ V2 only Canton Coin used to be merged
+    #[test]
+    fn an_agent_without_ladders_merges_canton_coin_and_the_tokens_of_its_enabled_markets() {
+        let mut config = registry_config();
+        config.populate_instruments_from_rpc(vec![
+            listed("CC", "token", Some("dso::1220aa")),
+            listed("TKN", "fiat", Some("tkn-reg::1220bb")),
+            listed("TKN2", "fiat", Some("tkn-reg::1220bb")),
+            listed("OFF", "fiat", Some("tkn-reg::1220bb")),
+        ]);
+        config.markets = vec![market("CC-TKN", true), market("M-2", true), market("OFF-CC", false)];
+        let served = HashMap::from([("M-2".to_string(), ("TKN2".to_string(), "TKN".to_string()))]);
+        let targets = merge_targets_without_ladders(&config, &served);
+        let keys: Vec<&str> = targets.iter().map(|t| t.instrument.key.as_str()).collect();
+        assert_eq!(keys, ["CC", "tkn-reg::1220bb::TKN", "tkn-reg::1220bb::TKN2"]);
+        assert!(targets.iter().all(|t| t.denominations.is_empty() && t.instrument.is_cc == (t.instrument.key == "CC")));
     }
 
     // With every v2 market skipped, setup fails and counts what it skipped
@@ -9508,6 +9646,19 @@ mod onboard_key_tests {
 
     fn keypair() -> (Zeroizing<String>, String) {
         agent_logic::sign::generate_keypair().unwrap()
+    }
+
+    /// Chooses the key and records it, as `onboard` does.
+    fn prepare_onboard_key(
+        env_file: &std::path::Path,
+        party: Option<&str>,
+        supplied: Option<&Zeroizing<String>>,
+        rpc: &str,
+        key_spec: Option<PartyKeySpec>,
+    ) -> Result<OnboardKey> {
+        let key = choose_onboard_key(env_file, party, supplied, key_spec)?;
+        key.record(env_file, rpc)?;
+        Ok(key)
     }
 
     fn p384_keypair() -> (Zeroizing<String>, String) {
@@ -9929,7 +10080,7 @@ mod onboard_key_tests {
         let key = prepare_onboard_key(&env, None, Some(&k1), "http://rpc", None).unwrap();
         assert_eq!(key.public_key_b58, pub1);
         assert_eq!(&*key.private_key, &*k1);
-        assert!(!key.generated);
+        assert_ne!(key.source, KeySource::Generated);
         let content = std::fs::read_to_string(&env).unwrap();
         assert!(!content.contains("PARTY_AGENT_PRIVATE_KEY"));
         assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={pub1}")));
@@ -9942,7 +10093,7 @@ mod onboard_key_tests {
         let key = prepare_onboard_key(&env, None, None, "http://rpc", None).unwrap();
         assert_eq!(key.public_key_b58, pub1);
         assert_eq!(&*key.private_key, &*k1);
-        assert!(!key.generated);
+        assert_ne!(key.source, KeySource::Generated);
         let content = std::fs::read_to_string(&env).unwrap();
         assert_eq!(content.matches("PARTY_AGENT_PRIVATE_KEY=").count(), 1);
         assert!(content.contains(&format!("PARTY_AGENT_PUBLIC_KEY={pub1}")));
@@ -10034,7 +10185,7 @@ mod onboard_key_tests {
                 std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o644)).unwrap();
             }
             let key = prepare_onboard_key(&env, None, None, "http://rpc", spec).unwrap();
-            assert!(key.generated);
+            assert_eq!(key.source, KeySource::Generated);
             let signer =
                 agent_logic::signer::AgentSigner::from_private_key(&key.private_key).unwrap();
             assert_eq!(signer.key_spec(), spec.unwrap_or(PartyKeySpec::Ed25519));
@@ -10094,7 +10245,7 @@ mod onboard_key_tests {
         let rerun =
             prepare_onboard_key(&env, None, None, "http://rpc", Some(PartyKeySpec::Ed25519))
                 .unwrap();
-        assert!(rerun.generated);
+        assert_eq!(rerun.source, KeySource::Generated);
         assert_eq!(
             agent_logic::signer::AgentSigner::from_private_key(&rerun.private_key)
                 .unwrap()

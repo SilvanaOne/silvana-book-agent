@@ -55,6 +55,29 @@ message AttestBridgeResponse {
   string image_id = 2;
 }
 
+// --- Proof of the server for its own clients ---
+//
+// Agents cannot read an AWS document that names another connection, so the
+// ledger-service, which has checked one, vouches for the server: it signs a
+// statement about a key that the server keeps in memory only, and the server
+// signs each client connection with that key. The texts and signatures are
+// those of message-signing's rpc_proof.
+
+// Sent over the bridge only, by the server itself: `authorization` is empty.
+// FAILED_PRECONDITION when this bridge connection has proven no image, or when
+// the ledger-service has no key to sign with.
+message CertifyRpcKeyRequest {
+  bytes p384_public_key = 1;     // SPKI DER
+  bytes mldsa65_public_key = 2;  // SPKI DER
+}
+
+message CertifyRpcKeyResponse {
+  bytes certificate = 1;            // of the ledger-service's proof key, by a root key
+  bytes certificate_signature = 2;
+  bytes statement = 3;              // about the server's key, by the proof key
+  bytes statement_signature = 4;
+}
+
 // --- Messages FROM ledger-service TO orderbook-rpc (upstream) ---
 
 message BridgeUpstream {
@@ -109,6 +132,8 @@ message BridgeResponse {
     PrepareHostingUpdateResponse prepare_hosting_update = 42;
     SubmitHostingProposalResponse submit_hosting_proposal = 43;
     ExportHostingAcsResponse     export_hosting_acs = 44;
+    SyncHoldingsResponse         sync_holdings = 45;
+    CertifyRpcKeyResponse        certify_rpc_key = 46;
   }
 }
 
@@ -177,6 +202,8 @@ message BridgeRequest {
     PrepareHostingUpdateRequest  prepare_hosting_update = 41;
     SubmitHostingProposalRequest submit_hosting_proposal = 42;
     ExportHostingAcsRequest      export_hosting_acs = 43;
+    SyncHoldingsRequest          sync_holdings = 44;
+    CertifyRpcKeyRequest         certify_rpc_key = 45;
   }
 }
 

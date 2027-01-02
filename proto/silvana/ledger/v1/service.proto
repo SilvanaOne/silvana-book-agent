@@ -38,6 +38,9 @@ service DAppProviderService {
   // Stream ledger updates from a given offset (for tx confirmation checks)
   rpc GetUpdates(GetUpdatesRequest) returns (stream GetUpdatesResponse);
 
+  // The caller's own unlocked holdings: the whole list once, then its changes
+  rpc SyncHoldings(SyncHoldingsRequest) returns (SyncHoldingsResponse);
+
   // === Unary Query RPCs (no signing needed, single call) ===
 
   // Get current ledger end offset (for use with GetUpdates)
