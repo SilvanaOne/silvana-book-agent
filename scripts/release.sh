@@ -12,14 +12,18 @@
 # <commit> is HEAD when make started (full id), <origin of VERSION> is make's $(origin VERSION).
 #
 # check and publish need git, awk, sed and what make check needs (cargo, protoc, python3 3.11);
-# delete needs git, awk, sed and curl (no gh, no local GitHub token). All SSH git calls in one run multiplex over a single temporary
-# OpenSSH ControlMaster socket (closed on exit) so Touch ID / hardware SSH keys prompt only
-# once; an idle master stays open 300 s, so answer the make delete prompt within that.
+# delete needs git, awk, sed and curl (no gh, no local GitHub token). The SSH git calls of one run share
+# one connection through a temporary OpenSSH ControlMaster socket, so Touch ID / hardware SSH keys prompt
+# only once. It is closed on exit, and before the checks, because they run the repository's code.
+#
+# Before a step that may ask for Touch ID, check and publish say what it is for and wait for a key, without
+# a time limit. After a missed touch they wait for a key again and repeat only that step.
 #
 # The version is [workspace.package] version in Cargo.toml (X.Y.Z); the tag is v<version>.
 #
-# check    Runs every check and leaves only build output in target/ behind (it only refreshes
-#          origin/main):
+# check    Runs every check and leaves only build output in target/ behind, and in the git folder
+#          the file release-checked (it only refreshes origin/main). The quick checks come first,
+#          then the test push, which needs you, then make check, which does not:
 #          - VERSION= was not given on the make command line;
 #          - origin (and remote.origin.pushurl, when set) is github.com/SilvanaOne/silvana-book-agent;
 #          - the version can be read and is X.Y.Z;
@@ -32,18 +36,20 @@
 #            is tracked (CI would read that cargo config; its checkout fetches no submodules);
 #          - cargo metadata --locked --offline passes;
 #          - .github/workflows/release.yml at <commit> is the reviewed file (RELEASE_YML_BLOB);
-#          - make check passes: every step of ci.yml, which release.yml calls before it builds and
-#            publishes (ci/repo.toml says which), with the Rust version of rust-toolchain.toml;
 #          - after git fetch origin main, HEAD is on origin/main with the same files;
 #          - v<version> is not on origin (git ls-remote), is not a local tag, and
 #            is above the newest vX.Y.Z tag on origin;
-#          - the candidate annotated tag passes scripts/ci/release-tag.sh;
-#          - git push --dry-run verifies SSH push access to origin, then deletes
-#            the temporary local tag.
-# publish  Runs the same checks, tags <commit> with git tag -s v<version> (signed: release.yml
-#          stops at another tag), pushes refs/tags/v<version> to origin, and
-#          confirms with git ls-remote that origin has the tag. A tag that this
-#          run created and did not push is deleted again when it exits.
+#          - git push --dry-run verifies SSH push access to origin (left out without a terminal);
+#          - make check passes: every step of ci.yml, which release.yml calls before it builds and
+#            publishes (ci/repo.toml says which), with the Rust version of rust-toolchain.toml;
+#            release-checked then names the commit and the time;
+#          - a temporary annotated tag passes scripts/ci/release-tag.sh, and is deleted again.
+# publish  Needs a terminal. Runs the same checks without the test push, and leaves make check out when
+#          release-checked says that it passed on this commit in the last 24 hours: release.yml runs it
+#          on the tag in any case. Then it checks the packages once more (new advisories, yanked crates),
+#          tags <commit> with git tag -s v<version> (signed: release.yml stops at another tag), pushes
+#          refs/tags/v<version> to origin, and when git reports an error, asks with git ls-remote whether
+#          origin has the tag. A tag that this run created and did not push is deleted again when it exits.
 # delete   Once you type the tag, deletes v<version> on origin and locally unless GitHub has
 #          published its release or a release run has not finished. Where a rule on GitHub keeps
 #          release tags, it fails: then release the next version (make bump).
@@ -114,10 +120,13 @@ kept_note=
 local_gone=
 SSH_DIR=
 BASE_SSH=ssh
+TTY_WAS=
 cleanup_tag() {
 	case $stage in
 	tagged)
-		if git tag -d "$tag" >/dev/null 2>&1; then
+		if ! git rev-parse --verify -q "refs/tags/$tag" >/dev/null 2>&1; then
+			: # stopped before git made the tag
+		elif git tag -d "$tag" >/dev/null 2>&1; then
 			if [ "$mode" = publish ]; then
 				say "Deleted the local tag $tag again: it was not pushed, so nothing was released." >&2
 			fi
@@ -140,16 +149,21 @@ cleanup_tag() {
 	esac
 	stage="done"
 }
+# close_masters: ends this run's SSH connections and removes their sockets, so that no process can open a session through them.
+close_masters() {
+	[ -n "$SSH_DIR" ] && [ -d "$SSH_DIR" ] || return 0
+	for sock in "$SSH_DIR"/s-*; do
+		[ -S "$sock" ] || continue
+		sh -c "$BASE_SSH -O exit -o ControlPath=\"\$1\" dummy" sh "$sock" >/dev/null 2>&1 || true
+		rm -f "$sock"
+	done
+}
 cleanup_ssh() {
-	if [ -n "$SSH_DIR" ] && [ -d "$SSH_DIR" ]; then
-		for sock in "$SSH_DIR"/s-*; do
-			[ -S "$sock" ] || continue
-			sh -c "$BASE_SSH -O exit -o ControlPath=\"\$1\" dummy" sh "$sock" >/dev/null 2>&1 || true
-		done
-		rm -rf "$SSH_DIR"
-	fi
+	close_masters
+	[ -z "$SSH_DIR" ] || rm -rf "$SSH_DIR"
 }
 cleanup() {
+	[ -z "$TTY_WAS" ] || stty "$TTY_WAS"
 	cleanup_tag
 	cleanup_ssh
 }
@@ -157,6 +171,24 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
+
+# ready: rings the bell and waits for one key, without a time limit. What was typed before it asks does not count.
+ready() {
+	TTY_WAS=$(stty -g) || cannot '' "Cannot run: stty cannot read the settings of this terminal."
+	# With min 0 time 0 a read never waits, so cat ends when it has thrown away what was typed.
+	stty -icanon -echo min 0 time 0 && cat >/dev/null && stty time 10 || cannot '' "Cannot run: cannot wait for a key in this terminal."
+	printf '\a%s ' "Press any key when you are ready (Ctrl-C stops):"
+	# The first read gives up after a second (time 10), so that a Ctrl-C right after the question, before head runs, is not
+	# held back until a key comes. The second one waits without a limit, and ends when the terminal is gone.
+	pressed=$(head -c 1 | wc -c | tr -d ' ')
+	[ "$pressed" != 0 ] || { stty min 1 time 0 && pressed=$(head -c 1 | wc -c | tr -d ' '); }
+	# The arrow keys and others send more than one character.
+	stty min 0 time 0 && cat >/dev/null
+	stty "$TTY_WAS"
+	TTY_WAS=
+	say ''
+	[ "$pressed" = 1 ] || cannot "Cannot run: this terminal gave no key."
+}
 
 # ---------------------------------------------------------------- command line and tools
 if [ "$version_origin" = "command line" ]; then
@@ -172,6 +204,10 @@ for tool in $tools; do
 	*) cannot "Cannot run: $tool is not installed." ;;
 	esac
 done
+
+if [ "$mode" = publish ] && ! [ -t 0 ]; then
+	refuse "Refused: make release waits for a key before it signs and pushes the tag, but its input is not a terminal. Run it in a terminal."
+fi
 
 # ---------------------------------------------------------------- repository and commit
 top=$(git rev-parse --show-toplevel 2>/dev/null) || cannot "Cannot run: $(pwd) is not in a git repository."
@@ -240,11 +276,27 @@ tag=v$version
 release_url="https://github.com/$REPO/releases/tag/$tag"
 
 # ---------------------------------------------------------------- SSH multiplexing
+ORIG_SSH_SET=${GIT_SSH_COMMAND+set}
+ORIG_SSH=${GIT_SSH_COMMAND-}
 SSH_DIR=$(mktemp -d /tmp/sba-rel.XXXXXX) || cannot "Cannot run: cannot create a temporary directory in /tmp."
 BASE_SSH=${GIT_SSH_COMMAND:-$(git config --get core.sshCommand 2>/dev/null || true)}
 [ -n "$BASE_SSH" ] || BASE_SSH=ssh
 GIT_SSH_COMMAND="$BASE_SSH -o ControlMaster=auto -o ControlPath=$SSH_DIR/s-%C -o ControlPersist=300"
 export GIT_SSH_COMMAND
+
+# as_caller <command>...: runs the repository's code. No SSH connection of this run is open meanwhile, and the
+# code gets the caller's own GIT_SSH_COMMAND, without this run's ControlPath.
+as_caller() {
+	close_masters
+	(
+		if [ "$ORIG_SSH_SET" = set ]; then
+			GIT_SSH_COMMAND=$ORIG_SSH
+		else
+			unset GIT_SSH_COMMAND
+		fi
+		"$@"
+	)
+}
 
 remote_tag() {
 	rt_obj=
@@ -427,6 +479,7 @@ if [ "$mode" = delete ]; then
 	fi
 	[ -z "$local_obj" ] || kept_note="This command did not delete the local tag."
 	if [ -n "$gone_obj" ]; then
+		say "Git logs in to GitHub now to delete the tag there. An SSH key may ask for Touch ID, once."
 		# A dry run logs in to each push URL of origin (Touch ID, a credential prompt) before the
 		# checks below, and its lease checks that origin's tag is still the object shown above.
 		dry_out=$(git_push_cmd push --dry-run --porcelain "--force-with-lease=refs/tags/$tag:$gone_obj" origin --delete "refs/tags/$tag" 2>&1)
@@ -611,7 +664,7 @@ if ! lock_err=$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/
 	esac
 fi
 
-# ---------------------------------------------------------------- release.yml and the checks of CI
+# ---------------------------------------------------------------- release.yml
 workflow=.github/workflows/release.yml
 if ! yml_blob=$(git rev-parse --verify -q "$commit:$workflow"); then
 	cannot "Cannot check: $workflow is missing at $sc, and the release run needs it." \
@@ -628,32 +681,9 @@ if [ "$yml_blob" != "$RELEASE_YML_BLOB" ]; then
 		"    - publish runs scripts/ci/release-publish.sh with checksums.txt for the four files." \
 		"Then set RELEASE_YML_BLOB=$yml_blob in scripts/release.sh, commit, merge to main and run make release-check again."
 fi
-say "Running make check at $sc: every step of ci.yml (this takes some minutes)."
-if ! make --no-print-directory check; then
-	refuse "Refused: make check fails at $sc (see above), so the release run would stop before it builds; nothing was published." \
-		"Fix it, commit, merge to main, then run make release-check again." \
-		"If the output above shows a problem on this machine instead (disk full, no network, a missing tool), fix that and run make release-check again."
-fi
-after=$(git status --porcelain --untracked-files=all) || cannot "Cannot check: git status failed."
-head_after=$(git rev-parse --verify -q HEAD) || head_after=
-if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then
-	moved=
-	if [ -z "$head_after" ]; then
-		moved="HEAD was $sc; git cannot read it now."
-	elif [ "$head_after" != "$commit" ]; then
-		moved="HEAD moved from $sc to $(short "$head_after")."
-	fi
-	changed=
-	next="Run make release-check again."
-	if [ -n "$after" ]; then
-		changed=$(indent "$after")
-		next="Undo the changes listed above, then run make release-check again."
-	fi
-	refuse "Refused: HEAD or the working tree changed while the gates ran, so they did not check $sc." \
-		${moved:+"$moved"} ${changed:+"git status now shows:"} ${changed:+"$changed"} "$next"
-fi
 
 # ---------------------------------------------------------------- HEAD on origin/main
+[ "$FETCH_IS_HTTPS" = 1 ] || say "Git logs in to GitHub now to read main and the tags. An SSH key may ask for Touch ID."
 if ! fetch_err=$(git_fetch_cmd fetch --quiet --no-tags origin +refs/heads/main:refs/remotes/origin/main 2>&1); then
 	cannot "Cannot check: git fetch origin main failed:" "$(indent "$fetch_err")" ${FETCH_HINT:+"$FETCH_HINT"}
 fi
@@ -728,21 +758,106 @@ if [ -n "$newest" ]; then
 	fi
 fi
 
-# ---------------------------------------------------------------- tag and release-tag.sh
-if [ "$mode" = publish ]; then
-	say "Tagging $sc as $tag, signed (git tag -s)."
+# ---------------------------------------------------------------- test push
+pushes="tested with git push --dry-run"
+if [ "$mode" = check ] && [ -t 0 ]; then
+	say '' "All quick checks passed for $tag at $sc. Now a test: may you push $tag to GitHub from here? Nothing is pushed." \
+		"Git logs in to GitHub for it, and an SSH key may ask for Touch ID, once. After that make check runs alone to the end."
+	ready
+	until git_push_cmd push --dry-run --quiet origin "$commit:refs/tags/$tag"; do
+		say '' "The test push failed (see above)." ${PUSH_HINT:+"$PUSH_HINT"} \
+			"If you missed Touch ID, try it again here. For another cause, stop with Ctrl-C and fix that first."
+		ready
+	done
+	say "You can push to origin. Nothing else needs you until make check ends."
+elif [ "$mode" = check ]; then
+	pushes="not tested, because there is no terminal here to ask for Touch ID"
+	say "The test push is left out: there is no terminal here to ask for Touch ID."
 fi
-if [ "$mode" = check ]; then
-	git -c tag.gpgSign=false tag -a "$tag" -m "Release $tag" "$commit"
-	tag_rc=$?
+
+# ---------------------------------------------------------------- the checks of CI
+# passed_before: make check passed on this commit in the last 24 hours (passed_min minutes ago).
+passed_file=$(git rev-parse --git-path release-checked) || cannot "Cannot run: git rev-parse --git-path failed."
+passed_before() {
+	[ -f "$passed_file" ] && [ -r "$passed_file" ] || return 1
+	read -r passed_commit passed_at passed_more <"$passed_file" || return 1
+	[ "$passed_commit" = "$commit" ] && [ -z "$passed_more" ] || return 1
+	printf '%s\n' "$passed_at" | grep -Eq '^[1-9][0-9]{9}$' || return 1
+	passed_min=$((($(date +%s) - passed_at) / 60))
+	[ "$(date +%s)" -ge "$passed_at" ] && [ "$passed_min" -lt 1440 ]
+}
+if [ "$mode" = publish ] && passed_before; then
+	say "make check passed on $sc $passed_min minutes ago, so it does not run again here. GitHub runs it on the tag before it builds."
 else
-	git tag -s "$tag" -m "Release $tag" "$commit"
-	tag_rc=$?
+	rm -f "$passed_file"
+	say "Running make check at $sc: every step of ci.yml (this takes some minutes)."
+	if ! as_caller make --no-print-directory check; then
+		refuse "Refused: make check fails at $sc (see above), so the release run would stop before it builds; nothing was published." \
+			"Fix it, commit, merge to main, then run make release-check again." \
+			"If the output above shows a problem on this machine instead (disk full, no network, a missing tool), fix that and run make release-check again."
+	fi
+	after=$(git status --porcelain --untracked-files=all) || cannot "Cannot check: git status failed."
+	head_after=$(git rev-parse --verify -q HEAD) || head_after=
+	if [ -n "$after" ] || [ "$head_after" != "$commit" ]; then
+		moved=
+		if [ -z "$head_after" ]; then
+			moved="HEAD was $sc; git cannot read it now."
+		elif [ "$head_after" != "$commit" ]; then
+			moved="HEAD moved from $sc to $(short "$head_after")."
+		fi
+		changed=
+		next="Run make release-check again."
+		if [ -n "$after" ]; then
+			changed=$(indent "$after")
+			next="Undo the changes listed above, then run make release-check again."
+		fi
+		refuse "Refused: HEAD or the working tree changed while the gates ran, so they did not check $sc." \
+			${moved:+"$moved"} ${changed:+"git status now shows:"} ${changed:+"$changed"} "$next"
+	fi
+	printf '%s %s\n' "$commit" "$(date +%s)" >"$passed_file" ||
+		say "Could not write $passed_file, so the next make release runs make check again." >&2
 fi
-if [ "$tag_rc" -ne 0 ]; then
-	cannot "Cannot run: git tag $tag failed (see above); nothing was published."
+
+# ---------------------------------------------------------------- you, for the signature and the push
+if [ "$mode" = publish ]; then
+	while :; do
+		say "Checking the packages once more: sh ci/kit.sh run rust-deny"
+		as_caller sh ci/kit.sh run rust-deny
+		case $? in
+		0) ;;
+		1)
+			refuse "Refused: a check of the packages fails now (see above), so the release run would stop too; nothing was published." \
+				"Fix it (make update, or make allow), commit, merge to main, then run make release-check again."
+			;;
+		*) cannot "Cannot check: the check of the packages could not run (see above); nothing was published. Fix that, then run make release again." ;;
+		esac
+		asked_at=$(date +%s)
+		say '' "All checks passed for $tag at $sc. Two steps are left, and each may ask for Touch ID:" \
+			"  1. Sign the tag $tag with your signing key. GitHub publishes only a signed tag." \
+			"  2. Log in to GitHub and push the tag. GitHub then builds and publishes the release. This cannot be undone." \
+			"Nothing is signed or pushed before you press a key."
+		ready
+		[ $(($(date +%s) - asked_at)) -ge 3600 ] || break
+		say "More than an hour has passed since the packages were checked."
+	done
+fi
+
+# ---------------------------------------------------------------- tag and release-tag.sh
+if git rev-parse --verify -q "refs/tags/$tag" >/dev/null; then
+	refuse "Refused: somebody made a local tag $tag while this ran; nothing was pushed. If it is not needed, delete it: git tag -d $tag"
 fi
 stage=tagged
+if [ "$mode" = check ]; then
+	git -c tag.gpgSign=false tag -a "$tag" -m "Release $tag" "$commit" ||
+		cannot "Cannot run: git tag $tag failed (see above); nothing was published."
+else
+	say "1 of 2: signing $tag (git tag -s). Touch ID may ask now."
+	until git tag -s "$tag" -m "Release $tag" "$commit"; do
+		say '' "$tag was not signed (see above), and nothing was pushed." \
+			"If you missed Touch ID, try it again here. For another cause, stop with Ctrl-C and fix that first; make check need not run again."
+		ready
+	done
+fi
 tag_object=$(git rev-parse --verify -q "refs/tags/$tag") || cannot "Cannot run: the tag $tag just made cannot be read."
 sh "$HERE/ci/release-tag.sh" "$tag" "$commit"
 case $? in
@@ -753,44 +868,42 @@ esac
 
 # ---------------------------------------------------------------- check mode
 if [ "$mode" = check ]; then
-	if ! dry_err=$(git_push_cmd push --dry-run --quiet origin "refs/tags/$tag:refs/tags/$tag" 2>&1); then
-		cannot "Cannot check: git push --dry-run origin refs/tags/$tag failed:" "$(indent "$dry_err")" ${PUSH_HINT:+"$PUSH_HINT"}
-	fi
 	git tag -d "$tag" >/dev/null 2>&1 || cannot "Cannot run: could not delete temporary local tag $tag; delete it with: git tag -d $tag"
 	stage="done"
-	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, make check passes, SSH push access verified." \
-		"Ready to push $tag from $sc (on main, same files as origin/main $sm); make release tags and pushes it, and CI builds and publishes Cloud Agent $tag."
+	say "Checked: version $version from Cargo.toml (newest tag on origin: ${newest:+v}${newest:-none}), $tag not on origin, clean working tree, Cargo.lock in sync, make check passes, push access $pushes." \
+		"Ready to release $tag from $sc (on main, same files as origin/main $sm). In the next 24 hours make release skips make check for this commit: it signs the tag and pushes it, and CI builds and publishes Cloud Agent $tag."
 	exit 0
 fi
 
 # ---------------------------------------------------------------- publish mode
-remote_tag "$tag" ||
-	cannot "Cannot check: git ls-remote origin failed right before pushing:" "$(indent "$rt_err")" ${FETCH_HINT:+"$FETCH_HINT"}
-if [ -n "$rt_obj" ]; then
-	refuse "Refused: $tag appeared on origin while this ran; nothing was pushed. Run make release-check to see where it stands."
-fi
-
-say "Pushing $tag to origin."
-stage=pushing
-if git_push_cmd push --no-follow-tags origin "refs/tags/$tag:refs/tags/$tag"; then
-	stage=pushed
-else
+while :; do
+	remote_tag "$tag" ||
+		cannot "Cannot check: git ls-remote origin failed right before pushing:" "$(indent "$rt_err")" ${FETCH_HINT:+"$FETCH_HINT"}
+	if [ -n "$rt_obj" ]; then
+		refuse "Refused: $tag appeared on origin while this ran; nothing was pushed. Run make release-check to see where it stands."
+	fi
+	say "2 of 2: pushing $tag to origin. Touch ID may ask now."
+	stage=pushing
+	if git_push_cmd push --no-follow-tags origin "refs/tags/$tag:refs/tags/$tag"; then
+		stage=pushed
+		break
+	fi
 	if ! remote_tag "$tag"; then
 		cannot "Failed: git push failed, and git ls-remote cannot tell whether origin has $tag:" "$(indent "$rt_err")" ${FETCH_HINT:+"$FETCH_HINT"}
 	fi
-	if [ -z "$rt_obj" ]; then
-		stage=tagged
-		refuse "Failed: git push did not push $tag (see the error above), so nothing was published." \
-			${PUSH_HINT:+"$PUSH_HINT"} \
-			"Fix the push problem, then run make release again."
+	if [ "$rt_obj" = "$tag_object" ]; then
+		stage=pushed
+		say "git push reported an error, but origin has the tag $tag; continuing."
+		break
 	fi
-	if [ "$rt_obj" != "$tag_object" ]; then
-		stage=tagged
+	stage=tagged
+	if [ -n "$rt_obj" ]; then
 		refuse "Failed: origin has a different $tag (tag object $rt_obj), not the one this run made; nothing was published." \
 			"See who made it: git fetch origin refs/tags/$tag && git show FETCH_HEAD"
 	fi
-	stage=pushed
-	say "git push reported an error, but origin has the tag $tag; continuing."
-fi
+	say '' "$tag was not pushed (see above), so nothing was published. The signed tag is still here." ${PUSH_HINT:+"$PUSH_HINT"} \
+		"If you missed Touch ID, try it again here. For another cause, stop with Ctrl-C (this deletes the local tag) and fix that first; make check need not run again."
+	ready
+done
 
 say "Pushed $tag from $sc to origin; GitHub Actions will build the archives and publish Cloud Agent $tag: $release_url ($ACTIONS_URL)"
