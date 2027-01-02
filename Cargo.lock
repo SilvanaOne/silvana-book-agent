@@ -41,7 +41,7 @@ dependencies = [
 
 [[package]]
 name = "agent-control"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "base64 0.23.1",
  "curve25519-dalek",
@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "agent-controller"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-control",
  "base64 0.23.1",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "agent-logic"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "aes-gcm",
  "agent-control",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "agent-store"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-store",
  "anyhow",
@@ -963,9 +963,9 @@ dependencies = [
 
 [[package]]
 name = "async-trait"
-version = "0.1.92"
+version = "0.1.95"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82f6aeea286b8eb4dd3431a1be1b59d290ace00f5bfd8e2a159bc2a05e2c1667"
+checksum = "1e479a42d1e9018dfd6bc42c7c719078ec5a9f697a53520cbdf076569af6fcf9"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "atomic-quote"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "hex",
@@ -1413,7 +1413,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "cli"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-logic",
  "anyhow",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-agent"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-control",
  "agent-controller",
@@ -1740,9 +1740,9 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "5.1.0"
+version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
+checksum = "6c9d0676e79dd3ef3a892be92b0f85c903a7a26b8ddd51f6af3eee884bfcdb57"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.2",
@@ -3163,7 +3163,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "local-operational-signer"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-control",
  "agent-logic",
@@ -3254,7 +3254,7 @@ checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
 name = "message-signing"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -3424,7 +3424,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "orderbook-proto"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "message-signing",
  "once_cell",
@@ -3764,9 +3764,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.109"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]
@@ -4818,7 +4818,7 @@ dependencies = [
 
 [[package]]
 name = "signing-gate"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "agent-control",
  "anyhow",
@@ -4844,7 +4844,7 @@ dependencies = [
 
 [[package]]
 name = "silvana-protos"
-version = "0.8.7"
+version = "0.8.8"
 
 [[package]]
 name = "simd_cesu8"
@@ -5046,7 +5046,7 @@ dependencies = [
 
 [[package]]
 name = "test-keys"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "ed25519-dalek",
  "fips204",
@@ -5482,7 +5482,7 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 
 [[package]]
 name = "tx-verifier"
-version = "0.8.7"
+version = "0.8.8"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
