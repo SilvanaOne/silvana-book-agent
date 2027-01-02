@@ -6,9 +6,13 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use tokio_stream::{Stream, StreamExt};
+use tonic::codegen::http::Uri;
+use tonic::codegen::http::uri::Scheme;
 use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
+use tracing::info;
 
 use crate::clock;
+use crate::rpc_check::{CheckSettings, Connector, Proven, is_without_proof};
 
 /// Bound on a TLS handshake, including on reconnect.
 pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,16 +65,7 @@ pub fn endpoint(url: &str, opts: ChannelOpts) -> Result<Endpoint> {
     let mut ep = Channel::from_shared(url.to_string())
         .context("Invalid gRPC URL")?
         .connect_timeout(opts.connect);
-    if let Some(request) = opts.request {
-        ep = ep.timeout(request);
-    }
-    if opts.keepalive {
-        ep = ep
-            .http2_keep_alive_interval(H2_KEEPALIVE_INTERVAL)
-            .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
-            .keep_alive_while_idle(true)
-            .tcp_keepalive(Some(TCP_KEEPALIVE));
-    }
+    ep = with_call_bounds(ep, opts);
     if ep.uri().scheme_str() == Some("https") {
         let host = ep
             .uri()
@@ -86,17 +81,106 @@ pub fn endpoint(url: &str, opts: ChannelOpts) -> Result<Endpoint> {
     Ok(ep)
 }
 
-/// Connect to `url` within `opts.connect_budget()`.
-pub async fn connect_channel(url: &str, opts: ChannelOpts) -> Result<Channel> {
-    connect_within(url, opts, opts.connect_budget()).await
+/// The bounds in `opts` that hold once a connection is open.
+fn with_call_bounds(mut ep: Endpoint, opts: ChannelOpts) -> Endpoint {
+    if let Some(request) = opts.request {
+        ep = ep.timeout(request);
+    }
+    if opts.keepalive {
+        ep = ep
+            .http2_keep_alive_interval(H2_KEEPALIVE_INTERVAL)
+            .keep_alive_timeout(H2_KEEPALIVE_TIMEOUT)
+            .keep_alive_while_idle(true)
+            .tcp_keepalive(Some(TCP_KEEPALIVE));
+    }
+    ep
 }
 
-async fn connect_within(url: &str, opts: ChannelOpts, budget: Duration) -> Result<Channel> {
+/// Connect to the orderbook-rpc at `url` within `opts.connect_budget()`. Each connection of the
+/// channel is checked as the process environment says ([`crate::rpc_check`]).
+pub async fn connect_channel(url: &str, opts: ChannelOpts) -> Result<Channel> {
+    let (channel, _) = connect_checked(url, opts, &CheckSettings::from_env()?).await?;
+    Ok(channel)
+}
+
+/// How long a program that starts waits for the rpc's proof, and how often it asks.
+const PROOF_WAIT: Duration = Duration::from_secs(300);
+const PROOF_AGAIN: Duration = Duration::from_secs(10);
+
+/// For a program that starts, before its first connection: with `RPC_PROOF=required`, waits up to
+/// five minutes until the rpc at `url` gives a proof. One that has just started has none until its
+/// ledger service is connected. Any other failure is left to the first connection.
+///
+/// # Errors
+/// When there is no proof after that time, and when `RPC_PROOF` cannot be read.
+pub async fn wait_for_proof(url: &str) -> Result<()> {
+    wait_for_proof_as(url, &CheckSettings::from_env()?, PROOF_WAIT, PROOF_AGAIN).await
+}
+
+async fn wait_for_proof_as(url: &str, settings: &CheckSettings, wait: Duration, again: Duration) -> Result<()> {
+    if !settings.requires_proof() {
+        return Ok(());
+    }
+    let deadline = clock::deadline_after(wait);
+    let mut told = false;
+    loop {
+        match connect_checked(url, ChannelOpts::default(), settings).await {
+            Err(e) if is_without_proof(&e) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                if !std::mem::replace(&mut told, true) {
+                    info!("waiting for the proof of the rpc at {url}, for up to {wait:?}");
+                }
+                tokio::time::sleep(again).await;
+            }
+            _ => return Ok(()),
+        }
+    }
+}
+
+/// As [`connect_channel`], checked as `settings` say. Also returns what the ledger service states
+/// about the rpc, when the new connection proved it.
+pub async fn connect_checked(
+    url: &str,
+    opts: ChannelOpts,
+    settings: &CheckSettings,
+) -> Result<(Channel, Option<Proven>)> {
+    connect_within(url, opts, settings, opts.connect_budget()).await
+}
+
+async fn connect_within(
+    url: &str,
+    opts: ChannelOpts,
+    settings: &CheckSettings,
+    budget: Duration,
+) -> Result<(Channel, Option<Proven>)> {
     let ep = endpoint(url, opts)?;
-    match tokio::time::timeout(budget, ep.connect()).await {
+    let check = settings.check(ep.uri())?;
+    let connect = async {
+        let Some(check) = check else {
+            #[cfg(any(test, feature = "testkit"))]
+            let ep = settings.trusting(ep, opts)?;
+            return Ok::<_, anyhow::Error>((ep.connect().await?, None));
+        };
+        let (connector, first_statement) = Connector::new(&ep, opts.connect, opts.tls, check)?;
+        let channel = behind_connector(ep.uri(), opts)?.connect_with_connector(connector).await?;
+        Ok((channel, first_statement.get().cloned()))
+    };
+    match tokio::time::timeout(budget, connect).await {
         Ok(connected) => connected.with_context(|| format!("Failed to connect to gRPC service at {url}")),
         Err(_) => Err(anyhow!("(Unavailable) connect to {url} timed out after {budget:?}")),
     }
+}
+
+/// Endpoint for a connector that does the TLS for `uri` itself. To tonic its address is not
+/// `https`, or it would want to do the TLS; the requests name `uri`. It has no connect timeout:
+/// tonic would apply it to all the connector does, and its error would not be UNAVAILABLE.
+fn behind_connector(uri: &Uri, opts: ChannelOpts) -> Result<Endpoint> {
+    let mut parts = uri.clone().into_parts();
+    parts.scheme = Some(Scheme::HTTP);
+    let plain = Uri::from_parts(parts).context("Invalid gRPC URL")?;
+    Ok(with_call_bounds(Channel::builder(plain), opts).origin(uri.clone()))
 }
 
 /// Run one call under a client deadline that also covers the channel's reconnect wait.
@@ -322,7 +406,7 @@ mod tests {
         let opts = ChannelOpts { connect: Duration::from_secs(60), tls: Duration::from_secs(60), ..no_request_bound() };
         let result = tokio::time::timeout(
             Duration::from_secs(4),
-            connect_within(&url, opts, Duration::from_millis(300)),
+            connect_within(&url, opts, &CheckSettings::from_lookup(&|_| None).unwrap(), Duration::from_millis(300)),
         )
         .await;
         let err = result.expect("the budget should end the connect").unwrap_err().to_string();
@@ -445,5 +529,55 @@ mod tests {
         .await;
         assert!(items.is_empty());
         assert!(matches!(end, StreamEnd::Deadline(_)), "huge idle bound must not panic");
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_for_a_proof_that_is_missing_and_for_nothing_else() {
+        use crate::rpc_check::PROOF_ENV;
+        use crate::rpc_check::testkit::{Answer, NETWORK, Proof, TestRpc};
+        use message_signing::rpc_proof::ProofBlock;
+        use std::sync::Arc;
+
+        let none = || Answer::Bytes(Arc::new(|_| ProofBlock::encode(None).unwrap()));
+        let rpc = TestRpc::start("127.0.0.1:0", tonic::service::Routes::default()).await.unwrap();
+        let url = rpc.url();
+        let network = (crate::control_store::NETWORK_ENV, NETWORK);
+        let required = rpc.settings(&[network, (PROOF_ENV, "required")]).unwrap();
+        let again = Duration::from_millis(50);
+        let start = |settings, wait| wait_for_proof_as(&url, settings, wait, again);
+
+        rpc.answer(none());
+        let given_at_the_third = async {
+            tokio::join!(start(&required, Duration::from_secs(20)), async {
+                while rpc.connections() < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                rpc.answer(Answer::Proof(Proof::of("localhost")));
+            })
+        };
+        let (started, ()) =
+            tokio::time::timeout(Duration::from_secs(30), given_at_the_third).await.expect("asks until there is a proof");
+        started.unwrap();
+
+        // Not for ever
+        rpc.answer(none());
+        let error = start(&required, Duration::from_millis(200)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("gave no proof, and RPC_PROOF=required"), "{error:#}");
+
+        // Everything else is left to the connection that follows: a proof that does not hold, and
+        // an rpc that is down
+        rpc.answer(Answer::Proof(Proof { signer: "another", ..Proof::of("localhost") }));
+        let before = rpc.connections();
+        let wait = Duration::from_secs(600);
+        tokio::time::timeout(Duration::from_secs(20), start(&required, wait)).await.unwrap().unwrap();
+        assert_eq!(rpc.connections(), before + 1);
+        let down = wait_for_proof_as("https://127.0.0.1:9", &required, wait, again);
+        tokio::time::timeout(Duration::from_secs(20), down).await.unwrap().unwrap();
+
+        // Where none is required, nobody is asked
+        rpc.answer(none());
+        let before = rpc.connections();
+        start(&rpc.settings(&[network]).unwrap(), wait).await.unwrap();
+        assert_eq!(rpc.connections(), before);
     }
 }

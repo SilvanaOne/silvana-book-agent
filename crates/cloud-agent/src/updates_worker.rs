@@ -1,14 +1,15 @@
 //! Updates watcher (design §5.2) — "LP analyzes all updates".
 //!
 //! Cursor-poll loop over `GetUpdates` (a bounded offset-range stream, not a
-//! tail): every `updates_poll_interval_secs` (default 2 s) fetch updates for
-//! the Amulet / Holding / SettlementTicket / AtomicDVP templates and keep the
-//! shared caches truthful in ~2 s:
+//! tail): fetch updates for the Amulet / Holding / SettlementTicket / AtomicDVP
+//! templates and keep the shared caches truthful in ~2 s. A question waits at
+//! the ledger service until something happens, [`WAIT_SECS`] at most; the next
+//! one follows `updates_poll_interval_secs` (default 2 s) after its answer.
 //!
 //! - consumed Amulet/Holding → `mark_consumed`; a V2Quote-reserved consumption
 //!   emits `SettleObserved{quote_id, update_id}` to the rfq_v2 state
 //! - created Amulet/Holding owned by the party → cache add, blob-pending
-//!   (update events carry no createdEventBlob; the 30 s ACS refresh backfills)
+//!   (update events carry no createdEventBlob; the cache asks for an ACS refresh)
 //! - archived SettlementTicket → ticket pool Spent
 //! - created/archived AtomicDVP → venue registry refresh (key rotation)
 
@@ -32,7 +33,7 @@ use orderbook_proto::ledger::{get_updates_response, ledger_event, GetUpdatesResp
 use crate::holdings_cache::{
     instrument_key, CachedHolding, HoldingsCache, CC_INSTRUMENT, TEMPLATE_AMULET, TEMPLATE_HOLDING,
 };
-use crate::ledger_client::DAppProviderClient;
+use crate::ledger_client::{DAppProviderClient, RpcStatus};
 use crate::rfq_v2::SettleObserved;
 use crate::ticket_pool::TicketPool;
 use crate::venue_registry::{
@@ -61,12 +62,27 @@ fn classify(template_id: &str) -> TemplateKind {
     }
 }
 
+/// How long one question may wait for something to happen. A service that does not know the
+/// field answers at once.
+const WAIT_SECS: u32 = 25;
+
+/// Least request timeout of the watcher's client, so that none of its bounds ends a waiting
+/// question.
+const MIN_REQUEST_TIMEOUT_SECS: u64 = 45;
+
+fn request_timeout_secs(config: &BaseConfig) -> u64 {
+    config.request_timeout_secs.max(MIN_REQUEST_TIMEOUT_SECS)
+}
+
+/// Least time between two new clients, as each opens a connection of its own.
+const NEW_CLIENT_GAP: Duration = Duration::from_secs(30);
+
 /// Added to twice the request timeout to bound one GetUpdates call or venue
 /// refresh; above the client's own open deadline plus stream bound.
 const BACKSTOP_SLACK: Duration = Duration::from_secs(60);
 
 fn backstop(config: &BaseConfig) -> Duration {
-    Duration::from_secs(config.request_timeout_secs)
+    Duration::from_secs(request_timeout_secs(config))
         .saturating_mul(2)
         .saturating_add(BACKSTOP_SLACK)
 }
@@ -142,6 +158,40 @@ pub fn spawn_updates_worker(
     Ok(())
 }
 
+/// The ledger calls of this watcher.
+trait UpdatesSource: Send {
+    fn ledger_end(&mut self) -> impl Future<Output = anyhow::Result<i64>> + Send;
+
+    /// The updates after `cursor`, waited for up to `wait_secs`, and whether the answer is whole.
+    fn updates_after(
+        &mut self,
+        cursor: i64,
+        filters: &[String],
+        wait_secs: u32,
+    ) -> impl Future<Output = anyhow::Result<(Vec<GetUpdatesResponse>, bool)>> + Send;
+
+    fn refresh_venues(&mut self, registry: &VenueRegistry) -> impl Future<Output = anyhow::Result<()>> + Send;
+}
+
+impl UpdatesSource for DAppProviderClient {
+    async fn ledger_end(&mut self) -> anyhow::Result<i64> {
+        self.get_ledger_end().await
+    }
+
+    async fn updates_after(
+        &mut self,
+        cursor: i64,
+        filters: &[String],
+        wait_secs: u32,
+    ) -> anyhow::Result<(Vec<GetUpdatesResponse>, bool)> {
+        self.get_updates(cursor, None, filters, Some(wait_secs)).await
+    }
+
+    async fn refresh_venues(&mut self, registry: &VenueRegistry) -> anyhow::Result<()> {
+        registry.refresh(self).await
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     config: BaseConfig,
@@ -153,6 +203,28 @@ async fn run(
     shutdown: Shutdown,
     resume: SharedResume,
 ) {
+    let connect = || create_client(&config);
+    watch(connect, &config, cache, ticket_pool, venue_registry, settle_tx, poll_interval_secs, shutdown, resume).await;
+}
+
+/// Poll until shutdown. The client stays after an error, because its channel reconnects by
+/// itself; `connect` makes another one only when a login was refused or a call never ended.
+#[allow(clippy::too_many_arguments)]
+async fn watch<S, C, Fut>(
+    mut connect: C,
+    config: &BaseConfig,
+    cache: Arc<HoldingsCache>,
+    ticket_pool: Option<Arc<TicketPool>>,
+    venue_registry: Arc<VenueRegistry>,
+    settle_tx: mpsc::UnboundedSender<SettleObserved>,
+    poll_interval_secs: u64,
+    shutdown: Shutdown,
+    resume: SharedResume,
+) where
+    S: UpdatesSource,
+    C: FnMut() -> Fut,
+    Fut: Future<Output = anyhow::Result<S>>,
+{
     info!("Updates watcher started (poll every {}s)", poll_interval_secs);
 
     let filters: Vec<String> = vec![
@@ -161,9 +233,11 @@ async fn run(
         TEMPLATE_SETTLEMENT_TICKET.to_string(),
         TEMPLATE_ATOMIC_DVP.to_string(),
     ];
-    let limit = backstop(&config);
+    let limit = backstop(config);
 
-    let mut client: Option<DAppProviderClient> = None;
+    let mut client: Option<S> = None;
+    let mut new_client = true;
+    let mut connected_at: Option<tokio::time::Instant> = None;
     let mut cursor: Option<i64> = sync::lock(&resume).seed();
     if let Some(c) = cursor {
         info!("Updates watcher: resuming at offset {}", c);
@@ -176,9 +250,13 @@ async fn run(
         }
 
         // (Re)create the client + seed the cursor as needed
-        if client.is_none() {
-            match create_client(&config).await {
-                Ok(c) => client = Some(c),
+        if new_client && connected_at.is_none_or(|at| at.elapsed() >= NEW_CLIENT_GAP) {
+            connected_at = Some(tokio::time::Instant::now());
+            match connect().await {
+                Ok(c) => {
+                    client = Some(c);
+                    new_client = false;
+                }
                 Err(e) => {
                     warn!("Updates watcher: client create failed: {:#}", e);
                 }
@@ -187,7 +265,7 @@ async fn run(
         if let Some(c) = client.as_mut()
             && cursor.is_none()
         {
-            match c.get_ledger_end().await {
+            match c.ledger_end().await {
                 Ok(offset) => {
                     info!("Updates watcher: cursor seeded at offset {}", offset);
                     sync::lock(&resume).record(offset);
@@ -195,23 +273,23 @@ async fn run(
                 }
                 Err(e) => {
                     warn!("Updates watcher: get_ledger_end failed: {:#}", e);
-                    client = None;
+                    new_client |= login_refused(&e);
                 }
             }
         }
 
         if let (Some(c), Some(cur)) = (client.as_mut(), cursor) {
-            let Some(fetched) = fetch(&shutdown, limit, c.get_updates(cur, None, &filters)).await else {
+            let Some(fetched) = fetch(&shutdown, limit, c.updates_after(cur, &filters, WAIT_SECS)).await else {
                 info!("Updates watcher shutting down");
                 return;
             };
             let step = apply_fetch(fetched, cur, limit, &config.party_id, &cache, &ticket_pool, &settle_tx).await;
             sync::lock(&resume).record(step.cursor);
             cursor = Some(step.cursor);
-            let mut reconnect = step.reconnect;
+            new_client |= step.new_client;
             if step.venue_changed {
                 info!("Updates watcher: AtomicDVP venue change observed — refreshing registry");
-                match supervise::bounded(&shutdown, limit, venue_registry.refresh(c)).await {
+                match supervise::bounded(&shutdown, limit, c.refresh_venues(&venue_registry)).await {
                     Bounded::Done(Ok(())) => {}
                     Bounded::Done(Err(e)) => warn!("Updates watcher: venue refresh failed: {:#}", e),
                     Bounded::Elapsed => {
@@ -219,16 +297,13 @@ async fn run(
                             "Updates watcher: venue refresh failed: no result within {}s",
                             limit.as_secs()
                         );
-                        reconnect = true;
+                        new_client = true;
                     }
                     Bounded::Shutdown => {
                         info!("Updates watcher shutting down");
                         return;
                     }
                 }
-            }
-            if reconnect {
-                client = None; // reconnect next tick; cursor is kept
             }
         }
 
@@ -266,12 +341,17 @@ where
 struct Step {
     cursor: i64,
     venue_changed: bool,
-    /// Drop the client so the next poll reconnects.
-    reconnect: bool,
+    /// The client is of no more use.
+    new_client: bool,
+}
+
+/// Whether the server refused the login, which the client renews by itself when it can.
+fn login_refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<RpcStatus>().is_some_and(|status| status.code == tonic::Code::Unauthenticated)
 }
 
 /// Apply one poll. Any batch advances the cursor, as a partial one is an
-/// ordered prefix; anything short of a complete batch also reconnects.
+/// ordered prefix.
 async fn apply_fetch(
     fetched: Fetch,
     cur: i64,
@@ -300,23 +380,23 @@ async fn apply_fetch(
             }
             if !complete {
                 debug!(
-                    "Updates watcher: partial batch of {} update(s) applied up to offset {}; reconnecting",
+                    "Updates watcher: partial batch of {} update(s) applied up to offset {}",
                     updates.len(),
                     max_offset
                 );
             }
-            Step { cursor: max_offset, venue_changed, reconnect: !complete }
+            Step { cursor: max_offset, venue_changed, new_client: false }
         }
         Fetch::Failed(e) => {
             warn!("Updates watcher: get_updates failed: {:#}", e);
-            Step { cursor: cur, venue_changed: false, reconnect: true }
+            Step { cursor: cur, venue_changed: false, new_client: login_refused(&e) }
         }
         Fetch::TimedOut => {
             warn!(
                 "Updates watcher: get_updates failed: no result within {}s",
                 limit.as_secs()
             );
-            Step { cursor: cur, venue_changed: false, reconnect: true }
+            Step { cursor: cur, venue_changed: false, new_client: true }
         }
     }
 }
@@ -331,7 +411,7 @@ async fn create_client(config: &BaseConfig) -> anyhow::Result<DAppProviderClient
         Some(config.node_name.as_str()),
         &config.ledger_service_public_key,
         Some(config.connection_timeout_secs),
-        Some(config.request_timeout_secs),
+        Some(request_timeout_secs(config)),
     )
     .await
 }
@@ -483,6 +563,7 @@ fn parse_created_holding(
         amount,
         created_event_blob: None, // blob-pending: update events carry no blob
         synchronizer_id: synchronizer_id.to_string(),
+        created_at_micros: None,
         discovered_at: std::time::Instant::now(),
     })
 }
@@ -519,13 +600,17 @@ mod tests {
         }
     }
 
+    fn refused(code: tonic::Code) -> anyhow::Error {
+        crate::ledger_client::status_error("GetUpdates", &tonic::Status::new(code, "no"))
+    }
+
     async fn apply(fetched: Fetch, cache: &Arc<HoldingsCache>, tx: &mpsc::UnboundedSender<SettleObserved>) -> Step {
         apply_fetch(fetched, 3, Duration::from_secs(60), "lp::1220", cache, &None, tx).await
     }
 
-    // A batch cut short is still applied and moves the cursor; the client reconnects
+    // A batch cut short is still applied and moves the cursor; the client stays
     #[tokio::test]
-    async fn a_partial_batch_is_applied_and_reconnects() {
+    async fn a_partial_batch_is_applied() {
         let cache = HoldingsCache::new(false);
         let far = std::time::Instant::now() + Duration::from_secs(600);
         assert!(cache.reserve_v2(&["h1".to_string()], "q1", far).await);
@@ -533,23 +618,26 @@ mod tests {
 
         let partial = Fetch::Batch { updates: vec![tx_at(5, vec![archived("h1")]), checkpoint(9)], complete: false };
         let step = apply(partial, &cache, &tx).await;
-        assert_eq!(step, Step { cursor: 9, venue_changed: false, reconnect: true });
+        assert_eq!(step, Step { cursor: 9, venue_changed: false, new_client: false });
         let seen = rx.try_recv().unwrap();
         assert_eq!((seen.quote_id.as_str(), seen.update_id.as_str()), ("q1", "u5"));
 
         let complete = Fetch::Batch { updates: vec![checkpoint(12)], complete: true };
-        assert_eq!(apply(complete, &cache, &tx).await, Step { cursor: 12, venue_changed: false, reconnect: false });
+        assert_eq!(apply(complete, &cache, &tx).await, Step { cursor: 12, venue_changed: false, new_client: false });
     }
 
     #[tokio::test]
-    async fn a_failed_or_unanswered_poll_keeps_the_cursor_and_reconnects() {
+    async fn a_failed_or_unanswered_poll_keeps_the_cursor() {
         let cache = HoldingsCache::new(false);
         let (tx, _rx) = mpsc::unbounded_channel();
-        let kept = Step { cursor: 3, venue_changed: false, reconnect: true };
-        assert_eq!(apply(Fetch::Failed(anyhow::anyhow!("boom")), &cache, &tx).await, kept);
-        assert_eq!(apply(Fetch::TimedOut, &cache, &tx).await, kept);
+        let kept = |new_client| Step { cursor: 3, venue_changed: false, new_client };
+        assert_eq!(apply(Fetch::Failed(anyhow::anyhow!("boom")), &cache, &tx).await, kept(false));
+        assert_eq!(apply(Fetch::Failed(refused(tonic::Code::Unavailable)), &cache, &tx).await, kept(false));
         let empty_partial = Fetch::Batch { updates: Vec::new(), complete: false };
-        assert_eq!(apply(empty_partial, &cache, &tx).await, kept);
+        assert_eq!(apply(empty_partial, &cache, &tx).await, kept(false));
+        // Only these say that the client itself is of no more use
+        assert_eq!(apply(Fetch::Failed(refused(tonic::Code::Unauthenticated)), &cache, &tx).await, kept(true));
+        assert_eq!(apply(Fetch::TimedOut, &cache, &tx).await, kept(true));
     }
 
     #[tokio::test(start_paused = true)]
@@ -571,9 +659,12 @@ mod tests {
         let mut config = BaseConfig::test_minimal().unwrap();
         for request in [1u64, 120, 3600] {
             config.request_timeout_secs = request;
-            let open_and_stream = Duration::from_secs(request + 5 + request + 30);
+            let client = request_timeout_secs(&config);
+            assert!(client >= request.max(u64::from(WAIT_SECS) + 20), "a waiting question fits: {client} s");
+            let open_and_stream = Duration::from_secs(client + 5 + client + 30);
             assert!(backstop(&config) > open_and_stream, "request {request}");
         }
+        assert!(agent_logic::transport::STREAM_IDLE_TIMEOUT > Duration::from_secs(u64::from(WAIT_SECS) + 20));
     }
 
     // A restarted run used to re-seed at the ledger end and miss everything in between
@@ -672,6 +763,107 @@ mod tests {
         assert_eq!(run_until(&ledger, SharedResume::default(), polled).await, Some(0));
         assert_eq!(ledger.calls("GetLedgerEnd"), 1);
         ledger.stop().await;
+    }
+
+    /// What a fake service answers to GetUpdates.
+    #[derive(Clone, Copy)]
+    enum Reply {
+        /// Waits as asked, then says that nothing happened.
+        Waits,
+        /// The same at once, as a service that does not know the field.
+        AtOnce,
+        Fails(tonic::Code),
+        Never,
+    }
+
+    #[derive(Clone)]
+    struct FakeUpdates {
+        reply: Reply,
+        /// When each question came, in seconds since the start, and the wait it asked for.
+        asked: Arc<std::sync::Mutex<Vec<(u64, u32)>>>,
+        connects: Arc<std::sync::Mutex<Vec<u64>>>,
+        started: tokio::time::Instant,
+    }
+
+    impl UpdatesSource for FakeUpdates {
+        async fn ledger_end(&mut self) -> anyhow::Result<i64> {
+            Ok(1)
+        }
+
+        async fn updates_after(
+            &mut self,
+            cursor: i64,
+            _: &[String],
+            wait_secs: u32,
+        ) -> anyhow::Result<(Vec<GetUpdatesResponse>, bool)> {
+            sync::lock(&self.asked).push((self.started.elapsed().as_secs(), wait_secs));
+            match self.reply {
+                Reply::Waits => tokio::time::sleep(Duration::from_secs(u64::from(wait_secs))).await,
+                Reply::AtOnce => {}
+                Reply::Fails(code) => return Err(refused(code)),
+                Reply::Never => std::future::pending().await,
+            }
+            Ok((vec![checkpoint(cursor + 1)], true))
+        }
+
+        async fn refresh_venues(&mut self, _: &VenueRegistry) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The watcher at a service that replies so, for `secs`: when it asked, and when it connected.
+    async fn watched(reply: Reply, secs: u64) -> (Vec<(u64, u32)>, Vec<u64>) {
+        let fake = FakeUpdates { reply, asked: Arc::default(), connects: Arc::default(), started: tokio::time::Instant::now() };
+        let shutdown = Shutdown::new();
+        let task = tokio::spawn({
+            let (fake, shutdown) = (fake.clone(), shutdown.clone());
+            async move {
+                let connect = || {
+                    sync::lock(&fake.connects).push(fake.started.elapsed().as_secs());
+                    std::future::ready(anyhow::Ok(fake.clone()))
+                };
+                let config = BaseConfig::test_minimal().unwrap();
+                let registry = Arc::new(VenueRegistry::new("lp::1220".into(), String::new(), Default::default()));
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let cache = HoldingsCache::new(false);
+                watch(connect, &config, cache, None, registry, tx, 2, shutdown, SharedResume::default()).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(secs)).await;
+        shutdown.signal();
+        task.await.unwrap();
+        assert_eq!(fake.started.elapsed(), Duration::from_secs(secs), "shutdown ends a waiting question at once");
+        let (asked, connects) = (sync::lock(&fake.asked).clone(), sync::lock(&fake.connects).clone());
+        (asked, connects)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_question_waits_and_the_next_one_follows_after_the_pause() {
+        let (asked, connects) = watched(Reply::Waits, 100).await;
+        assert_eq!(asked, [(0, 25), (27, 25), (54, 25), (81, 25)]);
+        assert_eq!(connects, [0]);
+
+        let (asked, connects) = watched(Reply::AtOnce, 7).await;
+        assert_eq!(asked, [(0, 25), (2, 25), (4, 25), (6, 25)], "a service that does not wait is polled as before");
+        assert_eq!(connects, [0]);
+    }
+
+    // Each new client opens a connection of its own, and a failing service needs none of them
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_service_keeps_its_client_and_the_pause() {
+        let (asked, connects) = watched(Reply::Fails(tonic::Code::Unavailable), 599).await;
+        assert_eq!((asked.len(), connects), (300, vec![0]));
+
+        let (asked, connects) = watched(Reply::Fails(tonic::Code::Unauthenticated), 95).await;
+        assert_eq!((asked.len(), connects), (48, vec![0, 30, 60, 90]), "a refused login needs another client");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_never_ends_gets_another_client() {
+        let limit = backstop(&BaseConfig::test_minimal().unwrap()).as_secs();
+        let (asked, connects) = watched(Reply::Never, limit + 10).await;
+        assert_eq!(asked.len(), 2);
+        assert_eq!(connects, [0, limit + 2]);
     }
 
     #[test]

@@ -558,6 +558,7 @@ cloud-agent --quote-private-key <HEX> agent
 | `ORDERBOOK_GRPC_URL`             | Orderbook gRPC endpoint                                                |         yes          |
 | `CANTON_CHAIN`                   | `devnet` \| `testnet` \| `mainnet`                                     |         yes          |
 | `AGENT_NETWORK`                  | The network the agent signs on: `mainnet` \| `testnet` \| `devnet` \| `local`. Only you set it: the server's configuration never does, and neither `CANTON_CHAIN` nor `SYNCHRONIZER_ID` decides the network. Unset, the network is that of `ORDERBOOK_GRPC_URL` when it is the MainNet or DevNet endpoint; with any other rpc the agent signs nothing until it is set. When both name a network, they must agree |          no          |
+| `RPC_PROOF`                      | Whether the rpc must prove itself: unset, `required` or `off`; any other value, also an empty one, stops startup. Only you set it (see [below](#the-rpcs-proof)) |          no          |
 | `SYNCHRONIZER_ID`                | Canton synchronizer ID; the agent signs only transactions on it (on MainNet and TestNet it must name the network's own) |         yes          |
 | `NODE_NAME`                      | Canton node name for routing                                           |         yes          |
 | `VENUE_BRANCH`                   | RFQ V2 analytics branch stamped into this agent's JWT; slug `^[a-z0-9][a-z0-9-]{1,19}$`. Unset = server default `main`. Production cloud-agents: `agent` |          no          |
@@ -570,8 +571,8 @@ cloud-agent --quote-private-key <HEX> agent
 | `PARTY_PREPAID_TRAFFIC`          | Prepaid traffic party: once linked, the agent tops up prepaid traffic only to this party, and refuses top-ups while it is unset | once, when unset |
 | `AGENT_FEE_RESERVE_CC`           | CC balance held back for fees (default: `5.0`; a finite number)        |          no          |
 | `AGENT_SETTLEMENT_TRAFFIC_CC`    | Prepaid CC held per in-flight settlement for its own transactions, apart from its fees (default: `1.2`; a finite number, at least 0) | no |
-| `MERGE_THRESHOLD`                | Merge worker triggers when selectable amulets exceed this count        |         yes          |
-| `MERGE_MAX_AMULETS`              | Max amulets merged per round (default: `100`)                          |         yes          |
+| `MERGE_THRESHOLD`                | Turns merging on: more free holdings of an instrument than this are merged (see [Merging](#merging)). Unset: nothing is merged | yes |
+| `MERGE_MAX_AMULETS`              | Most holdings in one merge (default: `100`; at most 90 are used)       |         yes          |
 | `MERGE_POLL_INTERVAL_SEC`        | Merge worker poll interval in seconds (default: `600`; at least 1)     |         yes          |
 | `LOG_DESTINATION`                | `console` \| `file` (paired with `LOG_DIR`, `LOG_FILE_PREFIX`)         |         yes          |
 | `RECURRING_PAYMENT_PACKAGE_NAME` | Recurring-payment package name; required for `subscription *` commands |         yes          |
@@ -584,18 +585,40 @@ cloud-agent --quote-private-key <HEX> agent
 | `MAX_SETTLEMENT_RETRIES`         | Failed attempts of one settlement step before the agent abandons the settlement and, if it has not allocated yet, cancels it; permanent errors abandon at once (default `30`, about 28 min of backoff) | no |
 | `AGENT_MAX_PENDING_PER_COUNTERPARTY` | Open settlements allowed with one counterparty; further proposals are rejected (default `10`) | no |
 
-**Taken from the rpc.** `onboard` writes these variables from the rpc's configuration: `CANTON_CHAIN`, `SYNCHRONIZER_ID`, `NODE_NAME`, `LEDGER_SERVICE_PUBLIC_KEY`, `DSO`, `PARTY_SETTLEMENT_OPERATOR`, `PARTY_ORDERBOOK_FEE`, `MERGE_THRESHOLD`, `MERGE_MAX_AMULETS`, `MERGE_POLL_INTERVAL_SEC`, `LOG_DESTINATION`, `RECURRING_PAYMENT_PACKAGE_NAME`, `MIN_PREPAID_TRAFFIC_BALANCE_CC` and `PREPAID_TRAFFIC_TOPUP_CC`, each from the first line that sets it. The platform parties are pinned only where the env sets none, and `ORDERBOOK_GRPC_URL` is always the rpc you gave. Any other variable the configuration sets, whatever its spelling, is named in a warning and not written: the agent's keys and party, `AGENT_NETWORK`, `ETHEREUM_RPC_URL`, the signer, the folders and log files (`LOG_DIR`, `LOG_FILE_PREFIX`) and every setting not listed here stay yours. A line with a `$`, which the loader would replace with another variable's value, and a value that an env file line cannot hold as it is (one with a line break or another control character, a single quote or a backslash) are not written either.
+**Taken from the rpc.** `onboard` writes these variables from the rpc's configuration: `CANTON_CHAIN`, `SYNCHRONIZER_ID`, `NODE_NAME`, `LEDGER_SERVICE_PUBLIC_KEY`, `DSO`, `PARTY_SETTLEMENT_OPERATOR`, `PARTY_ORDERBOOK_FEE`, `MERGE_THRESHOLD`, `MERGE_MAX_AMULETS`, `MERGE_POLL_INTERVAL_SEC`, `LOG_DESTINATION`, `RECURRING_PAYMENT_PACKAGE_NAME`, `MIN_PREPAID_TRAFFIC_BALANCE_CC` and `PREPAID_TRAFFIC_TOPUP_CC`, each from the first line that sets it. The platform parties are pinned only where the env sets none, and `ORDERBOOK_GRPC_URL` is always the rpc you gave. Any other variable the configuration sets, whatever its spelling, is named in a warning and not written: the agent's keys and party, `AGENT_NETWORK`, `RPC_PROOF`, `ETHEREUM_RPC_URL`, the signer, the folders and log files (`LOG_DIR`, `LOG_FILE_PREFIX`) and every setting not listed here stay yours. A line with a `$`, which the loader would replace with another variable's value, and a value that an env file line cannot hold as it is (one with a line break or another control character, a single quote or a backslash) are not written either.
 
 **Checked at startup.** Every command that loads an env file checks it right after loading, before it connects to anything: it refuses to start when a line of the file gives one of these variables a value with a `$`, quoted or not, or when, once loaded, one of them holds the value of a private key variable (`PARTY_AGENT_PRIVATE_KEY`, the root and operational P-384 and ML-DSA-65 keys, `ATOMIC_QUOTE_PRIVATE_KEY`). The error names the variable and the file, and for a `$` the line, never the value. Edit that line to hold the value itself, or remove it.
 
+#### Merging
+
+With `MERGE_THRESHOLD` set, the agent merges free holdings into one, the smallest first: at most one merge per instrument every `MERGE_POLL_INTERVAL_SEC`. Spent holdings and those reserved for a payment, a quote or a split are neither counted nor merged.
+
+- **`agent` without RFQ V2**: Canton Coin and the tokens of its enabled markets, each above `MERGE_THRESHOLD` holdings. At least 10 holdings of a token stay, and it is merged only when at least 10 can go. The largest Canton Coin holding is left out, so that it can pay while the merge runs.
+- **`agent` with RFQ V2**: the tokens with a ladder in `agent.toml`, and Canton Coin. What is merged depends on the ladder, and a merge never brings a rung below its count (see the [liquidity provider guide](docs/atomic-dvp-liquidity-provider-guide.md#liquidity_providerrfq_v2denominations)).
+- **`buy` and `sell`**: Canton Coin only, and nothing in a dry run.
+
+A token holding is merged only when the ledger created it at least 5 minutes ago, because its registry may not know it earlier. If the ledger service does not give the creation time, of the tokens only holdings below the smallest rung are merged. After a failed merge the next one of that instrument comes an hour later at the earliest and has half as many inputs, until one succeeds.
+
+#### The rpc's proof
+
+At the start of a connection, before the agent sends anything, the rpc can prove that the ledger service vouches for it: that it runs an image the ledger service has checked, and that this very connection ends there and not at a server in between. The agent checks the proof with a root key of its network's ledger service that is built into it, on every `https` connection, reconnects included. The network is the one of `AGENT_NETWORK` or of a known endpoint. The proof must also name `LEDGER_SERVICE_PUBLIC_KEY`, when that is set; only commands that may ask another rpc than your agent's leave it out (`onboard`, `ceremony server-config`, `ceremony find-party` and `controller`).
+
+| `RPC_PROOF` | A proof that does not hold | No proof | No root key for the network, or the network is not known | `http://` |
+| ----------- | -------------------------- | -------- | -------------------------------------------------------- | --------- |
+| unset       | no connection              | connects, with one warning in the log | connects; the log says so once | connects |
+| `required`  | no connection              | no connection, and the usual retries  | error                          | error    |
+| `off`       | not asked for; the log warns once | connects | connects                                           | connects |
+
+A connection that is refused counts as an rpc that is down, and the log names the reason. With `required`, an agent that starts waits up to 5 minutes for a proof, because an rpc that has just started has none until its ledger service is connected. Commands that need no session, such as `onboard` and `controller`, do not wait. `onboard` and `ceremony server-config` check the rpc for the network of `--network`. They take the configuration only when its `LEDGER_SERVICE_PUBLIC_KEY` is one that the proof names, and otherwise stop before they write anything. When the rpc gave no proof, they print a warning and go on, unless `RPC_PROOF=required`.
+
 #### Sequencer congestion (advanced)
 
-None of these are written by `onboard`; the defaults are what production runs. They tune how the agent yields sequencer capacity when the Global Synchronizer is busy. Work is shed lowest priority first: background housekeeping (the DvpProposal GC) yields first and resumes last, and RFQ quoting is throttled last — spreads widen below `SEQUENCER_OVERLOAD_THRESHOLD` and new RFQs are rejected 0.1 below it — so that settlements already in flight keep their slots. In-flight settlement steps, including the off-chain processing fees, are never paused.
+None of these are written by `onboard`; the defaults are what production runs. They tune how the agent yields sequencer capacity when the Global Synchronizer is busy. Work is shed lowest priority first: background housekeeping (the DvpProposal GC and merges) yields first and resumes last, and RFQ quoting is throttled last — spreads widen below `SEQUENCER_OVERLOAD_THRESHOLD` and new RFQs are rejected 0.1 below it — so that settlements already in flight keep their slots. In-flight settlement steps, including the off-chain processing fees, are never paused.
 
 | Variable                            | Default | Description                                                                                                       |
 | ----------------------------------- | :-----: | ----------------------------------------------------------------------------------------------------------------- |
-| `BACKGROUND_PAUSE_SECS`             |  `60`   | How long deadline-free background work (DvpProposal GC) pauses after a `SEQUENCER_BACKPRESSURE` reply. It is the last thing that should resume competing for slots |
-| `SEQUENCER_OVERLOAD_THRESHOLD`      |  `0.5`  | Predicted issuance coefficient below which RFQ spreads widen 3x. RFQs are rejected 0.1 below this                  |
+| `BACKGROUND_PAUSE_SECS`             |  `60`   | How long deadline-free background work (DvpProposal GC, merges) pauses after a `SEQUENCER_BACKPRESSURE` reply. It is the last thing that should resume competing for slots |
+| `SEQUENCER_OVERLOAD_THRESHOLD`      |  `0.5`  | Predicted issuance coefficient below which RFQ spreads widen 3x and nothing is merged. RFQs are rejected 0.1 below this |
 | `FORECAST_POLL_SECS`                |  `30`   | Issuance-forecast poll interval, 1–3600; any other value stops startup. A dead poller freezes every gate above, so this doubles as its liveness signal |
 | `LEDGER_UNHEALTHY_FAILURE_THRESHOLD`|   `3`   | Consecutive sequencer-unreachable failures that dark quoting. Backpressure is deliberately excluded — the ledger is up, just congested |
 | `LEDGER_UNHEALTHY_COOLDOWN_SECS`    |  `60`   | How long quoting stays dark after the breaker trips, 0–86400; any other value stops startup                         |

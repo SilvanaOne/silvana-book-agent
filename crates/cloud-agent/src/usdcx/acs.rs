@@ -439,7 +439,7 @@ pub async fn scan(
         });
     }
     let (updates, complete) = client
-        .get_updates(from_exclusive, Some(end), templates)
+        .get_updates(from_exclusive, Some(end), templates, None)
         .await?;
     let transactions = updates
         .into_iter()

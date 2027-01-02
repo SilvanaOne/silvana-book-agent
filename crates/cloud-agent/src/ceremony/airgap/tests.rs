@@ -9,6 +9,7 @@ use super::session::LOOK_EVERY;
 use super::*;
 use crate::control::prompt::Scripted;
 
+mod ledger_key;
 mod session;
 mod terminal;
 
@@ -90,6 +91,10 @@ impl Clipboard for Board {
         ensure!(self.fails != Some(puts.len() - 1), "the clipboard's program failed");
         *lock(&self.held) = text.to_string();
         Ok(())
+    }
+
+    fn take_back(&self, text: &str) -> Result<()> {
+        if self.held() == text { self.put("") } else { Ok(()) }
     }
 }
 
@@ -386,6 +391,7 @@ fn a_key_is_named_by_its_party_and_never_by_a_file() {
     assert!(takes("airgap sign --in request.json --out response.json"));
     assert!(takes("airgap session --dir stick --new lp-1") && takes("airgap session --dir stick"));
     assert!(takes("airgap root-pub --dir stick --party lp-1::1220") && takes("airgap root-pub --dir stick"));
+    assert!(takes("airgap ledger-key --network devnet") && takes("airgap ledger-key --network mainnet"));
     for line in [
         "airgap session --new lp-1",
         "airgap session --dir stick --root root.txt",
@@ -395,6 +401,10 @@ fn a_key_is_named_by_its_party_and_never_by_a_file() {
         "airgap sign --in request.json --root root.txt --out response.json",
         "airgap sign --in request.json --next-root root.txt --out response.json",
         "airgap print-sheet",
+        "airgap ledger-key",
+        "airgap ledger-key --network Devnet",
+        "airgap ledger-key --network devnet --root root.txt",
+        "airgap ledger-key --network devnet --out ledger.txt",
     ] {
         assert!(!takes(line), "{line}");
     }

@@ -67,7 +67,8 @@ struct ExternalAuthData {
     venue_branch: Option<String>,
 }
 
-/// Unified client for orderbook and pricing services
+/// Unified client for orderbook and pricing services. Cheap to clone; all clones share the connection.
+#[derive(Clone)]
 pub struct OrderbookClient {
     pricing_client: PricingServiceClient<
         tonic::service::interceptor::InterceptedService<Channel, AuthInterceptor>,
@@ -442,20 +443,27 @@ impl OrderbookClient {
         Ok(response.into_inner())
     }
 
-    /// Get live orders for a market (Active + Partial)
+    /// Get live orders for a market (Active + Partial), with their signatures
     pub async fn get_active_orders(&mut self, market_id: &str) -> Result<Vec<Order>> {
+        self.list_live_orders(Some(market_id), true).await
+    }
+
+    /// Live orders (Active + Partial) of this party in a market, or in all markets for `None`.
+    /// Only with `signatures` are these sure to be there; an older server always sends them.
+    pub async fn list_live_orders(&mut self, market_id: Option<&str>, signatures: bool) -> Result<Vec<Order>> {
         let mut pages = Vec::new();
         let client = self.orderbook_client.clone();
 
         for status in [OrderStatus::Active, OrderStatus::Partial] {
             let req = GetOrdersRequest {
-                market_id: Some(market_id.to_string()),
+                market_id: market_id.map(str::to_string),
                 status: Some(status as i32),
                 order_type: None,
                 limit: None,
                 offset: None,
                 liquidity_provider_active_seconds: None,
                 liquidity_provider_names: vec![],
+                without_signatures: (!signatures).then_some(true),
             };
 
             let response = within_retry(self.deadline, &self.auth_data.signer, || {
@@ -465,36 +473,6 @@ impl OrderbookClient {
             })
             .await
             .map_err(|e| anyhow::anyhow!("get_orders failed: {}", e.message()))?;
-
-            pages.push(response.into_inner().orders);
-        }
-
-        Ok(merge_status_pages(pages))
-    }
-
-    /// Get ALL live orders for this party (across all markets)
-    pub async fn get_all_active_orders(&mut self) -> Result<Vec<Order>> {
-        let mut pages = Vec::new();
-        let client = self.orderbook_client.clone();
-
-        for status in [OrderStatus::Active, OrderStatus::Partial] {
-            let req = GetOrdersRequest {
-                market_id: None,
-                status: Some(status as i32),
-                order_type: None,
-                limit: None,
-                offset: None,
-                liquidity_provider_active_seconds: None,
-                liquidity_provider_names: vec![],
-            };
-
-            let response = within_retry(self.deadline, &self.auth_data.signer, || {
-                let mut c = client.clone();
-                let r = req.clone();
-                async move { c.get_orders(Request::new(r)).await }
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("get_all_active_orders failed: {}", e.message()))?;
 
             pages.push(response.into_inner().orders);
         }

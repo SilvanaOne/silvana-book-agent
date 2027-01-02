@@ -1074,6 +1074,7 @@ async fn desk(
             amount: dec(&h.amount),
             created_event_blob: Some("blob".into()),
             synchronizer_id: SYNC.into(),
+            created_at_micros: None,
             discovered_at: std::time::Instant::now(),
         })
         .collect();

@@ -439,6 +439,10 @@ impl SettlementBackend for CloudSettlementBackend {
             instrument_key(&registry, &on_chain_id)
         };
         let (total, reserved, holdings) = self.holdings_cache.holdings_for_instrument(&cache_key).await;
+        // A cache that does not hold every token may not know this one, which is not the same as none
+        if total == 0 && token != CC_INSTRUMENT && self.holdings_cache.need().instruments.is_some() {
+            return None;
+        }
         let usd_price = token_usd_price(&mid_prices, token).await;
         Some(bucket_by_usd(total, reserved, &holdings, usd_price))
     }
@@ -548,8 +552,14 @@ mod runtime_tests {
             "CC-USDCx".to_string(),
             agent_logic::pool_impact::MarketMid { mid: 0.1, pool_depth: None },
         )])));
+        let mut config = BaseConfig::test_minimal().unwrap();
+        config.populate_instruments_from_rpc(vec![orderbook_proto::orderbook::Instrument {
+            instrument_id: "TKN".to_string(),
+            registry: Some("tkn-reg::1220bb".to_string()),
+            ..Default::default()
+        }]);
         let backend = CloudSettlementBackend::new(
-            BaseConfig::test_minimal().unwrap(),
+            config,
             false,
             false,
             false,
@@ -565,6 +575,12 @@ mod runtime_tests {
         let histogram = backend.holdings_histogram(CC_INSTRUMENT).await.unwrap();
         assert!(histogram.priced);
         assert_eq!(histogram.total, 0);
+
+        // None of a token that is not fetched says nothing about the ledger
+        assert!(backend.holdings_histogram("TKN").await.is_some());
+        backend.holdings_cache().set_need(crate::holdings_cache::HoldingsNeed::cc());
+        assert!(backend.holdings_histogram("TKN").await.is_none());
+        assert!(backend.holdings_histogram(CC_INSTRUMENT).await.is_some());
         shutdown.signal();
     }
 

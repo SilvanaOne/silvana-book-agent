@@ -789,16 +789,29 @@ impl OrderManager {
 
     /// Get active orders for a market; any booked by a failed submit are tracked
     /// first, so a later cancel cannot turn their matches into rejects.
+    /// Their signatures are left out unless such a submit is waited for.
     pub async fn get_active_orders(&mut self, market_id: &str) -> Result<Vec<Order>> {
+        let mut signatures = self.tracker.lock().await.awaits_booked(Some(market_id), Instant::now());
+        loop {
+            let orders = self.list_orders(market_id, signatures).await?;
+            let mut tracker = self.tracker.lock().await;
+            let now = Instant::now();
+            // A submit failed meanwhile: only a list with signatures shows whether it was booked
+            if !signatures && tracker.awaits_booked(Some(market_id), now) {
+                signatures = true;
+                continue;
+            }
+            tracker.adopt_listed(&orders, now);
+            return Ok(orders);
+        }
+    }
+
+    async fn list_orders(&mut self, market_id: &str, signatures: bool) -> Result<Vec<Order>> {
         #[cfg(test)]
-        let orders = match self.stub_orders.clone() {
-            Some(orders) => orders,
-            None => self.client.get_active_orders(market_id).await?,
-        };
-        #[cfg(not(test))]
-        let orders = self.client.get_active_orders(market_id).await?;
-        self.tracker.lock().await.adopt_listed(&orders, Instant::now());
-        Ok(orders)
+        if let Some(orders) = self.stub_orders.clone() {
+            return Ok(orders);
+        }
+        self.client.list_live_orders(Some(market_id), signatures).await
     }
 
     /// Cancel all orders for a market
@@ -4019,6 +4032,153 @@ mod grid_plan_tests {
         tracker.expire_submit_holds();
         let verdict = tracker.verify_settlement(&proposal_for("AAA-USD", 42), "our-party");
         assert!(matches!(verdict, VerifyResult::Accepted { order_id: 42 }));
+    }
+
+    /// A server that lists its orders as Active.
+    #[derive(Clone)]
+    struct Listing {
+        orders: Vec<Order>,
+        /// An older server sends the signatures whatever it is asked
+        older: bool,
+        /// Per request, whether it asked to leave the signatures out
+        asked: Arc<std::sync::Mutex<Vec<bool>>>,
+        tracker: Arc<Mutex<OrderTracker>>,
+        /// A submit that fails before the next answer
+        fails_meanwhile: Arc<std::sync::Mutex<Option<FailedSubmit>>>,
+    }
+
+    impl tonic::server::NamedService for Listing {
+        const NAME: &'static str = "silvana.orderbook.v1.OrderbookService";
+    }
+
+    impl tonic::server::UnaryService<Vec<u8>> for Listing {
+        type Response = Vec<u8>;
+        type Future = std::future::Ready<std::result::Result<tonic::Response<Vec<u8>>, tonic::Status>>;
+        fn call(&mut self, request: tonic::Request<Vec<u8>>) -> Self::Future {
+            use orderbook_proto::orderbook::{GetOrdersRequest, GetOrdersResponse, OrderStatus};
+            use prost::Message as _;
+            let request = GetOrdersRequest::decode(request.get_ref().as_slice()).unwrap();
+            let left_out = request.without_signatures == Some(true);
+            crate::sync::lock(&self.asked).push(left_out);
+            if let Some(submit) = crate::sync::lock(&self.fails_meanwhile).take() {
+                self.tracker.try_lock().unwrap().note_submit_failed(submit, Instant::now());
+            }
+            let mut orders = self.orders.clone();
+            orders.retain(|o| {
+                request.status == Some(OrderStatus::Active as i32)
+                    && request.market_id.as_ref().is_none_or(|id| *id == o.market_id)
+            });
+            if left_out && !self.older {
+                orders.iter_mut().for_each(|o| o.signature = None);
+            }
+            let reply = GetOrdersResponse { orders, ..Default::default() };
+            std::future::ready(Ok(tonic::Response::new(reply.encode_to_vec())))
+        }
+    }
+
+    impl<B> tonic::codegen::Service<tonic::codegen::http::Request<B>> for Listing
+    where
+        B: tonic::codegen::Body + Send + 'static,
+        B::Error: Into<tonic::codegen::StdError> + Send + 'static,
+    {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = tonic::codegen::BoxFuture<Self::Response, Self::Error>;
+
+        fn poll_ready(&mut self, _: &mut std::task::Context<'_>) -> std::task::Poll<std::result::Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
+            assert!(request.uri().path().ends_with("/GetOrders"), "{}", request.uri());
+            let listing = self.clone();
+            Box::pin(async move {
+                Ok(tonic::server::Grpc::new(crate::settlement::test_grpc::RawCodec).unary(listing, request).await)
+            })
+        }
+    }
+
+    impl Listing {
+        /// A manager of this server's, whose one offer on AAA-USD failed with its outcome unknown although
+        /// the server booked it as order 42, and that failed submit, which the tracker has forgotten.
+        async fn with_a_booked_submit(older: bool) -> (OrderManager, Self, FailedSubmit) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let mut om = manager_at(url, Vec::new());
+            om.stub_submit = Some(Err(tonic::Status::unavailable("x")));
+            om.place_offer("AAA-USD", "1.0", "1.0", None).await.unwrap_err();
+            let fresh = OrderTracker::new(0, Secret::seal(&mut test_keys::fresh::<32>()).unwrap());
+            let submit = std::mem::replace(&mut *om.tracker.lock().await, fresh).failed_submits().pop().unwrap();
+            let booked = Order {
+                order_id: 42,
+                market_id: "AAA-USD".to_string(),
+                order_type: OrderType::Offer as i32,
+                nonce: submit.nonce,
+                signature: Some(submit.signature.clone()),
+                signed_data: submit.signed_data.clone(),
+                ..Default::default()
+            };
+            let listing = Self {
+                orders: vec![booked],
+                older,
+                asked: Arc::default(),
+                tracker: om.tracker.clone(),
+                fails_meanwhile: Arc::default(),
+            };
+            tokio::spawn(
+                tonic::transport::Server::builder()
+                    .add_service(listing.clone())
+                    .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+            );
+            (om, listing, submit)
+        }
+
+        /// What was asked since the last look; one list takes two requests, one per status.
+        fn left_out(&self) -> Vec<bool> {
+            std::mem::take(&mut *crate::sync::lock(&self.asked))
+        }
+    }
+
+    async fn is_tracked(om: &OrderManager, order_id: u64) -> bool {
+        om.tracker.lock().await.export_state().1.iter().any(|o| o.order_id == order_id)
+    }
+
+    #[tokio::test]
+    async fn orders_are_polled_without_signatures_unless_a_failed_submit_of_their_market_is_waited_for() {
+        for older in [false, true] {
+            let (mut om, listing, submit) = Listing::with_a_booked_submit(older).await;
+            let orders = om.get_active_orders("AAA-USD").await.unwrap();
+            assert_eq!(listing.left_out(), [true, true]);
+            assert_eq!((orders.len(), orders[0].order_id, orders[0].signature.is_some()), (1, 42, older));
+            assert!(!is_tracked(&om, 42).await, "an order that no submit is waited for is not adopted");
+
+            // The lookup before a settlement checks the signature, so it always asks for it
+            let orders = om.client.get_active_orders("AAA-USD").await.unwrap();
+            assert_eq!(listing.left_out(), [false, false]);
+            assert!(orders[0].signature.is_some());
+
+            om.tracker.lock().await.note_submit_failed(submit, Instant::now());
+            assert!(om.get_active_orders("BBB-USD").await.unwrap().is_empty());
+            assert_eq!(listing.left_out(), [true, true], "another market");
+            assert!(!is_tracked(&om, 42).await);
+            om.get_active_orders("AAA-USD").await.unwrap();
+            assert_eq!(listing.left_out(), [false, false]);
+            assert!(is_tracked(&om, 42).await, "older={older}");
+            om.get_active_orders("AAA-USD").await.unwrap();
+            assert_eq!(listing.left_out(), [true, true], "nothing is waited for any more");
+        }
+    }
+
+    // Else the caller could cancel the booked order before it is tracked, and its matches would be rejected
+    #[tokio::test]
+    async fn a_submit_that_fails_while_a_list_without_signatures_is_on_its_way_is_looked_for_again_at_once() {
+        for older in [false, true] {
+            let (mut om, listing, submit) = Listing::with_a_booked_submit(older).await;
+            *crate::sync::lock(&listing.fails_meanwhile) = Some(submit);
+            let orders = om.get_active_orders("AAA-USD").await.unwrap();
+            assert_eq!(listing.left_out(), [true, true, false, false]);
+            assert!(orders[0].signature.is_some() && is_tracked(&om, 42).await, "older={older}");
+        }
     }
 
     // The guard must stay alive across the submit await, for both sides

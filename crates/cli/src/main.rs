@@ -237,7 +237,8 @@ enum Commands {
         #[command(subcommand)]
         command: KeyCommands,
     },
-    /// Offline root keys: make one, sign ceremony requests with it, check an op-cert bundle (no network)
+    /// Offline root keys: make one, sign ceremony requests with it, check an op-cert bundle, certify a
+    /// ledger service's proof key (no network)
     Airgap {
         #[command(subcommand)]
         command: AirgapCommands,
@@ -456,6 +457,7 @@ fn main() -> Result<()> {
         refuse_agent_flags(&cli, "airgap commands")?;
         return run_on_runtime(cloud_agent::ceremony::airgap::run(command.clone()), SHUTDOWN_GRACE);
     }
+    agent_logic::rpc_check::check_env()?;
     if let Commands::Ceremony { command: CeremonyCommands::ServerConfig { network, out } } = &cli.command {
         // The rpc's public agent config, for a signer's operator: no env file, config or keys.
         refuse_agent_flags(&cli, "ceremony server-config")?;
@@ -490,6 +492,8 @@ fn main() -> Result<()> {
     cloud_agent::env::check_server_values(loaded.as_ref().map(|(file, body)| (file.as_path(), body.as_slice())))?;
     choose_ethereum_rpc(&cli)?;
     start_signer_mode(matches!(cli.command, Commands::Agent { .. }))?;
+    // Again, as the env file or the signer's config may set it.
+    agent_logic::rpc_check::check_env()?;
 
     // Initialize logging (LOG_DESTINATION=console|file). `control_survey` is the target of the
     // survey's lines, which observe mode relies on: its summary of what enforcing would refuse.
@@ -1392,12 +1396,19 @@ async fn run_configured(job: ConfiguredCommand) -> Result<()> {
     // Skip `control` commands so `control show --offline` makes zero network calls.
     // A dry run archives no session certificate beside the state file.
     if session_up_front(&command) {
-        agent_logic::signer::SessionManager::ensure_for_config(
-            &base_config,
-            (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
-            None,
-        )
-        .await?;
+        let session = async {
+            agent_logic::transport::wait_for_proof(&base_config.orderbook_grpc_url).await?;
+            agent_logic::signer::SessionManager::ensure_for_config(
+                &base_config,
+                (!flags.dry_run).then_some(std::path::Path::new("agent-state.json")),
+                None,
+            )
+            .await
+        };
+        match agent_logic::runner::unless_stopped(session).await {
+            Some(opened) => opened?,
+            None => return stopped_before_start(),
+        }
     }
 
     // A linked agent refuses to run on a missing, stale or forked control log; control
@@ -2551,6 +2562,7 @@ mod tests {
             (["airgap", "session", "--dir", "d", "--party", party], "--party"),
             (["airgap", "root-pub", "--dir", "d", "--private-key", "x"], "--private-key"),
             (["airgap", "root-pub", "--dir", "d", "--env-file", "x"], "--env-file"),
+            (["airgap", "ledger-key", "--network", "devnet", "--env-file", "x"], "--env-file"),
         ] {
             let refused = refuse_agent_flags(&parse(&args).unwrap(), "airgap commands").unwrap_err();
             assert_eq!(refused.to_string(), format!("{flag} does not apply to airgap commands"), "{args:?}");

@@ -208,6 +208,13 @@ pub(crate) enum Fake {
     Progress,
     /// GetPrepaidTrafficBalance and GetBalances (one CC holding) answer these amounts; the rest as `Answer`.
     Balances { balance: &'static str, available: &'static str, cc: &'static str },
+    /// GetAgentConfig answers this env template; the rest as `Answer`.
+    Config(&'static str),
+}
+
+/// The services of the fake ledger alone, for another server.
+pub(crate) fn fake_services(mode: Fake) -> tonic::service::Routes {
+    tonic::service::Routes::new(FakeService { mode, calls: CallLog::default() })
 }
 
 /// Append protobuf varint `v` to `out`.
@@ -365,7 +372,7 @@ impl tonic::server::ServerStreamingService<()> for Streams {
         let head = tokio_stream::iter(self.head.clone().into_iter().map(Ok::<Vec<u8>, Status>));
         Box::pin(async move {
             let stream: RawStream = match mode {
-                Fake::Answer | Fake::Slow(_) | Fake::Progress | Fake::Balances { .. } => Box::pin(head),
+                Fake::Answer | Fake::Slow(_) | Fake::Progress | Fake::Balances { .. } | Fake::Config(_) => Box::pin(head),
                 Fake::Stall | Fake::StreamStall => Box::pin(head.chain(tokio_stream::pending())),
                 Fake::StreamFail => Box::pin(head.chain(tokio_stream::iter([Err(Status::internal("boom"))]))),
                 Fake::StreamRefuse => return Err(Status::internal("refused")),
@@ -394,7 +401,8 @@ impl tonic::server::UnaryService<()> for Unary {
                 | Fake::StreamFail
                 | Fake::StreamRefuse
                 | Fake::Progress
-                | Fake::Balances { .. } => {}
+                | Fake::Balances { .. }
+                | Fake::Config(_) => {}
             }
             Ok(Response::new(reply))
         })
@@ -445,6 +453,7 @@ where
                         prepaid_balance(balance, available)
                     }
                     Fake::Balances { cc, .. } if path.ends_with("/GetBalances") => cc_balances(cc),
+                    Fake::Config(env) if path.ends_with("/GetAgentConfig") => bytes_field(1, env.as_bytes()),
                     _ => Vec::new(),
                 };
                 grpc.unary(Unary { mode, reply }, req).await

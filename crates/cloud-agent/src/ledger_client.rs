@@ -84,6 +84,8 @@ const CALL_DEADLINE_SLACK: Duration = Duration::from_secs(5);
 /// Added to the request timeout to bound collecting a whole stream.
 const STREAM_TOTAL_SLACK: Duration = Duration::from_secs(30);
 const MAX_DECODING_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Longest wait for one page of SyncHoldings; the ledger service answers within 50 seconds.
+const SYNC_PAGE_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Retry delay for 0-based `attempt`: exponential, capped at 30s, plus up to 10% jitter.
 fn backoff_ms(attempt: u32) -> u64 {
@@ -209,8 +211,8 @@ use orderbook_proto::ledger::{
     PreapprovalInfo, PrepareHostingUpdateRequest, PrepareHostingUpdateResponse,
     PrepareKeyRotationRequest, PrepareKeyRotationResponse, PreparePayFeeRequest,
     PreparePayFeeResponse, PrepareTransactionRequest, PrepareTransactionResponse,
-    SubmitHostingProposalRequest, SubmitHostingProposalResponse, TokenBalance,
-    TransactionOperation, get_updates_response, ledger_event,
+    SubmitHostingProposalRequest, SubmitHostingProposalResponse, SyncHoldingsRequest,
+    SyncHoldingsResponse, TokenBalance, TransactionOperation, get_updates_response, ledger_event,
 };
 
 /// Whether an operation is background housekeeping — work with no deadline that
@@ -941,6 +943,18 @@ impl DAppProviderClient {
         .await
     }
 
+    /// One page of the changes to the party's own unlocked holdings. An error with a gRPC
+    /// status keeps its code ([`RpcStatus`]).
+    pub(crate) async fn sync_holdings(&mut self, req: SyncHoldingsRequest) -> Result<SyncHoldingsResponse> {
+        let client = self.client.clone();
+        with_deadline_retry(self.bounds.call.min(SYNC_PAGE_DEADLINE), "SyncHoldings", &self.signer, || {
+            let mut c = client.clone();
+            let r = req.clone();
+            async move { c.sync_holdings(r).await }
+        })
+        .await
+    }
+
     /// Get current ledger end offset
     pub async fn get_ledger_end(&mut self) -> Result<i64> {
         let client = self.client.clone();
@@ -954,16 +968,20 @@ impl DAppProviderClient {
 
     /// Ledger updates in an offset range (streaming RPC, collected into a Vec).
     /// `complete == false` means the stream ended early: the updates are only a prefix of the range.
+    /// With `wait_secs` an answer may take that long when there is nothing new; the request
+    /// timeout must be longer.
     pub async fn get_updates(
         &mut self,
         begin_exclusive: i64,
         end_inclusive: Option<i64>,
         template_filters: &[String],
+        wait_secs: Option<u32>,
     ) -> Result<(Vec<GetUpdatesResponse>, bool)> {
         let req = GetUpdatesRequest {
             begin_exclusive,
             end_inclusive,
             template_filters: template_filters.to_vec(),
+            wait_secs,
         };
         let client = self.client.clone();
         let stream = with_deadline_retry(self.bounds.call, "GetUpdates", &self.signer, || {
@@ -1422,7 +1440,7 @@ impl DAppProviderClient {
         if current_end <= start_offset {
             return CommandSearch::NotFound;
         }
-        let (updates, complete) = match self.get_updates(start_offset, Some(current_end), &[]).await {
+        let (updates, complete) = match self.get_updates(start_offset, Some(current_end), &[], None).await {
             Ok(scanned) => scanned,
             Err(e) => return CommandSearch::Unknown(format!("updates scan failed: {e:#}")),
         };
@@ -2096,7 +2114,7 @@ impl DAppProviderClient {
             return UpdateScan::NotFound;
         }
 
-        match self.get_updates(start_offset, Some(current_end), &[]).await {
+        match self.get_updates(start_offset, Some(current_end), &[], None).await {
             Ok((updates, complete)) => scan_updates(&updates, complete, command_id),
             Err(e) => UpdateScan::Unknown(format!("updates scan failed: {e:#}")),
         }
@@ -3106,8 +3124,9 @@ fn server_failure_is_definite(msg: &str) -> bool {
         return true;
     }
     match msg.strip_prefix("Execute submission failed (HTTP ") {
-        // A timeout status says nothing about the submission
-        Some(rest) if rest.starts_with('4') => !rest.starts_with("408"),
+        // A timeout status says nothing about the submission, and the ledger service marks the
+        // other refusals that say nothing about it
+        Some(rest) if rest.starts_with('4') => !rest.starts_with("408") && !rest.contains("[ambiguous_in_flight]"),
         Some(rest) if rest.starts_with('5') => {
             ["BACKPRESSURE", "INACTIVE_CONTRACTS", "LOCKED_CONTRACTS"].iter().any(|code| rest.contains(code))
         }
@@ -4383,11 +4402,20 @@ mod backpressure_pause_tests {
             None,
             "nothing should be paused before the first backpressure event",
         );
+        // Merges wait for an overload forecast too
+        {
+            let _overload = crate::test_util::OVERLOAD_LOCK.lock().await;
+            agent_logic::forecast::update_forecast(0, Some("0.45".into()));
+            let overloaded = crate::merge_worker::network_asks_for_pause();
+            agent_logic::forecast::update_forecast(0, None);
+            assert_eq!((overloaded, crate::merge_worker::network_asks_for_pause()), (true, false));
+        }
 
         signal_sequencer_backpressure();
 
         let background = background_pause_remaining().expect("background pause armed");
         assert!(background > 0 && background <= *BACKGROUND_PAUSE_SECS, "{background}s");
+        assert!(crate::merge_worker::network_asks_for_pause());
 
         // The off-chain fee spends no ledger traffic, so the pause does not hold it back
         let fake = crate::test_util::FakeLedger::start(crate::test_util::Fake::Answer).await;
@@ -4520,13 +4548,14 @@ mod bounded_io_tests {
         };
         expect_deadline("GetActiveContracts", c.get_active_contracts_partial(&[])).await;
         expect_deadline("GetLedgerEnd", c.get_ledger_end()).await;
-        expect_deadline("GetUpdates", c.get_updates(0, None, &[])).await;
+        expect_deadline("GetUpdates", c.get_updates(0, None, &[], None)).await;
         expect_deadline("GetBalances", c.get_balances()).await;
         expect_deadline("GetPrepaidTrafficBalance", c.get_prepaid_traffic_balance()).await;
         expect_deadline("GetPreapprovals", c.get_preapprovals()).await;
         expect_deadline("GetDsoRates", c.get_dso_rates()).await;
         expect_deadline("GetSettlementContracts", c.get_settlement_contracts(&[])).await;
         expect_deadline("GetAmulets", c.get_amulets()).await;
+        expect_deadline("SyncHoldings", c.sync_holdings(SyncHoldingsRequest::default())).await;
         expect_deadline("PrepareTransaction", c.prepare_transaction(prepare)).await;
         expect_deadline("ExecuteTransaction", c.execute_transaction("tx", "sig", "{}")).await;
         expect_deadline("RequestFaucet", c.request_faucet(FaucetRequest::default())).await;
@@ -4563,7 +4592,7 @@ mod bounded_io_tests {
     #[tokio::test]
     async fn a_stalled_updates_stream_returns_its_prefix_as_incomplete() {
         let mut c = fake_ledger(Fake::StreamStall).await;
-        let (updates, complete) = tokio::time::timeout(Duration::from_secs(5), c.get_updates(0, None, &[]))
+        let (updates, complete) = tokio::time::timeout(Duration::from_secs(5), c.get_updates(0, None, &[], None))
             .await
             .expect("the idle bound should end the stream")
             .unwrap();
@@ -4573,9 +4602,9 @@ mod bounded_io_tests {
 
     #[tokio::test]
     async fn updates_streams_report_whether_they_completed() {
-        let (updates, complete) = fake_ledger(Fake::Answer).await.get_updates(0, None, &[]).await.unwrap();
+        let (updates, complete) = fake_ledger(Fake::Answer).await.get_updates(0, None, &[], None).await.unwrap();
         assert_eq!((updates.len(), complete), (2, true));
-        let (updates, complete) = fake_ledger(Fake::StreamFail).await.get_updates(0, None, &[]).await.unwrap();
+        let (updates, complete) = fake_ledger(Fake::StreamFail).await.get_updates(0, None, &[], None).await.unwrap();
         assert_eq!((updates.len(), complete), (2, false));
     }
 
@@ -4597,7 +4626,7 @@ mod bounded_io_tests {
     async fn the_total_bound_ends_a_stream_that_keeps_trickling() {
         let mut c = fake_ledger(Fake::StreamStall).await;
         c.bounds = CallBounds { stream_idle: Duration::from_secs(30), stream_total: Duration::from_millis(300), ..short_bounds() };
-        let (updates, complete) = tokio::time::timeout(Duration::from_secs(5), c.get_updates(0, None, &[]))
+        let (updates, complete) = tokio::time::timeout(Duration::from_secs(5), c.get_updates(0, None, &[], None))
             .await
             .expect("the total bound should end the stream")
             .unwrap();
@@ -5128,6 +5157,8 @@ mod bounded_io_tests {
             "Timeout waiting for transaction completion (submission_id: s)",
             "Execute submission failed (HTTP 502 Bad Gateway): upstream",
             "Execute submission failed (HTTP 408 Request Timeout): {}",
+            "Execute submission failed (HTTP 409 Conflict) [ambiguous_in_flight] (submission_id: s): SEQUENCER_REQUEST_FAILED",
+            "Execute submission failed (HTTP 429 Too Many Requests) [ambiguous_in_flight] (submission_id: s): busy",
             "Transaction failed: SUBMISSION_ALREADY_IN_FLIGHT",
             "error decoding response body",
             "USDCX_OUTCOME_UNKNOWN command_id=usdcx-burn-ab: Execute submission failed (HTTP 400 Bad Request): {}",

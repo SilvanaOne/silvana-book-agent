@@ -56,7 +56,8 @@ fn the_command_itself() {
     let Ok(args) = std::env::var(ARGS) else { return };
     let command = <Airgap as clap::Parser>::try_parse_from(args.split('\n')).unwrap().command;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let ended = runtime.block_on(run_with(command, || Ok(Told)));
+    let roots = [ledger_key::root_of(&sample_key(false), "devnet")];
+    let ended = runtime.block_on(run_with(command, || Ok(Told), &roots));
     println!("Ended: {ended:?}");
     std::process::exit(i32::from(ended.is_err()));
 }
@@ -292,6 +293,45 @@ fn a_pipe_is_refused_even_with_a_terminal_beside_it() {
     session.expect("never read from a file or a pipe");
     assert_eq!(session.end().code(), Some(1));
     assert!(session.puts.lock().unwrap().is_empty() && !dir.exists());
+}
+
+/// Up to the prompt at which the ledger service's new line waits on the clipboard, as its second text.
+fn copied_line() -> (Session, String) {
+    let mut session = Session::start(&["ledger-key", "--network", "devnet"]);
+    session.expect("Type 'sign ledger key devnet' to continue: ");
+    session.type_text("sign ledger key devnet\n");
+    session.answer_hidden("from the password manager (hidden): ", &format!("{}\n", sample_key(false)));
+    session.expect("Press Return here once that is done: ");
+    assert!(!session.echoes());
+    assert_eq!((session.put(0), session.put(1)), (String::new(), String::new()), "emptied after the key");
+    let line = session.put(2);
+    assert!(line.starts_with("LEDGER_PROOF=LP1."), "one whole line");
+    (session, line)
+}
+
+#[test]
+fn the_ledger_s_line_is_on_the_clipboard_until_return_and_never_on_the_terminal() {
+    let (mut session, line) = copied_line();
+    session.type_text("\n");
+    session.expect("The line is no longer on the clipboard.");
+    session.expect("Ended: Ok");
+    assert!(session.end().success());
+    assert_eq!(session.put(3), "");
+    assert!(session.echoes(), "the terminal is as before");
+    assert_holds_none_of(&session.printed(), &sample_key(false));
+    ledger_key::assert_holds_no_proof_of(&session.printed(), &line);
+}
+
+#[test]
+fn a_stop_takes_the_ledger_s_line_back() {
+    for stop in [CTRL_C, CTRL_Z] {
+        let (mut session, _) = copied_line();
+        session.type_text(stop);
+        session.expect("stopped: a new LEDGER_PROOF line that is not in the env file yet is void");
+        assert_eq!(session.end().code(), Some(1));
+        assert_eq!(session.put(3), "");
+        assert!(session.echoes(), "the terminal is as before");
+    }
 }
 
 /// A session whose key is pasted, and the way to put a request into its folder.

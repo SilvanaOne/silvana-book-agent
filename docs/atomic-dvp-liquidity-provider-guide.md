@@ -695,6 +695,16 @@ Canton caps a split at ~100 outputs per transaction (Canton Coin rejects more wi
 `maximum-outputs-exceeded`). Ladders that need more — e.g. `150x120` — are filled across multiple
 transactions automatically, both by `atomic setup` and by the runtime split worker.
 
+With `MERGE_THRESHOLD` set in `.env`, the agent also merges holdings that no rung needs. It merges
+at most one batch per token and poll (`MERGE_POLL_INTERVAL_SEC`), the smallest holdings first:
+
+- holdings below the smallest rung, when there are more than `MERGE_THRESHOLD`;
+- a rung with more than twice its `COUNT`, down to 1.5 × `COUNT`, if at least 10 holdings can go;
+- holdings too large for every rung, when there are more than `MERGE_THRESHOLD`.
+
+Holdings that are reserved for quotes, fit two rungs or lie between two rungs are neither counted
+nor merged, so a merge never brings a rung below its `COUNT`.
+
 ### `[[markets]]` and `[markets.rfq]` / `[markets.rfq.v2]`
 
 | Key                                             | Default          | Meaning                                                 |

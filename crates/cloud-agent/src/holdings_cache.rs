@@ -20,18 +20,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_logic::num::dec_sum;
+use agent_logic::sync;
 use rust_decimal::Decimal;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use tracing::{debug, info, warn};
 
 /// TTL for available holdings (refreshed by ACS worker every 30s)
-const AVAILABLE_TTL_SECS: u64 = 180; // 3 minutes
+pub(crate) const AVAILABLE_TTL_SECS: u64 = 180; // 3 minutes
 
 /// TTL for v1 payment reservations (workers should complete within this time)
 const V1_RESERVATION_TTL_SECS: u64 = 60;
 
 /// TTL for split-job reservations
 const SPLIT_RESERVATION_TTL_SECS: u64 = 300;
+
+/// Longest hold on the inputs of a failed transaction while no complete refresh
+/// shows which of them are gone; by then it can no longer commit.
+const UNSETTLED_TTL_SECS: u64 = 3600;
+
+/// How long those of a transaction that may still commit stay reserved while the ledger lists
+/// them: the ledger service follows a submission for five minutes.
+const UNSETTLED_AT_LEAST_SECS: u64 = 300;
 
 /// TTL for optimistic post-split pending rungs: counted by
 /// [`HoldingsCache::count_in_band`] until a COMPLETE ACS snapshot taken after
@@ -93,7 +102,46 @@ pub struct CachedHolding {
     /// holdings during selection/disclosure never duplicates multi-KB blobs.
     pub created_event_blob: Option<Arc<str>>,
     pub synchronizer_id: String,
+    /// When the ledger created it, in microseconds since 1970; `None` when the source of this
+    /// entry does not say. `discovered_at` cannot tell its age: every refresh renews it.
+    pub created_at_micros: Option<i64>,
     pub discovered_at: Instant,
+}
+
+impl CachedHolding {
+    /// Take over what only `known`, an older entry of the same contract, has. A contract never
+    /// changes, so an entry with its blob stays as it is and only counts as seen again.
+    fn keep_known(&mut self, known: &CachedHolding) {
+        let created_at_micros = self.created_at_micros.or(known.created_at_micros);
+        if self.created_event_blob.is_none() && known.created_event_blob.is_some() {
+            let discovered_at = self.discovered_at;
+            *self = CachedHolding { discovered_at, ..known.clone() };
+        }
+        self.created_at_micros = created_at_micros;
+    }
+}
+
+/// What the holdings refresh fetches for a cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldingsNeed {
+    /// The tokens, CC among them only when listed; `None` = all.
+    pub instruments: Option<Vec<InstrumentKey>>,
+    /// Whether their `created_event_blob`s are needed, as for disclosing them.
+    pub blobs: bool,
+}
+
+impl Default for HoldingsNeed {
+    /// Everything.
+    fn default() -> Self {
+        Self { instruments: None, blobs: true }
+    }
+}
+
+impl HoldingsNeed {
+    /// CC alone, for paying with it.
+    pub fn cc() -> Self {
+        Self { instruments: Some(vec![CC_INSTRUMENT.to_string()]), blobs: false }
+    }
 }
 
 /// Legacy CC view of a holding — kept so v1 call sites migrate by renaming only.
@@ -113,6 +161,9 @@ pub enum ReservationKind {
     V2Quote { quote_id: String, expires_at: Instant },
     /// Split worker job input
     Split { job_id: String },
+    /// Input of a failed transaction; `may_commit` while the ledger can still
+    /// commit it ([`HoldingsCache::hold_until_refresh`])
+    Unsettled { may_commit: bool },
 }
 
 #[derive(Debug, Clone)]
@@ -155,6 +206,9 @@ impl ReservedEntry {
             ReservationKind::Split { .. } => {
                 now.saturating_duration_since(self.reserved_at).as_secs() > SPLIT_RESERVATION_TTL_SECS
             }
+            ReservationKind::Unsettled { .. } => {
+                now.saturating_duration_since(self.reserved_at).as_secs() > UNSETTLED_TTL_SECS
+            }
         }
     }
 }
@@ -179,6 +233,9 @@ pub struct HoldingsCache {
     /// shared state for the cooldown + fail-stop budget, so the maintenance
     /// tick and the on-demand kicks are governed together.
     split_op_times: RwLock<HashMap<InstrumentKey, Vec<Instant>>>,
+    need: std::sync::RwLock<HoldingsNeed>,
+    /// Asks for an early refresh; requests collapse into one.
+    refresh: Notify,
 }
 
 impl HoldingsCache {
@@ -191,7 +248,34 @@ impl HoldingsCache {
             dust_below: RwLock::new(HashMap::new()),
             pending_splits: RwLock::new(Vec::new()),
             split_op_times: RwLock::new(HashMap::new()),
+            need: std::sync::RwLock::default(),
+            refresh: Notify::new(),
         })
+    }
+
+    /// Set what the refresh fetches, before it starts; everything unless set.
+    pub fn set_need(&self, need: HoldingsNeed) {
+        *sync::write(&self.need) = need;
+    }
+
+    pub fn need(&self) -> HoldingsNeed {
+        sync::read(&self.need).clone()
+    }
+
+    /// Ask for a refresh at once, as something here is missing or has just changed on the
+    /// ledger. While only whole lists can be read, it waits for the next regular one.
+    pub fn request_refresh(&self) {
+        self.refresh.notify_one();
+    }
+
+    /// Resolves once a refresh is requested.
+    pub(crate) async fn refresh_requested(&self) {
+        self.refresh.notified().await;
+    }
+
+    /// Take a pending request, as a refresh that starts now answers it.
+    pub(crate) fn take_refresh_request(&self) -> bool {
+        std::pin::pin!(self.refresh.notified()).enable()
     }
 
     /// Set the per-instrument dust-merge thresholds (smallest ladder rung per
@@ -231,24 +315,31 @@ impl HoldingsCache {
     /// MERGE, not replace: entries discovered after `snapshot_start` (watcher /
     /// own-tx additions racing the snapshot) are kept even if absent from the
     /// snapshot. Consumed entries no longer in the ACS are pruned (the ledger
-    /// has fully processed them). Blobs backfill onto blob-pending entries.
+    /// has fully processed them). Blobs backfill onto blob-pending entries, and an entry
+    /// that has its blob keeps it when `holdings` come without.
     pub async fn refresh_from_acs_snapshot(
         &self,
         holdings: Vec<CachedHolding>,
         snapshot_start: Instant,
     ) {
-        let new_available: HashMap<String, CachedHolding> = holdings
+        let mut new_available: HashMap<String, CachedHolding> = holdings
             .into_iter()
             .map(|h| (h.contract_id.clone(), h))
             .collect();
         let new_count = new_available.len();
 
         {
-            // Both pools change under both locks, in the readers' order, so a
-            // cancelled refresh changes neither.
+            // The pools change under all their locks, in the readers' order, so a
+            // cancelled refresh changes none.
             let mut available = self.available.write().await;
             let mut consumed = self.consumed.write().await;
+            let mut reserved = self.reserved.write().await;
 
+            for (cid, h) in &mut new_available {
+                if let Some(known) = available.get(cid) {
+                    h.keep_known(known);
+                }
+            }
             available.retain(|_, h| h.discovered_at > snapshot_start);
             let kept_recent = available.len();
             for (cid, h) in new_available {
@@ -264,6 +355,19 @@ impl HoldingsCache {
             if removed > 0 {
                 debug!("Cleaned {} consumed entries no longer in ACS", removed);
             }
+            // This read shows which inputs of a failed transaction are gone. One that is left is
+            // free again, unless the transaction can still commit. An entry that the read only
+            // kept, as a CC-only refresh does with tokens, is not.
+            let now = Instant::now();
+            reserved.retain(|cid, r| {
+                let ReservationKind::Unsettled { may_commit } = r.kind else {
+                    return true;
+                };
+                let held_for = now.saturating_duration_since(r.reserved_at);
+                let can_commit = may_commit && held_for.as_secs() < UNSETTLED_AT_LEAST_SECS;
+                r.reserved_at >= snapshot_start
+                    || available.get(cid).is_some_and(|h| can_commit || h.discovered_at < snapshot_start)
+            });
             if kept_recent > 0 {
                 debug!(
                     "ACS refresh: kept {} entr(ies) discovered after snapshot start",
@@ -398,9 +502,9 @@ impl HoldingsCache {
         existing.saturating_add(pending)
     }
 
-    /// Record the rungs a just-committed split created (optimistic post-split
+    /// Record the rungs a just-committed split or merge created (optimistic post-split
     /// accounting): counted by [`Self::count_in_band`] until a complete ACS
-    /// snapshot taken after the split confirms them or they expire.
+    /// snapshot taken after the split confirms them or they expire. Asks for that snapshot.
     pub async fn record_pending_split(&self, instrument: &str, splits: &[(Decimal, u32)]) {
         let now = Instant::now();
         let mut pending = self.pending_splits.write().await;
@@ -413,6 +517,7 @@ impl HoldingsCache {
                 recorded_at: now,
             });
         }
+        self.request_refresh();
     }
 
     /// Drop pending-split entries recorded before `snapshot_start`. Called by
@@ -504,7 +609,9 @@ impl HoldingsCache {
         };
 
         let mut selectable = self.get_selectable(instrument, !include_reserve).await;
+        let known = selectable.len();
         selectable.retain(|h| h.created_event_blob.is_some());
+        let blobs_missing = selectable.len() < known;
 
         let dust_below = self.dust_below.read().await.get(instrument).copied();
 
@@ -526,7 +633,12 @@ impl HoldingsCache {
             }
         }
 
-        let mut picks = select_from(&selectable, target, max_inputs)?;
+        let Some(mut picks) = select_from(&selectable, target, max_inputs) else {
+            if blobs_missing {
+                self.request_refresh();
+            }
+            return None;
+        };
 
         // Dust merge: sweep sub-rung holdings into the rung-funded settle as
         // extra inputs (smallest first) so the change output consolidates
@@ -712,8 +824,30 @@ impl HoldingsCache {
         debug!("Released {} holding reservations", contract_ids.len());
     }
 
+    /// Keep the inputs of a failed transaction reserved until a complete refresh that starts
+    /// later shows which are left. If it `may_commit` all the same, those that are left stay
+    /// reserved for [`UNSETTLED_AT_LEAST_SECS`]. One that is spent, or reserved for something
+    /// else, stays so.
+    pub async fn hold_until_refresh(&self, contract_ids: &[String], may_commit: bool) {
+        let now = Instant::now();
+        let consumed = self.consumed.read().await;
+        let mut reserved = self.reserved.write().await;
+        for cid in contract_ids {
+            let taken = reserved.get(cid).is_some_and(|r| {
+                !r.is_expired(now) && !matches!(r.kind, ReservationKind::Split { .. })
+            });
+            if !taken && !consumed.contains_key(cid) {
+                let kind = ReservationKind::Unsettled { may_commit };
+                reserved.insert(cid.clone(), ReservedEntry { kind, reserved_at: now });
+            }
+        }
+        debug!("Holding {} inputs of a failed transaction (may still commit: {may_commit})", contract_ids.len());
+        self.request_refresh();
+    }
+
     /// Add newly created holdings (own tx results / updates watcher); one already spent is
-    /// skipped, as contract ids are not reused.
+    /// skipped, as contract ids are not reused. Asks for a refresh when one comes without the
+    /// blob that it needs here.
     pub async fn add_created(&self, holdings: Vec<CachedHolding>) {
         if holdings.is_empty() {
             return;
@@ -721,14 +855,22 @@ impl HoldingsCache {
         let mut available = self.available.write().await;
         let consumed = self.consumed.read().await;
         let mut added = 0usize;
-        for h in holdings {
+        let mut blobs_missing = false;
+        for mut h in holdings {
             if consumed.contains_key(&h.contract_id) {
                 continue;
             }
+            if let Some(known) = available.get(&h.contract_id) {
+                h.keep_known(known);
+            }
+            blobs_missing |= h.created_event_blob.is_none();
             available.insert(h.contract_id.clone(), h);
             added = added.saturating_add(1);
         }
         debug!("Added {} newly created holdings to cache", added);
+        if blobs_missing && self.need().blobs {
+            self.request_refresh();
+        }
     }
 
     /// Drop expired reservations (called periodically by the ACS worker).
@@ -1034,6 +1176,7 @@ impl CcView {
             amount: a.amount,
             created_event_blob: None,
             synchronizer_id: String::new(),
+            created_at_micros: None,
             discovered_at: a.discovered_at,
         }
     }
@@ -1046,19 +1189,11 @@ impl CcView {
         }
     }
 
-    /// CC-only ACS refresh (fallback path — the multi-instrument snapshot
-    /// refresh in acs_worker is the primary feed). Merge semantics: only the
-    /// CC portion of the pool is replaced.
-    pub async fn refresh_from_acs(&self, amulets: Vec<CachedAmulet>) {
-        let snapshot_start = Instant::now();
-        let now = Instant::now();
-        let holdings: Vec<CachedHolding> = amulets
-            .into_iter()
-            .map(|mut a| {
-                a.discovered_at = now;
-                Self::amulet_to_holding(a)
-            })
-            .collect();
+    /// CC-only ACS refresh (fallback path — the multi-instrument
+    /// refresh in acs_worker is the primary feed) from a read that began at
+    /// `snapshot_start`. Merge semantics: only the CC portion of the pool is replaced.
+    pub async fn refresh_from_acs(&self, amulets: Vec<CachedAmulet>, snapshot_start: Instant) {
+        let holdings: Vec<CachedHolding> = amulets.into_iter().map(Self::amulet_to_holding).collect();
         // CC-only snapshot: preserve every non-CC entry regardless of age.
         let non_cc: Vec<CachedHolding> = {
             let available = self.0.available.read().await;
@@ -1165,6 +1300,7 @@ mod tests {
             amount: amount.parse().unwrap(),
             created_event_blob: blob.then(|| Arc::<str>::from(format!("blob-{cid}"))),
             synchronizer_id: "sync::1".to_string(),
+            created_at_micros: None,
             discovered_at,
         }
     }
@@ -1180,6 +1316,131 @@ mod tests {
     }
 
     const USDC: &str = "reg::USDC";
+
+    // A watcher entry or a CC-only read has no blobs; a known one must outlive both
+    #[tokio::test]
+    async fn a_known_blob_is_never_lost() {
+        let cache = HoldingsCache::new(false);
+        let seen = Instant::now();
+        let known = |cid| CachedHolding { created_at_micros: Some(7), ..holding_at(cid, CC_INSTRUMENT, "10", true, seen) };
+        cache.add_created(vec![known("a"), known("b")]).await;
+        let bare = |cid: &str, at| CachedAmulet { contract_id: cid.into(), amount: Decimal::TEN, discovered_at: at };
+        let again = seen + std::time::Duration::from_secs(1);
+        cache.cc().add_created_amulets(vec![bare("a", again)]).await;
+        let read = seen + std::time::Duration::from_secs(2);
+        cache.cc().refresh_from_acs(vec![bare("a", read), bare("b", read)], read).await;
+        for cid in ["a", "b"] {
+            let h = cache.get(cid).await.unwrap();
+            assert_eq!(h.created_event_blob, known(cid).created_event_blob, "{cid}");
+            assert_eq!((h.created_at_micros, h.synchronizer_id.as_str()), (Some(7), "sync::1"), "{cid}");
+            assert_eq!(h.discovered_at, read, "{cid} counts as seen again");
+        }
+
+        // A complete entry replaces a bare one, and keeps the time that it does not know itself
+        let cache = HoldingsCache::new(false);
+        let timed = CachedHolding { created_at_micros: Some(9), ..holding("c", USDC, "5", false) };
+        cache.add_created(vec![timed]).await;
+        cache.refresh_from_acs_snapshot(vec![holding("c", USDC, "5", true)], Instant::now()).await;
+        let c = cache.get("c").await.unwrap();
+        assert_eq!((c.created_event_blob.as_deref(), c.created_at_micros), (Some("blob-c"), Some(9)));
+    }
+
+    #[tokio::test]
+    async fn what_is_missing_or_changed_asks_for_a_refresh() {
+        let cache = HoldingsCache::new(false);
+        assert!(!cache.take_refresh_request());
+
+        cache.add_created(vec![holding("a", USDC, "10", true)]).await;
+        assert!(!cache.take_refresh_request(), "nothing is missing");
+        cache.add_created(vec![holding("b", USDC, "10", false)]).await;
+        assert!(cache.take_refresh_request(), "a new holding without its blob");
+        assert!(!cache.take_refresh_request(), "a request is taken once");
+
+        let usdc = USDC.to_string();
+        assert!(cache.select_for_disclosure(&usdc, Decimal::from(5), 20, true).await.is_some());
+        assert!(!cache.take_refresh_request());
+        assert!(cache.select_for_disclosure(&usdc, Decimal::from(15), 20, true).await.is_none());
+        assert!(cache.take_refresh_request(), "the blob of b would do");
+
+        cache.record_pending_split(USDC, &[(Decimal::from(3), 1)]).await;
+        assert!(cache.take_refresh_request(), "a split or merge");
+
+        let result = orderbook_proto::ledger::ExecuteTransactionResponse::default();
+        crate::payment_queue::process_tx_result(&cache.cc(), &["a".to_string()], &result).await;
+        assert!(cache.take_refresh_request(), "an own payment");
+
+        cache.set_need(HoldingsNeed::cc());
+        cache.add_created(vec![holding("c", CC_INSTRUMENT, "10", false)]).await;
+        assert!(!cache.take_refresh_request(), "an agent that discloses nothing misses no blob");
+    }
+
+    async fn free(cache: &HoldingsCache, instrument: &str) -> Vec<String> {
+        let mut cids: Vec<String> =
+            cache.get_selectable(instrument, false).await.into_iter().map(|h| h.contract_id).collect();
+        cids.sort();
+        cids
+    }
+
+    // The inputs of a failed transaction used to be marked as spent, or freed, before anyone knew
+    #[tokio::test]
+    async fn inputs_of_a_failed_transaction_stay_held_until_a_later_complete_refresh() {
+        let cache = HoldingsCache::new(false);
+        let cids = ["a".to_string(), "b".to_string()];
+        let seen = |at: Instant| vec![holding_at("a", USDC, "10", true, at), holding_at("b", USDC, "20", true, at)];
+        cache.refresh_from_acs_snapshot(seen(Instant::now()), Instant::now()).await;
+        assert!(cache.reserve_split(&cids, "merge").await);
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        cache.hold_until_refresh(&cids, true).await;
+
+        // A read that began before the failure proves nothing, nor does a later one of Canton Coin
+        // alone, which keeps the older entries of the tokens
+        cache.refresh_from_acs_snapshot(seen(before), before).await;
+        cache.refresh_from_acs_snapshot(seen(before), Instant::now()).await;
+        cache.cleanup_expired_reservations().await;
+        assert!(free(&cache, USDC).await.is_empty());
+        assert!(!cache.reserve_v2(&cids, "q", Instant::now() + Duration::from_secs(60)).await);
+
+        // A later one without `a`: it is gone. The transaction can still spend `b`, for a while
+        let refresh = async || {
+            let later = Instant::now();
+            cache.refresh_from_acs_snapshot(vec![holding_at("b", USDC, "20", true, later)], later).await;
+        };
+        refresh().await;
+        assert!(free(&cache, USDC).await.is_empty());
+        assert_eq!(cache.stats(USDC).await.2, 1, "only `b` stays reserved");
+        for (held_for, is_free) in [(UNSETTLED_AT_LEAST_SECS - 10, false), (UNSETTLED_AT_LEAST_SECS, true)] {
+            let reserved_at = Instant::now().checked_sub(Duration::from_secs(held_for)).expect("a clock that began before");
+            if let Some(held) = cache.reserved.write().await.get_mut("b") {
+                held.reserved_at = reserved_at;
+            }
+            refresh().await;
+            assert_eq!(free(&cache, USDC).await == ["b"], is_free, "after {held_for} s");
+        }
+        assert_eq!(cache.stats(USDC).await.2, 0, "nothing stays reserved");
+    }
+
+    #[test]
+    fn a_hold_outlasts_a_split_reservation_but_ends_without_any_refresh() {
+        let now = Instant::now();
+        let held = ReservedEntry { kind: ReservationKind::Unsettled { may_commit: true }, reserved_at: now };
+        assert!(!held.is_expired(now + Duration::from_secs(SPLIT_RESERVATION_TTL_SECS * 2)));
+        assert!(held.is_expired(now + Duration::from_secs(3601)));
+    }
+
+    // While a slow merge ran, its reservation can have ended and an input backs a quote by now
+    #[tokio::test]
+    async fn a_hold_leaves_spent_inputs_and_those_of_a_quote_alone() {
+        let cache = HoldingsCache::new(false);
+        let cids = ["spent".to_string(), "quoted".to_string(), "merging".to_string()];
+        cache.add_created(cids.iter().map(|cid| holding(cid, USDC, "10", true)).collect()).await;
+        cache.mark_consumed(&cids[..1], "u").await;
+        assert!(cache.reserve_v2(&cids[1..2], "q", Instant::now() + Duration::from_secs(60)).await);
+        assert!(cache.reserve_split(&cids[2..], "merge").await);
+        cache.hold_until_refresh(&cids, false).await;
+        assert_eq!(cache.v2_reservation_quote("quoted").await.as_deref(), Some("q"));
+        assert_eq!(cache.stats(USDC).await, (3, 1, 2, 0));
+    }
 
     #[tokio::test]
     async fn select_single_fit() {

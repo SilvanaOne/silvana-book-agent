@@ -311,18 +311,43 @@ where
 #[allow(clippy::double_must_use)]
 #[async_trait]
 pub(crate) trait PartyOrders: Send {
-    async fn live_orders(&mut self) -> Result<Vec<Order>>;
+    /// Only with `signatures` are these sure to be there.
+    async fn live_orders(&mut self, signatures: bool) -> Result<Vec<Order>>;
     async fn cancel(&mut self, order_id: u64) -> Result<CancelOrderResponse>;
 }
 
 #[async_trait]
 impl PartyOrders for OrderbookClient {
-    async fn live_orders(&mut self) -> Result<Vec<Order>> {
-        self.get_all_active_orders().await
+    async fn live_orders(&mut self, signatures: bool) -> Result<Vec<Order>> {
+        self.list_live_orders(None, signatures).await
     }
 
     async fn cancel(&mut self, order_id: u64) -> Result<CancelOrderResponse> {
         self.cancel_order(order_id).await
+    }
+}
+
+/// The party's live orders; those booked by a failed submit are tracked first, before they are
+/// cancelled. Their signatures are left out unless such a submit is waited for.
+async fn live_orders_tracked<C: PartyOrders + ?Sized>(
+    client: &mut C,
+    tracker: Option<&Mutex<OrderTracker>>,
+) -> Result<Vec<Order>> {
+    let Some(tracker) = tracker else {
+        return client.live_orders(false).await;
+    };
+    let mut signatures = tracker.lock().await.awaits_booked(None, Instant::now());
+    loop {
+        let orders = client.live_orders(signatures).await?;
+        let mut tracker = tracker.lock().await;
+        let now = Instant::now();
+        // A submit failed meanwhile: only a list with signatures shows whether it was booked
+        if !signatures && tracker.awaits_booked(None, now) {
+            signatures = true;
+            continue;
+        }
+        tracker.adopt_listed(&orders, now);
+        return Ok(orders);
     }
 }
 
@@ -336,7 +361,7 @@ pub(crate) async fn cancel_all_party_orders<C: PartyOrders + ?Sized>(
     let mut seen_empty = false;
     for round in 0..PARTY_CANCEL_ROUNDS {
         let more = round.saturating_add(1) < PARTY_CANCEL_ROUNDS;
-        let orders = match client.live_orders().await {
+        let orders = match live_orders_tracked(client, tracker).await {
             Ok(orders) => orders,
             Err(e) => {
                 warn!("Failed to fetch orders for cancellation: {}", e);
@@ -359,10 +384,6 @@ pub(crate) async fn cancel_all_party_orders<C: PartyOrders + ?Sized>(
             continue;
         }
         seen_empty = false;
-        // Orders booked by a failed submit are tracked before they are cancelled
-        if let Some(tracker) = tracker {
-            tracker.lock().await.adopt_listed(&orders, Instant::now());
-        }
         info!("Cancelling {} existing order(s)...", orders.len());
         for order in orders {
             match client.cancel(order.order_id).await {
@@ -2932,9 +2953,13 @@ mod loop_tests {
     struct ScriptedBook {
         script: VecDeque<Option<Vec<u64>>>,
         fetches: Vec<Instant>,
+        /// Per fetch, whether it asked for the signatures
+        signatures: Vec<bool>,
         cancelled: Vec<u64>,
-        /// Listed in full when their id is scripted
+        /// Listed in full when their id is scripted, without the signature when it is not asked for
         booked: Vec<Order>,
+        /// A submit that fails while the first fetch runs
+        fails_meanwhile: Option<crate::order_tracker::FailedSubmit>,
         /// When set, each cancel records whether its order was already tracked
         tracker: Option<Arc<Mutex<OrderTracker>>>,
         tracked_at_cancel: Arc<std::sync::Mutex<Vec<bool>>>,
@@ -2948,14 +2973,19 @@ mod loop_tests {
 
     #[async_trait]
     impl PartyOrders for ScriptedBook {
-        async fn live_orders(&mut self) -> Result<Vec<Order>> {
+        async fn live_orders(&mut self, signatures: bool) -> Result<Vec<Order>> {
             self.fetches.push(Instant::now());
+            self.signatures.push(signatures);
+            if let (Some(submit), Some(tracker)) = (self.fails_meanwhile.take(), &self.tracker) {
+                tracker.lock().await.note_submit_failed(submit, Instant::now());
+            }
             match self.script.pop_front() {
                 Some(Some(ids)) => Ok(ids
                     .into_iter()
                     .map(|order_id| {
                         let booked = self.booked.iter().find(|o| o.order_id == order_id).cloned();
-                        booked.unwrap_or(Order { order_id, ..Default::default() })
+                        let order = booked.unwrap_or(Order { order_id, ..Default::default() });
+                        Order { signature: order.signature.filter(|_| signatures), ..order }
                     })
                     .collect()),
                 Some(None) => anyhow::bail!("fetch failed"),
@@ -2988,7 +3018,7 @@ mod loop_tests {
         let started = Instant::now();
         let mut book = ScriptedBook::default();
         assert_eq!(cancel_all_party_orders(&mut book, None).await, (0, true));
-        assert_eq!(book.fetches.len(), 2);
+        assert_eq!(book.signatures, [false, false], "at the start nothing needs the signatures");
         assert!(started.elapsed() >= PARTY_CANCEL_CONFIRM_PAUSE);
 
         // A failed fetch between two empty ones does not confirm the first
@@ -3043,7 +3073,7 @@ mod loop_tests {
     async fn party_sweeps_adopt_a_booked_failed_submit_before_cancelling_it() {
         use crate::order_tracker::FailedSubmit;
         use orderbook_proto::orderbook::OrderType;
-        for spawned in [false, true] {
+        for (spawned, meanwhile) in [(false, false), (true, false), (false, true), (true, true)] {
             let tracker = tracker_with_live_orders(&[]);
             let submit = FailedSubmit {
                 market_id: "AAA-USD".to_string(),
@@ -3054,8 +3084,15 @@ mod loop_tests {
                 signature: "sig".to_string(),
                 signed_data: b"data".to_vec(),
             };
-            tracker.lock().await.note_submit_failed(submit, Instant::now());
-            let mut book = ScriptedBook::new(vec![Some(vec![42])]);
+            // It failed before the sweep, or while its first list, without signatures, is on its way
+            let mut book = if meanwhile {
+                let mut book = ScriptedBook::new(vec![Some(vec![42]), Some(vec![42])]);
+                book.fails_meanwhile = Some(submit);
+                book
+            } else {
+                tracker.lock().await.note_submit_failed(submit, Instant::now());
+                ScriptedBook::new(vec![Some(vec![42])])
+            };
             book.booked = vec![Order {
                 order_id: 42,
                 market_id: "AAA-USD".to_string(),
@@ -3073,11 +3110,13 @@ mod loop_tests {
             } else {
                 withdraw_all(&mut book, &tracker, WAIT).await;
                 assert_eq!(book.cancelled, [42]);
+                let asked: &[bool] = if meanwhile { &[false, true, false, false] } else { &[true, false, false] };
+                assert_eq!(book.signatures, asked, "signatures only while the submit is waited for");
             }
-            assert_eq!(*seen.lock().unwrap(), [true], "spawned={spawned}");
+            assert_eq!(*seen.lock().unwrap(), [true], "spawned={spawned} meanwhile={meanwhile}");
             let tracked = tracker.lock().await.export_state().1;
-            assert!(tracked.iter().any(|o| o.order_id == 42), "spawned={spawned}");
-            assert!(tracker.lock().await.failed_submits().is_empty(), "spawned={spawned}");
+            assert!(tracked.iter().any(|o| o.order_id == 42), "spawned={spawned} meanwhile={meanwhile}");
+            assert!(tracker.lock().await.failed_submits().is_empty(), "spawned={spawned} meanwhile={meanwhile}");
         }
     }
 
@@ -3163,7 +3202,7 @@ mod loop_tests {
 
     #[async_trait]
     impl PartyOrders for StuckCancel {
-        async fn live_orders(&mut self) -> Result<Vec<Order>> {
+        async fn live_orders(&mut self, _: bool) -> Result<Vec<Order>> {
             Ok(vec![Order { order_id: 1, ..Default::default() }])
         }
 
