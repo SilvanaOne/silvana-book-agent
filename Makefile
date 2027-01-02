@@ -97,10 +97,10 @@ RELEASE_COMMIT := $(shell git rev-parse --verify -q HEAD 2>/dev/null)
 bump: ## Bump version in Cargo.toml and Cargo.lock (next patch after confirmation, or VERSION=X.Y.Z)
 	@sh scripts/bump-version.sh "$(if $(filter command,$(origin VERSION)),$(VERSION))" "$(origin VERSION)"
 
-release-check: ## Run every release check for the version in Cargo.toml, make check included; tags and publishes nothing
+release-check: ## Run every release check for the version in Cargo.toml, make check included; asks for Touch ID at the start; tags and publishes nothing
 	@sh "$(RELEASE_SH)" check "$(RELEASE_COMMIT)" "$(origin VERSION)"
 
-release: ## Check (make check included), sign the tag of HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release
+release: ## Check (make check only when it has not passed on this commit in the last 24 hours), wait for a key, sign the tag of HEAD and push v<version in Cargo.toml>; CI builds the archives and publishes the GitHub release
 	@sh "$(RELEASE_SH)" publish "$(RELEASE_COMMIT)" "$(origin VERSION)"
 
 delete: ## Delete tag v<version in Cargo.toml> on origin and locally once you type it, when GitHub has not published its release and no release run is unfinished
